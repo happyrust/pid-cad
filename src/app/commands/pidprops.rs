@@ -11076,16 +11076,29 @@ mod tests {
                 .select_entities(&[authored_tagged[0]]);
             let _ = app.run_command_line("PIDSETPROP 说明 REV_A_UPGRADE");
 
-            // Reject/remove second unique-tag item
+            // Reject/remove second unique-tag item. A tag two symbols share (an
+            // instrument and its control function) keeps its schedule row when
+            // one of them goes, so only a tag no other symbol carries is
+            // reported as removed.
             let mod_tag = PidAuthor::load(&app.tabs[tab_ra].scene.document, authored_tagged[0])
                 .unwrap()
                 .tag;
+            let tags: Vec<String> = authored_tagged
+                .iter()
+                .map(|&h| {
+                    PidAuthor::load(&app.tabs[tab_ra].scene.document, h)
+                        .unwrap()
+                        .tag
+                })
+                .collect();
             let rem_cand = authored_tagged
                 .iter()
                 .copied()
                 .find(|&h| {
                     let a = PidAuthor::load(&app.tabs[tab_ra].scene.document, h).unwrap();
-                    a.tag != mod_tag && a.tag_status == "ok"
+                    a.tag != mod_tag
+                        && a.tag_status == "ok"
+                        && tags.iter().filter(|t| **t == a.tag).count() == 1
                 })
                 .unwrap_or(authored_tagged[1]);
             app.tabs[tab_ra].scene.deselect_all();
