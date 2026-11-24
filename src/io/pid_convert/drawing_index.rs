@@ -109,6 +109,15 @@ fn norm_dwg_key(raw: &str) -> String {
         .to_ascii_uppercase()
 }
 
+/// The name a line is counted under, whichever record states it: a line number
+/// is reduced to its pipeline name, anything else is kept as written.
+fn pipeline_key(label: &str) -> String {
+    match parse_sppid_line_number(label) {
+        Some(parsed) => parsed.pipeline_name(),
+        None => label.trim().trim_end_matches('-').to_string(),
+    }
+}
+
 fn count_authored_sheet(doc: &Document) -> SheetCounts {
     let mut equipment = 0usize;
     let mut valves = 0usize;
@@ -130,11 +139,7 @@ fn count_authored_sheet(doc: &Document) -> SheetCounts {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                if let Some(parsed) = parse_sppid_line_number(lbl) {
-                    pipe_lines.insert(parsed.pipeline_name());
-                } else {
-                    pipe_lines.insert(lbl.trim().trim_end_matches('-').to_string());
-                }
+                pipe_lines.insert(pipeline_key(lbl));
             }
             continue;
         }
@@ -182,7 +187,7 @@ fn count_authored_sheet(doc: &Document) -> SheetCounts {
     let topo = TopologyTable::load(doc);
     for pl in &topo.pipe_lines {
         if !pl.tag.trim().is_empty() {
-            pipe_lines.insert(pl.tag.trim().trim_end_matches('-').to_string());
+            pipe_lines.insert(pipeline_key(&pl.tag));
         }
     }
 
@@ -262,11 +267,7 @@ pub fn analyze_pid_drawing_index(sheets: &[OpcSheetInput<'_>]) -> PidDrawingInde
             }
             let mut pipe_lines: BTreeSet<String> = BTreeSet::new();
             for lbl in &rec.pipe_labels {
-                if let Some(parsed) = parse_sppid_line_number(&lbl.raw_text) {
-                    pipe_lines.insert(parsed.pipeline_name());
-                } else {
-                    pipe_lines.insert(lbl.raw_text.trim().trim_end_matches('-').to_string());
-                }
+                pipe_lines.insert(pipeline_key(&lbl.raw_text));
             }
             SheetCounts {
                 equipment,
@@ -506,4 +507,45 @@ pub fn write_pid_drawing_index_file(
         }
     };
     std::fs::write(out_path, payload).map_err(|e| format!("write {}: {e}", out_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::export::ConvertOptions;
+    use super::super::promote::promote_sheet_to_author;
+    use super::*;
+    use document::entities::{Line, Text};
+    use document::types::Vector3;
+
+    #[test]
+    fn a_promoted_sheet_counts_a_line_once() {
+        let mut doc = Document::new();
+        for (a, b) in [
+            ((46.0, 100.0), (97.0, 100.0)),
+            ((103.0, 100.0), (165.0, 100.0)),
+        ] {
+            let mut pipe =
+                Line::from_points(Vector3::new(a.0, a.1, 0.0), Vector3::new(b.0, b.1, 0.0));
+            pipe.common.layer = "11".to_string();
+            doc.add_entity(EntityType::Line(pipe)).unwrap();
+        }
+        let mut label =
+            Text::with_value("50-PG-02011-B9-", Vector3::new(60.0, 103.0, 0.0)).with_height(2.5);
+        label.common.layer = "11".to_string();
+        doc.add_entity(EntityType::Text(label)).unwrap();
+
+        let promoted =
+            promote_sheet_to_author(&mut doc, &ConvertOptions::default()).expect("promote");
+        assert_eq!(promoted.pipe_lines_promoted, 1, "{promoted:?}");
+
+        let report = analyze_pid_drawing_index(&[OpcSheetInput {
+            tab_index: 0,
+            fallback_name: "sheet",
+            document: &doc,
+        }]);
+        assert_eq!(
+            report.sheets[0].pipeline_count, 1,
+            "the label on the segments and the tag in the topology table name one line"
+        );
+    }
 }
