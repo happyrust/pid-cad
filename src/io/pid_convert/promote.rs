@@ -715,35 +715,58 @@ pub fn promote_sheet_to_author(
         .iter()
         .map(|s| s.trim().to_ascii_uppercase())
         .collect();
-    let mut raw_lines = Vec::new();
-    for ent in doc.model_space_entities() {
+    let on_pipe_layer = |layer: &str| -> bool {
+        let lu = layer.trim().to_ascii_uppercase();
+        pipe_layer_set.contains(&lu) || (pipe_layer_set.contains("PIPE") && lu.starts_with("PIPE"))
+    };
+    let fallback_pipe_h = doc.model_space_entities().find_map(|ent| {
         let eh = ent.common().handle;
         if symbol_member_handles.contains(&eh) {
+            return None;
+        }
+        matches!(ent, EntityType::Line(_) | EntityType::LwPolyline(_)).then_some(eh)
+    });
+
+    // The recogniser's segments on the pipe layers come first: they are what
+    // the direct exporter chains, so LWPOLYLINE pipes and the runs the native
+    // AutoCAD fusion synthesises are promoted together with LINE pipes. A scan
+    // of LINE entities alone misses both on a sheet that mixes them.
+    let mut raw_lines = Vec::new();
+    for ps in &rec.pipe_segments {
+        if !on_pipe_layer(&ps.layer)
+            || (ps.start.0 - ps.end.0).hypot(ps.start.1 - ps.end.1) < 2.0 * upm
+        {
             continue;
         }
-        let lu = ent.common().layer.trim().to_ascii_uppercase();
-        let on_pipe = pipe_layer_set.contains(&lu)
-            || (pipe_layer_set.contains("PIPE") && lu.starts_with("PIPE"));
-        if !on_pipe {
+        let own_h = ps.entity_handle.map(Handle::new);
+        if own_h.is_some_and(|h| symbol_member_handles.contains(&h)) {
             continue;
         }
-        if let EntityType::Line(ln) = ent {
-            let a = (ln.start.x, ln.start.y);
-            let b = (ln.end.x, ln.end.y);
-            if (a.0 - b.0).hypot(a.1 - b.1) >= 2.0 * upm {
-                raw_lines.push((eh, a, b));
+        let cand_h = own_h
+            .filter(|h| doc.get_entity(*h).is_some())
+            .or(fallback_pipe_h);
+        if let Some(eh) = cand_h {
+            raw_lines.push((eh, ps.start, ps.end));
+        }
+    }
+
+    if raw_lines.is_empty() {
+        for ent in doc.model_space_entities() {
+            let eh = ent.common().handle;
+            if symbol_member_handles.contains(&eh) || !on_pipe_layer(&ent.common().layer) {
+                continue;
+            }
+            if let EntityType::Line(ln) = ent {
+                let a = (ln.start.x, ln.start.y);
+                let b = (ln.end.x, ln.end.y);
+                if (a.0 - b.0).hypot(a.1 - b.1) >= 2.0 * upm {
+                    raw_lines.push((eh, a, b));
+                }
             }
         }
     }
 
     if raw_lines.is_empty() && !rec.pipe_segments.is_empty() {
-        let fallback_pipe_h = doc.model_space_entities().find_map(|ent| {
-            let eh = ent.common().handle;
-            if symbol_member_handles.contains(&eh) {
-                return None;
-            }
-            matches!(ent, EntityType::Line(_) | EntityType::LwPolyline(_)).then_some(eh)
-        });
         for ps in &rec.pipe_segments {
             if (ps.start.0 - ps.end.0).hypot(ps.start.1 - ps.end.1) < 2.0 * upm {
                 continue;
@@ -2880,6 +2903,30 @@ mod tests {
             format!("{}\n", serde_json::to_string_pretty(&summary).unwrap()),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn promotion_keeps_polyline_pipes_drawn_beside_line_pipes() {
+        use document::entities::{LwPolyline, LwVertex};
+
+        let (mut doc, _pump_h, _valve_h, _opc_h) = build_author_test_sheet();
+        // One branch drawn as an LWPOLYLINE on the pipe layer the two LINE
+        // pipes of the sheet already use.
+        let mut branch = LwPolyline::new();
+        branch.common.layer = "11".to_string();
+        for (x, y) in [(120.0, 100.0), (120.0, 140.0), (150.0, 140.0)] {
+            branch.vertices.push(LwVertex::from_coords(x, y));
+        }
+        let branch_h = doc.add_entity(EntityType::LwPolyline(branch)).unwrap();
+
+        let rep = promote_sheet_to_author(&mut doc, &ConvertOptions::default()).expect("promote");
+        assert!(
+            rep.pipe_segments_promoted >= 4,
+            "both LINE pipes and both legs of the polyline branch must be promoted, got {rep:?}"
+        );
+        let branch_auth = PidAuthor::load(&doc, branch_h)
+            .expect("the polyline branch must carry a PID_AUTHOR pipe record");
+        assert_eq!(branch_auth.topology, ROLE_PIPE_SEGMENT);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
