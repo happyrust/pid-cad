@@ -333,6 +333,33 @@ mod tests {
     }
 
     #[test]
+    fn meta_names_the_version_the_revision_and_the_file_as_a_vendor_publish_does() {
+        let mut alloc = UidAllocator::new("P01", "DWG-META-01");
+        let doc_uid = alloc.alloc_primary_uid(None, "doc");
+        let mut dwg = ExportDrawing::new("P01", &doc_uid, "DWG-META-01");
+        dwg.items.push(ExportItem {
+            uid: alloc.alloc_primary_uid(None, "note"),
+            class: "PIDNote".to_string(),
+            graphic_oids: vec![alloc.alloc_graphic_oid(None)],
+            ..Default::default()
+        });
+
+        let bundle = export_drawing_bundle(&dwg).expect("export");
+        let meta = String::from_utf8(bundle.meta_xml).expect("the meta document is UTF-8");
+        for stated in [
+            r#"Name="DWG-META-01 Version""#,
+            r#"Name="DWG-META-01 Revision""#,
+            r#"Name="DWG-META-01.pid""#,
+        ] {
+            assert!(meta.contains(stated), "{stated} is not in:\n{meta}");
+        }
+        assert!(
+            !meta.contains("_Data.xml"),
+            "the file of a drawing is its .pid, not its data document:\n{meta}"
+        );
+    }
+
+    #[test]
     fn rejects_unknown_class_or_dangling_relation_endpoint() {
         let mut alloc = UidAllocator::new("P01", "BAD-DWG");
         let doc_uid = alloc.alloc_primary_uid(None, "doc");

@@ -317,11 +317,14 @@ pub fn export_drawing_bundle_with_map(
         ("IDocumentVersion".to_string(), "DocVersionDate".to_string()),
         drawing.doc_version_date.clone(),
     );
+    // A SmartPlant publish names the version and the revision after the
+    // drawing with their own word, and its file object is the drawing's `.pid`.
+    let version_name = format!("{} Version", drawing.doc_name);
     let dv_ifaces = materialize_class_interfaces(
         "DocumentVersion",
         dv_spec,
         &meta_uids.doc_version_uid,
-        Some(&drawing.doc_name),
+        Some(&version_name),
         None,
         None,
         &dv_ov,
@@ -355,11 +358,12 @@ pub fn export_drawing_bundle_with_map(
         ),
         String::new(),
     );
+    let revision_name = format!("{} Revision", drawing.doc_name);
     let dr_ifaces = materialize_class_interfaces(
         "DocumentRevision",
         dr_spec,
         &meta_uids.doc_revision_uid,
-        Some(&drawing.doc_name),
+        Some(&revision_name),
         None,
         None,
         &dr_ov,
@@ -383,7 +387,7 @@ pub fn export_drawing_bundle_with_map(
         ("IFile".to_string(), "FilePath".to_string()),
         drawing.meta_file_path.clone(),
     );
-    let file_name = format!("{}_Data.xml", drawing.doc_name);
+    let file_name = format!("{}.pid", drawing.doc_name);
     let f_ifaces = materialize_class_interfaces(
         "File",
         f_spec,
