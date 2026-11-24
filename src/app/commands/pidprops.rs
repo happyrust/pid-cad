@@ -7638,6 +7638,43 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn pidsavepid_to_a_named_file_leaves_the_pid_the_drawing_came_from_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("ocs_pidsavepid_source_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The drawing's own file is a `.pid` the writer can seed from: what a
+        // bare PIDSAVEPID saves back over.
+        let source_pid = dir.join("SOURCE.pid");
+        let source_bytes = make_synthetic_seed_pid_bytes();
+        std::fs::write(&source_pid, &source_bytes).unwrap();
+        let target_pid = dir.join("elsewhere").join("COPY.pid");
+
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let _ = app.run_command_line("PIDPROMOTE");
+        let tab = app.active_tab;
+        app.tabs[tab].current_path = Some(source_pid.clone());
+
+        let _ = app.run_command_line(&format!("PIDSAVEPID \"{}\"", target_pid.display()));
+
+        assert!(
+            target_pid.exists(),
+            "PIDSAVEPID writes the file it was given"
+        );
+        assert!(
+            std::fs::read(&source_pid).unwrap() == source_bytes,
+            "the .pid the drawing came from is not saved over"
+        );
+        assert!(
+            !dir.join("SOURCE_Data.xml").exists(),
+            "nothing is written beside the .pid the drawing came from"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     #[ignore = "runs real production DXF inside OpenCADStudio through PIDPROMOTE -> PIDREVIEW -> property edit -> PIDSAVEPID"]
     fn real_sheet_in_app_promote_review_edit_and_pidsavepid_roundtrip() {
         let Ok(dxf_path) = std::env::var("OCS_PID_REAL_DXF") else {

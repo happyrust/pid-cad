@@ -1434,6 +1434,15 @@ impl OpenCADStudio {
             // `PIDVERIFY BOM` and the other tabs likewise: the bare verb would
             // first show the panel on the tab it was left on.
             || tokens[0].eq_ignore_ascii_case("PIDVERIFY")
+            // The conversion, review and report commands read their own line
+            // (`PIDSAVEPID "<file>.pid"`, `PIDPROMOTE SELECTED`, `PIDOPC JUMP`),
+            // and the bare verb is a command of its own: PIDSAVEPID saves back
+            // over the `.pid` the drawing came from, PIDPROMOTE promotes the
+            // whole sheet, a report totals the drawing. Probing the verb would
+            // do that first, and only then what the line asked for.
+            || WHOLE_LINE_PID_COMMANDS
+                .iter()
+                .any(|verb| tokens[0].eq_ignore_ascii_case(verb))
         {
             return self.dispatch_command(cmd);
         }
@@ -2364,6 +2373,36 @@ impl OpenCADStudio {
         self.run_command_line(trimmed)
     }
 }
+
+/// P&ID commands that parse the words after them themselves and never start
+/// an interactive tool, listed for `run_command_line_impl`.
+const WHOLE_LINE_PID_COMMANDS: [&str; 25] = [
+    "PIDCAUSE",
+    "PIDCONVERT",
+    "PIDDRC",
+    "PIDEQUIP",
+    "PIDFIND",
+    "PIDHAZOP",
+    "PIDINSUL",
+    "PIDIO",
+    "PIDISOLATE",
+    "PIDLINELIST",
+    "PIDLOOP",
+    "PIDNOZZLE",
+    "PIDOPC",
+    "PIDPACKAGE",
+    "PIDPROMOTE",
+    "PIDRELIEF",
+    "PIDRENUM",
+    "PIDREVIEW",
+    "PIDSAVEPID",
+    "PIDSPEC",
+    "PIDSPECIALTY",
+    "PIDTIEIN",
+    "PIDTRACE",
+    "PIDUTILITY",
+    "PIDVALVE",
+];
 
 /// The words of a command line, a `"double quoted"` run (a layer or style
 /// name with spaces) staying one word with its quotes, so the line can be
