@@ -445,6 +445,8 @@ pub struct DualConvertBundle {
     pub publish: ExportBundle,
     pub pid_bytes: Option<Vec<u8>>,
     pub report: ConvertSheetReport,
+    /// 写进 `.pid` 的每个图形在原图里的出处，核对图面用，不落盘。
+    pub sources: Vec<super::layout_audit::SourceGraphic>,
 }
 
 fn tier_rank(t: ConfidenceTier) -> u8 {
@@ -1442,6 +1444,7 @@ pub fn convert_document_to_dual(
             publish,
             pid_bytes: None,
             report,
+            sources: Vec::new(),
         });
     }
 
@@ -1585,11 +1588,52 @@ pub fn convert_document_to_dual(
     publish.coverage_json = serde_json::to_string_pretty(&state.report)
         .map_err(|e| format!("serialize coverage report: {e}"))?;
 
+    let sources = dual_sources(&state);
     Ok(DualConvertBundle {
         publish,
         pid_bytes: Some(pid_bytes),
         report: state.report,
+        sources,
     })
+}
+
+/// 直接导出时写进 `.pid` 的图形，各自在原图里的出处。
+#[cfg(not(target_arch = "wasm32"))]
+fn dual_sources(state: &CoreConversionState) -> Vec<super::layout_audit::SourceGraphic> {
+    use super::layout_audit::SourceGraphic;
+
+    let mut sources = Vec::new();
+    for ps in &state.placed_symbols {
+        let sym = &state.rec.symbols[ps.sym_idx];
+        sources.push(SourceGraphic::Symbol {
+            oid: ps.graphic_oid,
+            bbox: sym.bbox,
+            at: sym.at,
+            entity: sym.entity_handle,
+            members: sym.member_handles.clone(),
+        });
+        if let Some(label) = sym.tag.as_deref().or(sym.to_from_text.as_deref()) {
+            sources.push(SourceGraphic::Text {
+                text: label.to_string(),
+                handles: sym.tag_handles.clone(),
+                near: sym.at,
+            });
+        }
+    }
+    for pr in &state.placed_runs {
+        sources.push(SourceGraphic::Run {
+            oid: pr.graphic_oid,
+            points: pr.points.clone(),
+        });
+    }
+    for lb in &state.rec.pipe_labels {
+        sources.push(SourceGraphic::Text {
+            text: lb.raw_text.clone(),
+            handles: Vec::new(),
+            near: lb.at,
+        });
+    }
+    sources
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2503,6 +2547,36 @@ mod tests {
         assert_eq!(ver.sppid_native_c1_status, "unverified_no_sppid_runner");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 合成图直接导出后把 `.pid` 读回来核对图面：写出去的符号、管线、文字都找得到，
+    /// 管线折点之间的相对位置和原图一样。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_pid_a_dual_convert_writes_reads_back_laid_out_as_the_drawing() {
+        let doc = build_synthetic_sheet();
+        let opts = ConvertOptions {
+            seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+            ..Default::default()
+        };
+        let dual = convert_document_to_dual(&doc, "SYNTH-LAYOUT-01", &opts).expect("dual convert");
+        let pid_bytes = dual.pid_bytes.as_ref().expect(".pid bytes");
+
+        let audit =
+            crate::io::pid_convert::audit_sheet_layout(&doc, &dual.sources, pid_bytes, None)
+                .expect("audit the written sheet");
+        assert_eq!(
+            (audit.symbols.written, audit.symbols.read_back),
+            (3, 3),
+            "{audit:?}"
+        );
+        assert!(audit.runs.written >= 2, "{audit:?}");
+        assert_eq!(audit.runs.read_back, audit.runs.written, "{audit:?}");
+        // 这张图没有图框，按导出图自己的整体位置比
+        assert_eq!(audit.reference, "fit");
+        assert!(audit.runs.offset_mm.max < 1e-6, "{audit:?}");
+        assert!(audit.texts.listed >= 3, "{audit:?}");
+        assert_eq!(audit.texts.read_back, audit.texts.located, "{audit:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

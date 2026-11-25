@@ -18,6 +18,8 @@ pub mod hazop;
 pub mod insulation;
 pub mod io_list;
 pub mod isolate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod layout_audit;
 pub mod line_list;
 pub mod loops;
 pub mod nozzle;
@@ -27,6 +29,8 @@ pub mod promote;
 pub mod recognize;
 pub mod relief;
 pub mod renumber;
+#[cfg(not(target_arch = "wasm32"))]
+mod sheet_layout;
 pub mod spec_check;
 pub mod specialty;
 pub mod tie_in;
@@ -181,6 +185,9 @@ pub use trace::{
 };
 
 pub use find::{match_query_rank, search_pid_entities, PidFindHit, PidFindKind};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use layout_audit::{audit_sheet_layout, SheetLayoutAudit, SourceGraphic};
 
 pub use drc::{audit_sheet_drc, DrcFinding, DrcKind, DrcSeverity, DrcSummary, SheetDrcReport};
 

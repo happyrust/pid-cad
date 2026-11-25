@@ -1997,6 +1997,8 @@ pub fn save_author_document_to_dual(
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
     let mut seg_draws = Vec::new();
+    // 各符号对应的原图实体，和 sym_draws 一一对应，核对图面用
+    let mut sym_handles: Vec<Handle> = Vec::new();
 
     let handles_and_geom: Vec<_> = doc
         .model_space_entities()
@@ -2147,6 +2149,7 @@ pub fn save_author_document_to_dual(
         populate_item_tag_attributes(&mut item);
 
         *exported_by_class.entry(sppid_cls.clone()).or_default() += 1;
+        sym_handles.push(h);
         let bbox = pmap
             .get("_bbox")
             .and_then(|v| v.as_str())
@@ -2388,10 +2391,48 @@ pub fn save_author_document_to_dual(
     publish.coverage_json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("serialize coverage report: {e}"))?;
 
+    // 写进 .pid 的图形各自在原图里的出处，核对图面用
+    let mut sources = Vec::new();
+    if pid_bytes.is_some() {
+        use super::layout_audit::SourceGraphic;
+        for ((draw, end), &handle) in sym_draws.iter().zip(&endpoints).zip(&sym_handles) {
+            let at = end.ports.last().copied().unwrap_or((
+                (end.bbox.0 + end.bbox.2) * 0.5,
+                (end.bbox.1 + end.bbox.3) * 0.5,
+            ));
+            sources.push(SourceGraphic::Symbol {
+                oid: draw.graphic_oid,
+                bbox: end.bbox,
+                at,
+                entity: Some(handle.value()),
+                members: expand_author_member_handles(doc, &[handle])
+                    .iter()
+                    .map(Handle::value)
+                    .collect(),
+            });
+            if let Some(label) = &draw.label {
+                sources.push(SourceGraphic::Text {
+                    text: label.clone(),
+                    handles: Vec::new(),
+                    near: at,
+                });
+            }
+        }
+        for run in &run_inputs {
+            if let Some(oid) = run.graphic_oid {
+                sources.push(SourceGraphic::Run {
+                    oid,
+                    points: vec![run.start, run.end],
+                });
+            }
+        }
+    }
+
     Ok(DualConvertBundle {
         publish,
         pid_bytes,
         report,
+        sources,
     })
 }
 

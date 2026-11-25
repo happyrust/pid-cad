@@ -1,0 +1,2065 @@
+//! 导出的 `.pid` 图面和原图对不对得上。
+//!
+//! 导出时记下写进 `.pid` 的每个图形在原图里的出处（[`SourceGraphic`]）。核对时把
+//! `.pid` 读回来逐个和原图比：符号的位置、大小、方向，管线折点，位号和线号文字，
+//! 再数原图画的线有多少出现在导出图里。只用来验收图面，不参与导出。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::path::Path;
+
+use document::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
+use document::{Document, EntityType, Handle};
+use pid_parse::parsers::sheet_records::{
+    decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
+    decode_igtextboxes,
+};
+use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
+use pid_parse::{build_normalized_geometry, PidSymbolDefinitionRef};
+use serde::Serialize;
+
+use super::sheet_layout::{placed, Rect, SourcePaper};
+use crate::io::pid_write::load_seed_from_bytes;
+
+/// 原图的线每隔这么远取一个点，页面毫米。
+const SOURCE_STEP_MM: f64 = 2.0;
+/// 导出图的线取点更密，免得只因取点错开就算成没对上。
+const EXPORT_STEP_MM: f64 = 1.0;
+/// 原图上的一个点，导出图里这么近以内有线就算出现了，毫米。
+const FOUND_WITHIN_MM: f64 = 2.0;
+/// 文字中心差在这以内算放对了，毫米。
+const TEXT_IN_PLACE_MM: f64 = 5.0;
+/// 两个方向差在这以内算同一个方向，弧度，约 2 度。
+const TURN_SLACK: f64 = 0.035;
+
+/// 写进 `.pid` 的一个图形在原图里的出处。坐标是原图的图纸单位。
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceGraphic {
+    /// 一个符号。
+    Symbol {
+        /// `.pid` 里符号记录的 OID。
+        oid: u32,
+        /// 原图里这个符号的图形外框。
+        bbox: (f64, f64, f64, f64),
+        /// 识别时取的定位点。
+        at: (f64, f64),
+        /// 原图实体的句柄。是块引用时，旋转和镜像以它为准。
+        entity: Option<u64>,
+        /// 组成这个符号的原图实体。
+        members: Vec<u64>,
+    },
+    /// 一条管线。
+    Run {
+        /// `.pid` 里线或折线记录的 OID。
+        oid: u32,
+        /// 原图里的折点。
+        points: Vec<(f64, f64)>,
+    },
+    /// 一处位号或线号文字。
+    Text {
+        /// 写进 `.pid` 的文字内容。
+        text: String,
+        /// 原图文字实体的句柄，没有就按内容找。
+        handles: Vec<u64>,
+        /// 按内容找时，取离这个点最近的那处。
+        near: (f64, f64),
+    },
+}
+
+/// 一组偏差的分布，毫米。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Spread {
+    pub count: usize,
+    pub median: f64,
+    pub p90: f64,
+    pub max: f64,
+}
+
+impl Spread {
+    fn of(mut values: Vec<f64>) -> Self {
+        values.retain(|v| v.is_finite());
+        if values.is_empty() {
+            return Self::default();
+        }
+        values.sort_by(f64::total_cmp);
+        let at = |share: f64| values[((values.len() - 1) as f64 * share).round() as usize];
+        Self {
+            count: values.len(),
+            median: r3(at(0.5)),
+            p90: r3(at(0.9)),
+            max: r3(values[values.len() - 1]),
+        }
+    }
+}
+
+/// 一组比值的分布。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct RatioSpread {
+    pub count: usize,
+    pub min: f64,
+    pub median: f64,
+    pub max: f64,
+}
+
+impl RatioSpread {
+    fn of(mut values: Vec<f64>) -> Self {
+        values.retain(|v| v.is_finite());
+        if values.is_empty() {
+            return Self::default();
+        }
+        values.sort_by(f64::total_cmp);
+        Self {
+            count: values.len(),
+            min: r3(values[0]),
+            median: r3(values[(values.len() - 1) / 2]),
+            max: r3(values[values.len() - 1]),
+        }
+    }
+}
+
+/// 原图上取的点里，有多少在导出图里找得到。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Share {
+    pub samples: usize,
+    pub found: usize,
+    pub ratio: f64,
+}
+
+impl Share {
+    fn count(&mut self, found: bool) {
+        self.samples += 1;
+        if found {
+            self.found += 1;
+        }
+    }
+
+    fn close(&mut self) {
+        self.ratio = if self.samples > 0 {
+            r3(self.found as f64 / self.samples as f64)
+        } else {
+            0.0
+        };
+    }
+}
+
+/// 偏得多的一个符号。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SymbolFinding {
+    pub oid: u32,
+    /// 用的是符号库里的哪个符号。
+    pub symbol: Option<String>,
+    /// 原图里的定位点，图纸单位。
+    pub at: (f64, f64),
+    pub centre_offset_mm: f64,
+    pub size_ratio: Option<f64>,
+}
+
+/// 符号和原图比的结果。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SymbolAudit {
+    /// 导出时写的符号数。
+    pub written: usize,
+    /// 读回来找得到的。
+    pub read_back: usize,
+    /// 知道符号本体有多大的：`.pid` 里带着本体，或符号库里有。
+    pub with_body: usize,
+    /// 符号中心离原图位置多远。
+    pub centre_offset_mm: Spread,
+    /// 导出的大小比原图的大小，按长边。
+    pub size_ratio: RatioSpread,
+    /// 位置和大小都对得上的。
+    pub in_place: usize,
+    /// 不管整体摆在哪，只按导出图自己的整体比例看：符号的大小比，和位置大小都对得上的个数。
+    pub size_ratio_fitted: RatioSpread,
+    pub in_proportion: usize,
+    /// 横竖能比的个数，和其中横竖与原图一致的。
+    pub lying: usize,
+    pub lying_kept: usize,
+    /// 原图是块引用的个数。
+    pub block_refs: usize,
+    /// 其中原图带旋转的，和导出后转角与原图一样的。
+    pub turned: usize,
+    pub turned_kept: usize,
+    /// 全部块引用里：转角和原图一样的、差直角但横竖对得上的、对不上的。
+    pub turn_same: usize,
+    pub turn_by_shape: usize,
+    pub turn_off: usize,
+    /// 原图镜像的、导出后也镜像的、原图没镜像却被镜像的。
+    pub mirrored: usize,
+    pub mirrored_kept: usize,
+    pub mirrored_wrongly: usize,
+    /// 偏得最多的几个。
+    pub worst: Vec<SymbolFinding>,
+}
+
+/// 管线和原图比的结果。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunAudit {
+    pub written: usize,
+    pub read_back: usize,
+    /// 折点数和原图不一样的。
+    pub reshaped: usize,
+    /// 折点离原图位置多远。
+    pub offset_mm: Spread,
+}
+
+/// 位号和线号文字和原图比的结果。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TextAudit {
+    /// 导出时写的文字数。
+    pub listed: usize,
+    /// 在原图里找得到出处的。
+    pub located: usize,
+    /// 读回来找得到的。
+    pub read_back: usize,
+    /// 文字中心离原图位置多远。
+    pub centre_offset_mm: Spread,
+    pub in_place: usize,
+    /// 原图里不是横着写的，和导出后方向与原图一样的。
+    pub turned: usize,
+    pub turned_kept: usize,
+}
+
+/// 原图画的线有多少出现在导出图里，按识别成符号的、管线、其余分开数。
+/// 其余的包括图框、标题栏和没识别的图形。文字不在这里数。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CoverageAudit {
+    pub symbols: Share,
+    pub pipes: Share,
+    pub others: Share,
+    /// 不会取点的实体个数，比如填充和标注。
+    pub unsampled_entities: usize,
+}
+
+/// 一张图导出后的图面和原图比的结果。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SheetLayoutAudit {
+    /// 原图上有没有画图框。
+    pub paper_framed: bool,
+    /// 原图图纸的宽高，毫米。
+    pub paper_mm: (f64, f64),
+    /// `.pid` 页面的宽高，毫米。
+    pub page_mm: (f64, f64),
+    /// 页面和原图图纸是不是同一个图幅，宽高都差在 3% 以内。
+    pub page_fits_paper: bool,
+    /// 按什么算“原图位置”：`paper` 是把原图图框贴到页面上；原图没有图框时是 `fit`，
+    /// 按导出图自己的整体位置，只比各图形之间的相对位置。
+    pub reference: &'static str,
+    /// 导出图相对原图的比例，由各图形的位置算出。
+    pub fitted_scale: Option<f64>,
+    /// 按这个比例摆正后各图形还差多少，反映相对排布。
+    pub layout_residual_mm: Spread,
+    /// 整体偏了多少、整体大小比。只在原图有图框时算。
+    pub content_offset_mm: Option<f64>,
+    pub content_size_ratio: Option<f64>,
+    pub symbols: SymbolAudit,
+    pub runs: RunAudit,
+    pub texts: TextAudit,
+    pub coverage: CoverageAudit,
+}
+
+/// 中位数，空的算 0。会把 `values` 排好序。
+fn median_of(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    values[(values.len() - 1) / 2]
+}
+
+fn r3(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn centre(rect: Rect) -> (f64, f64) {
+    ((rect.0 + rect.2) * 0.5, (rect.1 + rect.3) * 0.5)
+}
+
+fn long_side(rect: Rect) -> f64 {
+    (rect.2 - rect.0).max(rect.3 - rect.1)
+}
+
+/// 外框是横的（1）、竖的（-1），还是差不多方的（0）。
+fn lies(rect: Rect) -> i8 {
+    let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+    if w > 1.3 * h {
+        1
+    } else if h > 1.3 * w {
+        -1
+    } else {
+        0
+    }
+}
+
+/// 两个方向差多少，弧度，0 到 π。
+fn angle_gap(a: f64, b: f64) -> f64 {
+    let gap = (a - b).rem_euclid(TAU);
+    gap.min(TAU - gap)
+}
+
+fn widen(rect: &mut Option<Rect>, p: (f64, f64)) {
+    if !(p.0.is_finite() && p.1.is_finite()) {
+        return;
+    }
+    *rect = Some(match *rect {
+        None => (p.0, p.1, p.0, p.1),
+        Some((x0, y0, x1, y1)) => (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1)),
+    });
+}
+
+/// `.pid` 里的坐标是米，换成毫米。
+fn to_mm(p: (f64, f64)) -> (f64, f64) {
+    (p.0 * 1000.0, p.1 * 1000.0)
+}
+
+/// 原图上的点落在页面上的位置，毫米：等比缩放加平移。
+#[derive(Debug, Clone, Copy)]
+struct Mapping {
+    /// 一个图纸单位在页面上是多少毫米。
+    scale: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl Mapping {
+    fn apply(&self, p: (f64, f64)) -> (f64, f64) {
+        (p.0 * self.scale + self.dx, p.1 * self.scale + self.dy)
+    }
+
+    /// 把原图图纸等比放大或缩小到刚好放进页面，居中。
+    fn paper_onto_page(paper: &SourcePaper, page_mm: (f64, f64)) -> Self {
+        let (w, h) = paper.size_mm();
+        let fit = (page_mm.0 / w.max(1e-9)).min(page_mm.1 / h.max(1e-9));
+        let scale = fit / paper.upm.max(1e-9);
+        let (cx, cy) = centre(paper.rect);
+        Self {
+            scale,
+            dx: page_mm.0 * 0.5 - cx * scale,
+            dy: page_mm.1 * 0.5 - cy * scale,
+        }
+    }
+
+    /// 让一批点对得最好的等比缩放加平移。个别离得远的点不让它带偏：
+    /// 先全部一起算，再把偏差超过中位数三倍的去掉重算。
+    fn fitted(pairs: &[((f64, f64), (f64, f64))]) -> Option<Self> {
+        let mut kept = pairs.to_vec();
+        let mut fit = Self::least_squares(&kept)?;
+        for _ in 0..4 {
+            let gap = move |pair: &((f64, f64), (f64, f64))| distance(fit.apply(pair.0), pair.1);
+            let mut gaps: Vec<f64> = kept.iter().map(gap).collect();
+            let reach = (3.0 * median_of(&mut gaps)).max(0.5);
+            let close: Vec<_> = kept
+                .iter()
+                .copied()
+                .filter(|pair| gap(pair) <= reach)
+                .collect();
+            if close.len() == kept.len() {
+                break;
+            }
+            let Some(next) = Self::least_squares(&close) else {
+                break;
+            };
+            kept = close;
+            fit = next;
+        }
+        Some(fit)
+    }
+
+    /// 最小二乘的等比缩放加平移。
+    fn least_squares(pairs: &[((f64, f64), (f64, f64))]) -> Option<Self> {
+        if pairs.len() < 2 {
+            return None;
+        }
+        let n = pairs.len() as f64;
+        let (mut sx, mut sy, mut tx, mut ty) = (0.0, 0.0, 0.0, 0.0);
+        for (source, got) in pairs {
+            sx += source.0;
+            sy += source.1;
+            tx += got.0;
+            ty += got.1;
+        }
+        let (sx, sy, tx, ty) = (sx / n, sy / n, tx / n, ty / n);
+        let (mut num, mut den) = (0.0, 0.0);
+        for (source, got) in pairs {
+            let (ax, ay) = (source.0 - sx, source.1 - sy);
+            num += ax * (got.0 - tx) + ay * (got.1 - ty);
+            den += ax * ax + ay * ay;
+        }
+        if den <= 1e-12 {
+            return None;
+        }
+        let scale = num / den;
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        Some(Self {
+            scale,
+            dx: tx - sx * scale,
+            dy: ty - sy * scale,
+        })
+    }
+}
+
+/// 一条折线。
+type Stroke = Vec<(f64, f64)>;
+
+/// 一段圆弧化成的折线。`sweep` 带正负，正的是逆时针。
+fn arc_stroke(center: (f64, f64), radius: f64, from: f64, sweep: f64) -> Stroke {
+    let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).max(1);
+    (0..=steps)
+        .map(|k| {
+            let angle = from + sweep * (k as f64) / (steps as f64);
+            (
+                center.0 + radius * angle.cos(),
+                center.1 + radius * angle.sin(),
+            )
+        })
+        .collect()
+}
+
+/// 符号本体的一个图元画出来的线。文字不算。
+fn primitive_strokes(primitive: &SymbolPrimitive, out: &mut Vec<Stroke>) {
+    match primitive {
+        SymbolPrimitive::Line { start, end } => out.push(vec![*start, *end]),
+        SymbolPrimitive::Circle { center, radius } => {
+            out.push(arc_stroke(*center, *radius, 0.0, TAU));
+        }
+        SymbolPrimitive::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+            clockwise,
+        } => {
+            let mut sweep = if *clockwise {
+                -(start_angle - end_angle).rem_euclid(TAU)
+            } else {
+                (end_angle - start_angle).rem_euclid(TAU)
+            };
+            if sweep == 0.0 {
+                sweep = if *clockwise { -TAU } else { TAU };
+            }
+            out.push(arc_stroke(*center, *radius, *start_angle, sweep));
+        }
+        SymbolPrimitive::Polyline {
+            vertices,
+            is_closed,
+        } => {
+            let mut stroke = vertices.clone();
+            if let (true, Some(first)) = (*is_closed, vertices.first()) {
+                stroke.push(*first);
+            }
+            out.push(stroke);
+        }
+        SymbolPrimitive::BSpline { .. } => out.push(primitive.bspline_points(8)),
+        SymbolPrimitive::Boundary { members, .. } => {
+            for member in members {
+                primitive_strokes(member, out);
+            }
+        }
+        SymbolPrimitive::Text { .. } => {}
+    }
+}
+
+fn strokes_extent(strokes: &[Stroke]) -> Option<Rect> {
+    let mut rect = None;
+    for point in strokes.iter().flatten() {
+        widen(&mut rect, *point);
+    }
+    rect
+}
+
+/// 符号库里一个符号画出来的线，单位米。
+fn library_strokes(library: &Path, rel_path: &str) -> Option<Vec<Stroke>> {
+    let mut file = library.to_path_buf();
+    for part in rel_path
+        .trim()
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+    {
+        if !part.is_empty() {
+            file.push(part);
+        }
+    }
+    if !file.is_file() {
+        return None;
+    }
+    let body = read_symbol_geometry(&file).ok()?;
+    let mut strokes = Vec::new();
+    for styled in body.displayed_primitives() {
+        primitive_strokes(&styled.primitive, &mut strokes);
+    }
+    strokes_extent(&strokes).map(|_| strokes)
+}
+
+/// 读回来的一个符号。
+struct PageSymbol {
+    /// 2×2 摆放矩阵，按行。
+    transform: [f64; 4],
+    insertion_mm: (f64, f64),
+    scale: f64,
+    /// 本体的线，毫米，符号自己的坐标。不知道本体时为空。
+    body: Option<Vec<Stroke>>,
+    /// 本体画到页面上的外框。
+    page_box: Option<Rect>,
+    /// `.pid` 里记着的符号库相对路径。
+    path: Option<String>,
+}
+
+impl PageSymbol {
+    /// 页面上的位置 = 插入点 + 比例 · 矩阵 · 本体上的点。
+    fn on_page(&self, p: (f64, f64)) -> (f64, f64) {
+        let [a, b, c, d] = self.transform;
+        (
+            self.insertion_mm.0 + self.scale * (a * p.0 + b * p.1),
+            self.insertion_mm.1 + self.scale * (c * p.0 + d * p.1),
+        )
+    }
+
+    fn page_strokes(&self) -> Vec<Stroke> {
+        self.body
+            .iter()
+            .flatten()
+            .map(|stroke| stroke.iter().map(|p| self.on_page(*p)).collect())
+            .collect()
+    }
+
+    /// 转角。矩阵是“先左右翻转再转”，第二列不受翻转影响。
+    fn rotation(&self) -> f64 {
+        (-self.transform[1]).atan2(self.transform[3])
+    }
+
+    fn mirrored(&self) -> bool {
+        let [a, b, c, d] = self.transform;
+        a * d - b * c < 0.0
+    }
+}
+
+/// 读回来的一处文字。写出去的文字以插入点为中心。
+struct PageText {
+    text: String,
+    at: (f64, f64),
+    rotation: f64,
+}
+
+/// 读回来的一页。坐标都是页面毫米。
+struct Page {
+    page_mm: (f64, f64),
+    symbols: BTreeMap<u32, PageSymbol>,
+    /// 线和折线，按 OID。
+    runs: BTreeMap<u32, Stroke>,
+    /// 页面上所有画出来的线，连模板自带的和符号本体。
+    strokes: Vec<Stroke>,
+    texts: Vec<PageText>,
+}
+
+fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, String> {
+    let pkg = load_seed_from_bytes(pid_bytes)?;
+    let geometry = build_normalized_geometry(&pkg.parsed);
+    let site_paths: BTreeMap<u32, String> = pkg
+        .parsed
+        .jsites
+        .iter()
+        .filter_map(|site| {
+            let id = site.name.strip_prefix("JSite")?.parse::<u32>().ok()?;
+            Some((id, site.symbol_path.clone()?))
+        })
+        .collect();
+    let mut library: BTreeMap<String, Option<Vec<Stroke>>> = BTreeMap::new();
+    let mut page = Page {
+        page_mm: geometry.page_dimensions_mm.unwrap_or((841.0, 594.0)),
+        symbols: BTreeMap::new(),
+        runs: BTreeMap::new(),
+        strokes: Vec::new(),
+        texts: Vec::new(),
+    };
+    for (path, raw) in &pkg.streams {
+        let name = path.trim_start_matches('/');
+        if name.contains('/') || !name.starts_with("Sheet") {
+            continue;
+        }
+        for line in decode_iglines(&raw.data) {
+            let stroke = vec![to_mm(line.start), to_mm(line.end)];
+            page.runs.insert(line.oid, stroke.clone());
+            page.strokes.push(stroke);
+        }
+        for string in decode_iglinestrings(&raw.data) {
+            let stroke: Stroke = string.vertices.iter().map(|v| to_mm(*v)).collect();
+            page.runs.insert(string.oid, stroke.clone());
+            page.strokes.push(stroke);
+        }
+        for circle in decode_igcircles(&raw.data) {
+            page.strokes.push(arc_stroke(
+                to_mm(circle.center),
+                circle.radius * 1000.0,
+                0.0,
+                TAU,
+            ));
+        }
+        for arc in decode_igarcs(&raw.data) {
+            // 末尾那个字节是走向：0 顺时针，1 逆时针
+            let mut sweep = if arc.flag == 0 {
+                -(arc.start_angle - arc.end_angle).rem_euclid(TAU)
+            } else {
+                (arc.end_angle - arc.start_angle).rem_euclid(TAU)
+            };
+            if sweep == 0.0 {
+                sweep = TAU;
+            }
+            page.strokes.push(arc_stroke(
+                to_mm(arc.center),
+                arc.radius * 1000.0,
+                arc.start_angle,
+                sweep,
+            ));
+        }
+        for text in decode_igtextboxes(&raw.data) {
+            page.texts.push(PageText {
+                text: text.text.trim().to_string(),
+                at: to_mm((text.trailing_double_1, text.trailing_double_2)),
+                rotation: text.rotation_rad,
+            });
+        }
+        for symbol in decode_igsymbols(&raw.data) {
+            // 本体先用 .pid 自己带的，没有再去符号库找
+            let reference = PidSymbolDefinitionRef {
+                site: symbol.definition_site_ref,
+                sheet: symbol.definition_sheet_ref,
+            };
+            let mut body: Option<Vec<Stroke>> = geometry
+                .symbol_definition(reference)
+                .map(|definition| {
+                    let mut strokes = Vec::new();
+                    for primitive in definition.visible_primitives() {
+                        primitive_strokes(primitive, &mut strokes);
+                    }
+                    strokes
+                })
+                .filter(|strokes| strokes_extent(strokes).is_some());
+            if body.is_none() {
+                if let (Some(dir), Some(rel)) = (sym_library_dir, site_paths.get(&symbol.jsite_ref))
+                {
+                    body = library
+                        .entry(rel.clone())
+                        .or_insert_with(|| library_strokes(dir, rel))
+                        .clone();
+                }
+            }
+            let body: Option<Vec<Stroke>> = body.map(|strokes| {
+                strokes
+                    .into_iter()
+                    .map(|stroke| stroke.into_iter().map(to_mm).collect())
+                    .collect()
+            });
+            let mut read = PageSymbol {
+                transform: symbol.transform,
+                insertion_mm: to_mm(symbol.insertion),
+                scale: symbol.uniform_scale,
+                body,
+                page_box: None,
+                path: site_paths.get(&symbol.jsite_ref).cloned(),
+            };
+            let drawn = read.page_strokes();
+            read.page_box = strokes_extent(&drawn);
+            page.strokes.extend(drawn);
+            page.symbols.insert(symbol.oid, read);
+        }
+    }
+    Ok(page)
+}
+
+/// 原图里的一处文字：内容、中心、方向。
+struct SourceText {
+    handle: u64,
+    value: String,
+    centre: (f64, f64),
+    rotation: f64,
+}
+
+fn rotated(v: (f64, f64), angle: f64) -> (f64, f64) {
+    let (sin, cos) = angle.sin_cos();
+    (v.0 * cos - v.1 * sin, v.0 * sin + v.1 * cos)
+}
+
+/// 一行字大概多宽：西文字符按字高的 0.6，其余按一个字高。
+fn text_width(value: &str, height: f64) -> f64 {
+    value
+        .chars()
+        .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
+        .sum::<f64>()
+        * height
+}
+
+/// 原图模型空间里的文字。中心是估的：没有字体，字宽按字数算。
+fn source_texts(doc: &Document) -> Vec<SourceText> {
+    let mut out = Vec::new();
+    for entity in doc.model_space_entities() {
+        let handle = entity.common().handle.value();
+        match entity {
+            EntityType::Text(text) => {
+                let value = text.value.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let height = text.height.abs();
+                let factor = if text.width_factor > 0.0 {
+                    text.width_factor
+                } else {
+                    1.0
+                };
+                let width = text_width(value, height) * factor;
+                let insertion = (text.insertion_point.x, text.insertion_point.y);
+                // 左对齐的文字只有插入点，其余对齐方式另带一个对齐点
+                let aligned = text
+                    .alignment_point
+                    .map(|p| (p.x, p.y))
+                    .filter(|p| distance(*p, insertion) > 1e-9);
+                let centred = matches!(
+                    text.horizontal_alignment,
+                    TextHorizontalAlignment::Center | TextHorizontalAlignment::Middle
+                );
+                let right = matches!(text.horizontal_alignment, TextHorizontalAlignment::Right);
+                let (origin, across) = match aligned {
+                    Some(p) if centred => (p, 0.0),
+                    Some(p) if right => (p, -width * 0.5),
+                    _ => (insertion, width * 0.5),
+                };
+                let on_point = aligned.is_some() && (centred || right);
+                let up = if on_point
+                    && (matches!(text.horizontal_alignment, TextHorizontalAlignment::Middle)
+                        || matches!(text.vertical_alignment, TextVerticalAlignment::Middle))
+                {
+                    0.0
+                } else if on_point && matches!(text.vertical_alignment, TextVerticalAlignment::Top)
+                {
+                    -height * 0.5
+                } else {
+                    height * 0.5
+                };
+                let offset = rotated((across, up), text.rotation);
+                out.push(SourceText {
+                    handle,
+                    value: value.to_string(),
+                    centre: (origin.0 + offset.0, origin.1 + offset.1),
+                    rotation: text.rotation,
+                });
+            }
+            EntityType::MText(text) => {
+                let cleaned = text.value.replace("\\P", " ");
+                let value = cleaned.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let height = text.height.abs();
+                let lines = text.value.matches("\\P").count() + 1;
+                let width = if text.extents_width > 0.0 {
+                    text.extents_width
+                } else {
+                    text_width(value, height) / lines as f64
+                };
+                let tall = if text.extents_height > 0.0 {
+                    text.extents_height
+                } else {
+                    height * 1.4 * lines as f64
+                };
+                let across = match text.attachment_point {
+                    AttachmentPoint::TopLeft
+                    | AttachmentPoint::MiddleLeft
+                    | AttachmentPoint::BottomLeft => width * 0.5,
+                    AttachmentPoint::TopRight
+                    | AttachmentPoint::MiddleRight
+                    | AttachmentPoint::BottomRight => -width * 0.5,
+                    _ => 0.0,
+                };
+                let up = match text.attachment_point {
+                    AttachmentPoint::TopLeft
+                    | AttachmentPoint::TopCenter
+                    | AttachmentPoint::TopRight => -tall * 0.5,
+                    AttachmentPoint::BottomLeft
+                    | AttachmentPoint::BottomCenter
+                    | AttachmentPoint::BottomRight => tall * 0.5,
+                    _ => 0.0,
+                };
+                let offset = rotated((across, up), text.rotation);
+                out.push(SourceText {
+                    handle,
+                    value: value.to_string(),
+                    centre: (
+                        text.insertion_point.x + offset.0,
+                        text.insertion_point.y + offset.1,
+                    ),
+                    rotation: text.rotation,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 多段线上带凸度的一段化成点，不含起点。
+fn bulge_points(a: (f64, f64), b: (f64, f64), bulge: f64, out: &mut Stroke) {
+    if bulge.abs() < 1e-9 {
+        out.push(b);
+        return;
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+    let center = ((a.0 + b.0) * 0.5 - dy * k, (a.1 + b.1) * 0.5 + dx * k);
+    let radius = distance(a, center);
+    let from = (a.1 - center.1).atan2(a.0 - center.0);
+    let arc = arc_stroke(center, radius, from, 4.0 * bulge.atan());
+    out.extend(arc.into_iter().skip(1));
+}
+
+/// 原图一个实体画出来的线，图纸单位。块引用展开到块里的实体。
+/// 不会化成线的实体（填充、标注、样条等）记到 `unknown` 里。
+fn entity_strokes(
+    doc: &Document,
+    entity: &EntityType,
+    depth: usize,
+    out: &mut Vec<Stroke>,
+    unknown: &mut usize,
+) {
+    match entity {
+        EntityType::Line(line) => {
+            out.push(vec![(line.start.x, line.start.y), (line.end.x, line.end.y)]);
+        }
+        EntityType::Circle(circle) => {
+            out.push(arc_stroke(
+                (circle.center.x, circle.center.y),
+                circle.radius.abs(),
+                0.0,
+                TAU,
+            ));
+        }
+        EntityType::Arc(arc) => {
+            let mut sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
+            if sweep == 0.0 {
+                sweep = TAU;
+            }
+            out.push(arc_stroke(
+                (arc.center.x, arc.center.y),
+                arc.radius.abs(),
+                arc.start_angle,
+                sweep,
+            ));
+        }
+        EntityType::Ellipse(ellipse) => {
+            let (mx, my) = (ellipse.major_axis.x, ellipse.major_axis.y);
+            let (nx, ny) = (
+                -my * ellipse.minor_axis_ratio,
+                mx * ellipse.minor_axis_ratio,
+            );
+            let mut sweep = (ellipse.end_parameter - ellipse.start_parameter).rem_euclid(TAU);
+            if sweep == 0.0 {
+                sweep = TAU;
+            }
+            let steps = ((sweep / (TAU / 48.0)).ceil() as usize).max(1);
+            out.push(
+                (0..=steps)
+                    .map(|k| {
+                        let t = ellipse.start_parameter + sweep * (k as f64) / (steps as f64);
+                        (
+                            ellipse.center.x + mx * t.cos() + nx * t.sin(),
+                            ellipse.center.y + my * t.cos() + ny * t.sin(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        EntityType::LwPolyline(pl) => {
+            let Some(first) = pl.vertices.first() else {
+                return;
+            };
+            let start = (first.location.x, first.location.y);
+            let mut stroke = vec![start];
+            for pair in pl.vertices.windows(2) {
+                bulge_points(
+                    (pair[0].location.x, pair[0].location.y),
+                    (pair[1].location.x, pair[1].location.y),
+                    pair[0].bulge,
+                    &mut stroke,
+                );
+            }
+            if pl.is_closed && pl.vertices.len() > 2 {
+                let last = &pl.vertices[pl.vertices.len() - 1];
+                bulge_points(
+                    (last.location.x, last.location.y),
+                    start,
+                    last.bulge,
+                    &mut stroke,
+                );
+            }
+            out.push(stroke);
+        }
+        EntityType::Polyline2D(pl) => {
+            let Some(first) = pl.vertices.first() else {
+                return;
+            };
+            let start = (first.location.x, first.location.y);
+            let mut stroke = vec![start];
+            for pair in pl.vertices.windows(2) {
+                bulge_points(
+                    (pair[0].location.x, pair[0].location.y),
+                    (pair[1].location.x, pair[1].location.y),
+                    pair[0].bulge,
+                    &mut stroke,
+                );
+            }
+            if pl.flags.is_closed() && pl.vertices.len() > 2 {
+                let last = &pl.vertices[pl.vertices.len() - 1];
+                bulge_points(
+                    (last.location.x, last.location.y),
+                    start,
+                    last.bulge,
+                    &mut stroke,
+                );
+            }
+            out.push(stroke);
+        }
+        EntityType::Insert(insert) => {
+            if depth >= 4 {
+                return;
+            }
+            let Some(record) = doc.block_records.get(&insert.block_name) else {
+                return;
+            };
+            let base = (record.base_point.x, record.base_point.y);
+            let mut inner = Vec::new();
+            for member in doc.entities_in_block(&insert.block_name) {
+                entity_strokes(doc, member, depth + 1, &mut inner, unknown);
+            }
+            for stroke in inner {
+                out.push(
+                    stroke
+                        .into_iter()
+                        .map(|p| placed(p, base, insert))
+                        .collect(),
+                );
+            }
+        }
+        // 文字另外比；这几种本来就不画线
+        EntityType::Text(_)
+        | EntityType::MText(_)
+        | EntityType::AttributeDefinition(_)
+        | EntityType::AttributeEntity(_)
+        | EntityType::Block(_)
+        | EntityType::BlockEnd(_)
+        | EntityType::Seqend(_)
+        | EntityType::Point(_)
+        | EntityType::Viewport(_) => {}
+        _ => *unknown += 1,
+    }
+}
+
+/// 沿折线每隔 `step` 取一个点，两端都取。
+fn sample(stroke: &[(f64, f64)], step: f64, out: &mut Vec<(f64, f64)>) {
+    let finite = |p: &(f64, f64)| p.0.is_finite() && p.1.is_finite();
+    if let [only] = stroke {
+        if finite(only) {
+            out.push(*only);
+        }
+        return;
+    }
+    for pair in stroke.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if !(finite(&a) && finite(&b)) {
+            continue;
+        }
+        let steps = ((distance(a, b) / step).ceil() as usize).max(1);
+        for k in 0..=steps {
+            let t = k as f64 / steps as f64;
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+}
+
+/// 按格子放点，查一个点附近有没有点。格子边长就是“附近”的距离。
+struct Grid {
+    cell: f64,
+    cells: HashMap<(i64, i64), Vec<(f64, f64)>>,
+}
+
+impl Grid {
+    fn new(cell: f64) -> Self {
+        Self {
+            cell,
+            cells: HashMap::new(),
+        }
+    }
+
+    fn key(&self, p: (f64, f64)) -> (i64, i64) {
+        (
+            (p.0 / self.cell).floor() as i64,
+            (p.1 / self.cell).floor() as i64,
+        )
+    }
+
+    fn insert(&mut self, p: (f64, f64)) {
+        if p.0.is_finite() && p.1.is_finite() {
+            self.cells.entry(self.key(p)).or_default().push(p);
+        }
+    }
+
+    fn near(&self, p: (f64, f64)) -> bool {
+        let (kx, ky) = self.key(p);
+        (kx - 1..=kx + 1).any(|ix| {
+            (ky - 1..=ky + 1).any(|iy| {
+                self.cells
+                    .get(&(ix, iy))
+                    .is_some_and(|points| points.iter().any(|q| distance(*q, p) <= self.cell))
+            })
+        })
+    }
+}
+
+fn distance_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-18 {
+        return distance(p, a);
+    }
+    let t = (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len2).clamp(0.0, 1.0);
+    distance(p, (a.0 + t * vx, a.1 + t * vy))
+}
+
+/// 这条线是不是画在管线上：各个折点都贴着某条管线。
+fn lies_on_runs(stroke: &[(f64, f64)], runs: &[((f64, f64), (f64, f64))], slack: f64) -> bool {
+    !stroke.is_empty()
+        && stroke.iter().all(|p| {
+            runs.iter()
+                .any(|(a, b)| distance_to_segment(*p, *a, *b) <= slack)
+        })
+}
+
+/// 把导出的 `.pid` 读回来，和原图 `doc` 比图面。`sources` 是导出时记下的各图形出处，
+/// `sym_library_dir` 是符号库目录，`.pid` 没带符号本体时去那里找。
+pub fn audit_sheet_layout(
+    doc: &Document,
+    sources: &[SourceGraphic],
+    pid_bytes: &[u8],
+    sym_library_dir: Option<&Path>,
+) -> Result<SheetLayoutAudit, String> {
+    let page = read_page(pid_bytes, sym_library_dir)?;
+    Ok(audit_page(doc, sources, &SourcePaper::of(doc), &page))
+}
+
+fn audit_page(
+    doc: &Document,
+    sources: &[SourceGraphic],
+    paper: &SourcePaper,
+    page: &Page,
+) -> SheetLayoutAudit {
+    // 同一个图形在原图和页面上的位置，一对一
+    let mut pairs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for source in sources {
+        match source {
+            SourceGraphic::Symbol { oid, bbox, at, .. } => {
+                if let Some(symbol) = page.symbols.get(oid) {
+                    match symbol.page_box {
+                        Some(on_page) => pairs.push((centre(*bbox), centre(on_page))),
+                        None => pairs.push((*at, symbol.insertion_mm)),
+                    }
+                }
+            }
+            SourceGraphic::Run { oid, points } => {
+                if let Some(stroke) = page.runs.get(oid) {
+                    pairs.extend(points.iter().copied().zip(stroke.iter().copied()));
+                }
+            }
+            SourceGraphic::Text { .. } => {}
+        }
+    }
+    let fitted = Mapping::fitted(&pairs);
+    let (reference, mapping) = if paper.framed {
+        ("paper", Some(Mapping::paper_onto_page(paper, page.page_mm)))
+    } else {
+        ("fit", fitted)
+    };
+    let residuals: Vec<f64> = fitted
+        .map(|fit| {
+            pairs
+                .iter()
+                .map(|(source, got)| distance(fit.apply(*source), *got))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 整体：各图形普遍偏了多少（取中位数，个别偏得远的不算数），整体放大缩小了多少
+    let mut content_offset_mm = None;
+    let mut content_size_ratio = None;
+    if let (true, Some(mapping), Some(fit)) = (paper.framed, mapping, fitted) {
+        let shift = |axis: fn((f64, f64)) -> f64| {
+            let mut gaps: Vec<f64> = pairs
+                .iter()
+                .map(|(source, got)| axis(*got) - axis(mapping.apply(*source)))
+                .collect();
+            median_of(&mut gaps)
+        };
+        content_offset_mm = Some(r3(shift(|p| p.0).hypot(shift(|p| p.1))));
+        content_size_ratio = Some(r3(fit.scale / mapping.scale));
+    }
+
+    let paper_mm = paper.size_mm();
+    let fits = |page: f64, paper: f64| paper > 0.0 && (page / paper - 1.0).abs() <= 0.03;
+    SheetLayoutAudit {
+        paper_framed: paper.framed,
+        paper_mm: (r3(paper_mm.0), r3(paper_mm.1)),
+        page_mm: (r3(page.page_mm.0), r3(page.page_mm.1)),
+        page_fits_paper: fits(page.page_mm.0, paper_mm.0) && fits(page.page_mm.1, paper_mm.1),
+        reference,
+        fitted_scale: fitted.map(|fit| r3(fit.scale * paper.upm)),
+        layout_residual_mm: Spread::of(residuals),
+        content_offset_mm,
+        content_size_ratio,
+        symbols: audit_symbols(doc, sources, page, mapping, fitted),
+        runs: audit_runs(sources, page, mapping),
+        texts: audit_texts(doc, sources, page, mapping),
+        coverage: audit_coverage(doc, sources, paper, page, mapping),
+    }
+}
+
+fn audit_symbols(
+    doc: &Document,
+    sources: &[SourceGraphic],
+    page: &Page,
+    mapping: Option<Mapping>,
+    fitted: Option<Mapping>,
+) -> SymbolAudit {
+    let mut audit = SymbolAudit::default();
+    let (mut offsets, mut ratios, mut findings) = (Vec::new(), Vec::new(), Vec::new());
+    let mut fitted_ratios = Vec::new();
+    for source in sources {
+        let SourceGraphic::Symbol {
+            oid,
+            bbox,
+            at,
+            entity,
+            ..
+        } = source
+        else {
+            continue;
+        };
+        audit.written += 1;
+        let Some(symbol) = page.symbols.get(oid) else {
+            continue;
+        };
+        audit.read_back += 1;
+        if symbol.page_box.is_some() {
+            audit.with_body += 1;
+        }
+
+        // 横竖：原图的外框和页面上的外框都明显是横的或竖的才比
+        let mut lies_alike = None;
+        if let Some(on_page) = symbol.page_box {
+            let (source_lies, page_lies) = (lies(*bbox), lies(on_page));
+            if source_lies != 0 && page_lies != 0 {
+                audit.lying += 1;
+                lies_alike = Some(source_lies == page_lies);
+                if source_lies == page_lies {
+                    audit.lying_kept += 1;
+                }
+            }
+        }
+
+        if let Some(mapping) = mapping {
+            let (low, high) = (
+                mapping.apply((bbox.0, bbox.1)),
+                mapping.apply((bbox.2, bbox.3)),
+            );
+            let expected: Rect = (low.0, low.1, high.0, high.1);
+            let expected_long = long_side(expected).max(1e-9);
+            // 不知道本体有多大时，只能拿插入点当中心
+            let (got_centre, ratio) = match symbol.page_box {
+                Some(on_page) => (centre(on_page), Some(long_side(on_page) / expected_long)),
+                None => (symbol.insertion_mm, None),
+            };
+            let offset = distance(got_centre, centre(expected));
+            offsets.push(offset);
+            if let Some(ratio) = ratio {
+                ratios.push(ratio);
+            }
+            if offset <= (0.25 * expected_long).max(2.0)
+                && ratio.is_none_or(|r| (0.8..=1.25).contains(&r))
+            {
+                audit.in_place += 1;
+            }
+            findings.push(SymbolFinding {
+                oid: *oid,
+                symbol: symbol.path.clone(),
+                at: *at,
+                centre_offset_mm: r3(offset),
+                size_ratio: ratio.map(r3),
+            });
+        }
+
+        // 不管整体摆在哪，按导出图自己的整体比例再比一遍
+        if let (Some(fit), Some(on_page)) = (fitted, symbol.page_box) {
+            let (low, high) = (fit.apply((bbox.0, bbox.1)), fit.apply((bbox.2, bbox.3)));
+            let expected: Rect = (low.0, low.1, high.0, high.1);
+            let expected_long = long_side(expected).max(1e-9);
+            let ratio = long_side(on_page) / expected_long;
+            fitted_ratios.push(ratio);
+            if distance(centre(on_page), centre(expected)) <= (0.25 * expected_long).max(2.0)
+                && (0.8..=1.25).contains(&ratio)
+            {
+                audit.in_proportion += 1;
+            }
+        }
+
+        // 原图是块引用的，转角和镜像以块引用为准
+        let reference = (*entity)
+            .and_then(|handle| doc.get_entity(Handle::new(handle)))
+            .and_then(|entity| match entity {
+                EntityType::Insert(insert) => Some(insert),
+                _ => None,
+            });
+        let Some(insert) = reference else {
+            continue;
+        };
+        audit.block_refs += 1;
+        let (sx, sy) = (insert.x_scale(), insert.y_scale());
+        // 上下翻转等于左右翻转再转半圈
+        let source_turn = insert.rotation + if sy < 0.0 { PI } else { 0.0 };
+        let source_flip = (sx < 0.0) != (sy < 0.0);
+        let same = angle_gap(symbol.rotation(), source_turn) <= TURN_SLACK;
+        if angle_gap(source_turn, 0.0) > TURN_SLACK {
+            audit.turned += 1;
+            if same {
+                audit.turned_kept += 1;
+            }
+        }
+        let by_quarters = [FRAC_PI_2, PI, 3.0 * FRAC_PI_2]
+            .iter()
+            .any(|quarter| angle_gap(symbol.rotation() - source_turn, *quarter) <= TURN_SLACK);
+        if same {
+            audit.turn_same += 1;
+        } else if by_quarters && lies_alike == Some(true) {
+            audit.turn_by_shape += 1;
+        } else {
+            audit.turn_off += 1;
+        }
+        match (source_flip, symbol.mirrored()) {
+            (true, true) => {
+                audit.mirrored += 1;
+                audit.mirrored_kept += 1;
+            }
+            (true, false) => audit.mirrored += 1,
+            (false, true) => audit.mirrored_wrongly += 1,
+            (false, false) => {}
+        }
+    }
+    findings.sort_by(|a, b| b.centre_offset_mm.total_cmp(&a.centre_offset_mm));
+    findings.truncate(5);
+    audit.worst = findings;
+    audit.centre_offset_mm = Spread::of(offsets);
+    audit.size_ratio = RatioSpread::of(ratios);
+    audit.size_ratio_fitted = RatioSpread::of(fitted_ratios);
+    audit
+}
+
+fn audit_runs(sources: &[SourceGraphic], page: &Page, mapping: Option<Mapping>) -> RunAudit {
+    let mut audit = RunAudit::default();
+    let mut offsets = Vec::new();
+    for source in sources {
+        let SourceGraphic::Run { oid, points } = source else {
+            continue;
+        };
+        audit.written += 1;
+        let Some(stroke) = page.runs.get(oid) else {
+            continue;
+        };
+        audit.read_back += 1;
+        if stroke.len() != points.len() {
+            audit.reshaped += 1;
+        }
+        if let Some(mapping) = mapping {
+            offsets.extend(
+                points
+                    .iter()
+                    .zip(stroke)
+                    .map(|(source, got)| distance(mapping.apply(*source), *got)),
+            );
+        }
+    }
+    audit.offset_mm = Spread::of(offsets);
+    audit
+}
+
+fn audit_texts(
+    doc: &Document,
+    sources: &[SourceGraphic],
+    page: &Page,
+    mapping: Option<Mapping>,
+) -> TextAudit {
+    let mut audit = TextAudit::default();
+    let drawn = source_texts(doc);
+    let by_handle: BTreeMap<u64, usize> = drawn
+        .iter()
+        .enumerate()
+        .map(|(index, text)| (text.handle, index))
+        .collect();
+    let mut taken = vec![false; page.texts.len()];
+    let mut offsets = Vec::new();
+    for source in sources {
+        let SourceGraphic::Text {
+            text,
+            handles,
+            near,
+        } = source
+        else {
+            continue;
+        };
+        audit.listed += 1;
+        let wanted = text.trim();
+
+        // 这处文字在原图里的中心和方向。两行拼成的位号取两行的正中。
+        let named: Vec<&SourceText> = handles
+            .iter()
+            .filter_map(|handle| by_handle.get(handle))
+            .map(|index| &drawn[*index])
+            .collect();
+        let (source_centre, source_turn) = if let Some(first) = named.first() {
+            let count = named.len() as f64;
+            (
+                (
+                    named.iter().map(|t| t.centre.0).sum::<f64>() / count,
+                    named.iter().map(|t| t.centre.1).sum::<f64>() / count,
+                ),
+                first.rotation,
+            )
+        } else {
+            let nearest = drawn
+                .iter()
+                .filter(|t| t.value == wanted)
+                .min_by(|a, b| distance(a.centre, *near).total_cmp(&distance(b.centre, *near)));
+            let Some(found) = nearest else {
+                continue;
+            };
+            (found.centre, found.rotation)
+        };
+        audit.located += 1;
+        let Some(mapping) = mapping else {
+            continue;
+        };
+
+        let expected = mapping.apply(source_centre);
+        let nearest = page
+            .texts
+            .iter()
+            .enumerate()
+            .filter(|(index, got)| !taken[*index] && got.text == wanted)
+            .min_by(|a, b| distance(a.1.at, expected).total_cmp(&distance(b.1.at, expected)));
+        let Some((index, got)) = nearest else {
+            continue;
+        };
+        taken[index] = true;
+        audit.read_back += 1;
+        let offset = distance(got.at, expected);
+        offsets.push(offset);
+        if offset <= TEXT_IN_PLACE_MM {
+            audit.in_place += 1;
+        }
+        if angle_gap(source_turn, 0.0) > TURN_SLACK {
+            audit.turned += 1;
+            if angle_gap(got.rotation, source_turn) <= TURN_SLACK {
+                audit.turned_kept += 1;
+            }
+        }
+    }
+    audit.centre_offset_mm = Spread::of(offsets);
+    audit
+}
+
+fn audit_coverage(
+    doc: &Document,
+    sources: &[SourceGraphic],
+    paper: &SourcePaper,
+    page: &Page,
+    mapping: Option<Mapping>,
+) -> CoverageAudit {
+    let mut audit = CoverageAudit::default();
+    let Some(mapping) = mapping else {
+        return audit;
+    };
+
+    // 导出图上所有的线取点，按格子放好
+    let mut drawn = Grid::new(FOUND_WITHIN_MM);
+    let mut points = Vec::new();
+    for stroke in &page.strokes {
+        points.clear();
+        sample(stroke, EXPORT_STEP_MM, &mut points);
+        for point in &points {
+            drawn.insert(*point);
+        }
+    }
+
+    let mut symbol_members: BTreeSet<u64> = BTreeSet::new();
+    let mut run_segments: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for source in sources {
+        match source {
+            SourceGraphic::Symbol {
+                entity, members, ..
+            } => {
+                symbol_members.extend(members.iter().copied());
+                symbol_members.extend(entity.iter().copied());
+            }
+            SourceGraphic::Run { points, .. } => {
+                run_segments.extend(points.windows(2).map(|pair| (pair[0], pair[1])));
+            }
+            SourceGraphic::Text { .. } => {}
+        }
+    }
+
+    // 只数图纸范围里的，丢在图纸外的不算
+    let (low, high) = (
+        mapping.apply((paper.rect.0, paper.rect.1)),
+        mapping.apply((paper.rect.2, paper.rect.3)),
+    );
+    let margin = 0.005 * (high.0 - low.0).abs();
+    let inside = |p: (f64, f64)| {
+        p.0 >= low.0 - margin
+            && p.0 <= high.0 + margin
+            && p.1 >= low.1 - margin
+            && p.1 <= high.1 + margin
+    };
+    let on_run = 0.5 * paper.upm;
+
+    let mut strokes = Vec::new();
+    for entity in doc.model_space_entities() {
+        strokes.clear();
+        entity_strokes(doc, entity, 0, &mut strokes, &mut audit.unsampled_entities);
+        if strokes.is_empty() {
+            continue;
+        }
+        let share = if symbol_members.contains(&entity.common().handle.value()) {
+            &mut audit.symbols
+        } else if !matches!(entity, EntityType::Insert(_))
+            && strokes
+                .iter()
+                .all(|stroke| lies_on_runs(stroke, &run_segments, on_run))
+        {
+            &mut audit.pipes
+        } else {
+            &mut audit.others
+        };
+        for stroke in &strokes {
+            let on_page: Stroke = stroke.iter().map(|p| mapping.apply(*p)).collect();
+            points.clear();
+            sample(&on_page, SOURCE_STEP_MM, &mut points);
+            for point in points.iter().filter(|p| inside(**p)) {
+                share.count(drawn.near(*point));
+            }
+        }
+    }
+    audit.symbols.close();
+    audit.pipes.close();
+    audit.others.close();
+    audit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sheet_layout::tests::{border, define_block, line};
+    use super::*;
+    use crate::io::pid_convert::{
+        convert_document_to_dual, promote_semantics_to_author, promote_sheet_to_author,
+        save_author_document_to_dual, sync_author_after_edit, ConvertOptions,
+    };
+    use document::entities::{Insert, Text};
+    use document::types::Vector3;
+    use std::path::PathBuf;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    fn empty_page(page_mm: (f64, f64)) -> Page {
+        Page {
+            page_mm,
+            symbols: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            strokes: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+
+    /// 页面上的一个符号：本体是从 `(x0, y0)` 到 `(x1, y1)` 的一笔。
+    fn page_symbol(transform: [f64; 4], insertion_mm: (f64, f64), stroke: Rect) -> PageSymbol {
+        let mut symbol = PageSymbol {
+            transform,
+            insertion_mm,
+            scale: 1.0,
+            body: Some(vec![vec![(stroke.0, stroke.1), (stroke.2, stroke.3)]]),
+            page_box: None,
+            path: None,
+        };
+        symbol.page_box = strokes_extent(&symbol.page_strokes());
+        symbol
+    }
+
+    /// 一张 A1 图：图框、一个转了 90 度的阀门块、一条管线。返回图和各图形的出处。
+    fn sheet_with_a_turned_valve() -> (Document, Vec<SourceGraphic>) {
+        let mut doc = Document::new();
+        border(&mut doc, (0.0, 0.0, 841.0, 594.0));
+        // 阀门块横着画，长 6，基点在中间
+        define_block(&mut doc, "VALVE", (-3.0, 0.0, 3.0, 0.0));
+        let valve = Insert::new("VALVE", Vector3::new(400.0, 300.0, 0.0)).with_rotation(FRAC_PI_2);
+        let handle = doc.add_entity(EntityType::Insert(valve)).unwrap().value();
+        line(&mut doc, (100.0, 200.0), (300.0, 200.0));
+        let sources = vec![
+            SourceGraphic::Symbol {
+                oid: 200,
+                // 转了 90 度以后是竖的一笔
+                bbox: (400.0, 297.0, 400.0, 303.0),
+                at: (400.0, 300.0),
+                entity: Some(handle),
+                members: vec![handle],
+            },
+            SourceGraphic::Run {
+                oid: 201,
+                points: vec![(100.0, 200.0), (300.0, 200.0)],
+            },
+        ];
+        (doc, sources)
+    }
+
+    #[test]
+    fn a_fit_recovers_the_scale_and_the_shift_between_two_sets_of_points() {
+        let pairs: Vec<((f64, f64), (f64, f64))> = [(0.0, 0.0), (100.0, 0.0), (40.0, 70.0)]
+            .iter()
+            .map(|p| (*p, (p.0 * 0.5 + 12.0, p.1 * 0.5 - 7.0)))
+            .collect();
+        let fit = Mapping::fitted(&pairs).unwrap();
+        assert!(close(fit.scale, 0.5) && close(fit.dx, 12.0) && close(fit.dy, -7.0));
+        assert!(Mapping::fitted(&pairs[..1]).is_none());
+    }
+
+    /// 个别离得远的点不带偏整体：十个点原样不动、一个点偏出 200，算出来仍是原样。
+    #[test]
+    fn a_fit_is_not_pulled_off_by_a_stray_point() {
+        let mut pairs: Vec<((f64, f64), (f64, f64))> = (0..10)
+            .map(|k| {
+                let p = (f64::from(k) * 37.0, f64::from(k % 3) * 55.0);
+                (p, p)
+            })
+            .collect();
+        pairs.push(((400.0, 400.0), (600.0, 400.0)));
+        let fit = Mapping::fitted(&pairs).unwrap();
+        assert!(
+            close(fit.scale, 1.0) && close(fit.dx, 0.0) && close(fit.dy, 0.0),
+            "{fit:?}"
+        );
+    }
+
+    /// 凸度为 1 的一段是逆时针的半圆。
+    #[test]
+    fn a_bulge_of_one_draws_half_a_circle() {
+        let mut stroke = vec![(0.0, 0.0)];
+        bulge_points((0.0, 0.0), (10.0, 0.0), 1.0, &mut stroke);
+        let last = stroke[stroke.len() - 1];
+        assert!(close(last.0, 10.0) && close(last.1, 0.0), "{last:?}");
+        let lowest = stroke.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        assert!(close(lowest, -5.0), "{lowest}");
+        for p in &stroke {
+            assert!(close(distance(*p, (5.0, 0.0)), 5.0), "{p:?}");
+        }
+    }
+
+    /// 原图的阀门转了 90 度。导出时转角写成 0，核对结果里方向就对不上；
+    /// 按原图的转角写，就对得上。
+    #[test]
+    fn a_symbol_written_unturned_is_told_from_one_turned_as_the_drawing_turns_it() {
+        let (doc, sources) = sheet_with_a_turned_valve();
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed, "{paper:?}");
+
+        let mut page = empty_page((841.0, 594.0));
+        page.runs.insert(201, vec![(100.0, 200.0), (300.0, 200.0)]);
+        page.symbols.insert(
+            200,
+            page_symbol([1.0, 0.0, 0.0, 1.0], (400.0, 300.0), (-3.0, 0.0, 3.0, 0.0)),
+        );
+        let unturned = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!(unturned.reference, "paper");
+        assert!(unturned.page_fits_paper);
+        assert_eq!(
+            (unturned.symbols.written, unturned.symbols.read_back),
+            (1, 1)
+        );
+        assert_eq!(
+            (unturned.symbols.lying, unturned.symbols.lying_kept),
+            (1, 0)
+        );
+        assert_eq!(
+            (unturned.symbols.turned, unturned.symbols.turned_kept),
+            (1, 0)
+        );
+        assert_eq!(unturned.symbols.turn_off, 1);
+        assert!(unturned.runs.offset_mm.max < 1e-6, "{unturned:?}");
+
+        page.symbols.insert(
+            200,
+            page_symbol([0.0, -1.0, 1.0, 0.0], (400.0, 300.0), (-3.0, 0.0, 3.0, 0.0)),
+        );
+        let turned = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!((turned.symbols.lying, turned.symbols.lying_kept), (1, 1));
+        assert_eq!((turned.symbols.turned, turned.symbols.turned_kept), (1, 1));
+        assert_eq!(turned.symbols.turn_same, 1);
+        assert_eq!(turned.symbols.in_place, 1);
+        assert!(turned.symbols.centre_offset_mm.max < 1e-6, "{turned:?}");
+    }
+
+    /// 符号画成原图的五分之一大、又偏出 30 毫米，不算放对。
+    #[test]
+    fn a_symbol_too_small_and_off_its_place_is_not_in_place() {
+        let (doc, sources) = sheet_with_a_turned_valve();
+        let paper = SourcePaper::of(&doc);
+        let mut page = empty_page((841.0, 594.0));
+        page.runs.insert(201, vec![(100.0, 200.0), (300.0, 200.0)]);
+        page.symbols.insert(
+            200,
+            page_symbol([0.0, -1.0, 1.0, 0.0], (430.0, 300.0), (-0.6, 0.0, 0.6, 0.0)),
+        );
+        let audit = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!(audit.symbols.in_place, 0);
+        assert!(close(audit.symbols.centre_offset_mm.max, 30.0), "{audit:?}");
+        assert!(close(audit.symbols.size_ratio.median, 0.2), "{audit:?}");
+    }
+
+    /// 原图上一条没识别的线：导出图里没有它，出现率是 0；带上了，就是 1。
+    /// 图框由模板自带，不在导出的线里，所以这里单拿那条线来数。
+    #[test]
+    fn a_line_the_drawing_draws_counts_once_the_written_sheet_carries_it() {
+        let mut doc = Document::new();
+        line(&mut doc, (100.0, 400.0), (200.0, 400.0));
+        let sources = vec![SourceGraphic::Run {
+            oid: 201,
+            points: vec![(100.0, 200.0), (300.0, 200.0)],
+        }];
+        // 没有图框，图纸范围直接给
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        let mut page = empty_page((841.0, 594.0));
+        page.runs.insert(201, vec![(100.0, 200.0), (300.0, 200.0)]);
+        page.strokes.push(vec![(100.0, 200.0), (300.0, 200.0)]);
+        let without = audit_page(&doc, &sources, &paper, &page);
+        assert!(without.coverage.others.samples > 40, "{without:?}");
+        assert_eq!(without.coverage.others.found, 0);
+
+        page.strokes.push(vec![(100.0, 400.0), (200.0, 400.0)]);
+        let with = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!(with.coverage.others.found, with.coverage.others.samples);
+        assert!(close(with.coverage.others.ratio, 1.0));
+    }
+
+    /// 原图里竖着写的线号：导出后横着写在别处，位置和方向都算不对；
+    /// 照原样写，都算对。
+    #[test]
+    fn a_label_is_checked_against_where_and_which_way_the_drawing_letters_it() {
+        let mut doc = Document::new();
+        let mut label =
+            Text::with_value("250-FW-31003-A2", Vector3::new(500.0, 200.0, 0.0)).with_height(3.0);
+        label.rotation = FRAC_PI_2;
+        let handle = doc.add_entity(EntityType::Text(label)).unwrap().value();
+        let sources = vec![SourceGraphic::Text {
+            text: "250-FW-31003-A2".to_string(),
+            handles: vec![handle],
+            near: (500.0, 200.0),
+        }];
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        // 15 个西文字符、字高 3：宽 27。竖着写，中心在插入点上方 13.5、左边 1.5。
+        let centre = (498.5, 213.5);
+
+        let mut page = empty_page((841.0, 594.0));
+        page.texts.push(PageText {
+            text: "250-FW-31003-A2".to_string(),
+            at: (centre.0 + 40.0, centre.1),
+            rotation: 0.0,
+        });
+        let moved = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!((moved.texts.listed, moved.texts.located), (1, 1));
+        assert_eq!((moved.texts.read_back, moved.texts.in_place), (1, 0));
+        assert_eq!((moved.texts.turned, moved.texts.turned_kept), (1, 0));
+        assert!(close(moved.texts.centre_offset_mm.max, 40.0), "{moved:?}");
+
+        page.texts[0] = PageText {
+            text: "250-FW-31003-A2".to_string(),
+            at: centre,
+            rotation: FRAC_PI_2,
+        };
+        let kept = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!((kept.texts.read_back, kept.texts.in_place), (1, 1));
+        assert_eq!((kept.texts.turned, kept.texts.turned_kept), (1, 1));
+    }
+
+    #[derive(Debug, Default, Serialize)]
+    struct Totals {
+        sheets: usize,
+        framed: usize,
+        page_fits_paper: usize,
+        symbols_written: usize,
+        symbols_read_back: usize,
+        symbols_with_body: usize,
+        symbols_in_place: usize,
+        symbols_in_proportion: usize,
+        lying: usize,
+        lying_kept: usize,
+        block_refs: usize,
+        turned: usize,
+        turned_kept: usize,
+        turn_same: usize,
+        turn_by_shape: usize,
+        turn_off: usize,
+        mirrored: usize,
+        mirrored_kept: usize,
+        mirrored_wrongly: usize,
+        runs_written: usize,
+        runs_read_back: usize,
+        texts_listed: usize,
+        texts_located: usize,
+        texts_read_back: usize,
+        texts_in_place: usize,
+        texts_turned: usize,
+        texts_turned_kept: usize,
+        drawn_symbols: Share,
+        drawn_pipes: Share,
+        drawn_others: Share,
+        /// 以下是各张图中位数的中位数。
+        symbol_offset_mm: f64,
+        symbol_size_ratio: f64,
+        symbol_size_ratio_fitted: f64,
+        layout_residual_mm: f64,
+        run_offset_mm: f64,
+        text_offset_mm: f64,
+        content_offset_mm: f64,
+        content_size_ratio: f64,
+    }
+
+    fn median(mut values: Vec<f64>) -> f64 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        values.sort_by(f64::total_cmp);
+        r3(values[(values.len() - 1) / 2])
+    }
+
+    fn add(total: &mut Share, part: &Share) {
+        total.samples += part.samples;
+        total.found += part.found;
+        total.close();
+    }
+
+    impl Totals {
+        fn of(rows: &[(String, SheetLayoutAudit)]) -> Self {
+            let mut t = Self {
+                sheets: rows.len(),
+                ..Self::default()
+            };
+            for (_, a) in rows {
+                t.framed += usize::from(a.paper_framed);
+                t.page_fits_paper += usize::from(a.page_fits_paper);
+                t.symbols_written += a.symbols.written;
+                t.symbols_read_back += a.symbols.read_back;
+                t.symbols_with_body += a.symbols.with_body;
+                t.symbols_in_place += a.symbols.in_place;
+                t.symbols_in_proportion += a.symbols.in_proportion;
+                t.lying += a.symbols.lying;
+                t.lying_kept += a.symbols.lying_kept;
+                t.block_refs += a.symbols.block_refs;
+                t.turned += a.symbols.turned;
+                t.turned_kept += a.symbols.turned_kept;
+                t.turn_same += a.symbols.turn_same;
+                t.turn_by_shape += a.symbols.turn_by_shape;
+                t.turn_off += a.symbols.turn_off;
+                t.mirrored += a.symbols.mirrored;
+                t.mirrored_kept += a.symbols.mirrored_kept;
+                t.mirrored_wrongly += a.symbols.mirrored_wrongly;
+                t.runs_written += a.runs.written;
+                t.runs_read_back += a.runs.read_back;
+                t.texts_listed += a.texts.listed;
+                t.texts_located += a.texts.located;
+                t.texts_read_back += a.texts.read_back;
+                t.texts_in_place += a.texts.in_place;
+                t.texts_turned += a.texts.turned;
+                t.texts_turned_kept += a.texts.turned_kept;
+                add(&mut t.drawn_symbols, &a.coverage.symbols);
+                add(&mut t.drawn_pipes, &a.coverage.pipes);
+                add(&mut t.drawn_others, &a.coverage.others);
+            }
+            let having = |count: fn(&SheetLayoutAudit) -> usize,
+                          value: fn(&SheetLayoutAudit) -> f64| {
+                median(
+                    rows.iter()
+                        .filter(|(_, a)| count(a) > 0)
+                        .map(|(_, a)| value(a))
+                        .collect(),
+                )
+            };
+            t.symbol_offset_mm = having(
+                |a| a.symbols.centre_offset_mm.count,
+                |a| a.symbols.centre_offset_mm.median,
+            );
+            t.symbol_size_ratio = having(
+                |a| a.symbols.size_ratio.count,
+                |a| a.symbols.size_ratio.median,
+            );
+            t.symbol_size_ratio_fitted = having(
+                |a| a.symbols.size_ratio_fitted.count,
+                |a| a.symbols.size_ratio_fitted.median,
+            );
+            t.layout_residual_mm = having(
+                |a| a.layout_residual_mm.count,
+                |a| a.layout_residual_mm.median,
+            );
+            t.run_offset_mm = having(|a| a.runs.offset_mm.count, |a| a.runs.offset_mm.median);
+            t.text_offset_mm = having(
+                |a| a.texts.centre_offset_mm.count,
+                |a| a.texts.centre_offset_mm.median,
+            );
+            t.content_offset_mm = median(
+                rows.iter()
+                    .filter_map(|(_, a)| a.content_offset_mm)
+                    .collect(),
+            );
+            t.content_size_ratio = median(
+                rows.iter()
+                    .filter_map(|(_, a)| a.content_size_ratio)
+                    .collect(),
+            );
+            t
+        }
+    }
+
+    fn collect_drawings(input: &Path, out: &mut Vec<PathBuf>) {
+        if input.is_file() {
+            out.push(input.to_path_buf());
+            return;
+        }
+        let Ok(dir) = std::fs::read_dir(input) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = dir.flatten().map(|entry| entry.path()).collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_drawings(&path, out);
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("dxf") || ext.eq_ignore_ascii_case("dwg")
+                })
+                && path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    /// 导出一张图，把产物和核对结果写到 `dir`。`promoted` 为真时先升格再导出。
+    fn export_and_audit(
+        doc: &Document,
+        stem: &str,
+        promoted: bool,
+        opts: &ConvertOptions,
+        dir: &Path,
+    ) -> Result<SheetLayoutAudit, String> {
+        let mut doc = doc.clone();
+        let dual = if promoted {
+            // 和 PIDPROMOTE 命令一样的步骤
+            let report = promote_sheet_to_author(&mut doc, &ConvertOptions::default())?;
+            if report.newly_promoted == 0 && report.updated_in_place == 0 {
+                promote_semantics_to_author(&mut doc, None);
+            }
+            let _ = sync_author_after_edit(&mut doc);
+            save_author_document_to_dual(&doc, stem, opts)?
+        } else {
+            convert_document_to_dual(&doc, stem, opts)?
+        };
+        let pid = dual
+            .pid_bytes
+            .as_ref()
+            .ok_or_else(|| "没有写出 .pid".to_string())?;
+        let write = |name: String, bytes: &[u8]| {
+            std::fs::write(dir.join(&name), bytes).map_err(|e| format!("写 {name} 失败：{e}"))
+        };
+        write(format!("{stem}.pid"), pid)?;
+        write(format!("{stem}_Data.xml"), &dual.publish.data_xml)?;
+        write(format!("{stem}_Meta.xml"), &dual.publish.meta_xml)?;
+        let sym_dir = opts.sym_library_dir.as_deref().map(Path::new);
+        let audit = audit_sheet_layout(&doc, &dual.sources, pid, sym_dir)?;
+        let json = serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())?;
+        write(format!("{stem}.layout.json"), json.as_bytes())?;
+        Ok(audit)
+    }
+
+    fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
+        let mut out = String::from(
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t符号图形出现率\t管线出现率\t其余图形出现率\t整体偏移mm\t整体大小比\n",
+        );
+        for (sheet, a) in rows {
+            out.push_str(&format!(
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                a.paper_mm.0,
+                a.paper_mm.1,
+                a.page_mm.0,
+                a.page_mm.1,
+                a.page_fits_paper,
+                a.reference,
+                a.symbols.written,
+                a.symbols.in_place,
+                a.symbols.centre_offset_mm.median,
+                a.symbols.size_ratio.median,
+                a.symbols.in_proportion,
+                a.symbols.size_ratio_fitted.median,
+                a.layout_residual_mm.median,
+                a.symbols.lying_kept,
+                a.symbols.lying,
+                a.symbols.turned_kept,
+                a.symbols.turned,
+                a.symbols.mirrored_kept,
+                a.symbols.mirrored,
+                a.runs.offset_mm.median,
+                a.texts.in_place,
+                a.texts.listed,
+                a.texts.centre_offset_mm.median,
+                a.coverage.symbols.ratio,
+                a.coverage.pipes.ratio,
+                a.coverage.others.ratio,
+                a.content_offset_mm.map_or(String::new(), |v| v.to_string()),
+                a.content_size_ratio.map_or(String::new(), |v| v.to_string()),
+            ));
+        }
+        out
+    }
+
+    /// 在真实图纸上量导出的图面，直接导出和升格后导出各量一遍。环境变量：
+    /// - `OCS_PID_LAYOUT_AUDIT_SHEETS`：图纸文件或目录，多个用 `;` 隔开
+    /// - `OCS_PID_SEED_ZIP`：种子模板
+    /// - `OCS_PID_SYM_DIR`：符号库目录，可以不给
+    /// - `OCS_PID_LAYOUT_AUDIT_OUT`：结果目录
+    /// - `OCS_PID_LAYOUT_AUDIT_ONLY`：只跑文件名里带这段字的图，可以不给
+    #[test]
+    #[ignore = "在真实图纸上导出 .pid 并和原图比图面，结果写到 OCS_PID_LAYOUT_AUDIT_OUT"]
+    fn real_sheets_layout_audit() {
+        let Ok(sheets) = std::env::var("OCS_PID_LAYOUT_AUDIT_SHEETS") else {
+            println!("未设置图纸目录（OCS_PID_LAYOUT_AUDIT_SHEETS），跳过图面核对。");
+            return;
+        };
+        let Ok(seed) = std::env::var("OCS_PID_SEED_ZIP") else {
+            println!("未设置种子模板（OCS_PID_SEED_ZIP），跳过图面核对。");
+            return;
+        };
+        let Ok(out) = std::env::var("OCS_PID_LAYOUT_AUDIT_OUT") else {
+            println!("未设置结果目录（OCS_PID_LAYOUT_AUDIT_OUT），跳过图面核对。");
+            return;
+        };
+        let only = std::env::var("OCS_PID_LAYOUT_AUDIT_ONLY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let opts = ConvertOptions {
+            seed_pid_path: Some(seed),
+            sym_library_dir: std::env::var("OCS_PID_SYM_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            ..Default::default()
+        };
+
+        let mut files = Vec::new();
+        for part in sheets.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            collect_drawings(Path::new(part), &mut files);
+        }
+        if let Some(only) = &only {
+            files.retain(|f| f.to_string_lossy().contains(only.as_str()));
+        }
+        assert!(!files.is_empty(), "没有找到图纸：{sheets}");
+
+        let out = PathBuf::from(out);
+        let routes = [("direct", false), ("promoted", true)];
+        let mut rows: [Vec<(String, SheetLayoutAudit)>; 2] = [Vec::new(), Vec::new()];
+        let mut errors: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for (route, _) in routes {
+            std::fs::create_dir_all(out.join(route)).unwrap();
+        }
+        for (index, file) in files.iter().enumerate() {
+            let stem = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("SHEET")
+                .to_string();
+            let started = std::time::Instant::now();
+            let doc = match crate::io::load_file(file) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    for list in &mut errors {
+                        list.push(format!("{stem}: 读图失败：{e}"));
+                    }
+                    continue;
+                }
+            };
+            for (slot, (route, promoted)) in routes.iter().enumerate() {
+                let dir = out.join(route);
+                // 一张图出错不带倒整批
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    export_and_audit(&doc, &stem, *promoted, &opts, &dir)
+                }));
+                match result {
+                    Ok(Ok(audit)) => rows[slot].push((stem.clone(), audit)),
+                    Ok(Err(e)) => errors[slot].push(format!("{stem}: {e}")),
+                    Err(_) => errors[slot].push(format!("{stem}: 程序崩溃")),
+                }
+            }
+            println!(
+                "[{}/{}] {stem} {:.1}s",
+                index + 1,
+                files.len(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+
+        for (slot, (route, _)) in routes.iter().enumerate() {
+            let dir = out.join(route);
+            let totals = Totals::of(&rows[slot]);
+            let sheets: Vec<serde_json::Value> = rows[slot]
+                .iter()
+                .map(|(sheet, audit)| serde_json::json!({ "sheet": sheet, "audit": audit }))
+                .collect();
+            let summary = serde_json::json!({
+                "totals": totals,
+                "errors": errors[slot],
+                "sheets": sheets,
+            });
+            std::fs::write(
+                dir.join("summary.json"),
+                format!("{}\n", serde_json::to_string_pretty(&summary).unwrap()),
+            )
+            .unwrap();
+            std::fs::write(dir.join("summary.tsv"), table(&rows[slot])).unwrap();
+            println!(
+                "{route}: failed={} {}",
+                errors[slot].len(),
+                serde_json::to_string(&totals).unwrap()
+            );
+            for error in &errors[slot] {
+                println!("{route} 失败：{error}");
+            }
+        }
+    }
+}
