@@ -175,6 +175,8 @@ pub struct SymbolAudit {
     pub read_back: usize,
     /// 知道符号本体有多大的：`.pid` 里带着本体，或符号库里有。
     pub with_body: usize,
+    /// 其中本体是图纸自己带着的（符号定义里有图形），不靠符号库也画得出来。
+    pub own_body: usize,
     /// 符号中心离原图图形中心多远；不知道本体的，是插入点离原图图形外框多远。
     pub centre_offset_mm: Spread,
     /// 导出的大小比原图的大小，按长边。
@@ -543,6 +545,8 @@ struct PageSymbol {
     scale: f64,
     /// 本体的线，毫米，符号自己的坐标。不知道本体时为空。
     body: Option<Vec<Stroke>>,
+    /// 本体是图纸自己带着的（符号定义里有图形），不靠符号库也画得出来。
+    own_body: bool,
     /// 本体画到页面上的外框。
     page_box: Option<Rect>,
     /// `.pid` 里记着的符号库相对路径。
@@ -664,12 +668,13 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
             });
         }
         for symbol in decode_igsymbols(&raw.data) {
-            // 本体先用 .pid 自己带的，没有再去符号库找
+            // 本体按读图的一方找的顺序来：先用图纸自己的符号定义，没有图形再去符号库找
             let reference = PidSymbolDefinitionRef {
                 site: symbol.definition_site_ref,
                 sheet: symbol.definition_sheet_ref,
             };
-            let mut body: Option<Vec<Stroke>> = geometry
+            let rel = site_paths.get(&symbol.jsite_ref);
+            let cached: Option<Vec<Stroke>> = geometry
                 .symbol_definition(reference)
                 .map(|definition| {
                     let mut strokes = Vec::new();
@@ -679,15 +684,15 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
                     strokes
                 })
                 .filter(|strokes| strokes_extent(strokes).is_some());
-            if body.is_none() {
-                if let (Some(dir), Some(rel)) = (sym_library_dir, site_paths.get(&symbol.jsite_ref))
-                {
-                    body = library
-                        .entry(rel.clone())
-                        .or_insert_with(|| library_strokes(dir, rel))
-                        .clone();
-                }
-            }
+            let own_body = cached.is_some();
+            let from_library = match (sym_library_dir, rel) {
+                (Some(dir), Some(rel)) if cached.is_none() => library
+                    .entry(rel.clone())
+                    .or_insert_with(|| library_strokes(dir, rel))
+                    .clone(),
+                _ => None,
+            };
+            let body = cached.or(from_library);
             let body: Option<Vec<Stroke>> = body.map(|strokes| {
                 strokes
                     .into_iter()
@@ -699,8 +704,9 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
                 insertion_mm: to_mm(symbol.insertion),
                 scale: symbol.uniform_scale,
                 body,
+                own_body,
                 page_box: None,
-                path: site_paths.get(&symbol.jsite_ref).cloned(),
+                path: rel.cloned(),
             };
             let drawn = read.page_strokes();
             read.page_box = strokes_extent(&drawn);
@@ -1195,6 +1201,9 @@ fn audit_symbols(
         if symbol.page_box.is_some() {
             audit.with_body += 1;
         }
+        if symbol.own_body {
+            audit.own_body += 1;
+        }
         // 是块引用的，以块引用自己画出来的范围为准
         let bbox = &symbol_graphic(doc, (*entity).map(Handle::new), *bbox);
         // 这个符号在 findings 里的位置，后面补转角用
@@ -1565,6 +1574,7 @@ mod tests {
             insertion_mm,
             scale: 1.0,
             body: Some(vec![vec![(stroke.0, stroke.1), (stroke.2, stroke.3)]]),
+            own_body: true,
             page_box: None,
             path: None,
         };
@@ -1807,6 +1817,7 @@ mod tests {
         symbols_written: usize,
         symbols_read_back: usize,
         symbols_with_body: usize,
+        symbols_own_body: usize,
         symbols_in_place: usize,
         symbols_in_proportion: usize,
         lying: usize,
@@ -1868,6 +1879,7 @@ mod tests {
                 t.symbols_written += a.symbols.written;
                 t.symbols_read_back += a.symbols.read_back;
                 t.symbols_with_body += a.symbols.with_body;
+                t.symbols_own_body += a.symbols.own_body;
                 t.symbols_in_place += a.symbols.in_place;
                 t.symbols_in_proportion += a.symbols.in_proportion;
                 t.lying += a.symbols.lying;
@@ -1994,11 +2006,15 @@ mod tests {
         write(format!("{stem}_Data.xml"), &dual.publish.data_xml)?;
         write(format!("{stem}_Meta.xml"), &dual.publish.meta_xml)?;
         if std::env::var_os("OCS_PID_LAYOUT_AUDIT_PLOT").is_some() {
-            // 顺带出一张 PDF，看图用；出不来不算这张图失败
+            // 顺带出一张 PDF，再把 .pid 按程序打开的样子存一份 DWG，看图用；出不来不算这张图失败
             let drawing = dir.join(format!("{stem}.pid"));
             let target = dir.join(format!("{stem}.pidplot.pdf"));
             if let Err(e) = crate::io::pid_pdf::plot_pdf(&drawing, &target) {
                 println!("{stem}: PDF 出图失败：{e}");
+            }
+            let opened = dir.join(format!("{stem}.opened.dwg"));
+            if let Err(e) = crate::io::pid_convert::save_cad_file_as_binary_dwg(&drawing, &opened) {
+                println!("{stem}: 打开 .pid 另存 DWG 失败：{e}");
             }
         }
         let sym_dir = opts.sym_library_dir.as_deref().map(Path::new);
@@ -2054,7 +2070,8 @@ mod tests {
     /// - `OCS_PID_SYM_DIR`：符号库目录，可以不给
     /// - `OCS_PID_LAYOUT_AUDIT_OUT`：结果目录
     /// - `OCS_PID_LAYOUT_AUDIT_ONLY`：只跑文件名里带这段字的图，多段用 `;` 隔开，可以不给
-    /// - `OCS_PID_LAYOUT_AUDIT_PLOT`：设了就给每张导出的 `.pid` 再出一张 PDF，可以不给
+    /// - `OCS_PID_LAYOUT_AUDIT_PLOT`：设了就给每张导出的 `.pid` 再出一张 PDF，并按程序打开的样子
+    ///   存一份 `.opened.dwg`，可以不给
     #[test]
     #[ignore = "在真实图纸上导出 .pid 并和原图比图面，结果写到 OCS_PID_LAYOUT_AUDIT_OUT"]
     fn real_sheets_layout_audit() {

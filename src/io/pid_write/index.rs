@@ -12,7 +12,11 @@ use pid_parse::parsers::psm_tables::{parse_psm_space_map, SPACE_MAP_MAGIC};
 use pid_parse::parsers::sheet_layers::PSM_TYPE_CODE_JSHEET_LAYER;
 use pid_parse::parsers::sheet_records::{
     decode_iglines, decode_iglinestrings, decode_igsymbols, decode_igtextboxes, jsheet_oids,
-    parse_live_psm_header, sheet_record_starts, SheetChain,
+    parse_live_psm_header, sheet_record_starts, SheetChain, PSM_TYPE_CODE_IGARC2D,
+    PSM_TYPE_CODE_IGBOUNDARY2D, PSM_TYPE_CODE_IGBSPCURVE2D, PSM_TYPE_CODE_IGCIRCLE2D,
+    PSM_TYPE_CODE_IGDIMENSION, PSM_TYPE_CODE_IGELLIPSE2D, PSM_TYPE_CODE_IGELLIPTICALARC2D,
+    PSM_TYPE_CODE_IGLINE2D, PSM_TYPE_CODE_IGLINESTRING2D, PSM_TYPE_CODE_IGRECTANGLE2D,
+    PSM_TYPE_CODE_IGTEXTBOX,
 };
 use pid_parse::{PidPackage, PidWriter, WritePlan};
 use serde::{Deserialize, Serialize};
@@ -216,6 +220,98 @@ fn ensure_jsites_list_contains(existing: Option<&[u8]>, new_sites: &[u32]) -> Ve
     buf
 }
 
+/// 读图的一方当符号本体画的图形记录。
+const SYMBOL_BODY_TYPES: [u16; 11] = [
+    PSM_TYPE_CODE_IGLINE2D,
+    PSM_TYPE_CODE_IGLINESTRING2D,
+    PSM_TYPE_CODE_IGCIRCLE2D,
+    PSM_TYPE_CODE_IGARC2D,
+    PSM_TYPE_CODE_IGELLIPSE2D,
+    PSM_TYPE_CODE_IGELLIPTICALARC2D,
+    PSM_TYPE_CODE_IGBSPCURVE2D,
+    PSM_TYPE_CODE_IGRECTANGLE2D,
+    PSM_TYPE_CODE_IGBOUNDARY2D,
+    PSM_TYPE_CODE_IGTEXTBOX,
+    PSM_TYPE_CODE_IGDIMENSION,
+];
+
+/// 一页的记录里，画在 `layers` 这些层上的图形记录，原样连成一串。
+fn body_records(sheet: &[u8], layers: &BTreeSet<u32>) -> Vec<u8> {
+    let mut records = Vec::new();
+    for start in sheet_record_starts(sheet) {
+        let Some(header) = parse_live_psm_header(sheet, start) else {
+            continue;
+        };
+        if !SYMBOL_BODY_TYPES.contains(&header.type_code) {
+            continue;
+        }
+        let Some(end) = header
+            .body_start
+            .checked_add(header.bytes_to_follow as usize)
+        else {
+            continue;
+        };
+        // 图形记录的第 8 到 12 字节是它所在的层
+        let Some(layer) = sheet
+            .get(header.body_start..end)
+            .and_then(|payload| payload.get(8..12))
+        else {
+            continue;
+        };
+        let layer = u32::from_le_bytes([layer[0], layer[1], layer[2], layer[3]]);
+        if layers.contains(&layer) {
+            records.extend_from_slice(&sheet[start..end]);
+        }
+    }
+    records
+}
+
+/// 符号文件里读图的一方会画的那一页，和带着这一页图形的 `PSMcluster0`。
+///
+/// 符号文件把每一页的图形放在各自的 `Sheet<N>` 流里；图纸里的符号定义则把图形和页、层的
+/// 声明放在同一个 `PSMcluster0` 里，读图的一方只到那里找符号的图形。所以把要画的那一页上
+/// 显示的图形记录原样接到 `PSMcluster0` 的记录后面。
+///
+/// 画的不一定是文件里的第一页：有的符号第一页只是个简图，比如离心泵的第一页没有泵壳那个圆。
+/// 文件里没有 `PSMcluster0` 时返回 `None`。
+fn symbol_definition(sym: &PidPackage) -> Option<(u32, Vec<u8>)> {
+    let cluster = &sym.get_stream("/PSMcluster0")?.data;
+    let body = pid_parse::symbol_library::symbol_geometry_of_package(sym);
+    let shown = body.displayed_primitives();
+    let mut strokes: BTreeMap<u32, usize> = BTreeMap::new();
+    for styled in &shown {
+        if styled.sheet_ref != 0 {
+            *strokes.entry(styled.sheet_ref).or_default() += 1;
+        }
+    }
+    // 笔画最多的一页，一样多时取页号小的；一笔都读不出来就取文件里的第一页
+    let sheet = strokes
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|(sheet, _)| sheet)
+        .or_else(|| jsheet_oids(cluster).into_iter().next())?;
+    let layers: BTreeSet<u32> = shown
+        .iter()
+        .filter(|styled| styled.sheet_ref == sheet)
+        .map(|styled| styled.sheet_layer_ref)
+        .collect();
+    let records = sym
+        .get_stream(&format!("/Sheet{sheet}"))
+        .map(|stream| body_records(&stream.data, &layers))
+        .unwrap_or_default();
+    // 接不上（`PSMcluster0` 自己的记录链就不完整）时原样带着：图纸里没有这个符号的图形，
+    // 读图的一方再去符号库找
+    let merged =
+        append_to_chain_stream(Some(cluster), &records).unwrap_or_else(|_| cluster.clone());
+    Some((sheet, merged))
+}
+
+/// 符号文件根下的一页：`Sheet<N>`。
+fn is_sheet_stream(leaf: &str) -> bool {
+    leaf.strip_prefix("Sheet")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn resolve_or_clone_symbol_jsite(
     seed: &mut PidPackage,
     pool: &mut SeedOidPool,
@@ -273,11 +369,10 @@ fn resolve_or_clone_symbol_jsite(
             }
         }
         if candidate.is_file() {
-            if let Ok(sym_pkg) = PidPackage::from_path(&candidate) {
-                let def_sheet = sym_pkg
-                    .get_stream("/PSMcluster0")
-                    .and_then(|s| jsheet_oids(&s.data).into_iter().next())
-                    .unwrap_or(6);
+            let definition = PidPackage::from_path(&candidate)
+                .ok()
+                .and_then(|sym_pkg| Some((symbol_definition(&sym_pkg)?, sym_pkg)));
+            if let Some(((def_sheet, cluster), sym_pkg)) = definition {
                 let mut copied = Vec::new();
                 for (sub_path, raw) in &sym_pkg.streams {
                     let leaf = sub_path.trim_start_matches('/');
@@ -285,7 +380,17 @@ fn resolve_or_clone_symbol_jsite(
                     {
                         continue;
                     }
-                    copied.push((format!("/JSite{site_id}{sub_path}"), raw.data.clone()));
+                    // 各页自己的流不带：要画的图形已经在 `PSMcluster0` 里了，留着的话读图的一方会把它
+                    // 当成嵌在图纸里的另一张图，画到页面原点上
+                    if is_sheet_stream(leaf) {
+                        continue;
+                    }
+                    let data = if leaf == "PSMcluster0" {
+                        cluster.clone()
+                    } else {
+                        raw.data.clone()
+                    };
+                    copied.push((format!("/JSite{site_id}{sub_path}"), data));
                 }
                 copied.push((
                     format!("/JSite{site_id}/JProperties"),
@@ -1011,6 +1116,63 @@ mod tests {
         );
     }
 
+    /// 符号文件有两页，第一页笔画少：本体取笔画多的那一页，和读图的一方画的是同一页；
+    /// 那一页的图形接在 `PSMcluster0` 的记录后面，另一页的不带。
+    #[test]
+    fn a_symbol_body_is_the_sheet_a_reader_draws_and_not_the_first_one() {
+        let chain = |records: &[Vec<u8>]| {
+            let mut stream = CHAIN_MAGIC.to_le_bytes().to_vec();
+            stream.extend_from_slice(&(records.len() as u32).to_le_bytes());
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            stream
+        };
+        let stroke = |oid: u32, layer: u32| {
+            encode_igline2d_record(oid, layer, 1, (0.0, 0.0), (0.001 * f64::from(oid), 0.0))
+                .unwrap()
+        };
+        let mut streams = BTreeMap::new();
+        let mut put = |path: &str, data: Vec<u8>| {
+            streams.insert(
+                path.to_string(),
+                RawStream {
+                    path: path.to_string(),
+                    data,
+                    modified: false,
+                },
+            );
+        };
+        // 层表和第 6 页的声明拿占位符号的：第 6 页、第 8 层，层上有两笔
+        let (_, declared) = build_fallback_jsite_streams(1, "Symbols\\Pump.sym");
+        let cluster = declared
+            .into_iter()
+            .find(|(path, _)| path.ends_with("PSMcluster0"))
+            .unwrap()
+            .1;
+        assert_eq!(jsheet_oids(&cluster).first(), Some(&6));
+        put("/PSMcluster0", cluster);
+        put("/Sheet6", chain(&[stroke(20, 8)]));
+        put(
+            "/Sheet251",
+            chain(&[stroke(30, 9), stroke(31, 9), stroke(32, 9), stroke(33, 9)]),
+        );
+        let raw = PidPackage::new(None, streams, PidDocument::default());
+        let bytes = PidWriter::write_to_bytes(&raw, &WritePlan::default()).unwrap();
+        let sym = PidPackage::from_bytes(&bytes).unwrap();
+
+        let (sheet, merged) = symbol_definition(&sym).unwrap();
+        assert_eq!(sheet, 251);
+        let walk = SheetChain::walk(&merged);
+        assert!(walk.stop.is_none() && walk.wrong_magic().is_none());
+        // 原来的 4 条记录（页、层、层上两笔）加上第 251 页的 4 笔，计数也跟着改
+        assert_eq!(walk.live_records, 8);
+        assert_eq!(walk.stated_records, Some(8));
+        let mut strokes: Vec<u32> = decode_iglines(&merged).iter().map(|l| l.oid).collect();
+        strokes.sort_unstable();
+        assert_eq!(strokes, vec![10, 11, 30, 31, 32, 33]);
+    }
+
     #[test]
     #[ignore = "adds geometry, text, real .sym symbol, and attributes to real A1-W-New.pid seed"]
     fn real_a1_seed_incremental_write_and_normalized_geometry_roundtrip() {
@@ -1089,6 +1251,28 @@ mod tests {
             before_geom.entities.len(),
             after_geom.entities.len()
         );
+        // 给了符号库时，球阀的图形就在图纸里：读图的一方不靠符号库也画得出来
+        if sym_dir.is_some() {
+            let definition = after_geom
+                .entities
+                .iter()
+                .find_map(|entity| match &entity.kind {
+                    pid_parse::PidGraphicKind::SymbolInstance { definition, .. }
+                        if entity.graphic_oid == Some(sym_oid) =>
+                    {
+                        *definition
+                    }
+                    _ => None,
+                })
+                .expect("the placed valve names a definition the drawing holds");
+            let body = after_geom
+                .symbol_definition(definition)
+                .expect("the definition is in the drawing");
+            assert!(
+                body.visible_primitives().into_iter().next().is_some(),
+                "the valve's body is drawn from the drawing itself"
+            );
+        }
         println!(
             "real_a1_seed entities_before={} entities_after={} chk={chk:?}",
             before_geom.entities.len(),
