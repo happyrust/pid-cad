@@ -15,6 +15,7 @@ use pid_parse::parsers::sheet_records::{
     decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
     decode_igtextboxes,
 };
+use pid_parse::style_link::text_styles_for_document;
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 use pid_parse::{build_normalized_geometry, PidSymbolDefinitionRef};
 use serde::Serialize;
@@ -264,6 +265,9 @@ pub struct TextAudit {
     /// 原图里不是横着写的，和导出后方向与原图一样的。
     pub turned: usize,
     pub turned_kept: usize,
+    /// 原图记了字高的，和读回来字高跟原图一样的（差在百分之五以内）。
+    pub sized: usize,
+    pub sized_kept: usize,
     /// 没照原图放的文字，最多列 [`TEXT_STRAYS_LISTED`] 处。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub strays: Vec<TextStray>,
@@ -636,6 +640,8 @@ struct PageText {
     rotation: f64,
     /// 插入点在这行字的哪一头：-1 左端、0 正中、1 右端。
     end: i8,
+    /// 字高，毫米：它引用的文字样式里写的。样式解析不出来的没有。
+    height_mm: Option<f64>,
 }
 
 /// 读回来的一页。坐标都是页面毫米。
@@ -660,6 +666,12 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
             let id = site.name.strip_prefix("JSite")?.parse::<u32>().ok()?;
             Some((id, site.symbol_path.clone()?))
         })
+        .collect();
+    // 顶层图纸里各处文字的字高：文字记录引用段落样式，段落样式指向的字符样式里写着字高
+    let heights: BTreeMap<u32, f64> = text_styles_for_document(&pkg.parsed)
+        .iter()
+        .filter(|((stream, _), _)| !stream.trim_start_matches('/').contains('/'))
+        .filter_map(|((_, oid), style)| Some((*oid, style.effective()?.height_mm())))
         .collect();
     let mut library: BTreeMap<String, Option<Vec<Stroke>>> = BTreeMap::new();
     let mut page = Page {
@@ -720,6 +732,7 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
                     2 => 1,
                     _ => 0,
                 },
+                height_mm: heights.get(&text.oid).copied(),
             });
         }
         for symbol in decode_igsymbols(&raw.data) {
@@ -793,6 +806,8 @@ struct Lettered {
     centre: (f64, f64),
     half_width: f64,
     rotation: f64,
+    /// 字高，图纸单位。
+    height: f64,
 }
 
 impl Lettered {
@@ -1351,12 +1366,14 @@ fn audit_texts(
                     centre: found.centre,
                     half_width: found.half_width,
                     rotation: found.rotation,
+                    height: found.height,
                 }
             }
             [one] => Lettered {
                 centre: one.centre,
                 half_width: one.half_width,
                 rotation: one.rotation,
+                height: one.height,
             },
             several => {
                 let count = several.len() as f64;
@@ -1367,6 +1384,7 @@ fn audit_texts(
                     ),
                     half_width: 0.0,
                     rotation: several[0].rotation,
+                    height: several[0].height,
                 }
             }
         };
@@ -1402,6 +1420,17 @@ fn audit_texts(
             audit.turned += 1;
             if same_way {
                 audit.turned_kept += 1;
+            }
+        }
+        // 字高：原图的字高按页面的比例算，和读回来的文字样式里的字高比
+        let wanted_height = lettered.height * mapping.scale;
+        if wanted_height > 0.0 {
+            audit.sized += 1;
+            if got
+                .height_mm
+                .is_some_and(|height| (height / wanted_height - 1.0).abs() <= 0.05)
+            {
+                audit.sized_kept += 1;
             }
         }
         if !in_place {
@@ -1544,6 +1573,7 @@ fn audit_coverage(
             centre: text.centre,
             half_width: text.half_width,
             rotation: text.rotation,
+            height: text.height,
         };
         let nearest = page
             .texts
@@ -1828,6 +1858,7 @@ mod tests {
             at: (500.0, 401.5),
             rotation: 0.0,
             end: -1,
+            height_mm: None,
         });
         let audit = audit_page(&doc, &[], &paper, &page);
 
@@ -1871,22 +1902,27 @@ mod tests {
             at: (centre.0 + 40.0, centre.1),
             rotation: 0.0,
             end: 0,
+            height_mm: None,
         });
         let moved = audit_page(&doc, &sources, &paper, &page);
         assert_eq!((moved.texts.listed, moved.texts.located), (1, 1));
         assert_eq!((moved.texts.read_back, moved.texts.in_place), (1, 0));
         assert_eq!((moved.texts.turned, moved.texts.turned_kept), (1, 0));
         assert!(close(moved.texts.centre_offset_mm.max, 40.0), "{moved:?}");
+        // 读回来的字没有文字样式可查字高：不算和原图一样
+        assert_eq!((moved.texts.sized, moved.texts.sized_kept), (1, 0));
 
         page.texts[0] = PageText {
             text: "250-FW-31003-A2".to_string(),
             at: centre,
             rotation: FRAC_PI_2,
             end: 0,
+            height_mm: Some(3.0),
         };
         let kept = audit_page(&doc, &sources, &paper, &page);
         assert_eq!((kept.texts.read_back, kept.texts.in_place), (1, 1));
         assert_eq!((kept.texts.turned, kept.texts.turned_kept), (1, 1));
+        assert_eq!((kept.texts.sized, kept.texts.sized_kept), (1, 1));
 
         // 从左端写起的：插入点对的是原图那行字的左端，竖着写时在中心下方 13.5
         page.texts[0] = PageText {
@@ -1894,8 +1930,14 @@ mod tests {
             at: (centre.0, centre.1 - 13.5),
             rotation: FRAC_PI_2,
             end: -1,
+            height_mm: Some(3.175),
         };
         let from_the_left = audit_page(&doc, &sources, &paper, &page);
+        // 字高 3.175，比原图的 3 大了百分之六：不算一样
+        assert_eq!(
+            (from_the_left.texts.sized, from_the_left.texts.sized_kept),
+            (1, 0)
+        );
         assert_eq!(
             (from_the_left.texts.read_back, from_the_left.texts.in_place),
             (1, 1)
@@ -1970,6 +2012,8 @@ mod tests {
         texts_in_place: usize,
         texts_turned: usize,
         texts_turned_kept: usize,
+        texts_sized: usize,
+        texts_sized_kept: usize,
         drawn_symbols: Share,
         drawn_pipes: Share,
         drawn_frame: Share,
@@ -2045,6 +2089,8 @@ mod tests {
                 t.texts_in_place += a.texts.in_place;
                 t.texts_turned += a.texts.turned;
                 t.texts_turned_kept += a.texts.turned_kept;
+                t.texts_sized += a.texts.sized;
+                t.texts_sized_kept += a.texts.sized_kept;
                 add(&mut t.drawn_symbols, &a.coverage.symbols);
                 add(&mut t.drawn_pipes, &a.coverage.pipes);
                 add(&mut t.drawn_frame, &a.coverage.frame);
@@ -2182,11 +2228,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2210,6 +2256,8 @@ mod tests {
                 a.texts.in_place,
                 a.texts.listed,
                 a.texts.centre_offset_mm.median,
+                a.texts.sized_kept,
+                a.texts.sized,
                 a.coverage.symbols.ratio,
                 a.coverage.pipes.ratio,
                 a.coverage.others.ratio,

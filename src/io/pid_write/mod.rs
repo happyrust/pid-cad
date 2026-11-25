@@ -4,6 +4,7 @@ pub mod index;
 pub mod oid;
 pub mod records;
 pub mod seed;
+pub mod styles;
 pub mod surface;
 pub mod verify;
 
@@ -21,6 +22,7 @@ pub use seed::{
     list_seeds_in_refdata_zip, load_seed_from_bytes, load_seed_from_path,
     load_seed_from_refdata_zip, set_doc_summary_user_properties, stamp_seed_drawing_identity,
 };
+pub use styles::{TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM};
 pub use surface::{inspect_write_surface, WriteDisposition, WriteSurfaceEntry, WriteSurfaceReport};
 pub use verify::{
     repack_pid_bytes_lossless, stamp_pid_summary_probe, verify_passthrough_roundtrip,

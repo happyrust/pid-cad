@@ -28,6 +28,7 @@ use super::records::{
     encode_jproperties_for_sym_path, mm_to_sheet_m, SymbolRecordParams, TextAnchor, TextPlacement,
 };
 use super::seed::stamp_seed_drawing_identity;
+use super::styles::{TextLook, TextStyles};
 
 const CHAIN_MAGIC: u32 = 0x6C90_F544;
 const SPACE_MAP_ENTRY_LIVE: u32 = 0x0002_0000;
@@ -61,7 +62,11 @@ pub struct AddedTextSpec {
     pub rotation_rad: f64,
     /// 插入点在这行字的哪一头。
     pub anchor: TextAnchor,
+    /// 图纸的样式表读不出来时，文字记录引用的样式编号。
     pub style_index: u32,
+    /// 这行字的样子：字体、字高、字宽。样式表里没有这种样子的文字样式就添一个；
+    /// 不给是模板里 Normal 的字。
+    pub look: Option<TextLook>,
 }
 
 /// Symbol placement (`0x00CE igSymbol2d` + embedded `/JSite<id>` body cache).
@@ -529,6 +534,11 @@ pub fn apply_increments_to_seed(
     let sheet_path = pool.targets().sheet_stream_path.clone();
     let default_layer = pool.targets().default_layer_oid;
     let labels_layer = pool.targets().labels_layer_oid;
+    // 图纸的样式表：照原图的字高、字体写的字，要在里面找或添对应的文字样式
+    let mut text_styles = seed
+        .get_stream("/StyleCluster")
+        .and_then(|styles| TextStyles::read(&styles.data));
+    let style_segment = text_styles.as_ref().map(TextStyles::segment);
 
     let mut stats = PidWriteStats::default();
     let mut sheet_appended = Vec::new();
@@ -566,11 +576,20 @@ pub fn apply_increments_to_seed(
 
     for tx in &increments.texts {
         let oid = pool.alloc_oid(tx.preferred_oid);
+        // 样式表读得出来，文字就引用段落样式；读不出来或者样式那一段满了，用调用方给的编号
+        let style_index = match (text_styles.as_mut(), style_segment) {
+            (Some(styles), Some(segment)) => styles
+                .paragraph_for(tx.look.as_ref(), tx.anchor, &mut || {
+                    pool.alloc_in_segment(segment)
+                })
+                .unwrap_or(tx.style_index),
+            _ => tx.style_index,
+        };
         let rec = encode_igtextbox_record(
             oid,
             0,
             labels_layer,
-            tx.style_index,
+            style_index,
             &tx.text,
             &TextPlacement {
                 insertion_m: (
@@ -672,6 +691,15 @@ pub fn apply_increments_to_seed(
         seed.replace_stream(da_path, new_da);
     }
 
+    // 添了文字样式就换上新的样式表
+    let mut added_styles = 0u16;
+    if let Some(styles) = text_styles {
+        added_styles = u16::try_from(styles.added()).unwrap_or(u16::MAX);
+        if let Some(new_styles) = styles.write()? {
+            seed.replace_stream("/StyleCluster", new_styles);
+        }
+    }
+
     if !layer_deltas.is_empty() {
         if let Some(raw_cluster) = seed.get_stream("/PSMcluster0").map(|s| s.data.clone()) {
             let new_cluster = update_psmcluster0_layer_counts(&raw_cluster, &layer_deltas);
@@ -701,11 +729,17 @@ pub fn apply_increments_to_seed(
             .map(|(&target_oid, edges)| ((target_oid & 0x1FFF) as u16, edges.clone()))
             .collect();
         if !seg_edges.is_empty() || seed.get_stream(&sm_path).is_some() || seg == 0 {
-            let new_sm = update_spacemap_segment(
+            let mut new_sm = update_spacemap_segment(
                 seed.get_stream(&sm_path).map(|s| s.data.as_slice()),
                 max_idx,
                 &seg_edges,
             )?;
+            // 样式那一段的简单槽容量跟着新样式对象的个数加：模板里它就是样式表的记录数
+            if Some(seg) == style_segment && added_styles > 0 {
+                let capacity =
+                    u16::from_le_bytes([new_sm[6], new_sm[7]]).saturating_add(added_styles);
+                new_sm[6..8].copy_from_slice(&capacity.to_le_bytes());
+            }
             seed.replace_stream(sm_path, new_sm);
         }
     }
@@ -961,6 +995,7 @@ mod tests {
                 rotation_rad: 0.0,
                 anchor: TextAnchor::Centre,
                 style_index: 1,
+                look: None,
             }],
             symbols: vec![AddedSymbolSpec {
                 preferred_oid: Some(153),
@@ -1136,6 +1171,7 @@ mod tests {
             rotation_rad: turn,
             anchor,
             style_index: 1,
+            look: None,
         };
         let inc = PidWriteIncrements {
             texts: vec![
@@ -1177,6 +1213,82 @@ mod tests {
         );
         assert_eq!((read(141).0 >> 4) % 3, 1);
         assert_eq!((read(142).0 >> 4) % 3, 2);
+    }
+
+    /// 模板那样带样式表的种子：样式对象在第 1 段（0x2000 起），用到 0x2005。
+    fn seed_with_styles() -> PidPackage {
+        let mut pkg = minimal_seed();
+        pkg.replace_stream("/StyleCluster", super::super::styles::sample_stylecluster());
+        let mut tseg = 0x6765_7374u32.to_le_bytes().to_vec();
+        // 没有带引用的条目，简单槽容量 10，下一个空闲序号 6，空闲表是空的
+        for word in [0u16, 10, 6, 0] {
+            tseg.extend_from_slice(&word.to_le_bytes());
+        }
+        pkg.replace_stream("/PSMspacemap/0x00002000", tseg);
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        PidPackage::from_bytes(&bytes).unwrap()
+    }
+
+    /// 照原图的字高、字体写的字引用新添的段落样式，读图的一方按它读出字高、字体、字宽；
+    /// 新样式对象在样式表那一段里接着编号。
+    #[test]
+    fn lettering_with_a_look_names_a_paragraph_style_added_to_the_style_table() {
+        use pid_parse::style_link::{text_styles_for_document, TextAlignment};
+
+        let mut pkg = seed_with_styles();
+        let label = |oid: u32, anchor: TextAnchor, look: Option<TextLook>| AddedTextSpec {
+            preferred_oid: Some(oid),
+            text: format!("L-{oid}"),
+            insertion_mm: (100.0, 50.0),
+            rotation_rad: 0.0,
+            anchor,
+            style_index: 4,
+            look,
+        };
+        let small = TextLook {
+            font: "SimSun".to_string(),
+            height_mm: 2.0,
+            width_permille: 700,
+        };
+        let inc = PidWriteIncrements {
+            texts: vec![
+                label(140, TextAnchor::Left, Some(small.clone())),
+                label(141, TextAnchor::Left, Some(small)),
+                label(142, TextAnchor::Centre, None),
+            ],
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "{chk:?}");
+        assert_eq!(chk.decoded_texts, 3);
+
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let reread = load_seed_from_bytes(&bytes).unwrap();
+        let lettering = text_styles_for_document(&reread.parsed);
+        let read = |oid: u32| {
+            lettering
+                .iter()
+                .find(|((_, graphic), _)| *graphic == oid)
+                .and_then(|(_, style)| style.effective())
+                .unwrap_or_else(|| panic!("label {oid} has no lettering"))
+        };
+        let first = read(140);
+        assert!((first.height_mm() - 2.0).abs() < 1e-9, "{first:?}");
+        assert_eq!(first.font_name.as_deref(), Some("SimSun"));
+        assert_eq!(first.width_permille, Some(700));
+        assert_eq!(first.alignment, Some(TextAlignment::Left));
+        assert_eq!(read(141).style_id, first.style_id);
+        // 没给样子的字用 Normal 的字符样式，居中的另有一个段落样式
+        let plain = read(142);
+        assert!((plain.height_mm() - 3.175).abs() < 1e-9, "{plain:?}");
+        assert_eq!(plain.alignment, Some(TextAlignment::Center));
+
+        // 添了三个样式对象（一个字符样式、两个段落样式），编号接在 0x2005 后面
+        let map = parse_psm_space_map(&reread.get_stream("/PSMspacemap/0x00002000").unwrap().data)
+            .unwrap();
+        assert_eq!(map.next_free_index, 9);
+        assert_eq!(map.simple_slot_capacity, 13);
     }
 
     /// 符号文件有两页，第一页笔画少：本体取笔画多的那一页，和读图的一方画的是同一页；
@@ -1272,6 +1384,11 @@ mod tests {
                 rotation_rad: 0.0,
                 anchor: TextAnchor::Centre,
                 style_index: 1,
+                look: Some(TextLook {
+                    font: "Arial Narrow".to_string(),
+                    height_mm: 2.5,
+                    width_permille: 0,
+                }),
             }],
             symbols: vec![AddedSymbolSpec {
                 preferred_oid: None,
@@ -1337,6 +1454,15 @@ mod tests {
                 "the valve's body is drawn from the drawing itself"
             );
         }
+        // 那行字照给的样子写：读图的一方读出 2.5 毫米的 Arial Narrow
+        let lettering = pid_parse::style_link::text_styles_for_document(&reparsed.parsed);
+        let label = lettering
+            .iter()
+            .find(|((_, graphic), _)| stats.text_oids.contains(graphic))
+            .and_then(|(_, style)| style.effective())
+            .expect("the added label resolves a text style");
+        assert!((label.height_mm() - 2.5).abs() < 1e-9, "{label:?}");
+        assert_eq!(label.font_name.as_deref(), Some("Arial Narrow"));
         println!(
             "real_a1_seed entities_before={} entities_after={} chk={chk:?}",
             before_geom.entities.len(),

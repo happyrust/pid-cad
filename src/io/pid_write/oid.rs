@@ -202,6 +202,17 @@ impl SeedOidPool {
         }
     }
 
+    /// 在指定的段里取下一个没用过的编号，接在这一段已用的最大编号后面；段满了返回空。
+    /// 样式对象要落在样式表自己的那一段里，不能跟着图形对象的编号往后排。
+    pub fn alloc_in_segment(&mut self, segment: u32) -> Option<u32> {
+        let next = self
+            .max_allocated_in_segment(segment)
+            .map_or(1, |max| u32::from(max) + 1);
+        (next..0x2000)
+            .map(|index| (segment << 13) | index)
+            .find(|oid| self.used_oids.insert(*oid))
+    }
+
     pub fn max_allocated_in_segment(&self, segment: u32) -> Option<u16> {
         self.used_oids
             .iter()

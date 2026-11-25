@@ -17,7 +17,9 @@ use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 
 use super::loose::is_shown;
 use crate::io::pid_legend::guess_units_per_mm;
-use crate::io::pid_write::{AddedTextSpec, TextAnchor};
+use crate::io::pid_write::{
+    AddedTextSpec, TextAnchor, TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM,
+};
 
 /// 横平竖直的矩形 `(min_x, min_y, max_x, max_y)`。
 pub(super) type Rect = (f64, f64, f64, f64);
@@ -378,6 +380,11 @@ pub(super) struct SourceLetter {
     pub rotation: f64,
     /// 字高，图纸单位。
     pub height: f64,
+    /// 字体。原图的文字样式写了 TrueType 字体就是它；用的是 SHX 字体的（`.pid` 里没有对应的），
+    /// 有汉字取宋体，没有取 Arial。
+    pub font: String,
+    /// 字宽系数：单行文字是它自己的，多行文字取它的文字样式的。
+    pub width: f64,
     /// 原图上看不看得见：图层关着、冻结、不打印的看不见。
     pub shown: bool,
     /// 多行文字第一行之后的各行，和各自对着摆的点。
@@ -395,6 +402,44 @@ pub(super) fn as_written(value: &str) -> String {
     } else {
         plain.to_string()
     }
+}
+
+/// 字体文件名对到 Windows 里的字体名，只认常见的几个；别的文件不猜它叫什么。
+fn font_of_file(file: &str) -> Option<&'static str> {
+    const KNOWN: [(&str, &str); 8] = [
+        ("arial.ttf", "Arial"),
+        ("arialn.ttf", "Arial Narrow"),
+        ("simsun.ttc", "SimSun"),
+        ("simhei.ttf", "SimHei"),
+        ("simkai.ttf", "KaiTi"),
+        ("simfang.ttf", "FangSong"),
+        ("times.ttf", "Times New Roman"),
+        ("msyh.ttc", "Microsoft YaHei"),
+    ];
+    let lower = file.trim().to_lowercase();
+    KNOWN
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, font)| *font)
+}
+
+/// 原图一处字用的字体。文字样式里写了 TrueType 字体就用它；样式用的是 SHX 字体、或者找不到
+/// 样式的，按内容取：有汉字用宋体，没有用 Arial。
+fn face_of(doc: &Document, style: &str, value: &str) -> String {
+    let stated = doc.text_styles.get(style).and_then(|style| {
+        let named = style.true_type_font.trim();
+        if !named.is_empty() && !named.to_lowercase().ends_with(".shx") {
+            return Some(named.to_string());
+        }
+        font_of_file(&style.font_file).map(str::to_string)
+    });
+    stated.unwrap_or_else(|| {
+        if value.is_ascii() {
+            "Arial".to_string()
+        } else {
+            "SimSun".to_string()
+        }
+    })
 }
 
 /// 从 `origin` 顺着字的“上”方向走 `up`。
@@ -457,6 +502,8 @@ impl Lettering {
                         anchor,
                         rotation: text.rotation,
                         height,
+                        font: face_of(doc, &text.style, value),
+                        width: text.width_factor,
                         shown,
                         more: Vec::new(),
                     }
@@ -521,6 +568,11 @@ impl Lettering {
                         anchor,
                         rotation: text.rotation,
                         height,
+                        font: face_of(doc, &text.style, value),
+                        width: doc
+                            .text_styles
+                            .get(&text.style)
+                            .map_or(1.0, |style| style.width_factor),
                         shown,
                         more: placed_lines.collect(),
                     }
@@ -623,11 +675,32 @@ impl<'a> LabelWriter<'a> {
             && !(letter.height > 0.0 && letter.height * self.layout.mm_per_unit() < LEGIBLE_MM)
     }
 
-    /// 照原图写这处字，多行文字一行一处。写过的不再写；原图上看不见的字不写。
+    /// 原图这处字写到页面上的样子：原图的字体和字宽，字高按页面的比例算。没记字高的不给，用模板的字。
+    fn look_of(&self, letter: &SourceLetter) -> Option<TextLook> {
+        let height_mm = letter.height * self.layout.mm_per_unit();
+        if !(height_mm.is_finite() && height_mm > 0.0) {
+            return None;
+        }
+        // 字宽取到百分之一；本来的宽度记 0
+        let width = if letter.width.is_finite() && letter.width > 0.0 {
+            (letter.width.clamp(0.3, 3.0) * 100.0).round() as u16 * 10
+        } else {
+            0
+        };
+        Some(TextLook {
+            font: letter.font.clone(),
+            height_mm: height_mm.clamp(TEXT_HEIGHT_MIN_MM, TEXT_HEIGHT_MAX_MM),
+            width_permille: if width == 1000 { 0 } else { width },
+        })
+    }
+
+    /// 照原图写这处字：原图的位置、方向、字高、字体、字宽，多行文字一行一处。写过的不再写；
+    /// 原图上看不见的字不写。
     fn as_drawn(&mut self, letter: &SourceLetter) {
         if !self.lettered.insert(letter.handle) || !self.legible(letter) {
             return;
         }
+        let look = self.look_of(letter);
         let lines = std::iter::once((&letter.text, letter.at))
             .chain(letter.more.iter().map(|(text, at)| (text, *at)));
         for (text, at) in lines {
@@ -639,6 +712,7 @@ impl<'a> LabelWriter<'a> {
                     rotation_rad: letter.rotation,
                     anchor: letter.anchor,
                     style_index: self.style_index,
+                    look: look.clone(),
                 },
                 handle: Some(letter.handle),
                 near: at,
@@ -728,6 +802,7 @@ impl<'a> LabelWriter<'a> {
                 rotation_rad: 0.0,
                 anchor: TextAnchor::Centre,
                 style_index: self.style_index,
+                look: None,
             },
             handle: None,
             near: at,
@@ -750,6 +825,7 @@ impl<'a> LabelWriter<'a> {
                     rotation_rad: 0.0,
                     anchor: TextAnchor::Centre,
                     style_index: self.style_index,
+                    look: None,
                 },
                 handle: None,
                 near: at,
@@ -1565,6 +1641,57 @@ pub(super) mod tests {
         // 只放得下一处：两行的说明和排在后面的图号都不写
         let mut writer = LabelWriter::new(&lettering, &layout, (841.0, 594.0), 7);
         assert_eq!(writer.the_rest(|_| true, 1), (1, 3));
+    }
+
+    /// 照原图写的字带着原图的字高、字体和字宽，字高按页面的比例算；原图里没有的字用模板的字。
+    #[test]
+    fn lettering_as_drawn_keeps_the_height_face_and_width_of_the_drawing() {
+        use document::entities::Text;
+        use document::tables::TextStyle;
+
+        let mut doc = Document::new();
+        let mut song = TextStyle::new("HZ");
+        song.true_type_font = "SimSun".to_string();
+        doc.text_styles.add(song).unwrap();
+        // 图纸单位是百分之一毫米：字高 200 就是 2 毫米
+        let mut tag = Text::with_value("阀门V-0101", Vector3::new(10_000.0, 10_000.0, 0.0))
+            .with_height(200.0);
+        tag.style = "HZ".to_string();
+        tag.width_factor = 0.7;
+        doc.add_entity(EntityType::Text(tag)).unwrap();
+        // 这行字的样式没写 TrueType 字体，内容里没有汉字：取 Arial
+        let mut shx = TextStyle::new("TXT");
+        shx.true_type_font = String::new();
+        shx.font_file = "txt.shx".to_string();
+        doc.text_styles.add(shx).unwrap();
+        let mut plain = Text::with_value("150-FW-2001", Vector3::new(20_000.0, 10_000.0, 0.0))
+            .with_height(250.0);
+        plain.style = "TXT".to_string();
+        doc.add_entity(EntityType::Text(plain)).unwrap();
+
+        let lettering = Lettering::of(&doc);
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 84_100.0, 59_400.0),
+                framed: true,
+                upm: 100.0,
+            },
+            (841.0, 594.0),
+        );
+        let mut writer = LabelWriter::new(&lettering, &layout, (841.0, 594.0), 7);
+        assert_eq!(writer.the_rest(|_| true, 10), (2, 0));
+        writer.line_label("300-PG-0001", (30_000.0, 10_000.0));
+        let labels = writer.finish();
+        let look = |index: usize| labels[index].spec.look.clone().expect("照原图的字写");
+        assert_eq!(look(0).font, "SimSun");
+        assert!(close(look(0).height_mm, 2.0));
+        assert_eq!(look(0).width_permille, 700);
+        assert_eq!(look(1).font, "Arial");
+        assert!(close(look(1).height_mm, 2.5));
+        assert_eq!(look(1).width_permille, 0);
+        // 原图里没有这行线号：写在识别给的位置上，用模板的字
+        assert_eq!(labels[2].spec.text, "300-PG-0001");
+        assert_eq!(labels[2].spec.look, None);
     }
 
     /// 符号库里没有的符号，放在原图图形的正中，比例跟整张图的比例走。
