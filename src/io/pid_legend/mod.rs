@@ -533,7 +533,7 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     let mut exploded_pipe_strokes = Vec::new();
     let mut exploded_pipe_number_mm = None;
     if let Some(shape_rules) = &rules.shapes {
-        if shape_rules.applies(doc) {
+        if shape_rules.applies(doc, &rules.layer_prefixes) {
             exploded_pipe_number_mm = shape_rules.pipe_number_mm;
             let found = exploded_symbols(
                 doc,

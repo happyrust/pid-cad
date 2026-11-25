@@ -279,14 +279,15 @@ pub fn guess_units_per_mm(doc: &Document) -> f64 {
 
 /// A circle's inner lettering as a tag, when it has the two parts of one: a
 /// line of capitals and a line of digits (optionally suffixed, `0320A`)
-/// become `HS-0320A`.
+/// become `HS-0320A`. The number runs from three digits to eight: a loop
+/// number that carries its unit and line (`0103401A`) is seven.
 pub(super) fn compose_tag(inner: &[String]) -> Option<String> {
     let letters = inner
         .iter()
         .find(|v| (1..=5).contains(&v.len()) && v.chars().all(|c| c.is_ascii_uppercase()));
     let digits = inner.iter().find(|v| {
         let body = v.trim_end_matches(|c: char| c.is_ascii_uppercase());
-        (3..=5).contains(&body.len())
+        (3..=8).contains(&body.len())
             && body.chars().all(|c| c.is_ascii_digit())
             && v.len() - body.len() <= 1
     });
@@ -379,6 +380,17 @@ mod tests {
         assert_eq!(compose_tag(&words(&["S"])), None);
         assert_eq!(compose_tag(&[]), None);
         assert_eq!(compose_tag(&words(&["E", "H"])), None);
+        // A loop number that carries unit and line is seven digits, with or
+        // without the member letter; nine digits is not a loop number.
+        assert_eq!(
+            compose_tag(&words(&["PT", "0103401A"])),
+            Some("PT-0103401A".to_string())
+        );
+        assert_eq!(
+            compose_tag(&words(&["PIA", "0201101"])),
+            Some("PIA-0201101".to_string())
+        );
+        assert_eq!(compose_tag(&words(&["PT", "010340112"])), None);
     }
 
     /// Text reads at its alignment point when it has one, MTEXT with its

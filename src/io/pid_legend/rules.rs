@@ -249,6 +249,11 @@ pub struct ShapeRules {
     /// Cluster only sheets that draw on one of these layers (the exploded
     /// family's layers); empty = every sheet.
     pub layers_any: Vec<String>,
+    /// Also cluster a sheet that draws on none of the block family's layers
+    /// (`layer_prefixes`): a sheet of loose strokes names its layers any way
+    /// it likes, or draws everything on layer 0, so no list of layers finds
+    /// it -- what it lacks does.
+    pub sheets_without_block_layers: bool,
     /// Additional layers whose long axis-aligned strokes can be process
     /// pipe. The symbol layers in `layers_any` are included automatically.
     pub pipe_layers: Vec<String>,
@@ -312,6 +317,7 @@ impl Default for ShapeRules {
     fn default() -> Self {
         ShapeRules {
             layers_any: Vec::new(),
+            sheets_without_block_layers: false,
             pipe_layers: Vec::new(),
             pipe_number_mm: None,
             skip_layers: Vec::new(),
@@ -333,12 +339,24 @@ impl Default for ShapeRules {
 }
 
 impl ShapeRules {
-    /// Whether this sheet is one to cluster.
-    pub(super) fn applies(&self, doc: &Document) -> bool {
-        self.layers_any.is_empty()
-            || doc
-                .model_space_entities()
-                .any(|e| self.layers_any.iter().any(|l| *l == e.common().layer))
+    /// Whether this sheet is one to cluster. `block_layers` are the rules'
+    /// `layer_prefixes`, the layers the block family places its symbols on.
+    pub(super) fn applies(&self, doc: &Document, block_layers: &[LayerPrefixRule]) -> bool {
+        if self.layers_any.is_empty() {
+            return true;
+        }
+        let mut on_block_layer = false;
+        for entity in doc.model_space_entities() {
+            let layer = &entity.common().layer;
+            if self.layers_any.iter().any(|l| l == layer) {
+                return true;
+            }
+            on_block_layer = on_block_layer
+                || block_layers
+                    .iter()
+                    .any(|rule| layer.starts_with(&rule.prefix));
+        }
+        self.sheets_without_block_layers && !on_block_layer
     }
 
     pub(super) fn is_pipe_source_layer(&self, layer: &str) -> bool {
@@ -718,5 +736,67 @@ mod tests {
         assert!(!shape_matches("BV9999*", "BV030"));
         assert!(!shape_matches("CV9999*", "CVV0319"));
         assert!(shape_matches("P-9999*", "P-0302A"));
+    }
+
+    /// A sheet with one line on each of `layers`.
+    fn sheet(layers: &[&str]) -> Document {
+        use document::entities::Line;
+        use document::types::Vector3;
+
+        let mut doc = Document::new();
+        for (row, layer) in layers.iter().enumerate() {
+            let y = row as f64;
+            let mut line =
+                Line::from_points(Vector3::new(0.0, y, 0.0), Vector3::new(10.0, y, 0.0));
+            line.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        doc
+    }
+
+    /// A sheet of loose strokes is one that draws on a layer the exploded
+    /// family names, or on none of the layers the block family places its
+    /// symbols on -- whatever else it calls its layers, layer 0 included.
+    #[test]
+    fn a_sheet_without_block_layers_is_clustered() {
+        let rules = Rules::builtin();
+        let shapes = rules.shapes.as_ref().unwrap();
+        assert!(shapes.sheets_without_block_layers);
+        let applies = |layers: &[&str]| shapes.applies(&sheet(layers), &rules.layer_prefixes);
+        assert!(applies(&["DEVICE", "PIPE-消防"]), "an exploded family layer");
+        assert!(applies(&["0"]), "everything on layer 0");
+        assert!(applies(&["0", "BC", "FMC", "SBC"]));
+        assert!(!applies(&["0", "VALVE_消防", "PIPE-消防"]), "the block family");
+        assert!(!applies(&["TWT_TEXT", "EQUIP_污水"]));
+        let listed_only = ShapeRules {
+            sheets_without_block_layers: false,
+            ..shapes.clone()
+        };
+        assert!(!listed_only.applies(&sheet(&["0"]), &rules.layer_prefixes));
+        assert!(listed_only.applies(&sheet(&["YIBIAO"]), &rules.layer_prefixes));
+    }
+
+    /// The bubbles of the sheets that number loops with seven digits: a
+    /// field instrument's circle is 3.85 mm or, on the larger sheets, 4.25.
+    #[test]
+    fn a_bubble_takes_a_seven_digit_loop_number() {
+        let rules = Rules::builtin();
+        for radius in [2.7, 3.5, 3.85, 4.25] {
+            assert!(
+                rules
+                    .circle_rule(radius, &words(&["PT", "0103401A"]))
+                    .is_some_and(|c| c.class == "bubble"),
+                "{radius}"
+            );
+        }
+        // A pump's circle is larger and empty.
+        assert!(rules
+            .circle_rule(4.6, &[])
+            .is_some_and(|c| c.class == "pump"));
+        // The globe valves of those sheets carry `GLV` tags.
+        assert!(rules
+            .tag_classes
+            .iter()
+            .any(|rule| shape_matches(&rule.shape, "GLV0113403A") && rule.class == "globe-valve"));
     }
 }
