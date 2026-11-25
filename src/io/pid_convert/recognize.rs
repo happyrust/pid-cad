@@ -515,9 +515,12 @@ pub fn expand_range_or_slash_tag(text: &str) -> Option<Vec<String>> {
             if left.len() < 4 || right.is_empty() {
                 return None;
             }
+            // 序号从最后一个分隔符后面开始；分隔符可能是中文标点，要按它自己的字节数跳过
             let l_digits_start = left
-                .rfind(|c: char| !c.is_ascii_alphanumeric())
-                .map(|i| i + 1)
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !c.is_ascii_alphanumeric())
+                .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
             let head = &left[..l_digits_start];
             let l_tail = &left[l_digits_start..];
@@ -2303,5 +2306,22 @@ mod tests {
             eval_idx, high, medium, low
         );
         assert_eq!(eval_idx, 90);
+    }
+
+    #[test]
+    fn a_range_after_a_wide_punctuation_mark_is_cut_on_the_character() {
+        // 苏桥原始图里的设备参数：中文冒号占三个字节，按字节往后数一位会切在字中间
+        assert_eq!(
+            expand_range_or_slash_tag("管程：15～35℃；壳程：-11～30℃"),
+            None
+        );
+        assert_eq!(
+            expand_range_or_slash_tag("编号：0407～0409"),
+            Some(vec![
+                "编号：0407".to_string(),
+                "编号：0408".to_string(),
+                "编号：0409".to_string(),
+            ])
+        );
     }
 }
