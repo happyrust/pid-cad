@@ -9,15 +9,17 @@ use pid_parse::parsers::attribute_rows::decode_attribute_row;
 use pid_parse::parsers::cluster_header::decode_psm_cluster0_body_records;
 use pid_parse::parsers::jsites_list::{parse_jsites_list, JSITES_LIST_MAGIC};
 use pid_parse::parsers::psm_tables::{parse_psm_space_map, SPACE_MAP_MAGIC};
+use pid_parse::parsers::sheet_display_order::{sheet_display_order_or_why, NoDisplayOrder};
 use pid_parse::parsers::sheet_layers::PSM_TYPE_CODE_JSHEET_LAYER;
 use pid_parse::parsers::sheet_records::{
-    decode_iglines, decode_iglinestrings, decode_igsymbols, decode_igtextboxes, jsheet_oids,
-    parse_live_psm_header, sheet_record_starts, SheetChain, PSM_TYPE_CODE_IGARC2D,
-    PSM_TYPE_CODE_IGBOUNDARY2D, PSM_TYPE_CODE_IGBSPCURVE2D, PSM_TYPE_CODE_IGCIRCLE2D,
-    PSM_TYPE_CODE_IGDIMENSION, PSM_TYPE_CODE_IGELLIPSE2D, PSM_TYPE_CODE_IGELLIPTICALARC2D,
-    PSM_TYPE_CODE_IGLINE2D, PSM_TYPE_CODE_IGLINESTRING2D, PSM_TYPE_CODE_IGRECTANGLE2D,
-    PSM_TYPE_CODE_IGTEXTBOX,
+    decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
+    decode_igtextboxes, jsheet_oids, parse_live_psm_header, sheet_record_starts, SheetChain,
+    PSM_TYPE_CODE_IGARC2D, PSM_TYPE_CODE_IGBOUNDARY2D, PSM_TYPE_CODE_IGBSPCURVE2D,
+    PSM_TYPE_CODE_IGCIRCLE2D, PSM_TYPE_CODE_IGDIMENSION, PSM_TYPE_CODE_IGELLIPSE2D,
+    PSM_TYPE_CODE_IGELLIPTICALARC2D, PSM_TYPE_CODE_IGLINE2D, PSM_TYPE_CODE_IGLINESTRING2D,
+    PSM_TYPE_CODE_IGRECTANGLE2D, PSM_TYPE_CODE_IGTEXTBOX,
 };
+use pid_parse::style_link::DocumentStyleTable;
 use pid_parse::{PidPackage, PidWriter, WritePlan};
 use serde::{Deserialize, Serialize};
 
@@ -28,10 +30,17 @@ use super::records::{
     encode_jproperties_for_sym_path, mm_to_sheet_m, SymbolRecordParams, TextAnchor, TextPlacement,
 };
 use super::seed::stamp_seed_drawing_identity;
+use super::sheet_table::{EntryPen, Extent, SheetTable, SYMBOL_ENTRY_WORD};
 use super::styles::{TextLook, TextStyles};
 
 const CHAIN_MAGIC: u32 = 0x6C90_F544;
 const SPACE_MAP_ENTRY_LIVE: u32 = 0x0002_0000;
+/// 线样式读不出笔宽时当它是这么宽，米：模板里 Normal 线样式的笔宽。
+const DEFAULT_PEN_M: f64 = 0.000_35;
+/// 符号定义里量不出图形范围时，范围盒取插入点四周这么远，米。
+const SYMBOL_REACH_M: f64 = 0.005;
+/// 模板里 Normal 的字高，毫米：样式表读不出来时估文字的范围用。
+const NORMAL_TEXT_HEIGHT_MM: f64 = 3.175;
 const GRAPHIC_LAYER_WRITING_TYPES: &[u16] = &[
     0x0013, 0x0018, 0x0020, 0x003D, 0x004D, 0x0059, 0x005D, 0x005E, 0x0061, 0x0084, 0x00CE, 0x0115,
 ];
@@ -125,6 +134,9 @@ pub struct IndexCheckReport {
     pub dangling_spacemap_refs: Vec<String>,
     pub layer_count_mismatches: Vec<String>,
     pub missing_jsites: Vec<u32>,
+    /// 图纸流里的活记录，在图纸对象表里没有位置的。根对象表里没有这张图纸的表时不查。
+    #[serde(default)]
+    pub unlisted_sheet_records: usize,
     pub decoded_lines: usize,
     pub decoded_polylines: usize,
     pub decoded_texts: usize,
@@ -139,6 +151,7 @@ impl IndexCheckReport {
             && self.dangling_spacemap_refs.is_empty()
             && self.layer_count_mismatches.is_empty()
             && self.missing_jsites.is_empty()
+            && self.unlisted_sheet_records == 0
     }
 }
 
@@ -505,6 +518,139 @@ fn update_spacemap_segment(
     Ok(out)
 }
 
+/// 把一条图形记录的父对象写成 `parent`：图形记录载荷的第 4 到 8 字节，载荷前面是 6 字节的信封。
+fn owned_by(mut record: Vec<u8>, parent: u32) -> Vec<u8> {
+    if let Some(slot) = record.get_mut(10..14) {
+        slot.copy_from_slice(&parent.to_le_bytes());
+    }
+    record
+}
+
+/// 这些点在页面上占的范围。点是毫米，范围是米。
+fn extent_of_mm(points: &[(f64, f64)]) -> Option<Extent> {
+    let first = points.first()?;
+    let mut extent = (first.0, first.1, first.0, first.1);
+    for &(x, y) in points {
+        extent = (
+            extent.0.min(x),
+            extent.1.min(y),
+            extent.2.max(x),
+            extent.3.max(y),
+        );
+    }
+    Some((
+        mm_to_sheet_m(extent.0),
+        mm_to_sheet_m(extent.1),
+        mm_to_sheet_m(extent.2),
+        mm_to_sheet_m(extent.3),
+    ))
+}
+
+/// 一行字在页面上大概占的地方。没有字体可量：西文一个字按 0.6 个字高、其余按一个字高，乘字宽；
+/// 四周再让出半个字高，宁大勿小。
+fn text_extent(tx: &AddedTextSpec, normal_height_mm: f64) -> Option<Extent> {
+    let (height, width) = tx.look.as_ref().map_or((normal_height_mm, 1.0), |look| {
+        let width = if look.width_permille == 0 {
+            1.0
+        } else {
+            f64::from(look.width_permille) / 1000.0
+        };
+        (look.height_mm, width)
+    });
+    let run = tx
+        .text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
+        .sum::<f64>()
+        * height
+        * width;
+    let (left, right) = match tx.anchor {
+        TextAnchor::Left => (0.0, run),
+        TextAnchor::Centre => (-run * 0.5, run * 0.5),
+        TextAnchor::Right => (-run, 0.0),
+    };
+    let pad = height * 0.5;
+    let (sin, cos) = tx.rotation_rad.sin_cos();
+    let corners: Vec<(f64, f64)> = [
+        (left - pad, -height),
+        (right + pad, -height),
+        (right + pad, height),
+        (left - pad, height),
+    ]
+    .iter()
+    .map(|(x, y)| {
+        (
+            tx.insertion_mm.0 + x * cos - y * sin,
+            tx.insertion_mm.1 + x * sin + y * cos,
+        )
+    })
+    .collect();
+    extent_of_mm(&corners)
+}
+
+/// 符号定义里图形的范围，本体坐标，米。只量直线、折线、圆和圆弧（圆弧按整圆算）。
+fn definition_extent(cluster: &[u8]) -> Option<Extent> {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for line in decode_iglines(cluster) {
+        points.push(line.start);
+        points.push(line.end);
+    }
+    for string in decode_iglinestrings(cluster) {
+        points.extend(string.vertices.iter().copied());
+    }
+    let round = decode_igcircles(cluster)
+        .into_iter()
+        .map(|circle| (circle.center, circle.radius))
+        .chain(
+            decode_igarcs(cluster)
+                .into_iter()
+                .map(|arc| (arc.center, arc.radius)),
+        );
+    for (center, radius) in round {
+        points.push((center.0 - radius, center.1 - radius));
+        points.push((center.0 + radius, center.1 + radius));
+    }
+    points.retain(|p| p.0.is_finite() && p.1.is_finite());
+    let first = points.first()?;
+    let mut extent = (first.0, first.1, first.0, first.1);
+    for &(x, y) in &points {
+        extent = (
+            extent.0.min(x),
+            extent.1.min(y),
+            extent.2.max(x),
+            extent.3.max(y),
+        );
+    }
+    Some(extent)
+}
+
+/// 符号放到页面上以后占的范围：本体的四个角按摆放的矩阵、比例、插入点换到页面上。
+/// 矩阵的前两个数是本体 x 轴在页面上的方向，后两个是 y 轴的。
+fn placed_extent(body: Extent, matrix: [f64; 4], insertion_m: (f64, f64), scale: f64) -> Extent {
+    let on_page = |x: f64, y: f64| {
+        (
+            insertion_m.0 + scale * (x * matrix[0] + y * matrix[2]),
+            insertion_m.1 + scale * (x * matrix[1] + y * matrix[3]),
+        )
+    };
+    let corners = [
+        on_page(body.0, body.1),
+        on_page(body.2, body.1),
+        on_page(body.2, body.3),
+        on_page(body.0, body.3),
+    ];
+    let mut extent = (corners[0].0, corners[0].1, corners[0].0, corners[0].1);
+    for (x, y) in corners {
+        extent = (
+            extent.0.min(x),
+            extent.1.min(y),
+            extent.2.max(x),
+            extent.3.max(y),
+        );
+    }
+    extent
+}
+
 /// Apply `increments` onto `seed`, synchronizing `/Sheet*`, `/Unclustered Dynamic Attributes`,
 /// `/PSMcluster0` (`JSheetLayer` object counts), `/PSMspacemap/*`, `/JSite*/*`, `/JSitesList`,
 /// and `/\x05DocumentSummaryInformation` Section 2.
@@ -539,6 +685,29 @@ pub fn apply_increments_to_seed(
         .get_stream("/StyleCluster")
         .and_then(|styles| TextStyles::read(&styles.data));
     let style_segment = text_styles.as_ref().map(TextStyles::segment);
+    // 图纸的对象表：写进图纸流的对象要记上父对象、登记进去，SPPID 重画时按这张表找对象
+    let mut sheet_table = sheet_path
+        .trim_start_matches('/')
+        .strip_prefix("Sheet")
+        .and_then(|number| number.parse::<u32>().ok())
+        .zip(seed.get_stream("/PSMcluster0"))
+        .and_then(|(sheet_oid, cluster)| SheetTable::read(&cluster.data, sheet_oid));
+    let owner = sheet_table.as_ref().map_or(0, SheetTable::sheet_oid);
+    // 各线样式的笔宽，算条目里的半笔宽用
+    let line_styles = seed
+        .get_stream("/StyleCluster")
+        .map(|styles| DocumentStyleTable::from_stylecluster_bytes(&styles.data));
+    let pen_of = |style: u32| {
+        let width = line_styles
+            .as_ref()
+            .and_then(|table| table.resolve_line_style(style))
+            .map_or(DEFAULT_PEN_M, |line| line.symbology.width_m);
+        EntryPen::Width(width)
+    };
+    let normal_height_mm = text_styles
+        .as_ref()
+        .map_or(NORMAL_TEXT_HEIGHT_MM, TextStyles::normal_height_mm);
+    let mut body_extents: BTreeMap<u32, Option<Extent>> = BTreeMap::new();
 
     let mut stats = PidWriteStats::default();
     let mut sheet_appended = Vec::new();
@@ -556,6 +725,14 @@ pub fn apply_increments_to_seed(
             (mm_to_sheet_m(ln.start_mm.0), mm_to_sheet_m(ln.start_mm.1)),
             (mm_to_sheet_m(ln.end_mm.0), mm_to_sheet_m(ln.end_mm.1)),
         )?;
+        let rec = owned_by(rec, owner);
+        if let Some(table) = sheet_table.as_mut() {
+            table.add(
+                oid,
+                extent_of_mm(&[ln.start_mm, ln.end_mm]),
+                pen_of(ln.style_index),
+            );
+        }
         sheet_appended.extend_from_slice(&rec);
         *layer_deltas.entry(default_layer).or_default() += 1;
         stats.line_oids.push(oid);
@@ -569,6 +746,10 @@ pub fn apply_increments_to_seed(
             .map(|&(x, y)| (mm_to_sheet_m(x), mm_to_sheet_m(y)))
             .collect();
         let rec = encode_iglinestring2d_record(oid, default_layer, pl.style_index, &verts_m)?;
+        let rec = owned_by(rec, owner);
+        if let Some(table) = sheet_table.as_mut() {
+            table.add(oid, extent_of_mm(&pl.vertices_mm), pen_of(pl.style_index));
+        }
         sheet_appended.extend_from_slice(&rec);
         *layer_deltas.entry(default_layer).or_default() += 1;
         stats.polyline_oids.push(oid);
@@ -585,9 +766,12 @@ pub fn apply_increments_to_seed(
                 .unwrap_or(tx.style_index),
             _ => tx.style_index,
         };
+        if let Some(table) = sheet_table.as_mut() {
+            table.add(oid, text_extent(tx, normal_height_mm), EntryPen::Word(0));
+        }
         let rec = encode_igtextbox_record(
             oid,
-            0,
+            owner,
             labels_layer,
             style_index,
             &tx.text,
@@ -617,21 +801,46 @@ pub fn apply_increments_to_seed(
         )?;
         let (sin_v, cos_v) = sym.rotation_rad.sin_cos();
         let flip = if sym.mirrored { -1.0 } else { 1.0 };
+        // 第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的，读图的一方按这个读。
+        let transform = [cos_v * flip, sin_v * flip, -sin_v, cos_v];
+        let insertion_m = (
+            mm_to_sheet_m(sym.insertion_mm.0),
+            mm_to_sheet_m(sym.insertion_mm.1),
+        );
         let rec = encode_igsymbol2d_record(&SymbolRecordParams {
             oid,
             sheet_layer_oid: default_layer,
             style_ref: sym.style_ref,
             jsite_ref: site_id,
-            // 第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的，读图的一方按这个读。
-            transform: [cos_v * flip, sin_v * flip, -sin_v, cos_v],
-            insertion_m: (
-                mm_to_sheet_m(sym.insertion_mm.0),
-                mm_to_sheet_m(sym.insertion_mm.1),
-            ),
+            transform,
+            insertion_m,
             uniform_scale: sym.scale,
             definition_sheet_ref: def_sheet_oid,
             definition_site_ref: site_id,
         })?;
+        let rec = owned_by(rec, owner);
+        if let Some(table) = sheet_table.as_mut() {
+            // 范围盒：符号定义里的图形按摆放换到页面上；定义里量不出图形的取插入点四周一小块
+            let body = *body_extents.entry(site_id).or_insert_with(|| {
+                seed.get_stream(&format!("/JSite{site_id}/PSMcluster0"))
+                    .and_then(|cluster| definition_extent(&cluster.data))
+            });
+            let scale = if sym.scale.is_finite() && sym.scale > 0.0 {
+                sym.scale
+            } else {
+                1.0
+            };
+            let extent = body.map_or(
+                (
+                    insertion_m.0 - SYMBOL_REACH_M,
+                    insertion_m.1 - SYMBOL_REACH_M,
+                    insertion_m.0 + SYMBOL_REACH_M,
+                    insertion_m.1 + SYMBOL_REACH_M,
+                ),
+                |body| placed_extent(body, transform, insertion_m, scale),
+            );
+            table.add(oid, Some(extent), EntryPen::Word(SYMBOL_ENTRY_WORD));
+        }
         sheet_appended.extend_from_slice(&rec);
         *layer_deltas.entry(default_layer).or_default() += 1;
         incoming_edges.entry(site_id).or_default().push((oid, 181));
@@ -689,6 +898,11 @@ pub fn apply_increments_to_seed(
             &da_appended,
         )?;
         seed.replace_stream(da_path, new_da);
+    }
+
+    // 新对象登记进图纸的对象表。要在改图层对象数之前：这一步会改变根对象表里各记录的位置
+    if let Some(cluster) = sheet_table.and_then(SheetTable::write) {
+        seed.replace_stream("/PSMcluster0", cluster);
     }
 
     // 添了文字样式就换上新的样式表
@@ -844,6 +1058,28 @@ pub fn verify_package_index_consistency(pkg: &PidPackage) -> Result<IndexCheckRe
     }
 
     report.duplicate_oids = dup_oids.into_iter().collect();
+
+    // 图纸流里的记录都要在图纸的对象表里有位置：自己列在表里，或者挂在表里列着的对象下面
+    if let Some(cluster) = reparsed.get_stream("/PSMcluster0") {
+        for (path, raw) in &reparsed.streams {
+            let trimmed = path.trim_start_matches('/');
+            let Some(sheet_oid) = trimmed
+                .strip_prefix("Sheet")
+                .and_then(|number| number.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let live = SheetChain::walk(&raw.data).live_records;
+            match sheet_display_order_or_why(&cluster.data, &raw.data, sheet_oid) {
+                Ok(order) => {
+                    report.unlisted_sheet_records += live.saturating_sub(order.ranks.len());
+                }
+                // 根对象表里没有这张图纸的表，无从对照
+                Err(NoDisplayOrder::NoTable | NoDisplayOrder::NoCluster) => {}
+                Err(_) => report.unlisted_sheet_records += live,
+            }
+        }
+    }
 
     // Check top-level `/PSMspacemap/0x...` segment invariants
     let mut seg_bounds: BTreeMap<u32, (u16, BTreeSet<u16>)> = BTreeMap::new();
@@ -1291,6 +1527,82 @@ mod tests {
         assert_eq!(map.simple_slot_capacity, 13);
     }
 
+    /// 写进图纸流的线、折线、字、符号都记着图纸是父对象，按写的先后列在图纸的对象表里，带着各自的
+    /// 范围盒；读图的一方拿这张表给每条记录都排得出显示次序。
+    #[test]
+    fn what_is_written_on_the_sheet_is_owned_by_it_and_listed_in_its_table() {
+        use pid_parse::parsers::sheet_display_order::find_sheet_child_table;
+
+        let mut pkg = seed_with_styles();
+        // 根对象表里只有第 6 张图纸的记录，表是空的
+        pkg.replace_stream(
+            "/PSMcluster0",
+            super::super::sheet_table::sample_cluster(&[]),
+        );
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let mut pkg = PidPackage::from_bytes(&bytes).unwrap();
+        let inc = PidWriteIncrements {
+            lines: vec![AddedLineSpec {
+                preferred_oid: Some(150),
+                start_mm: (100.0, 200.0),
+                end_mm: (300.0, 200.0),
+                style_index: 1,
+            }],
+            polylines: vec![AddedPolylineSpec {
+                preferred_oid: Some(151),
+                vertices_mm: vec![(300.0, 200.0), (350.0, 200.0), (350.0, 250.0)],
+                style_index: 1,
+            }],
+            texts: vec![AddedTextSpec {
+                preferred_oid: Some(152),
+                text: "BV0201".to_string(),
+                insertion_mm: (200.0, 205.0),
+                rotation_rad: 0.0,
+                anchor: TextAnchor::Centre,
+                style_index: 4,
+                look: None,
+            }],
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(153),
+                symbol_rel_path: r"Piping\Valves\Ball Valve.sym".to_string(),
+                insertion_mm: (300.0, 200.0),
+                rotation_rad: 0.0,
+                mirrored: false,
+                scale: 1.0,
+                style_ref: 1,
+            }],
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "{chk:?}");
+        assert_eq!(chk.unlisted_sheet_records, 0);
+
+        let cluster = &pkg.get_stream("/PSMcluster0").unwrap().data;
+        let sheet = &pkg.get_stream("/Sheet6").unwrap().data;
+        // 每条记录的父对象都是图纸
+        for start in sheet_record_starts(sheet) {
+            let header = parse_live_psm_header(sheet, start).unwrap();
+            let parent = &sheet[header.body_start + 4..header.body_start + 8];
+            assert_eq!(parent, 6u32.to_le_bytes());
+        }
+        let order = sheet_display_order_or_why(cluster, sheet, 6).expect("表和图纸的记录对得上");
+        assert_eq!(order.children, 4);
+        assert_eq!(order.ranks.len(), 4);
+        // 表的次序就是写的先后：线、折线、字、符号
+        let table = find_sheet_child_table(cluster, 6, |_| true).unwrap();
+        let listed: Vec<u32> = table.children.iter().map(|child| child.oid).collect();
+        assert_eq!(listed, [150, 151, 152, 153]);
+        // 线的范围盒包住它的两头，单位是 1/32768 米；笔宽读不出来按 0.35 毫米，半笔宽记 6
+        assert_eq!(table.children[0].range, [3276, 6553, 9831, 6554]);
+        assert_eq!(table.children[0].flags, 6);
+        // 字没有笔宽；符号是固定的那个字，有范围
+        assert_eq!(table.children[2].flags, 0);
+        assert_eq!(table.children[3].flags, SYMBOL_ENTRY_WORD);
+        let reach = table.children[3].range;
+        assert!(reach[0] <= reach[2] && reach[1] <= reach[3], "{reach:?}");
+    }
+
     /// 符号文件有两页，第一页笔画少：本体取笔画多的那一页，和读图的一方画的是同一页；
     /// 那一页的图形接在 `PSMcluster0` 的记录后面，另一页的不带。
     #[test]
@@ -1463,6 +1775,13 @@ mod tests {
             .expect("the added label resolves a text style");
         assert!((label.height_mm() - 2.5).abs() < 1e-9, "{label:?}");
         assert_eq!(label.font_name.as_deref(), Some("Arial Narrow"));
+        // 写进去的线、字、符号在图纸的对象表里都有位置
+        assert_eq!(chk.unlisted_sheet_records, 0);
+        let cluster = &reparsed.get_stream("/PSMcluster0").unwrap().data;
+        let sheet = &reparsed.get_stream("/Sheet6").unwrap().data;
+        let order = sheet_display_order_or_why(cluster, sheet, 6)
+            .expect("the sheet's table lists its records");
+        assert_eq!(order.ranks.len(), SheetChain::walk(sheet).live_records);
         println!(
             "real_a1_seed entities_before={} entities_after={} chk={chk:?}",
             before_geom.entities.len(),

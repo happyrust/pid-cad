@@ -11,9 +11,10 @@ use std::path::Path;
 use document::entities::mtext_format::parse_mtext;
 use document::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
 use document::{Document, EntityType, Handle};
+use pid_parse::parsers::sheet_display_order::sheet_display_order_or_why;
 use pid_parse::parsers::sheet_records::{
     decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
-    decode_igtextboxes,
+    decode_igtextboxes, SheetChain,
 };
 use pid_parse::style_link::text_styles_for_document;
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
@@ -306,6 +307,15 @@ pub struct CoverageAudit {
     pub unsampled_entities: usize,
 }
 
+/// 图纸流里的记录有没有登记在图纸的对象表里。SPPID 重画时按那张表找对象。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ListedAudit {
+    /// 图纸流里的活记录。
+    pub records: usize,
+    /// 其中在图纸的对象表里有位置的：自己列在表里，或者挂在表里列着的对象下面。
+    pub listed: usize,
+}
+
 /// 一张图导出后的图面和原图比的结果。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SheetLayoutAudit {
@@ -333,6 +343,8 @@ pub struct SheetLayoutAudit {
     pub coverage: CoverageAudit,
     /// 导出时带进去的其余图形有多少、哪些没带。导出的一方数的，核对时原样记下。
     pub loose: LooseCensus,
+    /// 图纸流里的记录在图纸对象表里有没有位置。
+    pub sheet_table: ListedAudit,
 }
 
 /// 中位数，空的算 0。会把 `values` 排好序。
@@ -653,6 +665,8 @@ struct Page {
     /// 页面上所有画出来的线，连模板自带的和符号本体。
     strokes: Vec<Stroke>,
     texts: Vec<PageText>,
+    /// 顶层图纸流里的活记录，和其中在图纸对象表里有位置的。
+    listed: ListedAudit,
 }
 
 fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, String> {
@@ -680,11 +694,23 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
         runs: BTreeMap::new(),
         strokes: Vec::new(),
         texts: Vec::new(),
+        listed: ListedAudit::default(),
     };
+    let cluster = pkg.get_stream("/PSMcluster0");
     for (path, raw) in &pkg.streams {
         let name = path.trim_start_matches('/');
         if name.contains('/') || !name.starts_with("Sheet") {
             continue;
+        }
+        // 这张图纸的记录在它的对象表里有没有位置
+        page.listed.records += SheetChain::walk(&raw.data).live_records;
+        let sheet_oid = name
+            .strip_prefix("Sheet")
+            .and_then(|number| number.parse::<u32>().ok());
+        if let (Some(cluster), Some(sheet_oid)) = (cluster, sheet_oid) {
+            if let Ok(order) = sheet_display_order_or_why(&cluster.data, &raw.data, sheet_oid) {
+                page.listed.listed += order.ranks.len();
+            }
         }
         for line in decode_iglines(&raw.data) {
             let stroke = vec![to_mm(line.start), to_mm(line.end)];
@@ -1101,6 +1127,7 @@ fn audit_page(
         texts: audit_texts(doc, sources, page, mapping),
         coverage: audit_coverage(doc, sources, paper, page, mapping),
         loose: LooseCensus::default(),
+        sheet_table: page.listed,
     }
 }
 
@@ -1620,6 +1647,7 @@ mod tests {
             runs: BTreeMap::new(),
             strokes: Vec::new(),
             texts: Vec::new(),
+            listed: ListedAudit::default(),
         }
     }
 
@@ -2014,6 +2042,9 @@ mod tests {
         texts_turned_kept: usize,
         texts_sized: usize,
         texts_sized_kept: usize,
+        /// 图纸流里的活记录，和其中在图纸对象表里有位置的。
+        sheet_records: usize,
+        sheet_records_listed: usize,
         drawn_symbols: Share,
         drawn_pipes: Share,
         drawn_frame: Share,
@@ -2091,6 +2122,8 @@ mod tests {
                 t.texts_turned_kept += a.texts.turned_kept;
                 t.texts_sized += a.texts.sized;
                 t.texts_sized_kept += a.texts.sized_kept;
+                t.sheet_records += a.sheet_table.records;
+                t.sheet_records_listed += a.sheet_table.listed;
                 add(&mut t.drawn_symbols, &a.coverage.symbols);
                 add(&mut t.drawn_pipes, &a.coverage.pipes);
                 add(&mut t.drawn_frame, &a.coverage.frame);
@@ -2228,11 +2261,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2268,6 +2301,8 @@ mod tests {
                 a.loose.no_room,
                 a.content_offset_mm.map_or(String::new(), |v| v.to_string()),
                 a.content_size_ratio.map_or(String::new(), |v| v.to_string()),
+                a.sheet_table.listed,
+                a.sheet_table.records,
             ));
         }
         out

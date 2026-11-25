@@ -4,6 +4,7 @@ pub mod index;
 pub mod oid;
 pub mod records;
 pub mod seed;
+mod sheet_table;
 pub mod styles;
 pub mod surface;
 pub mod verify;

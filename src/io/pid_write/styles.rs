@@ -331,6 +331,11 @@ impl TextStyles {
         self.added
     }
 
+    /// Normal 的字高，毫米：没给样子的字就是这么高。
+    pub(super) fn normal_height_mm(&self) -> f64 {
+        self.normal_height_mm
+    }
+
     /// 这种样子、从这一头写起的字用哪个段落样式，样式表里没有就添。`look` 为空是模板里 Normal 的字。
     /// `alloc` 给新样式对象取编号；取不到（样式那一段满了）返回空。
     pub(super) fn paragraph_for(
