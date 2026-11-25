@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
+use document::entities::mtext_format::{parse_mtext, parse_plain_text};
 use document::entities::{
     AttachmentPoint, Insert, LwPolyline, TextHorizontalAlignment, TextVerticalAlignment,
 };
 use document::{Document, EntityType, Handle};
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 
+use super::loose::is_shown;
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_write::{AddedTextSpec, TextAnchor};
 
@@ -89,7 +91,7 @@ fn main_extent(points: &[(f64, f64)]) -> Option<Rect> {
 }
 
 /// 闭合多段线画的是横平竖直的矩形时，返回这个矩形。
-fn rectangle_of(pl: &LwPolyline) -> Option<Rect> {
+pub(super) fn rectangle_of(pl: &LwPolyline) -> Option<Rect> {
     let mut corners: Vec<(f64, f64)> = pl
         .vertices
         .iter()
@@ -130,7 +132,7 @@ pub(super) fn placed(local: (f64, f64), base: (f64, f64), insert: &Insert) -> (f
 }
 
 /// 一个块引用画出来的范围，块里嵌套的块引用也算。文字不算，要有字体才量得出。
-fn insert_box(doc: &Document, insert: &Insert, depth: usize) -> Option<Rect> {
+pub(super) fn insert_box(doc: &Document, insert: &Insert, depth: usize) -> Option<Rect> {
     let record = doc.block_records.get(&insert.block_name)?;
     let base = (record.base_point.x, record.base_point.y);
     let mut rect = None;
@@ -364,14 +366,35 @@ impl SheetLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SourceLetter {
     pub handle: u64,
-    /// 内容，去掉首尾空白；多行文字的换行当空格。
+    /// 内容，去掉首尾空白；多行文字的换行当空格。配位号、线号时按它认字。
     pub value: String,
+    /// 写进 `.pid` 的字：`%%c` 这类代码换成它代表的字符；多行文字是第一行。
+    pub text: String,
     /// 这行字对着摆的那个点：左对齐的是左端，居中的是正中，右对齐的是右端；竖向在字的半高处。
     /// 图纸单位。
     pub at: (f64, f64),
     pub anchor: TextAnchor,
     /// 写字的方向，弧度。
     pub rotation: f64,
+    /// 字高，图纸单位。
+    pub height: f64,
+    /// 原图上看不看得见：图层关着、冻结、不打印的看不见。
+    pub shown: bool,
+    /// 多行文字第一行之后的各行，和各自对着摆的点。
+    pub more: Vec<(String, (f64, f64))>,
+}
+
+/// 单行文字写出来的样子：`%%c`、`%%d` 这类代码换成它代表的字符，划线的开关去掉。
+pub(super) fn as_written(value: &str) -> String {
+    let plain = parse_plain_text(value)
+        .to_plain_text()
+        .replace(['\r', '\n'], " ");
+    let plain = plain.trim();
+    if plain.is_empty() {
+        value.to_string()
+    } else {
+        plain.to_string()
+    }
 }
 
 /// 从 `origin` 顺着字的“上”方向走 `up`。
@@ -391,6 +414,7 @@ impl Lettering {
         let mut letters = Vec::new();
         for entity in doc.model_space_entities() {
             let handle = entity.common().handle.value();
+            let shown = is_shown(doc, entity);
             let letter = match entity {
                 EntityType::Text(text) => {
                     let value = text.value.trim();
@@ -428,9 +452,13 @@ impl Lettering {
                     SourceLetter {
                         handle,
                         value: value.to_string(),
+                        text: as_written(value),
                         at: lifted(origin, up, text.rotation),
                         anchor,
                         rotation: text.rotation,
+                        height,
+                        shown,
+                        more: Vec::new(),
                     }
                 }
                 EntityType::MText(text) => {
@@ -439,12 +467,21 @@ impl Lettering {
                     if value.is_empty() {
                         continue;
                     }
-                    let lines = text.value.matches("\\P").count() + 1;
-                    let tall = if text.extents_height > 0.0 {
-                        text.extents_height
+                    // 一段一行，格式代码去掉；空行占位置但不写
+                    let lines: Vec<String> = parse_mtext(&text.value, true)
+                        .paragraphs
+                        .iter()
+                        .map(|paragraph| paragraph.to_plain_text().trim().to_string())
+                        .collect();
+                    let height = text.height.abs();
+                    // AutoCAD 多行文字的行距是字高的 5/3，再乘行距系数
+                    let factor = if text.line_spacing_factor > 0.0 {
+                        text.line_spacing_factor
                     } else {
-                        text.height.abs() * 1.4 * lines as f64
+                        1.0
                     };
+                    let pitch = height * factor * 5.0 / 3.0;
+                    let tall = height + pitch * lines.len().saturating_sub(1) as f64;
                     let anchor = match text.attachment_point {
                         AttachmentPoint::TopLeft
                         | AttachmentPoint::MiddleLeft
@@ -454,22 +491,38 @@ impl Lettering {
                         | AttachmentPoint::BottomRight => TextAnchor::Right,
                         _ => TextAnchor::Centre,
                     };
-                    let up = match text.attachment_point {
+                    // 第一行的半高处离对齐点多远
+                    let first_up = match text.attachment_point {
                         AttachmentPoint::TopLeft
                         | AttachmentPoint::TopCenter
-                        | AttachmentPoint::TopRight => -tall * 0.5,
+                        | AttachmentPoint::TopRight => -height * 0.5,
                         AttachmentPoint::BottomLeft
                         | AttachmentPoint::BottomCenter
-                        | AttachmentPoint::BottomRight => tall * 0.5,
-                        _ => 0.0,
+                        | AttachmentPoint::BottomRight => tall - height * 0.5,
+                        _ => (tall - height) * 0.5,
                     };
                     let attached = (text.insertion_point.x, text.insertion_point.y);
+                    let mut placed_lines = lines
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, line)| !line.is_empty())
+                        .map(|(row, line)| {
+                            let up = first_up - pitch * row as f64;
+                            (line, lifted(attached, up, text.rotation))
+                        });
+                    let Some((first, at)) = placed_lines.next() else {
+                        continue;
+                    };
                     SourceLetter {
                         handle,
                         value: value.to_string(),
-                        at: lifted(attached, up, text.rotation),
+                        text: first,
+                        at,
                         anchor,
                         rotation: text.rotation,
+                        height,
+                        shown,
+                        more: placed_lines.collect(),
                     }
                 }
                 _ => continue,
@@ -522,6 +575,9 @@ pub(super) struct PlacedLabel {
     pub near: (f64, f64),
 }
 
+/// 页面上不到这么高的字算看不见，毫米。SPPID 导出的图里有一批 0.254 毫米高的字，原图上就是一个点。
+pub(super) const LEGIBLE_MM: f64 = 0.5;
+
 /// 把位号和线号写进 `.pid`：原图里有对应的字就照原图写，写在原图的位置上、朝原图的方向、
 /// 从原图对齐的那一头写起。原图里的一处字只写一次。
 pub(super) struct LabelWriter<'a> {
@@ -556,22 +612,74 @@ impl<'a> LabelWriter<'a> {
         }
     }
 
+    /// 到现在为止要写多少处字，还没定写不写的也算上。
+    pub(super) fn written(&self) -> usize {
+        self.labels.len() + self.unlettered.len()
+    }
+
+    /// 这处字在原图上看不看得见：图层开着，字也不是小到只剩一个点。没记字高的当看得见。
+    fn legible(&self, letter: &SourceLetter) -> bool {
+        letter.shown
+            && !(letter.height > 0.0 && letter.height * self.layout.mm_per_unit() < LEGIBLE_MM)
+    }
+
+    /// 照原图写这处字，多行文字一行一处。写过的不再写；原图上看不见的字不写。
     fn as_drawn(&mut self, letter: &SourceLetter) {
-        if !self.lettered.insert(letter.handle) {
+        if !self.lettered.insert(letter.handle) || !self.legible(letter) {
             return;
         }
-        self.labels.push(PlacedLabel {
-            spec: AddedTextSpec {
-                preferred_oid: None,
-                text: letter.value.clone(),
-                insertion_mm: self.layout.map(letter.at),
-                rotation_rad: letter.rotation,
-                anchor: letter.anchor,
-                style_index: self.style_index,
-            },
-            handle: Some(letter.handle),
-            near: letter.at,
-        });
+        let lines = std::iter::once((&letter.text, letter.at))
+            .chain(letter.more.iter().map(|(text, at)| (text, *at)));
+        for (text, at) in lines {
+            self.labels.push(PlacedLabel {
+                spec: AddedTextSpec {
+                    preferred_oid: None,
+                    text: text.clone(),
+                    insertion_mm: self.layout.map(at),
+                    rotation_rad: letter.rotation,
+                    anchor: letter.anchor,
+                    style_index: self.style_index,
+                },
+                handle: Some(letter.handle),
+                near: at,
+            });
+        }
+    }
+
+    /// 原图里还没写过、看得见、又合 `which` 的字有多少处，多行文字按行数算。
+    pub(super) fn unwritten(&self, which: impl Fn(&SourceLetter) -> bool) -> usize {
+        self.lettering
+            .letters
+            .iter()
+            .filter(|letter| {
+                !self.lettered.contains(&letter.handle) && self.legible(letter) && which(letter)
+            })
+            .map(|letter| 1 + letter.more.len())
+            .sum()
+    }
+
+    /// 原图里还没写过的字（说明、标注这些）也照原图写，`keep` 说哪些要带，最多写 `room` 处。
+    /// 返回写了多少处、多少处因为放不下没写。要在位号、线号都写完以后调。
+    pub(super) fn the_rest(
+        &mut self,
+        keep: impl Fn(&SourceLetter) -> bool,
+        room: usize,
+    ) -> (usize, usize) {
+        let lettering = self.lettering;
+        let before = self.labels.len();
+        let mut left_out = 0;
+        for letter in &lettering.letters {
+            if self.lettered.contains(&letter.handle) || !self.legible(letter) || !keep(letter) {
+                continue;
+            }
+            let lines = 1 + letter.more.len();
+            if self.labels.len() - before + lines > room {
+                left_out += lines;
+                continue;
+            }
+            self.as_drawn(letter);
+        }
+        (self.labels.len() - before, left_out)
     }
 
     /// 一个符号的位号（或去向）文字。`handles` 是原图里属于它的实体：识别时配给它的位号文字，
@@ -1398,6 +1506,65 @@ pub(super) mod tests {
         assert!(close(labels[4].spec.insertion_mm.0, 400.0));
         assert!(close(labels[4].spec.insertion_mm.1, 303.0));
         assert!(labels.iter().all(|l| l.spec.style_index == 7));
+    }
+
+    /// 没识别的字（说明、标注）也照原图写：多行文字一行一处，`%%c` 换成直径符号；
+    /// 关掉的图层上的字不写，说了不带的不写，放不下的不写。
+    #[test]
+    fn the_rest_of_the_lettering_is_written_line_by_line_as_drawn() {
+        use document::entities::{MText, Text};
+        use document::tables::layer::Layer;
+
+        let mut doc = Document::new();
+        // 两行说明，对齐点在左上角，字高 3：行距 5
+        let mut note = MText::with_value("说明\\P1. 罐区设截断阀", Vector3::new(600.0, 500.0, 0.0))
+            .with_height(3.0);
+        note.attachment_point = AttachmentPoint::TopLeft;
+        let note_h = doc
+            .add_entity(EntityType::MText(Box::new(note)))
+            .unwrap()
+            .value();
+        let size = Text::with_value("%%c50", Vector3::new(100.0, 100.0, 0.0)).with_height(2.5);
+        let size_h = doc.add_entity(EntityType::Text(size)).unwrap().value();
+        let mut off = Layer::new("Hidden");
+        off.turn_off();
+        doc.layers.add(off).unwrap();
+        let mut hidden =
+            Text::with_value("SECRET", Vector3::new(200.0, 100.0, 0.0)).with_height(2.5);
+        hidden.common.layer = "Hidden".to_string();
+        doc.add_entity(EntityType::Text(hidden)).unwrap();
+        let title = Text::with_value("图号", Vector3::new(800.0, 20.0, 0.0)).with_height(3.0);
+        let title_h = doc.add_entity(EntityType::Text(title)).unwrap().value();
+
+        let lettering = Lettering::of(&doc);
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 841.0, 594.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (841.0, 594.0),
+        );
+        let mut writer = LabelWriter::new(&lettering, &layout, (841.0, 594.0), 7);
+        assert_eq!(
+            writer.the_rest(|letter| letter.handle != title_h, 10),
+            (3, 0)
+        );
+        let labels = writer.finish();
+        let said: Vec<&str> = labels.iter().map(|l| l.spec.text.as_str()).collect();
+        assert_eq!(said, ["说明", "1. 罐区设截断阀", "Ø50"]);
+        // 第一行的半高处在顶边下面 1.5，第二行再往下一个行距
+        assert_eq!(labels[0].handle, Some(note_h));
+        assert_eq!(labels[0].spec.anchor, TextAnchor::Left);
+        assert!(close(labels[0].spec.insertion_mm.0, 600.0));
+        assert!(close(labels[0].spec.insertion_mm.1, 498.5));
+        assert_eq!(labels[1].handle, Some(note_h));
+        assert!(close(labels[1].spec.insertion_mm.1, 493.5));
+        assert_eq!(labels[2].handle, Some(size_h));
+
+        // 只放得下一处：两行的说明和排在后面的图号都不写
+        let mut writer = LabelWriter::new(&lettering, &layout, (841.0, 594.0), 7);
+        assert_eq!(writer.the_rest(|_| true, 1), (1, 3));
     }
 
     /// 符号库里没有的符号，放在原图图形的正中，比例跟整张图的比例走。

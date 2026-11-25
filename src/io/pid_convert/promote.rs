@@ -17,6 +17,8 @@ use super::export::{
     pick_seed_style_ids, resolve_effective_class_map, verify_dual_bundle, DualConvertBundle,
 };
 use super::export::{ConvertOptions, ConvertSheetReport, DeadEndAttribution, PipeNetworkCensus};
+#[cfg(not(target_arch = "wasm32"))]
+use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, Stroke};
 use super::recognize::{recognise_sppid_sheet, ConfidenceSummary, ConfidenceTier, TitleBlockInfo};
 #[cfg(not(target_arch = "wasm32"))]
 use super::sheet_layout::{
@@ -2005,6 +2007,7 @@ pub fn save_author_document_to_dual(
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
     // 写进 .pid 的位号文字，核对图面时要知道它们各自照的是原图哪处字
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
+    let mut loose = LooseCensus::default();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
     let mut seg_draws = Vec::new();
 
@@ -2282,7 +2285,8 @@ pub fn save_author_document_to_dual(
             .flat_map(|it| it.graphic_oids.iter().copied().map(move |oid| (oid, it)))
             .collect();
 
-        let layout = SheetLayout::new(&SourcePaper::of(doc), page_mm);
+        let paper = SourcePaper::of(doc);
+        let layout = SheetLayout::new(&paper, page_mm);
         let sym_dir = opts
             .sym_library_dir
             .as_deref()
@@ -2352,6 +2356,34 @@ pub fn save_author_document_to_dual(
             }
         }
 
+        // 没识别的图形（罐体轮廓、说明、引线、线号）照原样带进去；图框和标题栏不带，模板自己有
+        let frame = Frame::of(doc, &paper);
+        let used: BTreeSet<u64> = sym_draws
+            .iter()
+            .flat_map(|sd| expand_author_member_handles(doc, &[sd.entity]))
+            .map(|handle| handle.value())
+            .collect();
+        let run_lines: Vec<Stroke> = seg_draws.iter().map(|&(_, a, b)| vec![a, b]).collect();
+        let first_new = SeedOidPool::from_seed(seed_pkg)
+            .used_oids()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(99)
+            .saturating_add(1)
+            .max(100);
+        let named =
+            2 * inc.symbols.len() + inc.lines.len() + inc.attributes.len() + labels.written();
+        loose = carry_loose(
+            &LooseStrokes::new(doc, &paper, &frame, &used, &run_lines),
+            &Frame::of_template(seed_pkg, page_mm),
+            &layout,
+            &mut labels,
+            &mut inc,
+            line_style_id,
+            oid_room(first_new, named),
+        );
+
         placed_labels = labels.finish();
         inc.texts
             .extend(placed_labels.iter().map(|label| label.spec.clone()));
@@ -2402,6 +2434,7 @@ pub fn save_author_document_to_dual(
         pid_bytes,
         report,
         sources,
+        loose,
     })
 }
 

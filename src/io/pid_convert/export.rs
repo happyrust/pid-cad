@@ -9,6 +9,8 @@ use document::Document;
 use serde::{Deserialize, Serialize};
 
 use super::class_map::default_legend_class_map;
+#[cfg(not(target_arch = "wasm32"))]
+use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, Stroke};
 use super::recognize::{
     recognise_sppid_sheet, ConfidenceSummary, ConfidenceThresholds, ConfidenceTier, PipeLabelHit,
     PipeSegmentHit, SheetRecognition, TitleBlockInfo,
@@ -451,6 +453,8 @@ pub struct DualConvertBundle {
     pub report: ConvertSheetReport,
     /// 写进 `.pid` 的每个图形在原图里的出处，核对图面用，不落盘。
     pub sources: Vec<super::layout_audit::SourceGraphic>,
+    /// 没识别的图形带进 `.pid` 多少、哪些没带，不落盘。
+    pub loose: LooseCensus,
 }
 
 fn tier_rank(t: ConfidenceTier) -> u8 {
@@ -1324,6 +1328,7 @@ pub fn convert_document_to_dual(
             pid_bytes: None,
             report,
             sources: Vec::new(),
+            loose: LooseCensus::default(),
         });
     }
 
@@ -1337,7 +1342,8 @@ pub fn convert_document_to_dual(
 
     let seed_geom = build_normalized_geometry(&seed_pkg.parsed);
     let page_mm = seed_geom.page_dimensions_mm.unwrap_or((841.0, 594.0));
-    let layout = SheetLayout::new(&SourcePaper::of(doc), page_mm);
+    let paper = SourcePaper::of(doc);
+    let layout = SheetLayout::new(&paper, page_mm);
     let sym_dir = opts
         .sym_library_dir
         .as_deref()
@@ -1453,6 +1459,37 @@ pub fn convert_document_to_dual(
     for lb in &state.rec.pipe_labels {
         labels.line_label(&lb.raw_text, lb.at);
     }
+
+    // 没识别的图形（罐体轮廓、说明、引线）照原样带进去；图框和标题栏不带，模板自己有
+    let frame = Frame::of(doc, &paper);
+    let used: BTreeSet<u64> = state
+        .placed_symbols
+        .iter()
+        .flat_map(|ps| {
+            let sym = &state.rec.symbols[ps.sym_idx];
+            sym.member_handles.iter().copied().chain(sym.entity_handle)
+        })
+        .collect();
+    let run_lines: Vec<Stroke> = state
+        .placed_runs
+        .iter()
+        .map(|pr| pr.points.clone())
+        .collect();
+    let named = 2 * inc.symbols.len()
+        + inc.lines.len()
+        + inc.polylines.len()
+        + inc.attributes.len()
+        + labels.written();
+    let loose = carry_loose(
+        &LooseStrokes::new(doc, &paper, &frame, &used, &run_lines),
+        &Frame::of_template(&seed_pkg, page_mm),
+        &layout,
+        &mut labels,
+        &mut inc,
+        line_style_id,
+        oid_room(min_next_oid, named),
+    );
+
     let labels = labels.finish();
     inc.texts
         .extend(labels.iter().map(|label| label.spec.clone()));
@@ -1483,6 +1520,7 @@ pub fn convert_document_to_dual(
         pid_bytes: Some(pid_bytes),
         report: state.report,
         sources,
+        loose,
     })
 }
 

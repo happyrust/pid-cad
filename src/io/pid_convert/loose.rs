@@ -1,0 +1,1281 @@
+//! 原图里没被识别用掉的图形：罐体轮廓、说明、引线这些，照原样按普通线条和文字带进 `.pid`。
+//!
+//! 图框和标题栏不带，模板自己有；原图里看不见的（图层关着、冻结、不打印）不带；
+//! 已经写成符号、管线的不再带一遍。文字由 [`super::sheet_layout::LabelWriter`] 写，
+//! 这里只管线条和“哪些算图框”。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
+
+use document::entities::BoundaryEdge;
+use document::{Document, EntityType, Handle};
+use pid_parse::parsers::sheet_records::{decode_iglines, decode_iglinestrings};
+use pid_parse::PidPackage;
+use serde::Serialize;
+
+use super::sheet_layout::{
+    insert_box, placed, rectangle_of, LabelWriter, Rect, SheetLayout, SourcePaper,
+};
+use crate::io::pid_write::{AddedLineSpec, AddedPolylineSpec, PidWriteIncrements};
+
+/// 一条折线。
+pub(super) type Stroke = Vec<(f64, f64)>;
+
+/// 一条折线最多写这么多个点，再长的拆开写。读图的一方认到一万个点。
+const MAX_STROKE_POINTS: usize = 2000;
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn inside(rect: Rect, p: (f64, f64), slack: f64) -> bool {
+    p.0 >= rect.0 - slack && p.0 <= rect.2 + slack && p.1 >= rect.1 - slack && p.1 <= rect.3 + slack
+}
+
+fn area(rect: Rect) -> f64 {
+    (rect.2 - rect.0).max(0.0) * (rect.3 - rect.1).max(0.0)
+}
+
+/// 一段圆弧化成的折线。`sweep` 带正负，正的是逆时针。
+pub(super) fn arc_stroke(center: (f64, f64), radius: f64, from: f64, sweep: f64) -> Stroke {
+    let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).max(1);
+    (0..=steps)
+        .map(|k| {
+            let angle = from + sweep * (k as f64) / (steps as f64);
+            (
+                center.0 + radius * angle.cos(),
+                center.1 + radius * angle.sin(),
+            )
+        })
+        .collect()
+}
+
+/// 多段线上带凸度的一段化成点，不含起点。
+pub(super) fn bulge_points(a: (f64, f64), b: (f64, f64), bulge: f64, out: &mut Stroke) {
+    if bulge.abs() < 1e-9 {
+        out.push(b);
+        return;
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+    let center = ((a.0 + b.0) * 0.5 - dy * k, (a.1 + b.1) * 0.5 + dx * k);
+    let radius = distance(a, center);
+    let from = (a.1 - center.1).atan2(a.0 - center.0);
+    let arc = arc_stroke(center, radius, from, 4.0 * bulge.atan());
+    out.extend(arc.into_iter().skip(1));
+}
+
+/// 原图上这个实体看不看得见：自己没被隐藏，所在的图层开着、没冻结、要打印。
+pub(super) fn is_shown(doc: &Document, entity: &EntityType) -> bool {
+    let common = entity.common();
+    if common.invisible {
+        return false;
+    }
+    // Defpoints 是 AutoCAD 放标注定义点的图层，从不打印
+    if common.layer.eq_ignore_ascii_case("Defpoints") {
+        return false;
+    }
+    doc.layers
+        .get(&common.layer)
+        .is_none_or(|layer| layer.is_visible() && layer.is_plottable)
+}
+
+/// 原图一个实体画出来的线，图纸单位。块引用展开到块里看得见的实体；填充只算它的边界。
+/// 不会化成线的实体（标注、样条等）记到 `unknown` 里。
+pub(super) fn entity_strokes(
+    doc: &Document,
+    entity: &EntityType,
+    depth: usize,
+    out: &mut Vec<Stroke>,
+    unknown: &mut usize,
+) {
+    match entity {
+        EntityType::Line(line) => {
+            out.push(vec![(line.start.x, line.start.y), (line.end.x, line.end.y)]);
+        }
+        EntityType::Circle(circle) => {
+            out.push(arc_stroke(
+                (circle.center.x, circle.center.y),
+                circle.radius.abs(),
+                0.0,
+                TAU,
+            ));
+        }
+        EntityType::Arc(arc) => {
+            let mut sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
+            if sweep == 0.0 {
+                sweep = TAU;
+            }
+            out.push(arc_stroke(
+                (arc.center.x, arc.center.y),
+                arc.radius.abs(),
+                arc.start_angle,
+                sweep,
+            ));
+        }
+        EntityType::Ellipse(ellipse) => {
+            let (mx, my) = (ellipse.major_axis.x, ellipse.major_axis.y);
+            let (nx, ny) = (
+                -my * ellipse.minor_axis_ratio,
+                mx * ellipse.minor_axis_ratio,
+            );
+            let mut sweep = (ellipse.end_parameter - ellipse.start_parameter).rem_euclid(TAU);
+            if sweep == 0.0 {
+                sweep = TAU;
+            }
+            let steps = ((sweep / (TAU / 48.0)).ceil() as usize).max(1);
+            out.push(
+                (0..=steps)
+                    .map(|k| {
+                        let t = ellipse.start_parameter + sweep * (k as f64) / (steps as f64);
+                        (
+                            ellipse.center.x + mx * t.cos() + nx * t.sin(),
+                            ellipse.center.y + my * t.cos() + ny * t.sin(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        EntityType::LwPolyline(pl) => {
+            let Some(first) = pl.vertices.first() else {
+                return;
+            };
+            let start = (first.location.x, first.location.y);
+            let mut stroke = vec![start];
+            for pair in pl.vertices.windows(2) {
+                bulge_points(
+                    (pair[0].location.x, pair[0].location.y),
+                    (pair[1].location.x, pair[1].location.y),
+                    pair[0].bulge,
+                    &mut stroke,
+                );
+            }
+            if pl.is_closed && pl.vertices.len() > 2 {
+                let last = &pl.vertices[pl.vertices.len() - 1];
+                bulge_points(
+                    (last.location.x, last.location.y),
+                    start,
+                    last.bulge,
+                    &mut stroke,
+                );
+            }
+            out.push(stroke);
+        }
+        EntityType::Polyline2D(pl) => {
+            let Some(first) = pl.vertices.first() else {
+                return;
+            };
+            let start = (first.location.x, first.location.y);
+            let mut stroke = vec![start];
+            for pair in pl.vertices.windows(2) {
+                bulge_points(
+                    (pair[0].location.x, pair[0].location.y),
+                    (pair[1].location.x, pair[1].location.y),
+                    pair[0].bulge,
+                    &mut stroke,
+                );
+            }
+            if pl.flags.is_closed() && pl.vertices.len() > 2 {
+                let last = &pl.vertices[pl.vertices.len() - 1];
+                bulge_points(
+                    (last.location.x, last.location.y),
+                    start,
+                    last.bulge,
+                    &mut stroke,
+                );
+            }
+            out.push(stroke);
+        }
+        EntityType::Insert(insert) => {
+            if depth >= 4 {
+                return;
+            }
+            let Some(record) = doc.block_records.get(&insert.block_name) else {
+                return;
+            };
+            let base = (record.base_point.x, record.base_point.y);
+            let mut inner = Vec::new();
+            for member in doc.entities_in_block(&insert.block_name) {
+                if is_shown(doc, member) {
+                    entity_strokes(doc, member, depth + 1, &mut inner, unknown);
+                }
+            }
+            for stroke in inner {
+                out.push(
+                    stroke
+                        .into_iter()
+                        .map(|p| placed(p, base, insert))
+                        .collect(),
+                );
+            }
+        }
+        // 填充只带边界：实心的箭头带进去是空心的。一条条边首尾相接的接成一圈
+        EntityType::Hatch(hatch) => {
+            for path in &hatch.paths {
+                let mut ring: Stroke = Vec::new();
+                for edge in &path.edges {
+                    let piece: Stroke = match edge {
+                        BoundaryEdge::Line(line) => {
+                            vec![(line.start.x, line.start.y), (line.end.x, line.end.y)]
+                        }
+                        BoundaryEdge::CircularArc(arc) => {
+                            let mut span = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
+                            if span == 0.0 {
+                                span = TAU;
+                            }
+                            let center = (arc.center.x, arc.center.y);
+                            if arc.counter_clockwise {
+                                arc_stroke(center, arc.radius.abs(), arc.start_angle, span)
+                            } else {
+                                // 顺时针的边按负角存：从 -start 顺时针走到 -end
+                                arc_stroke(center, arc.radius.abs(), -arc.start_angle, -span)
+                            }
+                        }
+                        BoundaryEdge::Polyline(pl) => {
+                            let Some(first) = pl.vertices.first() else {
+                                continue;
+                            };
+                            // 顶点的 z 是凸度
+                            let mut stroke = vec![(first.x, first.y)];
+                            for pair in pl.vertices.windows(2) {
+                                bulge_points(
+                                    (pair[0].x, pair[0].y),
+                                    (pair[1].x, pair[1].y),
+                                    pair[0].z,
+                                    &mut stroke,
+                                );
+                            }
+                            if pl.is_closed && pl.vertices.len() > 2 {
+                                let last = &pl.vertices[pl.vertices.len() - 1];
+                                bulge_points(
+                                    (last.x, last.y),
+                                    (first.x, first.y),
+                                    last.z,
+                                    &mut stroke,
+                                );
+                            }
+                            stroke
+                        }
+                        // 椭圆弧、样条的边不带
+                        BoundaryEdge::EllipticArc(_) | BoundaryEdge::Spline(_) => {
+                            *unknown += 1;
+                            continue;
+                        }
+                    };
+                    if ring
+                        .last()
+                        .is_some_and(|last| distance(*last, piece[0]) <= 1e-6)
+                    {
+                        ring.extend(piece.into_iter().skip(1));
+                    } else {
+                        if ring.len() >= 2 {
+                            out.push(std::mem::take(&mut ring));
+                        }
+                        ring = piece;
+                    }
+                }
+                if ring.len() >= 2 {
+                    out.push(ring);
+                }
+            }
+        }
+        // 文字另外写；这几种本来就不画线
+        EntityType::Text(_)
+        | EntityType::MText(_)
+        | EntityType::AttributeDefinition(_)
+        | EntityType::AttributeEntity(_)
+        | EntityType::Block(_)
+        | EntityType::BlockEnd(_)
+        | EntityType::Seqend(_)
+        | EntityType::Point(_)
+        | EntityType::Viewport(_) => {}
+        _ => *unknown += 1,
+    }
+}
+
+fn distance_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-18 {
+        return distance(p, a);
+    }
+    let t = (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len2).clamp(0.0, 1.0);
+    distance(p, (a.0 + t * vx, a.1 + t * vy))
+}
+
+/// 这条线是不是画在管线上：各个折点都贴着某条管线。
+pub(super) fn lies_on_runs(
+    stroke: &[(f64, f64)],
+    runs: &[((f64, f64), (f64, f64))],
+    slack: f64,
+) -> bool {
+    !stroke.is_empty()
+        && stroke.iter().all(|p| {
+            runs.iter()
+                .any(|(a, b)| distance_to_segment(*p, *a, *b) <= slack)
+        })
+}
+
+/// 线段落在矩形里的那一截，用参数表示：点是 `a + t·(b - a)`，`t` 从 `.0` 到 `.1`。不进矩形的返回空。
+fn span_inside(a: (f64, f64), b: (f64, f64), rect: Rect) -> Option<(f64, f64)> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (step, room) in [
+        (-dx, a.0 - rect.0),
+        (dx, rect.2 - a.0),
+        (-dy, a.1 - rect.1),
+        (dy, rect.3 - a.1),
+    ] {
+        if step == 0.0 {
+            if room < 0.0 {
+                return None;
+            }
+        } else if step < 0.0 {
+            from = from.max(room / step);
+        } else {
+            to = to.min(room / step);
+        }
+    }
+    (from <= to).then_some((from, to))
+}
+
+/// 这行字是不是一张表的表头：设备材料表、设备一览表、管口表这些。字间的空格不算。
+fn heads_a_table(text: &str) -> bool {
+    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    squeezed.chars().count() <= 10
+        && squeezed.ends_with('表')
+        && ["设备", "材料", "管口", "明细", "一览", "仪表", "阀门"]
+            .iter()
+            .any(|kind| squeezed.contains(kind))
+}
+
+/// 横平竖直的一段线，连同画它的实体和图层。图框和标题栏就是这样的线画的。
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    low: (f64, f64),
+    high: (f64, f64),
+    handle: u64,
+    layer: usize,
+}
+
+impl Rule {
+    /// 两点连成的线段是横平竖直的就记下来，不是的返回空。
+    fn between(
+        a: (f64, f64),
+        b: (f64, f64),
+        slack: f64,
+        handle: u64,
+        layer: usize,
+    ) -> Option<Self> {
+        let (dx, dy) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+        (dx.min(dy) <= 0.1 * slack && dx.max(dy) > slack).then_some(Self {
+            low: (a.0.min(b.0), a.1.min(b.1)),
+            high: (a.0.max(b.0), a.1.max(b.1)),
+            handle,
+            layer,
+        })
+    }
+
+    fn length(&self) -> f64 {
+        (self.high.0 - self.low.0).max(self.high.1 - self.low.1)
+    }
+
+    fn lies_flat(&self) -> bool {
+        self.high.0 - self.low.0 >= self.high.1 - self.low.1
+    }
+
+    /// 两段线碰着：相交，或者一段的端点落在另一段上。
+    fn touches(&self, other: &Rule, slack: f64) -> bool {
+        self.low.0 - slack <= other.high.0
+            && other.low.0 - slack <= self.high.0
+            && self.low.1 - slack <= other.high.1
+            && other.low.1 - slack <= self.high.1
+    }
+}
+
+/// 原图的图框：图框线、图框块、标题栏，连同它们占的地方。模板自己带图框和标题栏，
+/// 这些不带进 `.pid`。
+#[derive(Debug, Clone)]
+pub(super) struct Frame {
+    /// 图纸的边。
+    sheet: Rect,
+    /// 内框：图画在它里面。没找到内框时就是图纸的边。
+    inner: Rect,
+    /// 画图框、标题栏的实体。
+    members: BTreeSet<u64>,
+    /// 标题栏占的地方。
+    title_block: Option<Rect>,
+    /// 多近算贴着，图纸单位。
+    slack: f64,
+}
+
+impl Frame {
+    pub(super) fn of(doc: &Document, paper: &SourcePaper) -> Self {
+        let sheet = paper.rect;
+        let slack = 0.5 * paper.upm;
+        let mut frame = Self {
+            sheet,
+            inner: sheet,
+            members: BTreeSet::new(),
+            title_block: None,
+            slack,
+        };
+        if !paper.framed {
+            return frame;
+        }
+        let (w, h) = (sheet.2 - sheet.0, sheet.3 - sheet.1);
+        // 盖住整张图纸、又不比图纸大多少的，是图框
+        let spans_sheet = |rect: Rect| {
+            let shared = (
+                rect.0.max(sheet.0),
+                rect.1.max(sheet.1),
+                rect.2.min(sheet.2),
+                rect.3.min(sheet.3),
+            );
+            area(shared) >= 0.8 * area(sheet) && area(rect) <= 1.3 * area(sheet)
+        };
+
+        // 图上横平竖直的线段，图框块里的也算
+        let mut layers: Vec<&str> = Vec::new();
+        let mut rules: Vec<Rule> = Vec::new();
+        let mut strokes = Vec::new();
+        let mut unknown = 0;
+        for entity in doc.model_space_entities() {
+            if !is_shown(doc, entity) {
+                continue;
+            }
+            let handle = entity.common().handle.value();
+            let whole = match entity {
+                EntityType::Insert(insert) => insert_box(doc, insert, 0).is_some_and(spans_sheet),
+                EntityType::LwPolyline(pl) => rectangle_of(pl).is_some_and(spans_sheet),
+                _ => false,
+            };
+            if whole {
+                frame.members.insert(handle);
+            }
+            let name = entity.common().layer.as_str();
+            let layer = layers
+                .iter()
+                .position(|known| *known == name)
+                .unwrap_or_else(|| {
+                    layers.push(name);
+                    layers.len() - 1
+                });
+            strokes.clear();
+            entity_strokes(doc, entity, 0, &mut strokes, &mut unknown);
+            for stroke in &strokes {
+                rules.extend(
+                    stroke
+                        .windows(2)
+                        .filter_map(|pair| Rule::between(pair[0], pair[1], slack, handle, layer)),
+                );
+            }
+        }
+        // 表头的字：贴着标题栏往上长的表（设备表、材料表）靠它认出来
+        let headings: Vec<(f64, f64)> = doc
+            .model_space_entities()
+            .filter(|entity| is_shown(doc, entity))
+            .filter_map(|entity| match entity {
+                EntityType::Text(text) if heads_a_table(&text.value) => {
+                    Some((text.insertion_point.x, text.insertion_point.y))
+                }
+                EntityType::MText(text) if heads_a_table(&text.value) => {
+                    Some((text.insertion_point.x, text.insertion_point.y))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let on_border = frame.find_inner(&rules, (w, h));
+        // 整条都是图框线的实体（一根直线、一个矩形）算图框
+        let mut drawn_by: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for (index, rule) in rules.iter().enumerate() {
+            let count = drawn_by.entry(rule.handle).or_default();
+            count.0 += 1;
+            if on_border.contains(&index) {
+                count.1 += 1;
+            }
+        }
+        for (handle, (all, border)) in drawn_by {
+            let straight = doc
+                .get_entity(Handle::new(handle))
+                .is_some_and(|entity| !matches!(entity, EntityType::Insert(_)));
+            if straight && all == border {
+                frame.members.insert(handle);
+            }
+        }
+
+        frame.find_title_block(&rules, &on_border, (w, h), &headings);
+        frame
+    }
+
+    /// 模板页面自己的图框和标题栏，页面毫米。原图没画标题栏（图框块是空的）时，标题栏里的字
+    /// 散在图上，靠模板标题栏占的地方把它们挑出来。
+    pub(super) fn of_template(seed: &PidPackage, page_mm: (f64, f64)) -> Self {
+        let slack = 0.5;
+        let on_page = |p: (f64, f64)| (p.0 * 1000.0, p.1 * 1000.0);
+        let mut rules: Vec<Rule> = Vec::new();
+        for (path, raw) in &seed.streams {
+            // 模板的图框画在嵌在图纸里的图框文档（/JSite<N>/Sheet<M>）里，读图时原样画到页面上
+            if !path
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with("Sheet"))
+            {
+                continue;
+            }
+            for line in decode_iglines(&raw.data) {
+                rules.extend(Rule::between(
+                    on_page(line.start),
+                    on_page(line.end),
+                    slack,
+                    0,
+                    0,
+                ));
+            }
+            for string in decode_iglinestrings(&raw.data) {
+                rules.extend(string.vertices.windows(2).filter_map(|pair| {
+                    Rule::between(on_page(pair[0]), on_page(pair[1]), slack, 0, 0)
+                }));
+            }
+        }
+        let sheet = (0.0, 0.0, page_mm.0, page_mm.1);
+        let mut frame = Self {
+            sheet,
+            inner: sheet,
+            members: BTreeSet::new(),
+            title_block: None,
+            slack,
+        };
+        let on_border = frame.find_inner(&rules, page_mm);
+        frame.find_title_block(&rules, &on_border, page_mm, &[]);
+        frame
+    }
+
+    /// 内框：贴着纸边、几乎和图纸一样长的线里，最靠里的四条。返回哪些线段是图框线。
+    fn find_inner(&mut self, rules: &[Rule], size: (f64, f64)) -> BTreeSet<usize> {
+        let (w, h) = size;
+        let (sheet, slack) = (self.sheet, self.slack);
+        let near = (0.08 * w, 0.08 * h);
+        let mut on_border = BTreeSet::new();
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.lies_flat() {
+                if rule.length() < 0.8 * w {
+                    continue;
+                }
+                let y = rule.low.1;
+                if y >= sheet.1 - slack && y - sheet.1 <= near.1 {
+                    self.inner.1 = self.inner.1.max(y);
+                    on_border.insert(index);
+                } else if y <= sheet.3 + slack && sheet.3 - y <= near.1 {
+                    self.inner.3 = self.inner.3.min(y);
+                    on_border.insert(index);
+                }
+            } else {
+                if rule.length() < 0.8 * h {
+                    continue;
+                }
+                let x = rule.low.0;
+                if x >= sheet.0 - slack && x - sheet.0 <= near.0 {
+                    self.inner.0 = self.inner.0.max(x);
+                    on_border.insert(index);
+                } else if x <= sheet.2 + slack && sheet.2 - x <= near.0 {
+                    self.inner.2 = self.inner.2.min(x);
+                    on_border.insert(index);
+                }
+            }
+        }
+        on_border
+    }
+
+    /// 标题栏：从内框下边的右段站起来的竖线出发，沿同一些图层上横平竖直的线连出去的那一片格子。
+    /// 只在图纸右下角的范围里找；格子没到内框右边的不算。贴着标题栏往上长的表（设备材料表）
+    /// 不算标题栏：画在别的图层上的连不过去；同一个图层的，从表头那行字（`headings`）
+    /// 下面那条通长的横线往上都留下。
+    fn find_title_block(
+        &mut self,
+        rules: &[Rule],
+        on_border: &BTreeSet<usize>,
+        size: (f64, f64),
+        headings: &[(f64, f64)],
+    ) {
+        let (w, h) = size;
+        let slack = self.slack;
+        let inner = self.inner;
+        let zone = (inner.2 - 0.45 * w, inner.1, inner.2, inner.1 + 0.6 * h);
+        let in_zone: Vec<usize> = (0..rules.len())
+            .filter(|index| {
+                !on_border.contains(index)
+                    && inside(zone, rules[*index].low, slack)
+                    && inside(zone, rules[*index].high, slack)
+            })
+            .collect();
+        let mut taken: BTreeSet<usize> = in_zone
+            .iter()
+            .copied()
+            .filter(|index| {
+                let rule = &rules[*index];
+                !rule.lies_flat() && (rule.low.1 - inner.1).abs() <= slack
+            })
+            .collect();
+        if taken.is_empty() {
+            return;
+        }
+        let layers: BTreeSet<usize> = taken.iter().map(|index| rules[*index].layer).collect();
+        let mut queue: Vec<usize> = taken.iter().copied().collect();
+        while let Some(from) = queue.pop() {
+            for &index in &in_zone {
+                if !taken.contains(&index)
+                    && layers.contains(&rules[index].layer)
+                    && rules[index].touches(&rules[from], slack)
+                {
+                    taken.insert(index);
+                    queue.push(index);
+                }
+            }
+        }
+        let mut extent: Option<Rect> = None;
+        for index in &taken {
+            let rule = &rules[*index];
+            extent = Some(match extent {
+                None => (rule.low.0, rule.low.1, rule.high.0, rule.high.1),
+                Some((x0, y0, x1, y1)) => (
+                    x0.min(rule.low.0),
+                    y0.min(rule.low.1),
+                    x1.max(rule.high.0),
+                    y1.max(rule.high.1),
+                ),
+            });
+        }
+        let Some(mut extent) = extent else {
+            return;
+        };
+        if (extent.2 - inner.2).abs() > 2.0 * slack {
+            return;
+        }
+        let heading = headings
+            .iter()
+            .filter(|p| inside(extent, **p, slack))
+            .map(|p| p.1)
+            .fold(f64::INFINITY, f64::min);
+        if heading.is_finite() {
+            let across = 0.8 * (extent.2 - extent.0);
+            let cut = taken
+                .iter()
+                .map(|index| &rules[*index])
+                .filter(|rule| rule.lies_flat() && rule.length() >= across && rule.low.1 < heading)
+                .map(|rule| rule.low.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if cut > extent.1 + slack {
+                // 分界的那条横线归表：标题栏只到它下面一点
+                extent.3 = cut - slack;
+            }
+        }
+        self.title_block = Some(extent);
+    }
+
+    /// 裁线的界线：线留在第一个矩形里面、第二个矩形（标题栏）外面的部分。
+    /// 画在标题栏边上的线也算标题栏的，留一点余量免得差一丝没裁到。
+    fn bounds(&self) -> (Rect, Option<Rect>) {
+        let slack = self.slack;
+        let within = (
+            self.inner.0 - slack,
+            self.inner.1 - slack,
+            self.inner.2 + slack,
+            self.inner.3 + slack,
+        );
+        let edge = 0.1 * slack;
+        let panel = self.title_block.map(|panel| {
+            (
+                panel.0 - edge,
+                panel.1 - edge,
+                panel.2 + edge,
+                panel.3 + edge,
+            )
+        });
+        (within, panel)
+    }
+
+    /// 画在这个点上的线带不带：在内框里面、又不在标题栏里的带。和 [`Self::trim`] 是同一条界线。
+    pub(super) fn keeps(&self, p: (f64, f64)) -> bool {
+        let (within, panel) = self.bounds();
+        inside(within, p, 0.0) && !panel.is_some_and(|panel| inside(panel, p, 0.0))
+    }
+
+    /// 一条线里不在图框自己地方的部分：内框外面的、标题栏里面的（连标题栏的边）都裁掉，
+    /// 剩下的可能断成几条。
+    pub(super) fn trim(&self, stroke: &[(f64, f64)]) -> Vec<Stroke> {
+        let slack = self.slack;
+        let (within, panel) = self.bounds();
+        let mut out: Vec<Stroke> = Vec::new();
+        let mut open: Stroke = Vec::new();
+        let mut keep = |a: (f64, f64), b: (f64, f64), open: &mut Stroke| {
+            if distance(a, b) <= 1e-9 {
+                return;
+            }
+            if open.last().is_some_and(|last| distance(*last, a) <= 1e-9) {
+                open.push(b);
+            } else {
+                if open.len() >= 2 {
+                    out.push(std::mem::take(open));
+                }
+                *open = vec![a, b];
+            }
+        };
+        for pair in stroke.windows(2) {
+            let along = |a: (f64, f64), b: (f64, f64), t: f64| {
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            };
+            // 先留内框里面的一截
+            let Some((from, to)) = span_inside(pair[0], pair[1], within) else {
+                continue;
+            };
+            let (a, b) = (along(pair[0], pair[1], from), along(pair[0], pair[1], to));
+            // 再去掉标题栏里面的一截；裁完剩下不到半毫米的碎段不要
+            match panel.and_then(|panel| span_inside(a, b, panel)) {
+                None => keep(a, b, &mut open),
+                Some((enter, leave)) => {
+                    let (before, after) = (along(a, b, enter), along(a, b, leave));
+                    if distance(a, before) > slack {
+                        keep(a, before, &mut open);
+                    }
+                    if distance(after, b) > slack {
+                        keep(after, b, &mut open);
+                    }
+                }
+            }
+        }
+        if open.len() >= 2 {
+            out.push(open);
+        }
+        out
+    }
+
+    /// 这个实体是不是图框、标题栏的一部分。
+    pub(super) fn draws(&self, handle: u64) -> bool {
+        self.members.contains(&handle)
+    }
+
+    /// 这个点是不是落在图框自己的地方：标题栏里，或者内框外面的边条上。
+    pub(super) fn holds(&self, p: (f64, f64)) -> bool {
+        !inside(self.inner, p, self.slack)
+            || self
+                .title_block
+                .is_some_and(|panel| inside(panel, p, self.slack))
+    }
+
+    /// 这个点在不在图纸上。
+    pub(super) fn on_sheet(&self, p: (f64, f64)) -> bool {
+        let margin = 0.005 * (self.sheet.2 - self.sheet.0);
+        inside(self.sheet, p, margin)
+    }
+}
+
+/// 原图上一个实体带不带进 `.pid`，不带的话是为什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fate {
+    /// 照原样带进去。
+    Carried,
+    /// 原图里看不见。
+    Hidden,
+    /// 图框、标题栏，或者画在它们的地方。
+    Frame,
+    /// 不在图纸上。
+    OffSheet,
+    /// 已经写成符号或管线了。
+    Used,
+}
+
+/// 没识别的图形带进去多少、哪些没带。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LooseCensus {
+    /// 带进去的线条（一条折线算一条）和文字。
+    pub strokes: usize,
+    pub texts: usize,
+    /// 原图上有没有认出标题栏。
+    pub title_block_found: bool,
+    /// 没带的实体：图框标题栏的、原图里看不见的、不在图纸上的。
+    pub frame_entities: usize,
+    pub hidden_entities: usize,
+    pub off_sheet_entities: usize,
+    /// 原图没画标题栏时，落在模板标题栏里、当作标题栏的字没带的文字。
+    pub title_texts: usize,
+    /// 化不成线的实体（填充、标注、样条等），没带。
+    pub unsampled_entities: usize,
+    /// 编号不够用、没带进去的线条和文字。
+    pub no_room: usize,
+}
+
+/// 原图里没被用掉、要照原样带进去的线条。
+pub(super) struct LooseStrokes<'a> {
+    doc: &'a Document,
+    frame: &'a Frame,
+    /// 已经写成符号的实体。
+    used: &'a BTreeSet<u64>,
+    /// 已经写进去的管线，一段一段，图纸单位。
+    runs: Vec<((f64, f64), (f64, f64))>,
+    /// 多近算画在管线上，图纸单位。
+    on_run: f64,
+}
+
+impl<'a> LooseStrokes<'a> {
+    pub(super) fn new(
+        doc: &'a Document,
+        paper: &SourcePaper,
+        frame: &'a Frame,
+        used: &'a BTreeSet<u64>,
+        runs: &[Stroke],
+    ) -> Self {
+        Self {
+            doc,
+            frame,
+            used,
+            runs: runs
+                .iter()
+                .flat_map(|run| run.windows(2).map(|pair| (pair[0], pair[1])))
+                .collect(),
+            on_run: 0.5 * paper.upm,
+        }
+    }
+
+    /// 一个实体带不带，连同它画出来、要带的线（图纸单位）。`unknown` 记化不成线的实体。
+    pub(super) fn of(&self, entity: &EntityType, unknown: &mut usize) -> (Fate, Vec<Stroke>) {
+        let handle = entity.common().handle.value();
+        if !is_shown(self.doc, entity) {
+            return (Fate::Hidden, Vec::new());
+        }
+        if self.frame.draws(handle) {
+            return (Fate::Frame, Vec::new());
+        }
+        if self.used.contains(&handle) {
+            return (Fate::Used, Vec::new());
+        }
+        let mut strokes = Vec::new();
+        entity_strokes(self.doc, entity, 0, &mut strokes, unknown);
+        strokes.retain(|stroke| stroke.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
+        if strokes.is_empty() {
+            return (Fate::Carried, strokes);
+        }
+        if !matches!(entity, EntityType::Insert(_))
+            && strokes
+                .iter()
+                .all(|stroke| lies_on_runs(stroke, &self.runs, self.on_run))
+        {
+            return (Fate::Used, Vec::new());
+        }
+        strokes.retain(|stroke| stroke.iter().any(|p| self.frame.on_sheet(*p)));
+        if strokes.is_empty() {
+            return (Fate::OffSheet, strokes);
+        }
+        // 画进标题栏、画到内框外面的部分裁掉
+        let kept: Vec<Stroke> = strokes
+            .iter()
+            .flat_map(|stroke| self.frame.trim(stroke))
+            .collect();
+        if kept.is_empty() {
+            return (Fate::Frame, kept);
+        }
+        (Fate::Carried, kept)
+    }
+
+    /// 整张图要带的线，图纸单位，连同没带的各有多少。
+    pub(super) fn all(&self) -> (Vec<Stroke>, LooseCensus) {
+        let mut census = LooseCensus::default();
+        let mut out = Vec::new();
+        for entity in self.doc.model_space_entities() {
+            let (fate, strokes) = self.of(entity, &mut census.unsampled_entities);
+            match fate {
+                Fate::Carried => out.extend(strokes),
+                Fate::Hidden => census.hidden_entities += 1,
+                Fate::Frame => census.frame_entities += 1,
+                Fate::OffSheet => census.off_sheet_entities += 1,
+                Fate::Used => {}
+            }
+        }
+        (out, census)
+    }
+}
+
+/// 新图形从 `first` 起往后编号，编号 8192 个一段。已经有 `named` 个要编，这一段里还能再放多少个，
+/// 留 64 个余量。带进来的普通线条和文字不跨段：模板的分段表只到这一段。
+pub(super) fn oid_room(first: u32, named: usize) -> usize {
+    let last = first | 0x1FFF;
+    ((last - first) as usize).saturating_sub(named + 64)
+}
+
+/// 把没识别的图形带进 `.pid`：文字交给 `labels` 照原图写，线条加进 `inc`。`template` 是模板
+/// 页面自己的图框。`room` 是还放得下多少个新图形，放不下的不带，记在结果里。
+/// 要在位号、线号都写完以后调。
+pub(super) fn carry_loose(
+    loose: &LooseStrokes<'_>,
+    template: &Frame,
+    layout: &SheetLayout,
+    labels: &mut LabelWriter<'_>,
+    inc: &mut PidWriteIncrements,
+    line_style: u32,
+    mut room: usize,
+) -> LooseCensus {
+    let frame = loose.frame;
+    // 原图没画标题栏（图框块是空的）时，标题栏里的字散在图上：落在模板标题栏里的当作它们，不带
+    let title_panel = template.title_block.filter(|_| frame.title_block.is_none());
+    let in_title =
+        |at: (f64, f64)| title_panel.is_some_and(|panel| inside(panel, layout.map(at), 0.0));
+    let on_drawing = |at: (f64, f64)| frame.on_sheet(at) && !frame.holds(at);
+    let title_texts = labels.unwritten(|letter| on_drawing(letter.at) && in_title(letter.at));
+    let (texts, texts_left_out) = labels.the_rest(
+        |letter| on_drawing(letter.at) && !in_title(letter.at) && !frame.draws(letter.handle),
+        room,
+    );
+    room -= texts;
+    let (strokes, mut census) = loose.all();
+    census.title_block_found = frame.title_block.is_some();
+    census.title_texts = title_texts;
+    census.texts = texts;
+    census.no_room = texts_left_out;
+    for stroke in strokes {
+        for piece in page_strokes(stroke.into_iter().map(|p| layout.map(p))) {
+            if room == 0 {
+                census.no_room += 1;
+                continue;
+            }
+            room -= 1;
+            census.strokes += 1;
+            if let [start_mm, end_mm] = piece[..] {
+                inc.lines.push(AddedLineSpec {
+                    preferred_oid: None,
+                    start_mm,
+                    end_mm,
+                    style_index: line_style,
+                });
+            } else {
+                inc.polylines.push(AddedPolylineSpec {
+                    preferred_oid: None,
+                    vertices_mm: piece,
+                    style_index: line_style,
+                });
+            }
+        }
+    }
+    census
+}
+
+/// 一条线在页面上的各个点（毫米）：去掉挤在一起的点，太长的拆开。每段至少两个点。
+pub(super) fn page_strokes(points: impl IntoIterator<Item = (f64, f64)>) -> Vec<Stroke> {
+    let mut kept: Stroke = Vec::new();
+    for point in points {
+        if kept.last().is_none_or(|last| distance(*last, point) > 1e-3) {
+            kept.push(point);
+        }
+    }
+    if kept.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = kept.as_slice();
+    while rest.len() > MAX_STROKE_POINTS {
+        out.push(rest[..MAX_STROKE_POINTS].to_vec());
+        // 拆开的两段共用一个点，线不断
+        rest = &rest[MAX_STROKE_POINTS - 1..];
+    }
+    if rest.len() >= 2 {
+        out.push(rest.to_vec());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sheet_layout::tests::define_block;
+    use super::*;
+    use document::entities::{Circle, Insert, Line, LwPolyline, Text};
+    use document::tables::layer::Layer;
+    use document::types::{Vector2, Vector3};
+
+    /// 画一根线，返回它的句柄。`layer` 为空就画在 0 层。
+    fn add_line(doc: &mut Document, a: (f64, f64), b: (f64, f64), layer: &str) -> u64 {
+        let mut line = Line::from_points(Vector3::new(a.0, a.1, 0.0), Vector3::new(b.0, b.1, 0.0));
+        if !layer.is_empty() {
+            line.common.layer = layer.to_string();
+        }
+        doc.add_entity(EntityType::Line(line)).unwrap().value()
+    }
+
+    /// 画一个闭合的矩形，返回它的句柄。
+    fn add_border(doc: &mut Document, rect: Rect) -> u64 {
+        let mut outline = LwPolyline::from_points(vec![
+            Vector2::new(rect.0, rect.1),
+            Vector2::new(rect.2, rect.1),
+            Vector2::new(rect.2, rect.3),
+            Vector2::new(rect.0, rect.3),
+        ]);
+        outline.is_closed = true;
+        doc.add_entity(EntityType::LwPolyline(outline))
+            .unwrap()
+            .value()
+    }
+
+    /// A1 图纸：纸边、内框，右下角一个 180×60 的标题栏（两条横线、两条竖线），画在 TITLE 层。
+    fn framed_sheet() -> (Document, Vec<u64>) {
+        let mut doc = Document::new();
+        let mut frame_handles = vec![
+            add_border(&mut doc, (0.0, 0.0, 841.0, 594.0)),
+            add_border(&mut doc, (25.0, 10.0, 831.0, 584.0)),
+        ];
+        for (a, b) in [
+            ((651.0, 10.0), (651.0, 70.0)),
+            ((651.0, 70.0), (831.0, 70.0)),
+            ((651.0, 40.0), (831.0, 40.0)),
+            ((741.0, 10.0), (741.0, 70.0)),
+        ] {
+            frame_handles.push(add_line(&mut doc, a, b, "TITLE"));
+        }
+        (doc, frame_handles)
+    }
+
+    #[test]
+    fn the_frame_and_the_title_block_are_told_from_the_drawing() {
+        let (mut doc, frame_handles) = framed_sheet();
+        // 设备材料表贴在标题栏上面，画在另一个图层
+        let table = add_line(&mut doc, (651.0, 70.0), (651.0, 120.0), "DEVICE");
+        // 图上的一根线，和标题栏同层但不碰着它
+        let drawn = add_line(&mut doc, (100.0, 300.0), (400.0, 300.0), "TITLE");
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed);
+        let frame = Frame::of(&doc, &paper);
+
+        // 纸边和内框是图框；标题栏的线靠它占的地方裁掉
+        assert!(frame.draws(frame_handles[0]) && frame.draws(frame_handles[1]));
+        assert!(!frame.draws(table) && !frame.draws(drawn));
+        assert_eq!(frame.title_block, Some((651.0, 10.0, 831.0, 70.0)));
+        // 标题栏里、内框外面都是图框的地方；图中间不是
+        assert!(frame.holds((700.0, 30.0)));
+        assert!(frame.holds((10.0, 300.0)));
+        assert!(!frame.holds((400.0, 300.0)));
+        assert!(!frame.holds((700.0, 100.0)));
+        assert!(frame.on_sheet((400.0, 300.0)) && !frame.on_sheet((2000.0, 300.0)));
+
+        // 标题栏里的线整条裁掉，连端点落在标题栏边上的
+        assert!(frame.trim(&[(741.0, 10.0), (741.0, 70.0)]).is_empty());
+        // 从图上画进标题栏的线只留外面一截
+        let cut = frame.trim(&[(600.0, 40.0), (700.0, 40.0)]);
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0][0], (600.0, 40.0));
+        assert!((cut[0][1].0 - 651.0).abs() < 0.1 && cut[0][1].1 == 40.0);
+        // 穿过标题栏的线断成两条；画到内框外面的部分也裁掉
+        let through = frame.trim(&[(600.0, 5.0), (600.0, 30.0), (840.0, 30.0)]);
+        assert_eq!(through.len(), 1, "{through:?}");
+        assert!((through[0][0].1 - 9.5).abs() < 1e-9);
+        assert!((through[0][2].0 - 651.0).abs() < 0.1);
+        // 图上的线原样留着
+        assert_eq!(
+            frame.trim(&[(100.0, 300.0), (400.0, 300.0)]),
+            vec![vec![(100.0, 300.0), (400.0, 300.0)]]
+        );
+    }
+
+    /// 设备材料表和标题栏画在同一个图层、连在一起：表头那行字下面的横线以上算表，留下。
+    #[test]
+    fn a_table_standing_on_the_title_block_is_kept() {
+        let (mut doc, _) = framed_sheet();
+        for (a, b) in [
+            ((651.0, 70.0), (651.0, 130.0)),
+            ((651.0, 100.0), (831.0, 100.0)),
+            ((651.0, 130.0), (831.0, 130.0)),
+        ] {
+            add_line(&mut doc, a, b, "TITLE");
+        }
+        let heading =
+            Text::with_value("设  备  材  料  表", Vector3::new(700.0, 75.0, 0.0)).with_height(3.0);
+        doc.add_entity(EntityType::Text(heading)).unwrap();
+        // 图上只有图框和右下角这点东西，图纸范围直接给
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        let frame = Frame::of(&doc, &paper);
+
+        // 标题栏只到表头下面那条横线（y=70），那条线归表
+        assert_eq!(frame.title_block, Some((651.0, 10.0, 831.0, 69.5)));
+        assert!(frame.holds((700.0, 30.0)) && !frame.holds((700.0, 110.0)));
+        assert_eq!(frame.trim(&[(651.0, 100.0), (831.0, 100.0)]).len(), 1);
+        assert_eq!(frame.trim(&[(651.0, 70.0), (831.0, 70.0)]).len(), 1);
+        assert!(frame.trim(&[(651.0, 40.0), (831.0, 40.0)]).is_empty());
+        assert!(heads_a_table("设备一览表") && !heads_a_table("版  次  变  迁"));
+    }
+
+    /// 模板的图框画在嵌在图纸里的图框文档里：从那里读出模板标题栏占的地方。
+    #[test]
+    fn the_template_title_block_is_read_from_the_border_it_embeds() {
+        use crate::io::pid_write::encode_igline2d_record;
+        use pid_parse::{PidDocument, RawStream};
+
+        let lines = [
+            // 内框
+            ((25.0, 10.0), (831.0, 10.0)),
+            ((831.0, 10.0), (831.0, 584.0)),
+            ((831.0, 584.0), (25.0, 584.0)),
+            ((25.0, 584.0), (25.0, 10.0)),
+            // 标题栏：左边、顶边、中间一条竖线
+            ((691.0, 10.0), (691.0, 114.0)),
+            ((691.0, 114.0), (831.0, 114.0)),
+            ((760.0, 10.0), (760.0, 60.0)),
+        ];
+        let mut chain = 0x6C90_F544u32.to_le_bytes().to_vec();
+        chain.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+        for (index, (a, b)) in lines.iter().enumerate() {
+            let record = encode_igline2d_record(
+                100 + index as u32,
+                8,
+                1,
+                (a.0 / 1000.0, a.1 / 1000.0),
+                (b.0 / 1000.0, b.1 / 1000.0),
+            )
+            .unwrap();
+            chain.extend_from_slice(&record);
+        }
+        let path = "/JSite7/Sheet6".to_string();
+        let streams = BTreeMap::from([(
+            path.clone(),
+            RawStream {
+                path,
+                data: chain,
+                modified: false,
+            },
+        )]);
+        let seed = PidPackage::new(None, streams, PidDocument::default());
+
+        let template = Frame::of_template(&seed, (841.0, 594.0));
+        let panel = template.title_block.unwrap();
+        assert!((panel.0 - 691.0).abs() < 1e-6 && (panel.1 - 10.0).abs() < 1e-6);
+        assert!((panel.2 - 831.0).abs() < 1e-6 && (panel.3 - 114.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_sheet_without_a_frame_keeps_everything_it_draws() {
+        let mut doc = Document::new();
+        add_line(&mut doc, (100.0, 100.0), (300.0, 100.0), "");
+        add_line(&mut doc, (100.0, 100.0), (100.0, 250.0), "");
+        let paper = SourcePaper::of(&doc);
+        assert!(!paper.framed);
+        let frame = Frame::of(&doc, &paper);
+        assert_eq!(frame.title_block, None);
+        assert!(!frame.holds((200.0, 100.0)));
+    }
+
+    #[test]
+    fn loose_strokes_leave_out_what_is_used_hidden_framed_or_off_the_sheet() {
+        let (mut doc, _) = framed_sheet();
+        // 罐体轮廓：一个圆，要带
+        let mut circle = Circle::new();
+        circle.center = Vector3::new(300.0, 300.0, 0.0);
+        circle.radius = 40.0;
+        let vessel = doc.add_entity(EntityType::Circle(circle)).unwrap().value();
+        // 管线：已经写成管线了
+        add_line(&mut doc, (100.0, 200.0), (500.0, 200.0), "");
+        // 符号的笔画：已经写成符号了
+        let member = add_line(&mut doc, (200.0, 190.0), (200.0, 210.0), "");
+        // 关掉的图层上的线
+        let mut off = Layer::new("HiddenObjects");
+        off.turn_off();
+        doc.layers.add(off).unwrap();
+        add_line(&mut doc, (100.0, 400.0), (500.0, 400.0), "HiddenObjects");
+        // 丢在图纸外面的线，和画在标题栏里的线
+        add_line(&mut doc, (2000.0, 100.0), (2100.0, 100.0), "");
+        add_line(&mut doc, (700.0, 20.0), (720.0, 30.0), "");
+        // 没识别的块引用：展开带进去
+        define_block(&mut doc, "NOTE", (0.0, 0.0, 10.0, 0.0));
+        doc.add_entity(EntityType::Insert(Insert::new(
+            "NOTE",
+            Vector3::new(600.0, 500.0, 0.0),
+        )))
+        .unwrap();
+
+        let paper = SourcePaper::of(&doc);
+        let frame = Frame::of(&doc, &paper);
+        let used = BTreeSet::from([member]);
+        let runs = vec![vec![(100.0, 200.0), (500.0, 200.0)]];
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &runs);
+        let (strokes, census) = loose.all();
+
+        // 圆和块里的那根线
+        assert_eq!(strokes.len(), 2, "{strokes:?}");
+        assert_eq!(strokes[0].len(), 49);
+        assert_eq!(strokes[1], vec![(600.0, 500.0), (610.0, 500.0)]);
+        assert_eq!(census.hidden_entities, 1);
+        assert_eq!(census.off_sheet_entities, 1);
+        // 纸边、内框、标题栏四根线，和画在标题栏里的那根
+        assert_eq!(census.frame_entities, 7);
+        let mut unknown = 0;
+        let entity = doc.get_entity(Handle::new(vessel)).unwrap();
+        assert_eq!(loose.of(entity, &mut unknown).0, Fate::Carried);
+    }
+
+    /// 填充只带边界：三条边画的实心箭头接成一圈；顺时针的圆弧边按顺时针走。
+    #[test]
+    fn a_fill_is_carried_as_its_outline() {
+        use document::entities::{BoundaryPath, CircularArcEdge, Hatch, LineEdge};
+        use std::f64::consts::FRAC_PI_2;
+
+        let edge = |a: (f64, f64), b: (f64, f64)| {
+            BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(a.0, a.1),
+                end: Vector2::new(b.0, b.1),
+            })
+        };
+        let mut arrow = BoundaryPath::new();
+        arrow.add_edge(edge((0.0, 0.0), (4.0, 1.0)));
+        arrow.add_edge(edge((4.0, 1.0), (4.0, -1.0)));
+        arrow.add_edge(edge((4.0, -1.0), (0.0, 0.0)));
+        // 顺时针的四分之一圆：从正上方走到正右方，按负角存
+        let mut bowl = BoundaryPath::new();
+        bowl.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(10.0, 0.0),
+            radius: 2.0,
+            start_angle: -FRAC_PI_2,
+            end_angle: 0.0,
+            counter_clockwise: false,
+        }));
+        let mut hatch = Hatch::new();
+        hatch.paths = vec![arrow, bowl];
+        let doc = Document::new();
+        let mut strokes = Vec::new();
+        let mut unknown = 0;
+        entity_strokes(
+            &doc,
+            &EntityType::Hatch(Box::new(hatch)),
+            0,
+            &mut strokes,
+            &mut unknown,
+        );
+
+        assert_eq!(unknown, 0);
+        assert_eq!(strokes.len(), 2);
+        assert_eq!(
+            strokes[0],
+            vec![(0.0, 0.0), (4.0, 1.0), (4.0, -1.0), (0.0, 0.0)]
+        );
+        let (first, last) = (strokes[1][0], strokes[1][strokes[1].len() - 1]);
+        assert!((first.0 - 10.0).abs() < 1e-9 && (first.1 - 2.0).abs() < 1e-9);
+        assert!((last.0 - 12.0).abs() < 1e-9 && last.1.abs() < 1e-9);
+        // 走的是右上那四分之一圈
+        assert!(strokes[1]
+            .iter()
+            .all(|p| p.0 >= 10.0 - 1e-9 && p.1 >= -1e-9));
+    }
+
+    #[test]
+    fn a_stroke_is_written_without_crowded_points_and_in_pieces_when_too_long() {
+        assert!(page_strokes([(1.0, 1.0), (1.0, 1.0)]).is_empty());
+        assert_eq!(
+            page_strokes([(0.0, 0.0), (0.0, 0.0), (5.0, 0.0), (5.0, 5.0)]),
+            vec![vec![(0.0, 0.0), (5.0, 0.0), (5.0, 5.0)]]
+        );
+        let long: Vec<(f64, f64)> = (0..4500).map(|k| (f64::from(k), 0.0)).collect();
+        let pieces = page_strokes(long);
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].len(), MAX_STROKE_POINTS);
+        assert_eq!(pieces[0].last(), pieces[1].first());
+        assert_eq!(pieces[2].last(), Some(&(4499.0, 0.0)));
+    }
+}

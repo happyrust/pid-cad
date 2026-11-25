@@ -22,6 +22,8 @@ pub mod isolate;
 pub mod layout_audit;
 pub mod line_list;
 pub mod loops;
+#[cfg(not(target_arch = "wasm32"))]
+mod loose;
 pub mod nozzle;
 pub mod opc;
 pub mod package;
@@ -188,6 +190,8 @@ pub use find::{match_query_rank, search_pid_entities, PidFindHit, PidFindKind};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use layout_audit::{audit_sheet_layout, SheetLayoutAudit, SourceGraphic};
+#[cfg(not(target_arch = "wasm32"))]
+pub use loose::LooseCensus;
 
 pub use drc::{audit_sheet_drc, DrcFinding, DrcKind, DrcSeverity, DrcSummary, SheetDrcReport};
 

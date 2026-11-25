@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::Path;
 
+use document::entities::mtext_format::parse_mtext;
 use document::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
 use document::{Document, EntityType, Handle};
 use pid_parse::parsers::sheet_records::{
@@ -18,7 +19,10 @@ use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 use pid_parse::{build_normalized_geometry, PidSymbolDefinitionRef};
 use serde::Serialize;
 
-use super::sheet_layout::{placed, symbol_graphic, PlacedLabel, Rect, SourcePaper};
+use super::loose::{
+    arc_stroke, entity_strokes, is_shown, lies_on_runs, Frame, LooseCensus, Stroke,
+};
+use super::sheet_layout::{as_written, symbol_graphic, PlacedLabel, Rect, SourcePaper, LEGIBLE_MM};
 use crate::io::pid_write::load_seed_from_bytes;
 
 /// 原图的线每隔这么远取一个点，页面毫米。
@@ -282,13 +286,18 @@ fn stray(
     }
 }
 
-/// 原图画的线有多少出现在导出图里，按识别成符号的、管线、其余分开数。
-/// 其余的包括图框、标题栏和没识别的图形。文字不在这里数。
+/// 原图画的东西有多少出现在导出图里。线条按识别成符号的、管线、图框和标题栏、其余分开数，
+/// 文字另数。原图里看不见的（图层关着、冻结、不打印）不算。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct CoverageAudit {
     pub symbols: Share,
     pub pipes: Share,
+    /// 图框和标题栏。模板自己有，导出时不带，按说不该出现。
+    pub frame: Share,
+    /// 没识别的图形：罐体轮廓、引线、表格线这些。
     pub others: Share,
+    /// 原图的字，图框标题栏里的不算。导出图里同样内容的字离原图位置不到 5 毫米算出现。
+    pub texts: Share,
     /// 不会取点的实体个数，比如填充和标注。
     pub unsampled_entities: usize,
 }
@@ -318,6 +327,8 @@ pub struct SheetLayoutAudit {
     pub runs: RunAudit,
     pub texts: TextAudit,
     pub coverage: CoverageAudit,
+    /// 导出时带进去的其余图形有多少、哪些没带。导出的一方数的，核对时原样记下。
+    pub loose: LooseCensus,
 }
 
 /// 中位数，空的算 0。会把 `values` 排好序。
@@ -407,6 +418,11 @@ impl Mapping {
         (p.0 * self.scale + self.dx, p.1 * self.scale + self.dy)
     }
 
+    /// 页面上的点在原图里的位置。
+    fn back(&self, p: (f64, f64)) -> (f64, f64) {
+        ((p.0 - self.dx) / self.scale, (p.1 - self.dy) / self.scale)
+    }
+
     /// 原图的图纸贴到页面上。和页面差不多一样大（差 2% 以内）的按原大：左下角离页面原点
     /// 不到 3 毫米的不挪，否则居中；不一样大的等比放大或缩小到刚好放进页面，居中。
     fn paper_onto_page(paper: &SourcePaper, page_mm: (f64, f64)) -> Self {
@@ -489,23 +505,6 @@ impl Mapping {
             dy: ty - sy * scale,
         })
     }
-}
-
-/// 一条折线。
-type Stroke = Vec<(f64, f64)>;
-
-/// 一段圆弧化成的折线。`sweep` 带正负，正的是逆时针。
-fn arc_stroke(center: (f64, f64), radius: f64, from: f64, sweep: f64) -> Stroke {
-    let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).max(1);
-    (0..=steps)
-        .map(|k| {
-            let angle = from + sweep * (k as f64) / (steps as f64);
-            (
-                center.0 + radius * angle.cos(),
-                center.1 + radius * angle.sin(),
-            )
-        })
-        .collect()
 }
 
 /// 符号本体的一个图元画出来的线。文字不算。
@@ -773,14 +772,19 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
     Ok(page)
 }
 
-/// 原图里的一处文字：内容、中心、半宽、方向。
+/// 原图里的一行字：内容、中心、半宽、方向。多行文字一行一条，句柄相同。
 struct SourceText {
     handle: u64,
+    /// 写出来的样子：`%%c` 这类代码已经换成字符，多行文字的格式代码已经去掉。
     value: String,
     centre: (f64, f64),
     /// 这行字一半的宽度，图纸单位。
     half_width: f64,
     rotation: f64,
+    /// 字高，图纸单位。
+    height: f64,
+    /// 原图上看不看得见（按图层）。
+    shown: bool,
 }
 
 /// 原图里一处位号或线号占的地方。
@@ -818,12 +822,14 @@ fn source_texts(doc: &Document) -> Vec<SourceText> {
     let mut out = Vec::new();
     for entity in doc.model_space_entities() {
         let handle = entity.common().handle.value();
+        let shown = is_shown(doc, entity);
         match entity {
             EntityType::Text(text) => {
-                let value = text.value.trim();
-                if value.is_empty() {
+                if text.value.trim().is_empty() {
                     continue;
                 }
+                let value = as_written(text.value.trim());
+                let value = value.as_str();
                 let height = text.height.abs();
                 let factor = if text.width_factor > 0.0 {
                     text.width_factor
@@ -866,216 +872,69 @@ fn source_texts(doc: &Document) -> Vec<SourceText> {
                     centre: (origin.0 + offset.0, origin.1 + offset.1),
                     half_width: width * 0.5,
                     rotation: text.rotation,
+                    height,
+                    shown,
                 });
             }
             EntityType::MText(text) => {
-                let cleaned = text.value.replace("\\P", " ");
-                let value = cleaned.trim();
-                if value.is_empty() {
-                    continue;
-                }
+                // 一段一行；行距是字高的 5/3 乘行距系数
+                let lines: Vec<String> = parse_mtext(&text.value, true)
+                    .paragraphs
+                    .iter()
+                    .map(|paragraph| paragraph.to_plain_text().trim().to_string())
+                    .collect();
                 let height = text.height.abs();
-                let lines = text.value.matches("\\P").count() + 1;
-                let width = if text.extents_width > 0.0 {
-                    text.extents_width
+                let factor = if text.line_spacing_factor > 0.0 {
+                    text.line_spacing_factor
                 } else {
-                    text_width(value, height) / lines as f64
+                    1.0
                 };
-                let tall = if text.extents_height > 0.0 {
-                    text.extents_height
-                } else {
-                    height * 1.4 * lines as f64
-                };
-                let across = match text.attachment_point {
-                    AttachmentPoint::TopLeft
-                    | AttachmentPoint::MiddleLeft
-                    | AttachmentPoint::BottomLeft => width * 0.5,
-                    AttachmentPoint::TopRight
-                    | AttachmentPoint::MiddleRight
-                    | AttachmentPoint::BottomRight => -width * 0.5,
-                    _ => 0.0,
-                };
-                let up = match text.attachment_point {
+                let pitch = height * factor * 5.0 / 3.0;
+                let tall = height + pitch * lines.len().saturating_sub(1) as f64;
+                // 整块字的顶边在对齐点上方多远
+                let top = match text.attachment_point {
                     AttachmentPoint::TopLeft
                     | AttachmentPoint::TopCenter
-                    | AttachmentPoint::TopRight => -tall * 0.5,
+                    | AttachmentPoint::TopRight => 0.0,
                     AttachmentPoint::BottomLeft
                     | AttachmentPoint::BottomCenter
-                    | AttachmentPoint::BottomRight => tall * 0.5,
-                    _ => 0.0,
+                    | AttachmentPoint::BottomRight => tall,
+                    _ => tall * 0.5,
                 };
-                let offset = rotated((across, up), text.rotation);
-                out.push(SourceText {
-                    handle,
-                    value: value.to_string(),
-                    centre: (
-                        text.insertion_point.x + offset.0,
-                        text.insertion_point.y + offset.1,
-                    ),
-                    half_width: width * 0.5,
-                    rotation: text.rotation,
-                });
+                for (row, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let width = text_width(line, height);
+                    let across = match text.attachment_point {
+                        AttachmentPoint::TopLeft
+                        | AttachmentPoint::MiddleLeft
+                        | AttachmentPoint::BottomLeft => width * 0.5,
+                        AttachmentPoint::TopRight
+                        | AttachmentPoint::MiddleRight
+                        | AttachmentPoint::BottomRight => -width * 0.5,
+                        _ => 0.0,
+                    };
+                    let up = top - height * 0.5 - pitch * row as f64;
+                    let offset = rotated((across, up), text.rotation);
+                    out.push(SourceText {
+                        handle,
+                        value: line.clone(),
+                        centre: (
+                            text.insertion_point.x + offset.0,
+                            text.insertion_point.y + offset.1,
+                        ),
+                        half_width: width * 0.5,
+                        rotation: text.rotation,
+                        height,
+                        shown,
+                    });
+                }
             }
             _ => {}
         }
     }
     out
-}
-
-/// 多段线上带凸度的一段化成点，不含起点。
-fn bulge_points(a: (f64, f64), b: (f64, f64), bulge: f64, out: &mut Stroke) {
-    if bulge.abs() < 1e-9 {
-        out.push(b);
-        return;
-    }
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let k = (1.0 - bulge * bulge) / (4.0 * bulge);
-    let center = ((a.0 + b.0) * 0.5 - dy * k, (a.1 + b.1) * 0.5 + dx * k);
-    let radius = distance(a, center);
-    let from = (a.1 - center.1).atan2(a.0 - center.0);
-    let arc = arc_stroke(center, radius, from, 4.0 * bulge.atan());
-    out.extend(arc.into_iter().skip(1));
-}
-
-/// 原图一个实体画出来的线，图纸单位。块引用展开到块里的实体。
-/// 不会化成线的实体（填充、标注、样条等）记到 `unknown` 里。
-fn entity_strokes(
-    doc: &Document,
-    entity: &EntityType,
-    depth: usize,
-    out: &mut Vec<Stroke>,
-    unknown: &mut usize,
-) {
-    match entity {
-        EntityType::Line(line) => {
-            out.push(vec![(line.start.x, line.start.y), (line.end.x, line.end.y)]);
-        }
-        EntityType::Circle(circle) => {
-            out.push(arc_stroke(
-                (circle.center.x, circle.center.y),
-                circle.radius.abs(),
-                0.0,
-                TAU,
-            ));
-        }
-        EntityType::Arc(arc) => {
-            let mut sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
-            if sweep == 0.0 {
-                sweep = TAU;
-            }
-            out.push(arc_stroke(
-                (arc.center.x, arc.center.y),
-                arc.radius.abs(),
-                arc.start_angle,
-                sweep,
-            ));
-        }
-        EntityType::Ellipse(ellipse) => {
-            let (mx, my) = (ellipse.major_axis.x, ellipse.major_axis.y);
-            let (nx, ny) = (
-                -my * ellipse.minor_axis_ratio,
-                mx * ellipse.minor_axis_ratio,
-            );
-            let mut sweep = (ellipse.end_parameter - ellipse.start_parameter).rem_euclid(TAU);
-            if sweep == 0.0 {
-                sweep = TAU;
-            }
-            let steps = ((sweep / (TAU / 48.0)).ceil() as usize).max(1);
-            out.push(
-                (0..=steps)
-                    .map(|k| {
-                        let t = ellipse.start_parameter + sweep * (k as f64) / (steps as f64);
-                        (
-                            ellipse.center.x + mx * t.cos() + nx * t.sin(),
-                            ellipse.center.y + my * t.cos() + ny * t.sin(),
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        EntityType::LwPolyline(pl) => {
-            let Some(first) = pl.vertices.first() else {
-                return;
-            };
-            let start = (first.location.x, first.location.y);
-            let mut stroke = vec![start];
-            for pair in pl.vertices.windows(2) {
-                bulge_points(
-                    (pair[0].location.x, pair[0].location.y),
-                    (pair[1].location.x, pair[1].location.y),
-                    pair[0].bulge,
-                    &mut stroke,
-                );
-            }
-            if pl.is_closed && pl.vertices.len() > 2 {
-                let last = &pl.vertices[pl.vertices.len() - 1];
-                bulge_points(
-                    (last.location.x, last.location.y),
-                    start,
-                    last.bulge,
-                    &mut stroke,
-                );
-            }
-            out.push(stroke);
-        }
-        EntityType::Polyline2D(pl) => {
-            let Some(first) = pl.vertices.first() else {
-                return;
-            };
-            let start = (first.location.x, first.location.y);
-            let mut stroke = vec![start];
-            for pair in pl.vertices.windows(2) {
-                bulge_points(
-                    (pair[0].location.x, pair[0].location.y),
-                    (pair[1].location.x, pair[1].location.y),
-                    pair[0].bulge,
-                    &mut stroke,
-                );
-            }
-            if pl.flags.is_closed() && pl.vertices.len() > 2 {
-                let last = &pl.vertices[pl.vertices.len() - 1];
-                bulge_points(
-                    (last.location.x, last.location.y),
-                    start,
-                    last.bulge,
-                    &mut stroke,
-                );
-            }
-            out.push(stroke);
-        }
-        EntityType::Insert(insert) => {
-            if depth >= 4 {
-                return;
-            }
-            let Some(record) = doc.block_records.get(&insert.block_name) else {
-                return;
-            };
-            let base = (record.base_point.x, record.base_point.y);
-            let mut inner = Vec::new();
-            for member in doc.entities_in_block(&insert.block_name) {
-                entity_strokes(doc, member, depth + 1, &mut inner, unknown);
-            }
-            for stroke in inner {
-                out.push(
-                    stroke
-                        .into_iter()
-                        .map(|p| placed(p, base, insert))
-                        .collect(),
-                );
-            }
-        }
-        // 文字另外比；这几种本来就不画线
-        EntityType::Text(_)
-        | EntityType::MText(_)
-        | EntityType::AttributeDefinition(_)
-        | EntityType::AttributeEntity(_)
-        | EntityType::Block(_)
-        | EntityType::BlockEnd(_)
-        | EntityType::Seqend(_)
-        | EntityType::Point(_)
-        | EntityType::Viewport(_) => {}
-        _ => *unknown += 1,
-    }
 }
 
 /// 沿折线每隔 `step` 取一个点，两端都取。
@@ -1137,25 +996,6 @@ impl Grid {
             })
         })
     }
-}
-
-fn distance_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-    let len2 = vx * vx + vy * vy;
-    if len2 <= 1e-18 {
-        return distance(p, a);
-    }
-    let t = (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len2).clamp(0.0, 1.0);
-    distance(p, (a.0 + t * vx, a.1 + t * vy))
-}
-
-/// 这条线是不是画在管线上：各个折点都贴着某条管线。
-fn lies_on_runs(stroke: &[(f64, f64)], runs: &[((f64, f64), (f64, f64))], slack: f64) -> bool {
-    !stroke.is_empty()
-        && stroke.iter().all(|p| {
-            runs.iter()
-                .any(|(a, b)| distance_to_segment(*p, *a, *b) <= slack)
-        })
 }
 
 /// 把导出的 `.pid` 读回来，和原图 `doc` 比图面。`sources` 是导出时记下的各图形出处，
@@ -1245,6 +1085,7 @@ fn audit_page(
         runs: audit_runs(sources, page, mapping),
         texts: audit_texts(doc, sources, page, mapping),
         coverage: audit_coverage(doc, sources, paper, page, mapping),
+        loose: LooseCensus::default(),
     }
 }
 
@@ -1453,11 +1294,11 @@ fn audit_texts(
 ) -> TextAudit {
     let mut audit = TextAudit::default();
     let drawn = source_texts(doc);
-    let by_handle: BTreeMap<u64, usize> = drawn
-        .iter()
-        .enumerate()
-        .map(|(index, text)| (text.handle, index))
-        .collect();
+    // 多行文字一个句柄下有好几行
+    let mut by_handle: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (index, text) in drawn.iter().enumerate() {
+        by_handle.entry(text.handle).or_default().push(index);
+    }
     // 已经有文字照着写了的原图字，不能再算作别的文字的出处
     let mut spoken_for: BTreeSet<u64> = sources
         .iter()
@@ -1486,7 +1327,14 @@ fn audit_texts(
         let named: Vec<&SourceText> = handles
             .iter()
             .filter_map(|handle| by_handle.get(handle))
-            .map(|index| &drawn[*index])
+            .filter_map(|lines| {
+                // 是多行文字的话，按内容认是哪一行
+                lines
+                    .iter()
+                    .map(|index| &drawn[*index])
+                    .find(|line| line.value == wanted)
+                    .or_else(|| lines.first().map(|index| &drawn[*index]))
+            })
             .collect();
         let lettered = match named.as_slice() {
             [] => {
@@ -1621,49 +1469,113 @@ fn audit_coverage(
             && p.1 <= high.1 + margin
     };
     let on_run = 0.5 * paper.upm;
+    let frame = Frame::of(doc, paper);
+
+    /// 原图一个实体算哪一类。
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Symbol,
+        Pipe,
+        Frame,
+        Loose,
+    }
 
     let mut strokes = Vec::new();
     for entity in doc.model_space_entities() {
+        // 原图里看不见的不算
+        if !is_shown(doc, entity) {
+            continue;
+        }
         strokes.clear();
         entity_strokes(doc, entity, 0, &mut strokes, &mut audit.unsampled_entities);
         if strokes.is_empty() {
             continue;
         }
-        let share = if symbol_members.contains(&entity.common().handle.value()) {
-            &mut audit.symbols
+        let handle = entity.common().handle.value();
+        let kind = if symbol_members.contains(&handle) {
+            Kind::Symbol
         } else if !matches!(entity, EntityType::Insert(_))
             && strokes
                 .iter()
                 .all(|stroke| lies_on_runs(stroke, &run_segments, on_run))
         {
-            &mut audit.pipes
+            Kind::Pipe
+        } else if frame.draws(handle) {
+            Kind::Frame
         } else {
-            &mut audit.others
+            Kind::Loose
         };
         for stroke in &strokes {
             let on_page: Stroke = stroke.iter().map(|p| mapping.apply(*p)).collect();
             points.clear();
             sample(&on_page, SOURCE_STEP_MM, &mut points);
             for point in points.iter().filter(|p| inside(**p)) {
+                let share = match kind {
+                    Kind::Symbol => &mut audit.symbols,
+                    Kind::Pipe => &mut audit.pipes,
+                    Kind::Frame => &mut audit.frame,
+                    // 画进标题栏、画到内框外面的部分，也算图框的
+                    Kind::Loose if !frame.keeps(mapping.back(*point)) => &mut audit.frame,
+                    Kind::Loose => &mut audit.others,
+                };
                 share.count(drawn.near(*point));
             }
         }
     }
     audit.symbols.close();
     audit.pipes.close();
+    audit.frame.close();
     audit.others.close();
+
+    // 原图的字：导出图里同样内容的字，写起的那一头离原图位置不到 5 毫米的算出现
+    let mut taken = vec![false; page.texts.len()];
+    for text in source_texts(doc) {
+        // 关掉的图层上的、小到只剩一个点的、图框标题栏里的都不算
+        let too_small = text.height > 0.0 && text.height * mapping.scale < LEGIBLE_MM;
+        if !text.shown
+            || too_small
+            || !frame.on_sheet(text.centre)
+            || frame.holds(text.centre)
+            || frame.draws(text.handle)
+        {
+            continue;
+        }
+        let lettered = Lettered {
+            centre: text.centre,
+            half_width: text.half_width,
+            rotation: text.rotation,
+        };
+        let nearest = page
+            .texts
+            .iter()
+            .enumerate()
+            .filter(|(index, got)| !taken[*index] && got.text.trim() == text.value)
+            .map(|(index, got)| {
+                let expected = mapping.apply(lettered.end(got.end));
+                (index, distance(got.at, expected))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, offset)| *offset <= TEXT_IN_PLACE_MM);
+        if let Some((index, _)) = nearest {
+            taken[index] = true;
+        }
+        audit.texts.count(nearest.is_some());
+    }
+    audit.texts.close();
     audit
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::loose::bulge_points;
     use super::super::sheet_layout::tests::{border, define_block, line};
     use super::*;
     use crate::io::pid_convert::{
         convert_document_to_dual, promote_semantics_to_author, promote_sheet_to_author,
         save_author_document_to_dual, sync_author_after_edit, ConvertOptions,
     };
-    use document::entities::{Insert, Text};
+    use document::entities::{Insert, Line, Text};
+    use document::tables::layer::Layer;
     use document::types::Vector3;
     use std::path::PathBuf;
 
@@ -1879,6 +1791,58 @@ mod tests {
         assert!(close(with.coverage.others.ratio, 1.0));
     }
 
+    /// 出现率：关掉的图层上的线和字不算；图框单独数，不算进其余图形；原图的字按内容和位置找。
+    #[test]
+    fn coverage_counts_the_frame_apart_and_leaves_out_what_the_drawing_hides() {
+        let mut doc = Document::new();
+        border(&mut doc, (0.0, 0.0, 841.0, 594.0));
+        // 一根没识别的线，导出图里有
+        line(&mut doc, (100.0, 300.0), (200.0, 300.0));
+        // 关掉的图层上的一根线、一处字
+        let mut off = Layer::new("HiddenObjects");
+        off.turn_off();
+        doc.layers.add(off).unwrap();
+        let mut hidden = Line::from_points(
+            Vector3::new(100.0, 450.0, 0.0),
+            Vector3::new(700.0, 450.0, 0.0),
+        );
+        hidden.common.layer = "HiddenObjects".to_string();
+        doc.add_entity(EntityType::Line(hidden)).unwrap();
+        let mut secret =
+            Text::with_value("SECRET", Vector3::new(300.0, 450.0, 0.0)).with_height(3.0);
+        secret.common.layer = "HiddenObjects".to_string();
+        doc.add_entity(EntityType::Text(secret)).unwrap();
+        // 两处说明：一处导出图里照原样写了，一处没写
+        for (value, x) in [("说明", 500.0), ("没写的", 600.0)] {
+            let note = Text::with_value(value, Vector3::new(x, 400.0, 0.0)).with_height(3.0);
+            doc.add_entity(EntityType::Text(note)).unwrap();
+        }
+
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed);
+        let mut page = empty_page((841.0, 594.0));
+        page.strokes.push(vec![(100.0, 300.0), (200.0, 300.0)]);
+        // 左对齐的字：写起的那一头在插入点上方半个字高
+        page.texts.push(PageText {
+            text: "说明".to_string(),
+            at: (500.0, 401.5),
+            rotation: 0.0,
+            end: -1,
+        });
+        let audit = audit_page(&doc, &[], &paper, &page);
+
+        // 100 毫米长的线每 2 毫米取一个点；关掉的那根不在里面
+        assert_eq!(audit.coverage.others.samples, 51, "{audit:?}");
+        assert_eq!(audit.coverage.others.found, 51);
+        // 图框模板自己有，导出的线里没有它
+        assert!(audit.coverage.frame.samples > 1000, "{audit:?}");
+        assert_eq!(audit.coverage.frame.found, 0);
+        assert_eq!(
+            (audit.coverage.texts.samples, audit.coverage.texts.found),
+            (2, 1)
+        );
+    }
+
     /// 原图里竖着写的线号：导出后横着写在别处，位置和方向都算不对；
     /// 照原样写，都算对。
     #[test]
@@ -2008,7 +1972,20 @@ mod tests {
         texts_turned_kept: usize,
         drawn_symbols: Share,
         drawn_pipes: Share,
+        drawn_frame: Share,
         drawn_others: Share,
+        drawn_texts: Share,
+        /// 原图上认出标题栏的图纸张数。
+        title_blocks_found: usize,
+        /// 带进去的其余图形和没带的，各张图加起来。
+        loose_strokes: usize,
+        loose_texts: usize,
+        loose_title_texts: usize,
+        loose_frame_entities: usize,
+        loose_hidden_entities: usize,
+        loose_off_sheet_entities: usize,
+        loose_unsampled_entities: usize,
+        loose_no_room: usize,
         /// 以下是各张图中位数的中位数。
         symbol_offset_mm: f64,
         symbol_size_ratio: f64,
@@ -2070,7 +2047,18 @@ mod tests {
                 t.texts_turned_kept += a.texts.turned_kept;
                 add(&mut t.drawn_symbols, &a.coverage.symbols);
                 add(&mut t.drawn_pipes, &a.coverage.pipes);
+                add(&mut t.drawn_frame, &a.coverage.frame);
                 add(&mut t.drawn_others, &a.coverage.others);
+                add(&mut t.drawn_texts, &a.coverage.texts);
+                t.title_blocks_found += usize::from(a.loose.title_block_found);
+                t.loose_strokes += a.loose.strokes;
+                t.loose_texts += a.loose.texts;
+                t.loose_title_texts += a.loose.title_texts;
+                t.loose_frame_entities += a.loose.frame_entities;
+                t.loose_hidden_entities += a.loose.hidden_entities;
+                t.loose_off_sheet_entities += a.loose.off_sheet_entities;
+                t.loose_unsampled_entities += a.loose.unsampled_entities;
+                t.loose_no_room += a.loose.no_room;
             }
             let having = |count: fn(&SheetLayoutAudit) -> usize,
                           value: fn(&SheetLayoutAudit) -> f64| {
@@ -2185,7 +2173,8 @@ mod tests {
             }
         }
         let sym_dir = opts.sym_library_dir.as_deref().map(Path::new);
-        let audit = audit_sheet_layout(&doc, &dual.sources, pid, sym_dir)?;
+        let mut audit = audit_sheet_layout(&doc, &dual.sources, pid, sym_dir)?;
+        audit.loose = dual.loose.clone();
         let json = serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())?;
         write(format!("{stem}.layout.json"), json.as_bytes())?;
         Ok(audit)
@@ -2193,11 +2182,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t符号图形出现率\t管线出现率\t其余图形出现率\t整体偏移mm\t整体大小比\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2224,6 +2213,11 @@ mod tests {
                 a.coverage.symbols.ratio,
                 a.coverage.pipes.ratio,
                 a.coverage.others.ratio,
+                a.coverage.texts.ratio,
+                a.coverage.frame.ratio,
+                a.loose.strokes,
+                a.loose.texts,
+                a.loose.no_room,
                 a.content_offset_mm.map_or(String::new(), |v| v.to_string()),
                 a.content_size_ratio.map_or(String::new(), |v| v.to_string()),
             ));
