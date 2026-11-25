@@ -65,6 +65,8 @@ pub struct AddedSymbolSpec {
     pub symbol_rel_path: String,
     pub insertion_mm: (f64, f64),
     pub rotation_rad: f64,
+    /// 本体先左右翻转，再旋转。
+    pub mirrored: bool,
     pub scale: f64,
     pub style_ref: u32,
 }
@@ -485,12 +487,14 @@ pub fn apply_increments_to_seed(
             &mut stats.cloned_jsite_ids,
         )?;
         let (sin_v, cos_v) = sym.rotation_rad.sin_cos();
+        let flip = if sym.mirrored { -1.0 } else { 1.0 };
         let rec = encode_igsymbol2d_record(&SymbolRecordParams {
             oid,
             sheet_layer_oid: default_layer,
             style_ref: sym.style_ref,
             jsite_ref: site_id,
-            transform: [cos_v, -sin_v, sin_v, cos_v],
+            // 第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的，读图的一方按这个读。
+            transform: [cos_v * flip, sin_v * flip, -sin_v, cos_v],
             insertion_m: (
                 mm_to_sheet_m(sym.insertion_mm.0),
                 mm_to_sheet_m(sym.insertion_mm.1),
@@ -852,6 +856,7 @@ mod tests {
                 symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".to_string(),
                 insertion_mm: (300.0, 200.0),
                 rotation_rad: 0.0,
+                mirrored: false,
                 scale: 1.0,
                 style_ref: 1,
             }],
@@ -934,6 +939,78 @@ mod tests {
         assert!(!chk.dangling_spacemap_refs.is_empty());
     }
 
+    /// 转了四分之一圈的符号，读图的一方读回来也朝同一边转；镜像的读成 y 比例为负。
+    /// 矩阵第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的。
+    #[test]
+    fn a_symbol_is_written_turned_and_flipped_the_way_a_reader_takes_it() {
+        use pid_parse::PidGraphicKind;
+        use std::f64::consts::FRAC_PI_2;
+
+        let mut pkg = minimal_seed();
+        let turned = |oid: u32, mirrored: bool| AddedSymbolSpec {
+            preferred_oid: Some(oid),
+            symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".to_string(),
+            insertion_mm: (300.0, 200.0),
+            rotation_rad: FRAC_PI_2,
+            mirrored,
+            scale: 1.5,
+            style_ref: 1,
+        };
+        let inc = PidWriteIncrements {
+            symbols: vec![turned(130, false), turned(131, true)],
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+
+        let sheet = &pkg.get_stream("/Sheet6").unwrap().data;
+        let placed = decode_igsymbols(sheet);
+        let written = |oid: u32| placed.iter().find(|p| p.oid == oid).unwrap();
+        let near = |got: [f64; 4], want: [f64; 4]| {
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12)
+        };
+        // 逆时针转四分之一圈：本体的 +x 落在页面的 +y 上，+y 落在页面的 -x 上。
+        assert!(
+            near(written(130).transform, [0.0, 1.0, -1.0, 0.0]),
+            "{:?}",
+            written(130).transform
+        );
+        // 先左右翻转再转：+x 落在页面的 -y 上，+y 还是落在 -x 上。
+        assert!(
+            near(written(131).transform, [0.0, -1.0, -1.0, 0.0]),
+            "{:?}",
+            written(131).transform
+        );
+        assert!((written(131).uniform_scale - 1.5).abs() < 1e-12);
+
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let reread = load_seed_from_bytes(&bytes).unwrap();
+        let geometry = build_normalized_geometry(&reread.parsed);
+        let read = |oid: u32| -> (f64, [f64; 2]) {
+            geometry
+                .entities
+                .iter()
+                .find_map(|entity| match &entity.kind {
+                    PidGraphicKind::SymbolInstance {
+                        rotation, scale, ..
+                    } if entity.graphic_oid == Some(oid) => Some((*rotation, *scale)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("symbol {oid} is not read back"))
+        };
+        let (turn, scale) = read(130);
+        assert!((turn - FRAC_PI_2).abs() < 1e-9, "{turn}");
+        assert!(
+            (scale[0] - 1.5).abs() < 1e-9 && (scale[1] - 1.5).abs() < 1e-9,
+            "{scale:?}"
+        );
+        let (turn, scale) = read(131);
+        assert!((turn + FRAC_PI_2).abs() < 1e-9, "{turn}");
+        assert!(
+            (scale[0] - 1.5).abs() < 1e-9 && (scale[1] + 1.5).abs() < 1e-9,
+            "{scale:?}"
+        );
+    }
+
     #[test]
     #[ignore = "adds geometry, text, real .sym symbol, and attributes to real A1-W-New.pid seed"]
     fn real_a1_seed_incremental_write_and_normalized_geometry_roundtrip() {
@@ -975,6 +1052,7 @@ mod tests {
                 symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".to_string(),
                 insertion_mm: (280.0, 300.0),
                 rotation_rad: 0.0,
+                mirrored: false,
                 scale: 1.0,
                 style_ref: 1,
             }],

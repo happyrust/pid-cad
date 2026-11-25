@@ -18,6 +18,8 @@ use super::export::{
 };
 use super::export::{ConvertOptions, ConvertSheetReport, DeadEndAttribution, PipeNetworkCensus};
 use super::recognize::{recognise_sppid_sheet, ConfidenceSummary, ConfidenceTier, TitleBlockInfo};
+#[cfg(not(target_arch = "wasm32"))]
+use super::sheet_layout::{SheetLayout, SourcePaper, SymbolPlacer};
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_publish::{
     default_class_map, export_drawing_bundle_with_map, parse_sppid_line_number, pipeline_uid,
@@ -1990,15 +1992,15 @@ pub fn save_author_document_to_dual(
 
     struct AuthorSymDraw {
         graphic_oid: u32,
-        at_mm: (f64, f64),
+        at: (f64, f64),
+        graphic: (f64, f64, f64, f64),
+        entity: Handle,
         sym_path: String,
         label: Option<String>,
     }
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
     let mut seg_draws = Vec::new();
-    // 各符号对应的原图实体，和 sym_draws 一一对应，核对图面用
-    let mut sym_handles: Vec<Handle> = Vec::new();
 
     let handles_and_geom: Vec<_> = doc
         .model_space_entities()
@@ -2039,7 +2041,7 @@ pub fn save_author_document_to_dual(
                             line_label: lbl_opt,
                             graphic_oid: Some(goid),
                         });
-                        seg_draws.push((goid, (ax / upm, ay / upm), (bx / upm, by / upm)));
+                        seg_draws.push((goid, (ax, ay), (bx, by)));
                     }
                 }
             } else if !poly_segs.is_empty() {
@@ -2055,7 +2057,7 @@ pub fn save_author_document_to_dual(
                         line_label: lbl.clone(),
                         graphic_oid: Some(goid),
                     });
-                    seg_draws.push((goid, (a.0 / upm, a.1 / upm), (b.0 / upm, b.1 / upm)));
+                    seg_draws.push((goid, a, b));
                 }
             }
             continue;
@@ -2149,7 +2151,6 @@ pub fn save_author_document_to_dual(
         populate_item_tag_attributes(&mut item);
 
         *exported_by_class.entry(sppid_cls.clone()).or_default() += 1;
-        sym_handles.push(h);
         let bbox = pmap
             .get("_bbox")
             .and_then(|v| v.as_str())
@@ -2173,7 +2174,9 @@ pub fn save_author_document_to_dual(
         });
         sym_draws.push(AuthorSymDraw {
             graphic_oid: goid,
-            at_mm: (at.0 / upm, at.1 / upm),
+            at,
+            graphic: bbox,
+            entity: h,
             sym_path,
             label: name_opt.or(tf_txt),
         });
@@ -2260,51 +2263,14 @@ pub fn save_author_document_to_dual(
             .flat_map(|it| it.graphic_oids.iter().copied().map(move |oid| (oid, it)))
             .collect();
 
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for sd in &sym_draws {
-            min_x = min_x.min(sd.at_mm.0);
-            min_y = min_y.min(sd.at_mm.1);
-            max_x = max_x.max(sd.at_mm.0);
-            max_y = max_y.max(sd.at_mm.1);
-        }
-        for &(_, a, b) in &seg_draws {
-            for p in [a, b] {
-                min_x = min_x.min(p.0);
-                min_y = min_y.min(p.1);
-                max_x = max_x.max(p.0);
-                max_y = max_y.max(p.1);
-            }
-        }
-        let margin = 20.0;
-        let avail_w = (page_mm.0 - 2.0 * margin).max(40.0);
-        let avail_h = (page_mm.1 - 2.0 * margin).max(40.0);
-        let fits_directly = min_x.is_finite()
-            && min_x >= 10.0
-            && min_y >= 10.0
-            && max_x <= page_mm.0 - 10.0
-            && max_y <= page_mm.1 - 10.0;
-        let span_x = (max_x - min_x).max(1.0);
-        let span_y = (max_y - min_y).max(1.0);
-        let fit_scale = (avail_w / span_x).min(avail_h / span_y).clamp(0.05, 1.0);
-        let off_x = margin + (avail_w - span_x * fit_scale) * 0.5;
-        let off_y = margin + (avail_h - span_y * fit_scale) * 0.5;
-
-        let map_pt = |pt: (f64, f64)| -> (f64, f64) {
-            if fits_directly || !min_x.is_finite() {
-                (
-                    pt.0.clamp(10.0, (page_mm.0 - 10.0).max(20.0)),
-                    pt.1.clamp(10.0, (page_mm.1 - 10.0).max(20.0)),
-                )
-            } else {
-                (
-                    ((pt.0 - min_x) * fit_scale + off_x).clamp(10.0, (page_mm.0 - 10.0).max(20.0)),
-                    ((pt.1 - min_y) * fit_scale + off_y).clamp(10.0, (page_mm.1 - 10.0).max(20.0)),
-                )
-            }
-        };
+        let layout = SheetLayout::new(&SourcePaper::of(doc), page_mm);
+        let sym_dir = opts
+            .sym_library_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut placer = SymbolPlacer::new(sym_dir.as_deref());
 
         let mut inc = PidWriteIncrements {
             doc_uid: Some(doc_uid.clone()),
@@ -2314,13 +2280,15 @@ pub fn save_author_document_to_dual(
         };
 
         for sd in &sym_draws {
-            let p = map_pt(sd.at_mm);
+            let p = layout.map(sd.at);
+            let pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
             inc.symbols.push(AddedSymbolSpec {
                 preferred_oid: Some(sd.graphic_oid),
                 symbol_rel_path: sd.sym_path.clone(),
-                insertion_mm: p,
-                rotation_rad: 0.0,
-                scale: if fits_directly { 1.0 } else { fit_scale },
+                insertion_mm: pose.insertion_mm,
+                rotation_rad: pose.rotation_rad,
+                mirrored: pose.mirrored,
+                scale: pose.scale,
                 style_ref: line_style_id,
             });
             if let Some(ref lbl) = sd.label {
@@ -2348,11 +2316,11 @@ pub fn save_author_document_to_dual(
             }
         }
 
-        for &(goid, a_mm, b_mm) in &seg_draws {
+        for &(goid, a, b) in &seg_draws {
             inc.lines.push(AddedLineSpec {
                 preferred_oid: Some(goid),
-                start_mm: map_pt(a_mm),
-                end_mm: map_pt(b_mm),
+                start_mm: layout.map(a),
+                end_mm: layout.map(b),
                 style_index: line_style_id,
             });
             if let Some(item) = item_by_goid.get(&goid) {
@@ -2371,12 +2339,6 @@ pub fn save_author_document_to_dual(
             }
         }
 
-        let sym_dir = opts
-            .sym_library_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
         apply_increments_to_seed(seed_pkg, &inc, sym_dir.as_deref())?;
         let raw_pid = PidWriter::write_to_bytes(seed_pkg, &WritePlan::default())
             .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
@@ -2395,17 +2357,13 @@ pub fn save_author_document_to_dual(
     let mut sources = Vec::new();
     if pid_bytes.is_some() {
         use super::layout_audit::SourceGraphic;
-        for ((draw, end), &handle) in sym_draws.iter().zip(&endpoints).zip(&sym_handles) {
-            let at = end.ports.last().copied().unwrap_or((
-                (end.bbox.0 + end.bbox.2) * 0.5,
-                (end.bbox.1 + end.bbox.3) * 0.5,
-            ));
+        for draw in &sym_draws {
             sources.push(SourceGraphic::Symbol {
                 oid: draw.graphic_oid,
-                bbox: end.bbox,
-                at,
-                entity: Some(handle.value()),
-                members: expand_author_member_handles(doc, &[handle])
+                bbox: draw.graphic,
+                at: draw.at,
+                entity: Some(draw.entity.value()),
+                members: expand_author_member_handles(doc, &[draw.entity])
                     .iter()
                     .map(Handle::value)
                     .collect(),
@@ -2414,7 +2372,7 @@ pub fn save_author_document_to_dual(
                 sources.push(SourceGraphic::Text {
                     text: label.clone(),
                     handles: Vec::new(),
-                    near: at,
+                    near: draw.at,
                 });
             }
         }

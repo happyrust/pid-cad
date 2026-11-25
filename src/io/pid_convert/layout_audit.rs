@@ -18,7 +18,7 @@ use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 use pid_parse::{build_normalized_geometry, PidSymbolDefinitionRef};
 use serde::Serialize;
 
-use super::sheet_layout::{placed, Rect, SourcePaper};
+use super::sheet_layout::{placed, symbol_graphic, Rect, SourcePaper};
 use crate::io::pid_write::load_seed_from_bytes;
 
 /// 原图的线每隔这么远取一个点，页面毫米。
@@ -150,8 +150,20 @@ pub struct SymbolFinding {
     pub symbol: Option<String>,
     /// 原图里的定位点，图纸单位。
     pub at: (f64, f64),
+    /// 符号中心离原图图形中心多远；不知道本体的，是插入点离原图图形外框多远。
     pub centre_offset_mm: f64,
     pub size_ratio: Option<f64>,
+    /// 按原图算它该占的范围，和它实际在页面上占的范围，毫米。
+    pub expected_box: (f64, f64, f64, f64),
+    pub page_box: Option<(f64, f64, f64, f64)>,
+    /// 写进 `.pid` 的摆法：插入点、比例、转角（度）、是否镜像。
+    pub insertion_mm: (f64, f64),
+    pub scale: f64,
+    pub turn_deg: f64,
+    pub mirrored: bool,
+    /// 原图块引用的转角（度）。转角对不上时 `turn_off` 为真。
+    pub source_turn_deg: Option<f64>,
+    pub turn_off: bool,
 }
 
 /// 符号和原图比的结果。
@@ -163,7 +175,7 @@ pub struct SymbolAudit {
     pub read_back: usize,
     /// 知道符号本体有多大的：`.pid` 里带着本体，或符号库里有。
     pub with_body: usize,
-    /// 符号中心离原图位置多远。
+    /// 符号中心离原图图形中心多远；不知道本体的，是插入点离原图图形外框多远。
     pub centre_offset_mm: Spread,
     /// 导出的大小比原图的大小，按长边。
     pub size_ratio: RatioSpread,
@@ -180,7 +192,8 @@ pub struct SymbolAudit {
     /// 其中原图带旋转的，和导出后转角与原图一样的。
     pub turned: usize,
     pub turned_kept: usize,
-    /// 全部块引用里：转角和原图一样的、差直角但横竖对得上的、对不上的。
+    /// 全部块引用里：转角和原图一样的、差四分之一圈但横竖对得上的、对不上的。
+    /// 差半圈算对不上：那是朝向反了。
     pub turn_same: usize,
     pub turn_by_shape: usize,
     pub turn_off: usize,
@@ -267,6 +280,10 @@ fn median_of(values: &mut [f64]) -> f64 {
     values[(values.len() - 1) / 2]
 }
 
+fn round_rect(rect: Rect) -> Rect {
+    (r3(rect.0), r3(rect.1), r3(rect.2), r3(rect.3))
+}
+
 fn r3(v: f64) -> f64 {
     if v.is_finite() {
         (v * 1000.0).round() / 1000.0
@@ -285,6 +302,13 @@ fn centre(rect: Rect) -> (f64, f64) {
 
 fn long_side(rect: Rect) -> f64 {
     (rect.2 - rect.0).max(rect.3 - rect.1)
+}
+
+/// 点到矩形的距离，在矩形里面是 0。
+fn distance_to_rect(p: (f64, f64), rect: Rect) -> f64 {
+    let dx = (rect.0 - p.0).max(p.0 - rect.2).max(0.0);
+    let dy = (rect.1 - p.1).max(p.1 - rect.3).max(0.0);
+    dx.hypot(dy)
 }
 
 /// 外框是横的（1）、竖的（-1），还是差不多方的（0）。
@@ -334,11 +358,21 @@ impl Mapping {
         (p.0 * self.scale + self.dx, p.1 * self.scale + self.dy)
     }
 
-    /// 把原图图纸等比放大或缩小到刚好放进页面，居中。
+    /// 原图的图纸贴到页面上。和页面差不多一样大（差 2% 以内）的按原大：左下角离页面原点
+    /// 不到 3 毫米的不挪，否则居中；不一样大的等比放大或缩小到刚好放进页面，居中。
     fn paper_onto_page(paper: &SourcePaper, page_mm: (f64, f64)) -> Self {
         let (w, h) = paper.size_mm();
+        let upm = paper.upm.max(1e-9);
         let fit = (page_mm.0 / w.max(1e-9)).min(page_mm.1 / h.max(1e-9));
-        let scale = fit / paper.upm.max(1e-9);
+        let same_size = (fit - 1.0).abs() <= 0.02;
+        if same_size && (paper.rect.0 / upm).abs() <= 3.0 && (paper.rect.1 / upm).abs() <= 3.0 {
+            return Self {
+                scale: 1.0 / upm,
+                dx: 0.0,
+                dy: 0.0,
+            };
+        }
+        let scale = if same_size { 1.0 } else { fit } / upm;
         let (cx, cy) = centre(paper.rect);
         Self {
             scale,
@@ -502,7 +536,8 @@ fn library_strokes(library: &Path, rel_path: &str) -> Option<Vec<Stroke>> {
 
 /// 读回来的一个符号。
 struct PageSymbol {
-    /// 2×2 摆放矩阵，按行。
+    /// 2×2 摆放矩阵：第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的。
+    /// 和 pid-parse 拆转角、比例的读法一致，程序打开 `.pid` 画符号也按这个来。
     transform: [f64; 4],
     insertion_mm: (f64, f64),
     scale: f64,
@@ -515,12 +550,12 @@ struct PageSymbol {
 }
 
 impl PageSymbol {
-    /// 页面上的位置 = 插入点 + 比例 · 矩阵 · 本体上的点。
+    /// 页面上的位置 = 插入点 + 比例 · (x · 第一行 + y · 第二行)。
     fn on_page(&self, p: (f64, f64)) -> (f64, f64) {
         let [a, b, c, d] = self.transform;
         (
-            self.insertion_mm.0 + self.scale * (a * p.0 + b * p.1),
-            self.insertion_mm.1 + self.scale * (c * p.0 + d * p.1),
+            self.insertion_mm.0 + self.scale * (a * p.0 + c * p.1),
+            self.insertion_mm.1 + self.scale * (b * p.0 + d * p.1),
         )
     }
 
@@ -532,9 +567,9 @@ impl PageSymbol {
             .collect()
     }
 
-    /// 转角。矩阵是“先左右翻转再转”，第二列不受翻转影响。
+    /// 转角。矩阵是“先左右翻转再转”，y 轴那一行不受翻转影响。
     fn rotation(&self) -> f64 {
-        (-self.transform[1]).atan2(self.transform[3])
+        (-self.transform[2]).atan2(self.transform[3])
     }
 
     fn mirrored(&self) -> bool {
@@ -1063,12 +1098,15 @@ fn audit_page(
     let mut pairs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     for source in sources {
         match source {
-            SourceGraphic::Symbol { oid, bbox, at, .. } => {
+            SourceGraphic::Symbol {
+                oid, bbox, entity, ..
+            } => {
                 if let Some(symbol) = page.symbols.get(oid) {
-                    match symbol.page_box {
-                        Some(on_page) => pairs.push((centre(*bbox), centre(on_page))),
-                        None => pairs.push((*at, symbol.insertion_mm)),
-                    }
+                    // 是块引用的，以块引用自己画出来的范围为准
+                    let graphic = symbol_graphic(doc, (*entity).map(Handle::new), *bbox);
+                    // 不知道本体有多大时，拿插入点当中心
+                    let got = symbol.page_box.map_or(symbol.insertion_mm, centre);
+                    pairs.push((centre(graphic), got));
                 }
             }
             SourceGraphic::Run { oid, points } => {
@@ -1157,6 +1195,10 @@ fn audit_symbols(
         if symbol.page_box.is_some() {
             audit.with_body += 1;
         }
+        // 是块引用的，以块引用自己画出来的范围为准
+        let bbox = &symbol_graphic(doc, (*entity).map(Handle::new), *bbox);
+        // 这个符号在 findings 里的位置，后面补转角用
+        let mut slot: Option<usize> = None;
 
         // 横竖：原图的外框和页面上的外框都明显是横的或竖的才比
         let mut lies_alike = None;
@@ -1178,12 +1220,15 @@ fn audit_symbols(
             );
             let expected: Rect = (low.0, low.1, high.0, high.1);
             let expected_long = long_side(expected).max(1e-9);
-            // 不知道本体有多大时，只能拿插入点当中心
-            let (got_centre, ratio) = match symbol.page_box {
-                Some(on_page) => (centre(on_page), Some(long_side(on_page) / expected_long)),
-                None => (symbol.insertion_mm, None),
+            // 不知道本体有多大时，只看插入点离原图图形的外框多远：
+            // 符号的原点不一定在图形正中，落在外框里就算到位
+            let (offset, ratio) = match symbol.page_box {
+                Some(on_page) => (
+                    distance(centre(on_page), centre(expected)),
+                    Some(long_side(on_page) / expected_long),
+                ),
+                None => (distance_to_rect(symbol.insertion_mm, expected), None),
             };
-            let offset = distance(got_centre, centre(expected));
             offsets.push(offset);
             if let Some(ratio) = ratio {
                 ratios.push(ratio);
@@ -1199,7 +1244,16 @@ fn audit_symbols(
                 at: *at,
                 centre_offset_mm: r3(offset),
                 size_ratio: ratio.map(r3),
+                expected_box: round_rect(expected),
+                page_box: symbol.page_box.map(round_rect),
+                insertion_mm: (r3(symbol.insertion_mm.0), r3(symbol.insertion_mm.1)),
+                scale: r3(symbol.scale),
+                turn_deg: r3(symbol.rotation().to_degrees()),
+                mirrored: symbol.mirrored(),
+                source_turn_deg: None,
+                turn_off: false,
             });
+            slot = Some(findings.len() - 1);
         }
 
         // 不管整体摆在哪，按导出图自己的整体比例再比一遍
@@ -1232,13 +1286,16 @@ fn audit_symbols(
         let source_turn = insert.rotation + if sy < 0.0 { PI } else { 0.0 };
         let source_flip = (sx < 0.0) != (sy < 0.0);
         let same = angle_gap(symbol.rotation(), source_turn) <= TURN_SLACK;
+        if let Some(index) = slot {
+            findings[index].source_turn_deg = Some(r3(source_turn.to_degrees()));
+        }
         if angle_gap(source_turn, 0.0) > TURN_SLACK {
             audit.turned += 1;
             if same {
                 audit.turned_kept += 1;
             }
         }
-        let by_quarters = [FRAC_PI_2, PI, 3.0 * FRAC_PI_2]
+        let by_quarters = [FRAC_PI_2, 3.0 * FRAC_PI_2]
             .iter()
             .any(|quarter| angle_gap(symbol.rotation() - source_turn, *quarter) <= TURN_SLACK);
         if same {
@@ -1247,6 +1304,9 @@ fn audit_symbols(
             audit.turn_by_shape += 1;
         } else {
             audit.turn_off += 1;
+            if let Some(index) = slot {
+                findings[index].turn_off = true;
+            }
         }
         match (source_flip, symbol.mirrored()) {
             (true, true) => {
@@ -1258,8 +1318,13 @@ fn audit_symbols(
             (false, false) => {}
         }
     }
-    findings.sort_by(|a, b| b.centre_offset_mm.total_cmp(&a.centre_offset_mm));
-    findings.truncate(5);
+    // 转角对不上的排前面，其余按偏差从大到小
+    findings.sort_by(|a, b| {
+        b.turn_off
+            .cmp(&a.turn_off)
+            .then(b.centre_offset_mm.total_cmp(&a.centre_offset_mm))
+    });
+    findings.truncate(8);
     audit.worst = findings;
     audit.centre_offset_mm = Spread::of(offsets);
     audit.size_ratio = RatioSpread::of(ratios);
@@ -1511,16 +1576,16 @@ mod tests {
     fn sheet_with_a_turned_valve() -> (Document, Vec<SourceGraphic>) {
         let mut doc = Document::new();
         border(&mut doc, (0.0, 0.0, 841.0, 594.0));
-        // 阀门块横着画，长 6，基点在中间
-        define_block(&mut doc, "VALVE", (-3.0, 0.0, 3.0, 0.0));
+        // 阀门块横着画，长 6，基点离左端 1：不对称，转反了看得出来
+        define_block(&mut doc, "VALVE", (-1.0, 0.0, 5.0, 0.0));
         let valve = Insert::new("VALVE", Vector3::new(400.0, 300.0, 0.0)).with_rotation(FRAC_PI_2);
         let handle = doc.add_entity(EntityType::Insert(valve)).unwrap().value();
         line(&mut doc, (100.0, 200.0), (300.0, 200.0));
         let sources = vec![
             SourceGraphic::Symbol {
                 oid: 200,
-                // 转了 90 度以后是竖的一笔
-                bbox: (400.0, 297.0, 400.0, 303.0),
+                // 逆时针转了 90 度以后是竖的一笔，从基点下面 1 到上面 5
+                bbox: (400.0, 299.0, 400.0, 305.0),
                 at: (400.0, 300.0),
                 entity: Some(handle),
                 members: vec![handle],
@@ -1575,7 +1640,7 @@ mod tests {
         }
     }
 
-    /// 原图的阀门转了 90 度。导出时转角写成 0，核对结果里方向就对不上；
+    /// 原图的阀门逆时针转了 90 度。导出时转角写成 0，或者朝反方向转，核对结果里都对不上；
     /// 按原图的转角写，就对得上。
     #[test]
     fn a_symbol_written_unturned_is_told_from_one_turned_as_the_drawing_turns_it() {
@@ -1587,7 +1652,7 @@ mod tests {
         page.runs.insert(201, vec![(100.0, 200.0), (300.0, 200.0)]);
         page.symbols.insert(
             200,
-            page_symbol([1.0, 0.0, 0.0, 1.0], (400.0, 300.0), (-3.0, 0.0, 3.0, 0.0)),
+            page_symbol([1.0, 0.0, 0.0, 1.0], (400.0, 300.0), (-1.0, 0.0, 5.0, 0.0)),
         );
         let unturned = audit_page(&doc, &sources, &paper, &page);
         assert_eq!(unturned.reference, "paper");
@@ -1607,9 +1672,34 @@ mod tests {
         assert_eq!(unturned.symbols.turn_off, 1);
         assert!(unturned.runs.offset_mm.max < 1e-6, "{unturned:?}");
 
+        // 顺时针转：本体的 +x 落在页面的 -y 上，竖是竖了，朝向反了，也偏了 4 毫米
         page.symbols.insert(
             200,
-            page_symbol([0.0, -1.0, 1.0, 0.0], (400.0, 300.0), (-3.0, 0.0, 3.0, 0.0)),
+            page_symbol([0.0, -1.0, 1.0, 0.0], (400.0, 300.0), (-1.0, 0.0, 5.0, 0.0)),
+        );
+        let backwards = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!(
+            (backwards.symbols.lying, backwards.symbols.lying_kept),
+            (1, 1)
+        );
+        assert_eq!(
+            (backwards.symbols.turned, backwards.symbols.turned_kept),
+            (1, 0)
+        );
+        assert_eq!(
+            (backwards.symbols.turn_same, backwards.symbols.turn_off),
+            (0, 1)
+        );
+        assert_eq!(backwards.symbols.in_place, 0);
+        assert!(
+            close(backwards.symbols.centre_offset_mm.max, 4.0),
+            "{backwards:?}"
+        );
+
+        // 逆时针转：本体的 +x 落在页面的 +y 上
+        page.symbols.insert(
+            200,
+            page_symbol([0.0, 1.0, -1.0, 0.0], (400.0, 300.0), (-1.0, 0.0, 5.0, 0.0)),
         );
         let turned = audit_page(&doc, &sources, &paper, &page);
         assert_eq!((turned.symbols.lying, turned.symbols.lying_kept), (1, 1));
@@ -1628,7 +1718,7 @@ mod tests {
         page.runs.insert(201, vec![(100.0, 200.0), (300.0, 200.0)]);
         page.symbols.insert(
             200,
-            page_symbol([0.0, -1.0, 1.0, 0.0], (430.0, 300.0), (-0.6, 0.0, 0.6, 0.0)),
+            page_symbol([0.0, 1.0, -1.0, 0.0], (430.0, 301.6), (-0.2, 0.0, 1.0, 0.0)),
         );
         let audit = audit_page(&doc, &sources, &paper, &page);
         assert_eq!(audit.symbols.in_place, 0);
@@ -1903,6 +1993,14 @@ mod tests {
         write(format!("{stem}.pid"), pid)?;
         write(format!("{stem}_Data.xml"), &dual.publish.data_xml)?;
         write(format!("{stem}_Meta.xml"), &dual.publish.meta_xml)?;
+        if std::env::var_os("OCS_PID_LAYOUT_AUDIT_PLOT").is_some() {
+            // 顺带出一张 PDF，看图用；出不来不算这张图失败
+            let drawing = dir.join(format!("{stem}.pid"));
+            let target = dir.join(format!("{stem}.pidplot.pdf"));
+            if let Err(e) = crate::io::pid_pdf::plot_pdf(&drawing, &target) {
+                println!("{stem}: PDF 出图失败：{e}");
+            }
+        }
         let sym_dir = opts.sym_library_dir.as_deref().map(Path::new);
         let audit = audit_sheet_layout(&doc, &dual.sources, pid, sym_dir)?;
         let json = serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())?;
@@ -1955,7 +2053,8 @@ mod tests {
     /// - `OCS_PID_SEED_ZIP`：种子模板
     /// - `OCS_PID_SYM_DIR`：符号库目录，可以不给
     /// - `OCS_PID_LAYOUT_AUDIT_OUT`：结果目录
-    /// - `OCS_PID_LAYOUT_AUDIT_ONLY`：只跑文件名里带这段字的图，可以不给
+    /// - `OCS_PID_LAYOUT_AUDIT_ONLY`：只跑文件名里带这段字的图，多段用 `;` 隔开，可以不给
+    /// - `OCS_PID_LAYOUT_AUDIT_PLOT`：设了就给每张导出的 `.pid` 再出一张 PDF，可以不给
     #[test]
     #[ignore = "在真实图纸上导出 .pid 并和原图比图面，结果写到 OCS_PID_LAYOUT_AUDIT_OUT"]
     fn real_sheets_layout_audit() {
@@ -1987,7 +2086,12 @@ mod tests {
             collect_drawings(Path::new(part), &mut files);
         }
         if let Some(only) = &only {
-            files.retain(|f| f.to_string_lossy().contains(only.as_str()));
+            files.retain(|f| {
+                let name = f.to_string_lossy();
+                only.split(';')
+                    .map(str::trim)
+                    .any(|part| !part.is_empty() && name.contains(part))
+            });
         }
         assert!(!files.is_empty(), "没有找到图纸：{sheets}");
 

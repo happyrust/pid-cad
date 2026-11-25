@@ -13,6 +13,8 @@ use super::recognize::{
     recognise_sppid_sheet, ConfidenceSummary, ConfidenceThresholds, ConfidenceTier, PipeLabelHit,
     PipeSegmentHit, SheetRecognition, TitleBlockInfo,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::sheet_layout::{SheetLayout, SourcePaper, SymbolPlacer};
 use crate::io::pid_publish::{
     default_class_map, export_drawing_bundle_with_map, is_valid_hex32, load_class_map_from_json,
     parse_sppid_line_number, pipeline_uid, populate_item_tag_attributes, synthesize_piping_network,
@@ -1183,44 +1185,6 @@ pub fn convert_document_to_publish(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn measure_doc_extent_mm(doc: &Document) -> (f64, f64) {
-    let upm = crate::io::pid_legend::guess_units_per_mm(doc).max(1e-6);
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut consider = |x: f64, y: f64| {
-        if x.is_finite() && y.is_finite() && x.abs() < 1e7 && y.abs() < 1e7 {
-            min_x = min_x.min(x / upm);
-            min_y = min_y.min(y / upm);
-            max_x = max_x.max(x / upm);
-            max_y = max_y.max(y / upm);
-        }
-    };
-    for ent in doc.model_space_entities() {
-        match ent {
-            document::EntityType::Insert(ins) => consider(ins.insert_point.x, ins.insert_point.y),
-            document::EntityType::Line(ln) => {
-                consider(ln.start.x, ln.start.y);
-                consider(ln.end.x, ln.end.y);
-            }
-            document::EntityType::LwPolyline(pl) => {
-                for v in &pl.vertices {
-                    consider(v.location.x, v.location.y);
-                }
-            }
-            document::EntityType::Text(t) => consider(t.insertion_point.x, t.insertion_point.y),
-            _ => {}
-        }
-    }
-    if min_x.is_finite() && max_x >= min_x {
-        ((max_x - min_x).max(1.0), (max_y - min_y).max(1.0))
-    } else {
-        (841.0, 594.0)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn load_configured_seed(
     doc: &Document,
     opts: &ConvertOptions,
@@ -1253,16 +1217,7 @@ pub(super) fn load_configured_seed(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
     {
-        let (w_mm, h_mm) = measure_doc_extent_mm(doc);
-        let preferred = if w_mm <= 430.0 && h_mm <= 305.0 {
-            "A3-W-New.pid"
-        } else if w_mm <= 605.0 && h_mm <= 430.0 {
-            "A2-W-New.pid"
-        } else if w_mm <= 855.0 && h_mm <= 605.0 {
-            "A1-W-New.pid"
-        } else {
-            "A0-W-New.pid"
-        };
+        let preferred = SourcePaper::of(doc).template_name();
         let available = list_seeds_in_refdata_zip(path)?;
         let chosen = available
             .iter()
@@ -1327,84 +1282,6 @@ pub(super) fn pick_seed_style_ids(seed: &pid_parse::PidPackage) -> (u32, u32) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct SheetCoordMapper {
-    upm: f64,
-    scale: f64,
-    offset_x_mm: f64,
-    offset_y_mm: f64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl SheetCoordMapper {
-    fn from_state_and_page(state: &CoreConversionState, page_mm: (f64, f64)) -> Self {
-        let upm = state.rec.units_per_mm.max(1e-6);
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut add_pt = |pt: (f64, f64)| {
-            let x = pt.0 / upm;
-            let y = pt.1 / upm;
-            if x.is_finite() && y.is_finite() {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        };
-        for ps in &state.placed_symbols {
-            add_pt(state.rec.symbols[ps.sym_idx].at);
-        }
-        for pr in &state.placed_runs {
-            for &p in &pr.points {
-                add_pt(p);
-            }
-        }
-        for lb in &state.rec.pipe_labels {
-            add_pt(lb.at);
-        }
-
-        if !min_x.is_finite() || max_x < min_x {
-            return Self {
-                upm,
-                scale: 1.0,
-                offset_x_mm: 0.0,
-                offset_y_mm: 0.0,
-            };
-        }
-
-        let margin = 10.0;
-        let (pw, ph) = page_mm;
-        if min_x >= 2.0 && min_y >= 2.0 && max_x <= pw - 2.0 && max_y <= ph - 2.0 {
-            return Self {
-                upm,
-                scale: 1.0,
-                offset_x_mm: 0.0,
-                offset_y_mm: 0.0,
-            };
-        }
-
-        let span_x = (max_x - min_x).max(1.0);
-        let span_y = (max_y - min_y).max(1.0);
-        let avail_w = (pw - 2.0 * margin).max(50.0);
-        let avail_h = (ph - 2.0 * margin).max(50.0);
-        let fit_scale = (avail_w / span_x).min(avail_h / span_y).min(1.0);
-        Self {
-            upm,
-            scale: fit_scale,
-            offset_x_mm: margin - min_x * fit_scale,
-            offset_y_mm: margin - min_y * fit_scale,
-        }
-    }
-
-    fn map_pt(&self, dxf_pt: (f64, f64)) -> (f64, f64) {
-        let x_mm = (dxf_pt.0 / self.upm) * self.scale + self.offset_x_mm;
-        let y_mm = (dxf_pt.1 / self.upm) * self.scale + self.offset_y_mm;
-        (x_mm, y_mm)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn compute_representation_uid_map(
     dwg: &ExportDrawing,
 ) -> BTreeMap<(String, u32), String> {
@@ -1458,7 +1335,14 @@ pub fn convert_document_to_dual(
 
     let seed_geom = build_normalized_geometry(&seed_pkg.parsed);
     let page_mm = seed_geom.page_dimensions_mm.unwrap_or((841.0, 594.0));
-    let mapper = SheetCoordMapper::from_state_and_page(&state, page_mm);
+    let layout = SheetLayout::new(&SourcePaper::of(doc), page_mm);
+    let sym_dir = opts
+        .sym_library_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut placer = SymbolPlacer::new(sym_dir.as_deref());
     let (line_style_id, text_style_id) = pick_seed_style_ids(&seed_pkg);
     let rep_uid_map = compute_representation_uid_map(&state.dwg);
 
@@ -1478,17 +1362,25 @@ pub fn convert_document_to_dual(
 
     for ps in &state.placed_symbols {
         let sym = &state.rec.symbols[ps.sym_idx];
-        let pt_mm = mapper.map_pt(sym.at);
+        let pt_mm = layout.map(sym.at);
         let rel_sym = sym
             .symbol_path
             .clone()
             .unwrap_or_else(|| format!("Symbols\\{}.sym", sym.source_block));
+        let pose = placer.pose(
+            doc,
+            &layout,
+            &rel_sym,
+            sym.bbox,
+            sym.entity_handle.map(document::Handle::new),
+        );
         inc.symbols.push(AddedSymbolSpec {
             preferred_oid: Some(ps.graphic_oid),
             symbol_rel_path: rel_sym,
-            insertion_mm: pt_mm,
-            rotation_rad: 0.0,
-            scale: mapper.scale,
+            insertion_mm: pose.insertion_mm,
+            rotation_rad: pose.rotation_rad,
+            mirrored: pose.mirrored,
+            scale: pose.scale,
             style_ref: line_style_id,
         });
 
@@ -1519,7 +1411,7 @@ pub fn convert_document_to_dual(
     }
 
     for pr in &state.placed_runs {
-        let mapped_pts: Vec<(f64, f64)> = pr.points.iter().map(|&p| mapper.map_pt(p)).collect();
+        let mapped_pts: Vec<(f64, f64)> = pr.points.iter().map(|&p| layout.map(p)).collect();
         if mapped_pts.len() == 2 {
             inc.lines.push(AddedLineSpec {
                 preferred_oid: Some(pr.graphic_oid),
@@ -1552,7 +1444,7 @@ pub fn convert_document_to_dual(
     }
 
     for lb in &state.rec.pipe_labels {
-        let pt_mm = mapper.map_pt(lb.at);
+        let pt_mm = layout.map(lb.at);
         inc.texts.push(AddedTextSpec {
             preferred_oid: None,
             text: lb.raw_text.clone(),
@@ -1562,12 +1454,6 @@ pub fn convert_document_to_dual(
         });
     }
 
-    let sym_dir = opts
-        .sym_library_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     apply_increments_to_seed(&mut seed_pkg, &inc, sym_dir.as_deref())?;
 
     let pid_bytes = PidWriter::write_to_bytes(&seed_pkg, &WritePlan::default())

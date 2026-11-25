@@ -1,10 +1,16 @@
-//! 原图画在多大的一张图纸上、图纸在图里的什么位置。
+//! 原图的图纸范围，以及原图上的东西落到 `.pid` 页面的哪里。
 //!
-//! 导出的 `.pid` 图面要照原图摆，先要知道原图的图纸范围：图上画了图框就取
-//! 图框，没画就取图上内容的范围。丢在很远处的零散图块不算在内。
+//! 导出的 `.pid` 图面照原图摆：原图的图纸贴到模板的页面上，原图里在图纸三分之一处的
+//! 东西，导出后也在页面三分之一处；符号库里的符号按它所代表的图形来转、镜像、缩放，
+//! 盖住那个图形。丢在很远处的零散图块不算在图纸范围里。
+
+use std::collections::BTreeMap;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::path::{Path, PathBuf};
 
 use document::entities::{Insert, LwPolyline};
-use document::{Document, EntityType};
+use document::{Document, EntityType, Handle};
+use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 
 use crate::io::pid_legend::guess_units_per_mm;
 
@@ -153,12 +159,51 @@ fn insert_box(doc: &Document, insert: &Insert, depth: usize) -> Option<Rect> {
     rect
 }
 
+/// 原图里一个符号的图形范围。是块引用就取块引用自己画出来的范围：识别时给设备的范围会把
+/// 贴着它的线也算进去，不能拿来定符号的大小和位置。不是块引用的用识别给的范围。
+pub(super) fn symbol_graphic(doc: &Document, entity: Option<Handle>, recognised: Rect) -> Rect {
+    entity
+        .and_then(|handle| doc.get_entity(handle))
+        .and_then(|entity| match entity {
+            EntityType::Insert(insert) => insert_box(doc, insert, 0),
+            _ => None,
+        })
+        .unwrap_or(recognised)
+}
+
+/// 标准图幅，横放，毫米。
+const STANDARD_SHEETS_MM: [(f64, f64); 4] = [
+    (1189.0, 841.0),
+    (841.0, 594.0),
+    (594.0, 420.0),
+    (420.0, 297.0),
+];
+
+/// 文件头里记的图形范围，是一张标准图纸那么大、左下角在原点时返回它。
+/// SPPID 导出的图有的不带图框的图形（图框块是空的），文件头记的就是页面。
+fn sheet_in_header(doc: &Document, upm: f64) -> Option<Rect> {
+    let (low, high) = (
+        doc.header.model_space_extents_min,
+        doc.header.model_space_extents_max,
+    );
+    if ![low.x, low.y, high.x, high.y].into_iter().all(sane) {
+        return None;
+    }
+    let (w, h) = ((high.x - low.x) / upm, (high.y - low.y) / upm);
+    let at_origin = (low.x / upm).abs() <= 3.0 && (low.y / upm).abs() <= 3.0;
+    let a_sheet = STANDARD_SHEETS_MM
+        .iter()
+        .any(|(sw, sh)| (w / sw - 1.0).abs() <= 0.01 && (h / sh - 1.0).abs() <= 0.01);
+    (at_origin && a_sheet).then_some((low.x, low.y, high.x, high.y))
+}
+
 /// 原图的图纸，图纸单位。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct SourcePaper {
-    /// 图纸范围。图上画了图框（矩形或图框块）就取图框，否则取图上内容的范围。
+    /// 图纸范围。图上画了图框（矩形或图框块）就取图框；没画的，文件头里记的图形范围是一张
+    /// 标准图纸就取它；都没有就取图上内容的范围。
     pub rect: Rect,
-    /// `rect` 是不是图上画出来的图框。
+    /// `rect` 是不是图纸的边（前两种）。
     pub framed: bool,
     /// 图纸上一毫米对应多少图纸单位。
     pub upm: f64,
@@ -209,6 +254,7 @@ impl SourcePaper {
                 outline = Some(rect);
             }
         }
+        let outline = outline.or_else(|| sheet_in_header(doc, upm).filter(|rect| outlines(*rect)));
         match outline {
             Some(rect) => Self {
                 rect,
@@ -230,6 +276,352 @@ impl SourcePaper {
             (self.rect.3 - self.rect.1) / self.upm,
         )
     }
+
+    /// 这么大的图纸用种子包里的哪个空白模板。
+    pub(super) fn template_name(&self) -> &'static str {
+        let (w, h) = self.size_mm();
+        if w <= 430.0 && h <= 305.0 {
+            "A3-W-New.pid"
+        } else if w <= 605.0 && h <= 430.0 {
+            "A2-W-New.pid"
+        } else if w <= 855.0 && h <= 605.0 {
+            "A1-W-New.pid"
+        } else {
+            "A0-W-New.pid"
+        }
+    }
+}
+
+/// 原图上的点落在模板页面上的位置，毫米，从页面左下角量起。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SheetLayout {
+    upm: f64,
+    scale: f64,
+    offset_mm: (f64, f64),
+}
+
+impl SheetLayout {
+    pub(super) fn new(paper: &SourcePaper, page_mm: (f64, f64)) -> Self {
+        let upm = paper.upm.max(1e-6);
+        let as_drawn = Self {
+            upm,
+            scale: 1.0,
+            offset_mm: (0.0, 0.0),
+        };
+        let (min_x, min_y) = (paper.rect.0 / upm, paper.rect.1 / upm);
+        let (max_x, max_y) = (paper.rect.2 / upm, paper.rect.3 / upm);
+        let (span_x, span_y) = ((max_x - min_x).max(1.0), (max_y - min_y).max(1.0));
+        let (page_w, page_h) = page_mm;
+        let centred = |scale: f64| Self {
+            upm,
+            scale,
+            offset_mm: (
+                (page_w - span_x * scale) * 0.5 - min_x * scale,
+                (page_h - span_y * scale) * 0.5 - min_y * scale,
+            ),
+        };
+        if paper.framed {
+            // 图框贴到页面上：和页面一样大的原样放，不一样大的等比缩放到刚好放满。
+            let fit = (page_w / span_x).min(page_h / span_y);
+            let same_size = (fit - 1.0).abs() <= 0.02;
+            if same_size && min_x.abs() <= 3.0 && min_y.abs() <= 3.0 {
+                return as_drawn;
+            }
+            return centred(if same_size { 1.0 } else { fit });
+        }
+        // 没有图框可依：内容本来就在页面里的原样放，否则居中，放不下就缩小。
+        if min_x >= 2.0 && min_y >= 2.0 && max_x <= page_w - 2.0 && max_y <= page_h - 2.0 {
+            return as_drawn;
+        }
+        let margin = 10.0;
+        let avail_w = (page_w - 2.0 * margin).max(50.0);
+        let avail_h = (page_h - 2.0 * margin).max(50.0);
+        centred((avail_w / span_x).min(avail_h / span_y).min(1.0))
+    }
+
+    pub(super) fn map(&self, point: (f64, f64)) -> (f64, f64) {
+        (
+            point.0 / self.upm * self.scale + self.offset_mm.0,
+            point.1 / self.upm * self.scale + self.offset_mm.1,
+        )
+    }
+
+    /// 一个图纸单位在页面上是多少毫米。
+    pub(super) fn mm_per_unit(&self) -> f64 {
+        self.scale / self.upm
+    }
+
+    /// 整张图在页面上放大或缩小了多少。
+    pub(super) fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+/// 符号库里的符号怎么摆到页面上：
+/// `页面上的点 = 插入点 + 比例 · 旋转 · 镜像 · 本体上的点`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SymbolPose {
+    pub insertion_mm: (f64, f64),
+    pub rotation_rad: f64,
+    /// 本体先左右翻转，再旋转。
+    pub mirrored: bool,
+    pub scale: f64,
+}
+
+/// 一段圆弧的范围：两个端点，加上弧经过的上下左右四个象限点。
+fn arc_extent(
+    center: (f64, f64),
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+    clockwise: bool,
+    rect: &mut Option<Rect>,
+) {
+    let on_arc = |angle: f64| {
+        (
+            center.0 + radius * angle.cos(),
+            center.1 + radius * angle.sin(),
+        )
+    };
+    grow(rect, on_arc(start_angle));
+    grow(rect, on_arc(end_angle));
+    let (from, to) = if clockwise {
+        (end_angle, start_angle)
+    } else {
+        (start_angle, end_angle)
+    };
+    let mut sweep = (to - from).rem_euclid(TAU);
+    if sweep == 0.0 {
+        sweep = TAU;
+    }
+    for quarter in 0..4 {
+        let angle = f64::from(quarter) * FRAC_PI_2;
+        if (angle - from).rem_euclid(TAU) <= sweep {
+            grow(rect, on_arc(angle));
+        }
+    }
+}
+
+/// 符号本体一个图元的范围。
+fn primitive_extent(primitive: &SymbolPrimitive, rect: &mut Option<Rect>) {
+    match primitive {
+        SymbolPrimitive::Line { start, end } => {
+            grow(rect, *start);
+            grow(rect, *end);
+        }
+        SymbolPrimitive::Circle { center, radius } => {
+            grow(rect, (center.0 - radius, center.1 - radius));
+            grow(rect, (center.0 + radius, center.1 + radius));
+        }
+        SymbolPrimitive::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+            clockwise,
+        } => arc_extent(*center, *radius, *start_angle, *end_angle, *clockwise, rect),
+        SymbolPrimitive::Polyline { vertices, .. } => {
+            for vertex in vertices {
+                grow(rect, *vertex);
+            }
+        }
+        // 控制点把曲线围在里面
+        SymbolPrimitive::BSpline { poles, .. } => {
+            for pole in poles {
+                grow(rect, *pole);
+            }
+        }
+        SymbolPrimitive::Boundary { members, .. } => {
+            for member in members {
+                primitive_extent(member, rect);
+            }
+        }
+        // 文字不算，要有字体才量得出
+        SymbolPrimitive::Text { .. } => {}
+    }
+}
+
+/// 符号库里一个符号画出来的范围，毫米，以符号自己的原点为准。
+fn library_extent_mm(library: &Path, rel_path: &str) -> Option<Rect> {
+    let mut file = library.to_path_buf();
+    for part in rel_path
+        .trim()
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+    {
+        if !part.is_empty() {
+            file.push(part);
+        }
+    }
+    if !file.is_file() {
+        return None;
+    }
+    let body = read_symbol_geometry(&file).ok()?;
+    let mut rect = None;
+    for styled in body.displayed_primitives() {
+        primitive_extent(&styled.primitive, &mut rect);
+    }
+    // 符号文件里的坐标是米
+    rect.map(|(x0, y0, x1, y1)| (x0 * 1000.0, y0 * 1000.0, x1 * 1000.0, y1 * 1000.0))
+}
+
+/// 块名是不是就是符号库里这个符号的文件名。SPPID 导出的图是这样：块名是符号文件名的大写，
+/// 文件名开头的空格换成下划线，同一个符号有几种块时后面跟一个序号。
+fn names_the_symbol(block_name: &str, rel_path: &str) -> bool {
+    let file = rel_path.rsplit(['\\', '/']).next().unwrap_or(rel_path);
+    let stem = if file.to_ascii_lowercase().ends_with(".sym") {
+        &file[..file.len() - 4]
+    } else {
+        file
+    };
+    let key = |name: &str| {
+        name.trim()
+            .trim_start_matches('_')
+            .trim()
+            .to_ascii_uppercase()
+    };
+    let (block, symbol) = (key(block_name), key(stem));
+    !symbol.is_empty()
+        && block
+            .strip_prefix(&symbol)
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// 把符号库里的符号摆到它所代表的图形上。每个符号的本体范围只从符号库读一次。
+pub(super) struct SymbolPlacer {
+    library: Option<PathBuf>,
+    extents: BTreeMap<String, Option<Rect>>,
+}
+
+impl SymbolPlacer {
+    pub(super) fn new(library: Option<&Path>) -> Self {
+        Self {
+            library: library.map(Path::to_path_buf),
+            extents: BTreeMap::new(),
+        }
+    }
+
+    fn extent_mm(&mut self, rel_path: &str) -> Option<Rect> {
+        if let Some(known) = self.extents.get(rel_path) {
+            return *known;
+        }
+        let extent = self
+            .library
+            .as_deref()
+            .and_then(|library| library_extent_mm(library, rel_path));
+        self.extents.insert(rel_path.to_string(), extent);
+        extent
+    }
+
+    /// 符号 `rel_path` 盖住图形 `graphic`（识别时给这个符号的图形外框，图纸单位）时该怎么摆。
+    /// `entity` 是原图里对应的实体：是块引用时，转角、镜像和图形范围都照块引用自己的来；
+    /// 块名就是这个符号的文件名时，比例也照它写的来。
+    pub(super) fn pose(
+        &mut self,
+        doc: &Document,
+        layout: &SheetLayout,
+        rel_path: &str,
+        graphic: Rect,
+        entity: Option<Handle>,
+    ) -> SymbolPose {
+        let reference = entity
+            .and_then(|handle| doc.get_entity(handle))
+            .and_then(|entity| match entity {
+                EntityType::Insert(insert) => Some(insert),
+                _ => None,
+            });
+        let graphic = symbol_graphic(doc, entity, graphic);
+        // 上下翻转等于左右翻转再转半圈。
+        let (mut rotation, mirrored) = reference.map_or((0.0, false), |insert| {
+            let (sx, sy) = (insert.x_scale(), insert.y_scale());
+            let half_turn = if sy < 0.0 { PI } else { 0.0 };
+            (insert.rotation + half_turn, (sx < 0.0) != (sy < 0.0))
+        });
+        // 按毫米画的图上，块名就是这个符号的文件名：块引用就是这个符号的摆放，比例和转角照它写的来。
+        // 位置还是拿外框去对：导出的块，基点不一定在符号的原点上。
+        let named = reference.is_some_and(|insert| {
+            (layout.upm - 1.0).abs() < 1e-6 && names_the_symbol(&insert.block_name, rel_path)
+        });
+        let mm_per_unit = layout.mm_per_unit();
+        let (graphic_w, graphic_h) = (
+            (graphic.2 - graphic.0) * mm_per_unit,
+            (graphic.3 - graphic.1) * mm_per_unit,
+        );
+        let centre = layout.map(((graphic.0 + graphic.2) * 0.5, (graphic.1 + graphic.3) * 0.5));
+        let body = self
+            .extent_mm(rel_path)
+            .filter(|body| (body.2 - body.0).max(body.3 - body.1) > 1e-6);
+        let Some(body) = body else {
+            // 符号库里查不到这个符号有多大：放在图形正中，比例跟整张图走。
+            return SymbolPose {
+                insertion_mm: centre,
+                rotation_rad: rotation,
+                mirrored,
+                scale: layout.scale(),
+            };
+        };
+        let (body_w, body_h) = (body.2 - body.0, body.3 - body.1);
+
+        // 哪个方向长：横的（1）、竖的（-1），还是差不多方的（0）。
+        let lies = |w: f64, h: f64| -> i8 {
+            if w > 1.3 * h {
+                1
+            } else if h > 1.3 * w {
+                -1
+            } else {
+                0
+            }
+        };
+        let quarters = (rotation / FRAC_PI_2).round();
+        let on_its_side = (quarters as i64).rem_euclid(2) == 1;
+        if !named && (rotation - quarters * FRAC_PI_2).abs() < 0.02 {
+            // 符号和图形一横一竖，说明原图的图块和符号库的符号画的方向不一样，
+            // 再转四分之一圈让它顺着图形。
+            let body_lies = if on_its_side {
+                -lies(body_w, body_h)
+            } else {
+                lies(body_w, body_h)
+            };
+            let graphic_lies = lies(graphic_w, graphic_h);
+            if body_lies != 0 && graphic_lies != 0 && body_lies != graphic_lies {
+                rotation += FRAC_PI_2;
+            }
+        }
+
+        // 图形在页面上不到一毫米的量不准，比例不从它算。
+        let measured = (graphic_w.max(graphic_h) >= 1.0)
+            .then(|| graphic_w.max(graphic_h) / body_w.max(body_h));
+        // 块引用自己写的比例，换到页面上。图纸按毫米画时它才和符号库的比例是一回事。
+        let stated = reference
+            .filter(|_| (layout.upm - 1.0).abs() < 1e-6)
+            .map(|insert| insert.x_scale().abs() * layout.scale())
+            .filter(|stated| *stated > 0.0);
+        let scale = match (measured, stated) {
+            // 块名就是这个符号：符号库的本体和块里画的不一定一样大，不拿外框去量。
+            (_, Some(stated)) if named => stated,
+            // 块名对不上、大小却差不多的，也当它引的是符号库的符号，比例以块引用写的为准：
+            // 两边外框的量法不一样，只是差不多相等。
+            (Some(measured), Some(stated)) if (measured / stated - 1.0).abs() < 0.12 => stated,
+            (Some(measured), _) => measured,
+            (None, Some(stated)) => stated,
+            (None, None) => layout.scale(),
+        };
+        let scale = scale.clamp(0.02, 100.0);
+
+        // 本体外框的中心对到图形外框的中心
+        let body_x = (body.0 + body.2) * 0.5 * if mirrored { -1.0 } else { 1.0 };
+        let body_y = (body.1 + body.3) * 0.5;
+        let (sin, cos) = rotation.sin_cos();
+        SymbolPose {
+            insertion_mm: (
+                centre.0 - scale * (cos * body_x - sin * body_y),
+                centre.1 - scale * (sin * body_x + cos * body_y),
+            ),
+            rotation_rad: rotation,
+            mirrored,
+            scale,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -238,7 +630,6 @@ pub(super) mod tests {
     use document::entities::{Block, BlockEnd, Line};
     use document::tables::BlockRecord;
     use document::types::{Vector2, Vector3};
-    use document::Handle;
 
     pub(in crate::io::pid_convert) fn line(doc: &mut Document, a: (f64, f64), b: (f64, f64)) {
         let line = Line::from_points(Vector3::new(a.0, a.1, 0.0), Vector3::new(b.0, b.1, 0.0));
@@ -285,12 +676,41 @@ pub(super) mod tests {
         doc.add_entity(EntityType::Line(member)).unwrap();
     }
 
+    /// 一个已经知道某符号本体范围的摆放器，省得读符号库。
+    fn placer_knowing(rel_path: &str, extent: Rect) -> SymbolPlacer {
+        let mut placer = SymbolPlacer::new(None);
+        placer.extents.insert(rel_path.to_string(), Some(extent));
+        placer
+    }
+
+    /// 按这个摆法，本体外框落在页面上的范围。
+    fn laid(pose: &SymbolPose, body: Rect) -> Rect {
+        let (sin, cos) = pose.rotation_rad.sin_cos();
+        let mut rect = None;
+        for (x, y) in [
+            (body.0, body.1),
+            (body.0, body.3),
+            (body.2, body.1),
+            (body.2, body.3),
+        ] {
+            let x = if pose.mirrored { -x } else { x };
+            grow(
+                &mut rect,
+                (
+                    pose.insertion_mm.0 + pose.scale * (cos * x - sin * y),
+                    pose.insertion_mm.1 + pose.scale * (sin * x + cos * y),
+                ),
+            );
+        }
+        rect.unwrap()
+    }
+
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
     }
 
     /// 一张按一毫米一百个单位画的 A3 图，图框外很远处丢着一个图块：
-    /// 图纸范围取图框，不被那个图块带偏。
+    /// 图纸范围取图框，不被那个图块带偏，模板选 A3。
     #[test]
     fn the_paper_is_the_border_the_sheet_draws_and_not_a_block_left_far_off_it() {
         let mut doc = Document::new();
@@ -308,5 +728,290 @@ pub(super) mod tests {
         assert_eq!(paper.rect, (0.0, 0.0, 42_000.0, 29_700.0));
         let (w, h) = paper.size_mm();
         assert!(close(w, 420.0) && close(h, 297.0), "{w} x {h}");
+        assert_eq!(paper.template_name(), "A3-W-New.pid");
+    }
+
+    /// 和页面一样大的图纸原样贴上去；比页面小的图纸放大到贴满，图纸的角对着页面的角。
+    #[test]
+    fn the_paper_is_laid_over_the_page() {
+        let a3 = SourcePaper {
+            rect: (1_000.0, 2_000.0, 43_000.0, 31_700.0),
+            framed: true,
+            upm: 100.0,
+        };
+        let same = SheetLayout::new(&a3, (420.0, 297.0));
+        assert!(close(same.scale(), 1.0));
+        let corner = same.map((1_000.0, 2_000.0));
+        assert!(close(corner.0, 0.0) && close(corner.1, 0.0), "{corner:?}");
+
+        let grown = SheetLayout::new(&a3, (840.0, 594.0));
+        assert!(close(grown.scale(), 2.0));
+        let corner = grown.map((43_000.0, 31_700.0));
+        assert!(
+            close(corner.0, 840.0) && close(corner.1, 594.0),
+            "{corner:?}"
+        );
+        let middle = grown.map((22_000.0, 16_850.0));
+        assert!(
+            close(middle.0, 420.0) && close(middle.1, 297.0),
+            "{middle:?}"
+        );
+    }
+
+    /// 一个转了四分之一圈又镜像的块引用：符号照它的转角和镜像摆，正好盖住它画的图形。
+    #[test]
+    fn a_symbol_takes_the_turn_and_the_flip_of_the_reference_it_stands_for() {
+        let mut doc = Document::new();
+        // 一个长 6 的阀门，原点离左端 1。
+        define_block(&mut doc, "VALVE", (-1.0, 0.0, 5.0, 2.0));
+        let reference = Insert::new("VALVE", Vector3::new(100.0, 50.0, 0.0))
+            .with_scale(-1.0, 1.0, 1.0)
+            .with_rotation(FRAC_PI_2);
+        let handle = doc.add_entity(EntityType::Insert(reference)).unwrap();
+        let EntityType::Insert(reference) = doc.get_entity(handle).unwrap() else {
+            unreachable!()
+        };
+        let graphic = insert_box(&doc, reference, 0).unwrap();
+
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 841.0, 594.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (841.0, 594.0),
+        );
+        let body = (-1.0, 0.0, 5.0, 2.0);
+        let mut placer = placer_knowing("Valves\\Valve.sym", body);
+        let pose = placer.pose(&doc, &layout, "Valves\\Valve.sym", graphic, Some(handle));
+
+        assert!(pose.mirrored);
+        assert!(close(pose.rotation_rad, FRAC_PI_2));
+        assert!(close(pose.scale, 1.0));
+        assert!(
+            close(pose.insertion_mm.0, 100.0) && close(pose.insertion_mm.1, 50.0),
+            "{pose:?}"
+        );
+        let over = laid(&pose, body);
+        for (got, want) in [
+            (over.0, graphic.0),
+            (over.1, graphic.1),
+            (over.2, graphic.2),
+            (over.3, graphic.3),
+        ] {
+            assert!(close(got, want), "{over:?} against {graphic:?}");
+        }
+    }
+
+    /// 散线画的设备，比符号库的符号大一倍，而且符号是横的、它是竖的：
+    /// 符号转成顺着它的方向，放大到它的大小，中心对中心，不管符号自己的原点在哪。
+    #[test]
+    fn a_symbol_is_sized_and_centred_on_loose_geometry() {
+        let doc = Document::new();
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 841.0, 594.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (841.0, 594.0),
+        );
+        // 一个宽 40、高 10 的容器，原点在左下角。
+        let body = (0.0, 0.0, 40.0, 10.0);
+        let graphic = (200.0, 100.0, 220.0, 180.0);
+        let mut placer = placer_knowing("Vessels\\Drum.sym", body);
+        let pose = placer.pose(&doc, &layout, "Vessels\\Drum.sym", graphic, None);
+
+        assert!(!pose.mirrored);
+        assert!(close(pose.rotation_rad, FRAC_PI_2));
+        assert!(close(pose.scale, 2.0));
+        let over = laid(&pose, body);
+        for (got, want) in [
+            (over.0, graphic.0),
+            (over.1, graphic.1),
+            (over.2, graphic.2),
+            (over.3, graphic.3),
+        ] {
+            assert!(close(got, want), "{over:?} against {graphic:?}");
+        }
+    }
+
+    /// 识别给设备的范围把贴着它的线也算了进去，比块引用自己大得多：
+    /// 符号按块引用自己的范围摆，不跟着放大，也不被带偏。块名和符号名不是一回事。
+    #[test]
+    fn a_block_reference_is_measured_by_what_it_draws_itself() {
+        let mut doc = Document::new();
+        define_block(&mut doc, "P-101", (-5.0, -8.0, 5.0, 8.0));
+        let reference = Insert::new("P-101", Vector3::new(300.0, 200.0, 0.0));
+        let handle = doc.add_entity(EntityType::Insert(reference)).unwrap();
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 841.0, 594.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (841.0, 594.0),
+        );
+        let body = (-5.0, -8.0, 5.0, 8.0);
+        let mut placer = placer_knowing("Pumps\\Pump.sym", body);
+        let pose = placer.pose(
+            &doc,
+            &layout,
+            "Pumps\\Pump.sym",
+            (180.0, 130.0, 420.0, 270.0),
+            Some(handle),
+        );
+        assert!(
+            close(pose.scale, 1.0) && close(pose.rotation_rad, 0.0),
+            "{pose:?}"
+        );
+        assert!(
+            close(pose.insertion_mm.0, 300.0) && close(pose.insertion_mm.1, 200.0),
+            "{pose:?}"
+        );
+    }
+
+    /// 缩小的图上一个很小的标注块，图形在页面上不到一毫米，块名和符号名也不是一回事：
+    /// 比例照块引用的比例和整张图的比例来，本体还是对到图形上，哪怕本体画在离符号原点
+    /// 很远的地方。
+    #[test]
+    fn a_tiny_block_on_a_shrunk_sheet_still_lands_on_its_graphic() {
+        let mut doc = Document::new();
+        define_block(&mut doc, "NOTE-7", (107.0, 139.0, 108.2, 140.2));
+        let reference = Insert::new("NOTE-7", Vector3::new(700.0, 400.0, 0.0));
+        let handle = doc.add_entity(EntityType::Insert(reference)).unwrap();
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 1_800.0, 841.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (1_189.0, 841.0),
+        );
+        let shrink = layout.scale();
+        assert!(shrink < 0.67, "{shrink}");
+        let body = (107.0, 139.0, 108.2, 140.2);
+        let mut placer = placer_knowing("Labels\\Remark.sym", body);
+        let pose = placer.pose(
+            &doc,
+            &layout,
+            "Labels\\Remark.sym",
+            (807.0, 539.0, 808.2, 540.2),
+            Some(handle),
+        );
+        assert!(close(pose.scale, shrink), "{pose:?}");
+        let over = laid(&pose, body);
+        let want = layout.map((807.6, 539.6));
+        assert!(
+            close((over.0 + over.2) * 0.5, want.0) && close((over.1 + over.3) * 0.5, want.1),
+            "{over:?} against {want:?}"
+        );
+    }
+
+    /// 块名就是符号的文件名（后面可以跟序号）：比例和转角照块引用写的来。符号库的本体比块里
+    /// 画的多出一截，比例不拿外框去量；位置还是本体外框的中心对图形外框的中心。
+    #[test]
+    fn a_block_named_after_the_symbol_keeps_the_scale_the_reference_states() {
+        let mut doc = Document::new();
+        define_block(&mut doc, "PULSATION DAMPER1", (0.0, 0.0, 6.0, 0.0));
+        let reference = Insert::new("PULSATION DAMPER1", Vector3::new(315.0, 394.0, 0.0))
+            .with_scale(0.5, 0.5, 1.0)
+            .with_rotation(FRAC_PI_2);
+        let handle = doc.add_entity(EntityType::Insert(reference)).unwrap();
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 841.0, 594.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (841.0, 594.0),
+        );
+        // 符号库的本体往左多画了 19
+        let mut placer =
+            placer_knowing("Piping\\Misc\\Pulsation Damper.sym", (-19.0, 0.0, 6.0, 0.0));
+        let pose = placer.pose(
+            &doc,
+            &layout,
+            "Piping\\Misc\\Pulsation Damper.sym",
+            (315.0, 394.0, 315.0, 397.0),
+            Some(handle),
+        );
+        assert!(
+            close(pose.scale, 0.5) && close(pose.rotation_rad, FRAC_PI_2) && !pose.mirrored,
+            "{pose:?}"
+        );
+        // 图形是从 (315, 394) 往上 3 的一笔，中心 (315, 395.5)；本体中心在自己的 (-6.5, 0)，
+        // 转过来再缩一半是往下 3.25。
+        assert!(
+            close(pose.insertion_mm.0, 315.0) && close(pose.insertion_mm.1, 398.75),
+            "{pose:?}"
+        );
+    }
+
+    #[test]
+    fn a_block_name_is_matched_to_the_symbol_file_it_was_exported_from() {
+        let path = "Piping\\Valves\\2 Way Common\\Ball Valve Type 2.sym";
+        assert!(names_the_symbol("BALL VALVE TYPE 2", path));
+        assert!(names_the_symbol("Ball Valve Type 21", path));
+        assert!(!names_the_symbol("BALL VALVE TYPE 1", path));
+        assert!(!names_the_symbol("BALL VALVE TYPE 2 OLD", path));
+        assert!(!names_the_symbol("VALVE", path));
+        // 文件名开头的空格在块名里是下划线
+        assert!(names_the_symbol(
+            "_OFF-UNIT SQ",
+            "Piping/Labels/ Off-Unit SQ.sym"
+        ));
+        assert!(!names_the_symbol("", "Symbols\\.sym"));
+    }
+
+    /// 图上没画图框，文件头里记的图形范围是一张 A1 图纸：图纸范围取它，图上的东西原样落到
+    /// 页面上，不按内容的范围居中或缩小。记的范围不像图纸时不算数。
+    #[test]
+    fn a_sheet_without_a_drawn_border_takes_the_paper_its_header_states() {
+        let mut doc = Document::new();
+        for row in 0..8 {
+            let y = 20.0 + 70.0 * f64::from(row);
+            line(&mut doc, (-5.0, y), (760.0, y));
+        }
+        let unframed = SourcePaper::of(&doc);
+        assert!(!unframed.framed, "{unframed:?}");
+
+        doc.header.model_space_extents_min = Vector3::new(-1.1, -1.6, 0.0);
+        doc.header.model_space_extents_max = Vector3::new(842.5, 595.5, 0.0);
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed, "{paper:?}");
+        assert_eq!(paper.rect, (-1.1, -1.6, 842.5, 595.5));
+        assert_eq!(paper.template_name(), "A1-W-New.pid");
+        let layout = SheetLayout::new(&paper, (841.0, 594.0));
+        let at = layout.map((-5.0, 20.0));
+        assert!(close(at.0, -5.0) && close(at.1, 20.0), "{at:?}");
+
+        doc.header.model_space_extents_max = Vector3::new(772.0, 520.0, 0.0);
+        let odd = SourcePaper::of(&doc);
+        assert!(!odd.framed, "{odd:?}");
+    }
+
+    /// 符号库里没有的符号，放在原图图形的正中，比例跟整张图的比例走。
+    #[test]
+    fn a_symbol_the_library_does_not_hold_stands_on_the_middle_of_its_graphic() {
+        let doc = Document::new();
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 42_000.0, 29_700.0),
+                framed: true,
+                upm: 100.0,
+            },
+            (840.0, 594.0),
+        );
+        let mut placer = SymbolPlacer::new(None);
+        let pose = placer.pose(
+            &doc,
+            &layout,
+            "Symbols\\Unknown.sym",
+            (10_000.0, 10_000.0, 12_000.0, 11_000.0),
+            None,
+        );
+        assert!(close(pose.insertion_mm.0, 220.0) && close(pose.insertion_mm.1, 210.0));
+        assert!(close(pose.scale, 2.0) && close(pose.rotation_rad, 0.0) && !pose.mirrored);
     }
 }
