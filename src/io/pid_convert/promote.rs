@@ -19,7 +19,9 @@ use super::export::{
 use super::export::{ConvertOptions, ConvertSheetReport, DeadEndAttribution, PipeNetworkCensus};
 use super::recognize::{recognise_sppid_sheet, ConfidenceSummary, ConfidenceTier, TitleBlockInfo};
 #[cfg(not(target_arch = "wasm32"))]
-use super::sheet_layout::{SheetLayout, SourcePaper, SymbolPlacer};
+use super::sheet_layout::{
+    LabelWriter, Lettering, PlacedLabel, SheetLayout, SourcePaper, SymbolPlacer,
+};
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_publish::{
     default_class_map, export_drawing_bundle_with_map, parse_sppid_line_number, pipeline_uid,
@@ -1967,7 +1969,7 @@ pub fn save_author_document_to_dual(
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
         apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec,
-        AddedTextSpec, PidWriteIncrements, SeedOidPool,
+        PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{build_normalized_geometry, PidWriter, WritePlan};
 
@@ -1997,8 +1999,12 @@ pub fn save_author_document_to_dual(
         entity: Handle,
         sym_path: String,
         label: Option<String>,
+        /// 原图里属于它的实体：升格时记下的位号文字和画它的那些实体（圆圈仪表圈里的字）。
+        lettered: Vec<u64>,
     }
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
+    // 写进 .pid 的位号文字，核对图面时要知道它们各自照的是原图哪处字
+    let mut placed_labels: Vec<PlacedLabel> = Vec::new();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
     let mut seg_draws = Vec::new();
 
@@ -2172,6 +2178,18 @@ pub fn save_author_document_to_dual(
             bbox,
             ports,
         });
+        let handles_in = |key: &str| -> Vec<u64> {
+            pmap.get(key)
+                .and_then(|v| v.as_str())
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut lettered = handles_in("_tag_handles");
+        lettered.extend(handles_in("_member_handles"));
         sym_draws.push(AuthorSymDraw {
             graphic_oid: goid,
             at,
@@ -2179,6 +2197,7 @@ pub fn save_author_document_to_dual(
             entity: h,
             sym_path,
             label: name_opt.or(tf_txt),
+            lettered,
         });
         dwg.items.push(item);
     }
@@ -2271,6 +2290,9 @@ pub fn save_author_document_to_dual(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let mut placer = SymbolPlacer::new(sym_dir.as_deref());
+        // 位号照原图的字写
+        let lettering = Lettering::of(doc);
+        let mut labels = LabelWriter::new(&lettering, &layout, page_mm, text_style_id);
 
         let mut inc = PidWriteIncrements {
             doc_uid: Some(doc_uid.clone()),
@@ -2280,7 +2302,6 @@ pub fn save_author_document_to_dual(
         };
 
         for sd in &sym_draws {
-            let p = layout.map(sd.at);
             let pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
             inc.symbols.push(AddedSymbolSpec {
                 preferred_oid: Some(sd.graphic_oid),
@@ -2291,15 +2312,7 @@ pub fn save_author_document_to_dual(
                 scale: pose.scale,
                 style_ref: line_style_id,
             });
-            if let Some(ref lbl) = sd.label {
-                inc.texts.push(AddedTextSpec {
-                    preferred_oid: None,
-                    text: lbl.clone(),
-                    insertion_mm: (p.0, (p.1 + 3.0).min(page_mm.1 - 4.0)),
-                    rotation_rad: 0.0,
-                    style_index: text_style_id,
-                });
-            }
+            labels.symbol_label(&sd.lettered, sd.label.as_deref(), sd.at);
             if let Some(item) = item_by_goid.get(&sd.graphic_oid) {
                 let rep_uid = rep_uid_map
                     .get(&(item.uid.clone(), sd.graphic_oid))
@@ -2339,6 +2352,10 @@ pub fn save_author_document_to_dual(
             }
         }
 
+        placed_labels = labels.finish();
+        inc.texts
+            .extend(placed_labels.iter().map(|label| label.spec.clone()));
+
         apply_increments_to_seed(seed_pkg, &inc, sym_dir.as_deref())?;
         let raw_pid = PidWriter::write_to_bytes(seed_pkg, &WritePlan::default())
             .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
@@ -2368,14 +2385,8 @@ pub fn save_author_document_to_dual(
                     .map(Handle::value)
                     .collect(),
             });
-            if let Some(label) = &draw.label {
-                sources.push(SourceGraphic::Text {
-                    text: label.clone(),
-                    handles: Vec::new(),
-                    near: draw.at,
-                });
-            }
         }
+        sources.extend(placed_labels.iter().map(SourceGraphic::from));
         for run in &run_inputs {
             if let Some(oid) = run.graphic_oid {
                 sources.push(SourceGraphic::Run {

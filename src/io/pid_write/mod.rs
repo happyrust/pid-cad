@@ -15,7 +15,7 @@ pub use index::{
 pub use oid::{SeedOidPool, SheetLayerTargets};
 pub use records::{
     encode_freeform_attr_row_record, encode_igline2d_record, encode_iglinestring2d_record,
-    encode_igsymbol2d_record, encode_igtextbox_record, mm_to_sheet_m,
+    encode_igsymbol2d_record, encode_igtextbox_record, mm_to_sheet_m, TextAnchor, TextPlacement,
 };
 pub use seed::{
     list_seeds_in_refdata_zip, load_seed_from_bytes, load_seed_from_path,

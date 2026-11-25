@@ -25,7 +25,7 @@ use super::oid::SeedOidPool;
 use super::records::{
     build_fallback_jsite_streams, encode_freeform_attr_row_record, encode_igline2d_record,
     encode_iglinestring2d_record, encode_igsymbol2d_record, encode_igtextbox_record,
-    encode_jproperties_for_sym_path, mm_to_sheet_m, SymbolRecordParams,
+    encode_jproperties_for_sym_path, mm_to_sheet_m, SymbolRecordParams, TextAnchor, TextPlacement,
 };
 use super::seed::stamp_seed_drawing_identity;
 
@@ -59,6 +59,8 @@ pub struct AddedTextSpec {
     pub text: String,
     pub insertion_mm: (f64, f64),
     pub rotation_rad: f64,
+    /// 插入点在这行字的哪一头。
+    pub anchor: TextAnchor,
     pub style_index: u32,
 }
 
@@ -570,11 +572,14 @@ pub fn apply_increments_to_seed(
             labels_layer,
             tx.style_index,
             &tx.text,
-            (
-                mm_to_sheet_m(tx.insertion_mm.0),
-                mm_to_sheet_m(tx.insertion_mm.1),
-            ),
-            tx.rotation_rad,
+            &TextPlacement {
+                insertion_m: (
+                    mm_to_sheet_m(tx.insertion_mm.0),
+                    mm_to_sheet_m(tx.insertion_mm.1),
+                ),
+                rotation_rad: tx.rotation_rad,
+                anchor: tx.anchor,
+            },
         )?;
         sheet_appended.extend_from_slice(&rec);
         *layer_deltas.entry(labels_layer).or_default() += 1;
@@ -954,6 +959,7 @@ mod tests {
                 text: "BV0201501B".to_string(),
                 insertion_mm: (295.0, 205.0),
                 rotation_rad: 0.0,
+                anchor: TextAnchor::Centre,
                 style_index: 1,
             }],
             symbols: vec![AddedSymbolSpec {
@@ -1116,6 +1122,63 @@ mod tests {
         );
     }
 
+    /// 文字的插入点可以在这行字的左端、正中或右端：读图的一方读回来是同一头、同一个方向。
+    #[test]
+    fn a_label_is_written_from_the_end_it_is_anchored_at() {
+        use pid_parse::PidGraphicKind;
+        use std::f64::consts::FRAC_PI_2;
+
+        let mut pkg = minimal_seed();
+        let label = |oid: u32, anchor: TextAnchor, turn: f64| AddedTextSpec {
+            preferred_oid: Some(oid),
+            text: format!("L-{oid}"),
+            insertion_mm: (100.0, 50.0),
+            rotation_rad: turn,
+            anchor,
+            style_index: 1,
+        };
+        let inc = PidWriteIncrements {
+            texts: vec![
+                label(140, TextAnchor::Left, FRAC_PI_2),
+                label(141, TextAnchor::Centre, 0.0),
+                label(142, TextAnchor::Right, 0.0),
+            ],
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let reread = load_seed_from_bytes(&bytes).unwrap();
+        let geometry = build_normalized_geometry(&reread.parsed);
+        let read = |oid: u32| -> (u8, f64, (f64, f64)) {
+            geometry
+                .entities
+                .iter()
+                .find_map(|entity| match &entity.kind {
+                    PidGraphicKind::Text {
+                        anchor_code,
+                        rotation,
+                        insertion,
+                        ..
+                    } if entity.graphic_oid == Some(oid) => {
+                        Some((*anchor_code, *rotation, (insertion.x, insertion.y)))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("label {oid} is not read back"))
+        };
+        // 锚点字节的高半字节除以 3 的余数：0 左、1 中、2 右
+        let (code, turn, at) = read(140);
+        assert_eq!((code >> 4) % 3, 0, "{code:#04x}");
+        assert!((turn - FRAC_PI_2).abs() < 1e-9, "{turn}");
+        assert!(
+            (at.0 - 0.1).abs() < 1e-9 && (at.1 - 0.05).abs() < 1e-9,
+            "{at:?}"
+        );
+        assert_eq!((read(141).0 >> 4) % 3, 1);
+        assert_eq!((read(142).0 >> 4) % 3, 2);
+    }
+
     /// 符号文件有两页，第一页笔画少：本体取笔画多的那一页，和读图的一方画的是同一页；
     /// 那一页的图形接在 `PSMcluster0` 的记录后面，另一页的不带。
     #[test]
@@ -1207,6 +1270,7 @@ mod tests {
                 text: "BV0201501B".to_string(),
                 insertion_mm: (275.0, 308.0),
                 rotation_rad: 0.0,
+                anchor: TextAnchor::Centre,
                 style_index: 1,
             }],
             symbols: vec![AddedSymbolSpec {

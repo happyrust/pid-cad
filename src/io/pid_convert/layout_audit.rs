@@ -18,7 +18,7 @@ use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 use pid_parse::{build_normalized_geometry, PidSymbolDefinitionRef};
 use serde::Serialize;
 
-use super::sheet_layout::{placed, symbol_graphic, Rect, SourcePaper};
+use super::sheet_layout::{placed, symbol_graphic, PlacedLabel, Rect, SourcePaper};
 use crate::io::pid_write::load_seed_from_bytes;
 
 /// 原图的线每隔这么远取一个点，页面毫米。
@@ -27,8 +27,10 @@ const SOURCE_STEP_MM: f64 = 2.0;
 const EXPORT_STEP_MM: f64 = 1.0;
 /// 原图上的一个点，导出图里这么近以内有线就算出现了，毫米。
 const FOUND_WITHIN_MM: f64 = 2.0;
-/// 文字中心差在这以内算放对了，毫米。
+/// 文字写起的那一头差在这以内算放对了，毫米。
 const TEXT_IN_PLACE_MM: f64 = 5.0;
+/// 没照原图放的文字，每张图最多列这么多处。
+const TEXT_STRAYS_LISTED: usize = 40;
 /// 两个方向差在这以内算同一个方向，弧度，约 2 度。
 const TURN_SLACK: f64 = 0.035;
 
@@ -64,6 +66,16 @@ pub enum SourceGraphic {
         /// 按内容找时，取离这个点最近的那处。
         near: (f64, f64),
     },
+}
+
+impl From<&PlacedLabel> for SourceGraphic {
+    fn from(label: &PlacedLabel) -> Self {
+        Self::Text {
+            text: label.spec.text.clone(),
+            handles: label.handle.into_iter().collect(),
+            near: label.near,
+        }
+    }
 }
 
 /// 一组偏差的分布，毫米。
@@ -218,21 +230,56 @@ pub struct RunAudit {
     pub offset_mm: Spread,
 }
 
+/// 没照原图放的一处文字。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TextStray {
+    pub text: String,
+    /// 哪里不对：`unlocated` 原图里没有这处字；`missing` 没读回来；
+    /// `moved` 不在原图的位置上；`turned` 位置对，方向和原图不一样。
+    pub why: &'static str,
+    /// 原图里的位置，图纸单位：有出处的是那处字的中心，没有的是识别给的定位点。
+    pub source_at: (f64, f64),
+    /// 离原图位置多远，毫米。读回来了才有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_mm: Option<f64>,
+}
+
 /// 位号和线号文字和原图比的结果。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TextAudit {
     /// 导出时写的文字数。
     pub listed: usize,
-    /// 在原图里找得到出处的。
+    /// 在原图里找得到出处的。原图的一处字只算作一处导出文字的出处，
+    /// 所以 `listed - located` 是原图里没有、导出时另写出来的字。
     pub located: usize,
     /// 读回来找得到的。
     pub read_back: usize,
-    /// 文字中心离原图位置多远。
+    /// 文字离原图位置多远：读回来的字从哪一头写起（左端、正中、右端），就和原图那行字的同一头比。
     pub centre_offset_mm: Spread,
     pub in_place: usize,
     /// 原图里不是横着写的，和导出后方向与原图一样的。
     pub turned: usize,
     pub turned_kept: usize,
+    /// 没照原图放的文字，最多列 [`TEXT_STRAYS_LISTED`] 处。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strays: Vec<TextStray>,
+}
+
+fn stray(
+    strays: &mut Vec<TextStray>,
+    text: &str,
+    why: &'static str,
+    source_at: (f64, f64),
+    offset_mm: Option<f64>,
+) {
+    if strays.len() < TEXT_STRAYS_LISTED {
+        strays.push(TextStray {
+            text: text.to_string(),
+            why,
+            source_at,
+            offset_mm,
+        });
+    }
 }
 
 /// 原图画的线有多少出现在导出图里，按识别成符号的、管线、其余分开数。
@@ -582,11 +629,14 @@ impl PageSymbol {
     }
 }
 
-/// 读回来的一处文字。写出去的文字以插入点为中心。
+/// 读回来的一处文字。
 struct PageText {
     text: String,
+    /// 插入点，页面毫米。
     at: (f64, f64),
     rotation: f64,
+    /// 插入点在这行字的哪一头：-1 左端、0 正中、1 右端。
+    end: i8,
 }
 
 /// 读回来的一页。坐标都是页面毫米。
@@ -665,6 +715,12 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
                 text: text.text.trim().to_string(),
                 at: to_mm((text.trailing_double_1, text.trailing_double_2)),
                 rotation: text.rotation_rad,
+                // 锚点字节的高半字节除以 3 的余数：0 左、1 中、2 右
+                end: match (text.anchor_code >> 4) % 3 {
+                    0 => -1,
+                    2 => 1,
+                    _ => 0,
+                },
             });
         }
         for symbol in decode_igsymbols(&raw.data) {
@@ -717,12 +773,30 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
     Ok(page)
 }
 
-/// 原图里的一处文字：内容、中心、方向。
+/// 原图里的一处文字：内容、中心、半宽、方向。
 struct SourceText {
     handle: u64,
     value: String,
     centre: (f64, f64),
+    /// 这行字一半的宽度，图纸单位。
+    half_width: f64,
     rotation: f64,
+}
+
+/// 原图里一处位号或线号占的地方。
+#[derive(Clone, Copy)]
+struct Lettered {
+    centre: (f64, f64),
+    half_width: f64,
+    rotation: f64,
+}
+
+impl Lettered {
+    /// 这行字的一头：-1 左端、0 正中、1 右端。
+    fn end(&self, end: i8) -> (f64, f64) {
+        let along = rotated((f64::from(end) * self.half_width, 0.0), self.rotation);
+        (self.centre.0 + along.0, self.centre.1 + along.1)
+    }
 }
 
 fn rotated(v: (f64, f64), angle: f64) -> (f64, f64) {
@@ -790,6 +864,7 @@ fn source_texts(doc: &Document) -> Vec<SourceText> {
                     handle,
                     value: value.to_string(),
                     centre: (origin.0 + offset.0, origin.1 + offset.1),
+                    half_width: width * 0.5,
                     rotation: text.rotation,
                 });
             }
@@ -837,6 +912,7 @@ fn source_texts(doc: &Document) -> Vec<SourceText> {
                         text.insertion_point.x + offset.0,
                         text.insertion_point.y + offset.1,
                     ),
+                    half_width: width * 0.5,
                     rotation: text.rotation,
                 });
             }
@@ -1382,6 +1458,16 @@ fn audit_texts(
         .enumerate()
         .map(|(index, text)| (text.handle, index))
         .collect();
+    // 已经有文字照着写了的原图字，不能再算作别的文字的出处
+    let mut spoken_for: BTreeSet<u64> = sources
+        .iter()
+        .filter_map(|source| match source {
+            SourceGraphic::Text { handles, .. } => Some(handles),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
     let mut taken = vec![false; page.texts.len()];
     let mut offsets = Vec::new();
     for source in sources {
@@ -1396,58 +1482,86 @@ fn audit_texts(
         audit.listed += 1;
         let wanted = text.trim();
 
-        // 这处文字在原图里的中心和方向。两行拼成的位号取两行的正中。
+        // 这处文字在原图里占的地方。两行拼成一处写的位号取两行的正中，只按中心比。
         let named: Vec<&SourceText> = handles
             .iter()
             .filter_map(|handle| by_handle.get(handle))
             .map(|index| &drawn[*index])
             .collect();
-        let (source_centre, source_turn) = if let Some(first) = named.first() {
-            let count = named.len() as f64;
-            (
-                (
-                    named.iter().map(|t| t.centre.0).sum::<f64>() / count,
-                    named.iter().map(|t| t.centre.1).sum::<f64>() / count,
-                ),
-                first.rotation,
-            )
-        } else {
-            let nearest = drawn
-                .iter()
-                .filter(|t| t.value == wanted)
-                .min_by(|a, b| distance(a.centre, *near).total_cmp(&distance(b.centre, *near)));
-            let Some(found) = nearest else {
-                continue;
-            };
-            (found.centre, found.rotation)
+        let lettered = match named.as_slice() {
+            [] => {
+                let nearest = drawn
+                    .iter()
+                    .filter(|t| t.value == wanted && !spoken_for.contains(&t.handle))
+                    .min_by(|a, b| distance(a.centre, *near).total_cmp(&distance(b.centre, *near)));
+                let Some(found) = nearest else {
+                    stray(&mut audit.strays, wanted, "unlocated", *near, None);
+                    continue;
+                };
+                spoken_for.insert(found.handle);
+                Lettered {
+                    centre: found.centre,
+                    half_width: found.half_width,
+                    rotation: found.rotation,
+                }
+            }
+            [one] => Lettered {
+                centre: one.centre,
+                half_width: one.half_width,
+                rotation: one.rotation,
+            },
+            several => {
+                let count = several.len() as f64;
+                Lettered {
+                    centre: (
+                        several.iter().map(|t| t.centre.0).sum::<f64>() / count,
+                        several.iter().map(|t| t.centre.1).sum::<f64>() / count,
+                    ),
+                    half_width: 0.0,
+                    rotation: several[0].rotation,
+                }
+            }
         };
         audit.located += 1;
         let Some(mapping) = mapping else {
             continue;
         };
 
-        let expected = mapping.apply(source_centre);
+        // 读回来的字从哪一头写起，就和原图这行字的同一头比
         let nearest = page
             .texts
             .iter()
             .enumerate()
             .filter(|(index, got)| !taken[*index] && got.text == wanted)
-            .min_by(|a, b| distance(a.1.at, expected).total_cmp(&distance(b.1.at, expected)));
-        let Some((index, got)) = nearest else {
+            .map(|(index, got)| {
+                let expected = mapping.apply(lettered.end(got.end));
+                (index, got, distance(got.at, expected))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((index, got, offset)) = nearest else {
+            stray(&mut audit.strays, wanted, "missing", lettered.centre, None);
             continue;
         };
         taken[index] = true;
         audit.read_back += 1;
-        let offset = distance(got.at, expected);
         offsets.push(offset);
-        if offset <= TEXT_IN_PLACE_MM {
+        let in_place = offset <= TEXT_IN_PLACE_MM;
+        let same_way = angle_gap(got.rotation, lettered.rotation) <= TURN_SLACK;
+        if in_place {
             audit.in_place += 1;
         }
-        if angle_gap(source_turn, 0.0) > TURN_SLACK {
+        if angle_gap(lettered.rotation, 0.0) > TURN_SLACK {
             audit.turned += 1;
-            if angle_gap(got.rotation, source_turn) <= TURN_SLACK {
+            if same_way {
                 audit.turned_kept += 1;
             }
+        }
+        if !in_place {
+            let at = lettered.centre;
+            stray(&mut audit.strays, wanted, "moved", at, Some(offset));
+        } else if !same_way {
+            let at = lettered.centre;
+            stray(&mut audit.strays, wanted, "turned", at, Some(offset));
         }
     }
     audit.centre_offset_mm = Spread::of(offsets);
@@ -1792,6 +1906,7 @@ mod tests {
             text: "250-FW-31003-A2".to_string(),
             at: (centre.0 + 40.0, centre.1),
             rotation: 0.0,
+            end: 0,
         });
         let moved = audit_page(&doc, &sources, &paper, &page);
         assert_eq!((moved.texts.listed, moved.texts.located), (1, 1));
@@ -1803,10 +1918,62 @@ mod tests {
             text: "250-FW-31003-A2".to_string(),
             at: centre,
             rotation: FRAC_PI_2,
+            end: 0,
         };
         let kept = audit_page(&doc, &sources, &paper, &page);
         assert_eq!((kept.texts.read_back, kept.texts.in_place), (1, 1));
         assert_eq!((kept.texts.turned, kept.texts.turned_kept), (1, 1));
+
+        // 从左端写起的：插入点对的是原图那行字的左端，竖着写时在中心下方 13.5
+        page.texts[0] = PageText {
+            text: "250-FW-31003-A2".to_string(),
+            at: (centre.0, centre.1 - 13.5),
+            rotation: FRAC_PI_2,
+            end: -1,
+        };
+        let from_the_left = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!(
+            (from_the_left.texts.read_back, from_the_left.texts.in_place),
+            (1, 1)
+        );
+        assert!(
+            from_the_left.texts.centre_offset_mm.max < 1e-6,
+            "{from_the_left:?}"
+        );
+        // 同一个插入点说成正中，就差了半行字
+        page.texts[0].end = 0;
+        let misread = audit_page(&doc, &sources, &paper, &page);
+        assert!(
+            close(misread.texts.centre_offset_mm.max, 13.5),
+            "{misread:?}"
+        );
+    }
+
+    /// 原图上一处线号，导出时写了两处：只有一处算有出处，另一处是原图里没有的字。
+    #[test]
+    fn a_drawn_label_vouches_for_one_written_label_only() {
+        let mut doc = Document::new();
+        let label =
+            Text::with_value("150-FW-2001", Vector3::new(100.0, 100.0, 0.0)).with_height(3.0);
+        doc.add_entity(EntityType::Text(label)).unwrap();
+        let written = |near: (f64, f64)| SourceGraphic::Text {
+            text: "150-FW-2001".to_string(),
+            handles: Vec::new(),
+            near,
+        };
+        let sources = vec![written((100.0, 100.0)), written((300.0, 100.0))];
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        let page = empty_page((841.0, 594.0));
+
+        let audit = audit_page(&doc, &sources, &paper, &page);
+        assert_eq!((audit.texts.listed, audit.texts.located), (2, 1));
+        let why: Vec<&str> = audit.texts.strays.iter().map(|s| s.why).collect();
+        // 有出处的那处没写进页面；另一处在原图里没有
+        assert_eq!(why, ["missing", "unlocated"]);
     }
 
     #[derive(Debug, Default, Serialize)]

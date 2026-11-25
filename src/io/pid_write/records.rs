@@ -109,6 +109,35 @@ pub fn encode_iglinestring2d_record(
     Ok(wrap_psm_record(TYPE_IGLINESTRING2D, &payload))
 }
 
+/// 文字的插入点在这一行字的哪一头：左端、正中、右端。竖向都在字的半高处。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAnchor {
+    Left,
+    #[default]
+    Centre,
+    Right,
+}
+
+impl TextAnchor {
+    /// 记录末尾的锚点字节：高半字节是左、中、右，低半字节 5 是竖向落在字的半高处。
+    /// 这三个值都是 SPPID 自己存的图纸里用的，居中的 0x15 最常见。
+    fn code(self) -> u8 {
+        match self {
+            Self::Left => 0x05,
+            Self::Centre => 0x15,
+            Self::Right => 0x25,
+        }
+    }
+}
+
+/// 一处文字摆在哪：插入点（米）、方向、插入点在这行字的哪一头。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextPlacement {
+    pub insertion_m: (f64, f64),
+    pub rotation_rad: f64,
+    pub anchor: TextAnchor,
+}
+
 /// Encode a `0x004D igTextBox` shape-1 text annotation record.
 pub fn encode_igtextbox_record(
     oid: u32,
@@ -116,9 +145,13 @@ pub fn encode_igtextbox_record(
     sheet_layer_oid: u32,
     style_index: u32,
     text: &str,
-    insertion_m: (f64, f64),
-    rotation_rad: f64,
+    placement: &TextPlacement,
 ) -> Result<Vec<u8>, String> {
+    let TextPlacement {
+        insertion_m,
+        rotation_rad,
+        anchor,
+    } = *placement;
     check_coord_pair(insertion_m)?;
     if !rotation_rad.is_finite() {
         return Err("igTextBox rotation_rad must be finite".into());
@@ -149,7 +182,7 @@ pub fn encode_igtextbox_record(
     payload.extend_from_slice(&insertion_m.1.to_le_bytes());
     payload.extend_from_slice(&cos_v.to_le_bytes());
     payload.extend_from_slice(&sin_v.to_le_bytes());
-    payload.extend_from_slice(&[0u8, 0, 0, 0x18]);
+    payload.extend_from_slice(&[0u8, 0, 0, anchor.code()]);
     Ok(wrap_psm_record(TYPE_IGTEXTBOX, &payload))
 }
 

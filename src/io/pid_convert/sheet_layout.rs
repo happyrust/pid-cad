@@ -4,15 +4,18 @@
 //! 东西，导出后也在页面三分之一处；符号库里的符号按它所代表的图形来转、镜像、缩放，
 //! 盖住那个图形。丢在很远处的零散图块不算在图纸范围里。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
-use document::entities::{Insert, LwPolyline};
+use document::entities::{
+    AttachmentPoint, Insert, LwPolyline, TextHorizontalAlignment, TextVerticalAlignment,
+};
 use document::{Document, EntityType, Handle};
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 
 use crate::io::pid_legend::guess_units_per_mm;
+use crate::io::pid_write::{AddedTextSpec, TextAnchor};
 
 /// 横平竖直的矩形 `(min_x, min_y, max_x, max_y)`。
 pub(super) type Rect = (f64, f64, f64, f64);
@@ -354,6 +357,297 @@ impl SheetLayout {
     /// 整张图在页面上放大或缩小了多少。
     pub(super) fn scale(&self) -> f64 {
         self.scale
+    }
+}
+
+/// 原图上的一处文字。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SourceLetter {
+    pub handle: u64,
+    /// 内容，去掉首尾空白；多行文字的换行当空格。
+    pub value: String,
+    /// 这行字对着摆的那个点：左对齐的是左端，居中的是正中，右对齐的是右端；竖向在字的半高处。
+    /// 图纸单位。
+    pub at: (f64, f64),
+    pub anchor: TextAnchor,
+    /// 写字的方向，弧度。
+    pub rotation: f64,
+}
+
+/// 从 `origin` 顺着字的“上”方向走 `up`。
+fn lifted(origin: (f64, f64), up: f64, rotation: f64) -> (f64, f64) {
+    let (sin, cos) = rotation.sin_cos();
+    (origin.0 - up * sin, origin.1 + up * cos)
+}
+
+/// 原图模型空间里的文字，按句柄、按内容都找得到。
+pub(super) struct Lettering {
+    letters: Vec<SourceLetter>,
+    by_handle: BTreeMap<u64, usize>,
+}
+
+impl Lettering {
+    pub(super) fn of(doc: &Document) -> Self {
+        let mut letters = Vec::new();
+        for entity in doc.model_space_entities() {
+            let handle = entity.common().handle.value();
+            let letter = match entity {
+                EntityType::Text(text) => {
+                    let value = text.value.trim();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let height = text.height.abs();
+                    let insertion = (text.insertion_point.x, text.insertion_point.y);
+                    // 左对齐、落在基线上的字只有插入点；别的对齐方式另带一个对齐点，字是对着它摆的
+                    let aligned = text.alignment_point.map(|p| (p.x, p.y)).filter(|p| {
+                        (p.0 - insertion.0).abs() > 1e-9 || (p.1 - insertion.1).abs() > 1e-9
+                    });
+                    let (origin, anchor) = match (aligned, text.horizontal_alignment) {
+                        (
+                            Some(point),
+                            TextHorizontalAlignment::Center | TextHorizontalAlignment::Middle,
+                        ) => (point, TextAnchor::Centre),
+                        (Some(point), TextHorizontalAlignment::Right) => (point, TextAnchor::Right),
+                        _ => (insertion, TextAnchor::Left),
+                    };
+                    // 对着摆的那个点离字的半高处有多远
+                    let on_point = anchor != TextAnchor::Left;
+                    let in_the_middle =
+                        matches!(text.horizontal_alignment, TextHorizontalAlignment::Middle)
+                            || matches!(text.vertical_alignment, TextVerticalAlignment::Middle);
+                    let up = if on_point && in_the_middle {
+                        0.0
+                    } else if on_point
+                        && matches!(text.vertical_alignment, TextVerticalAlignment::Top)
+                    {
+                        -height * 0.5
+                    } else {
+                        height * 0.5
+                    };
+                    SourceLetter {
+                        handle,
+                        value: value.to_string(),
+                        at: lifted(origin, up, text.rotation),
+                        anchor,
+                        rotation: text.rotation,
+                    }
+                }
+                EntityType::MText(text) => {
+                    let cleaned = text.value.replace("\\P", " ");
+                    let value = cleaned.trim();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let lines = text.value.matches("\\P").count() + 1;
+                    let tall = if text.extents_height > 0.0 {
+                        text.extents_height
+                    } else {
+                        text.height.abs() * 1.4 * lines as f64
+                    };
+                    let anchor = match text.attachment_point {
+                        AttachmentPoint::TopLeft
+                        | AttachmentPoint::MiddleLeft
+                        | AttachmentPoint::BottomLeft => TextAnchor::Left,
+                        AttachmentPoint::TopRight
+                        | AttachmentPoint::MiddleRight
+                        | AttachmentPoint::BottomRight => TextAnchor::Right,
+                        _ => TextAnchor::Centre,
+                    };
+                    let up = match text.attachment_point {
+                        AttachmentPoint::TopLeft
+                        | AttachmentPoint::TopCenter
+                        | AttachmentPoint::TopRight => -tall * 0.5,
+                        AttachmentPoint::BottomLeft
+                        | AttachmentPoint::BottomCenter
+                        | AttachmentPoint::BottomRight => tall * 0.5,
+                        _ => 0.0,
+                    };
+                    let attached = (text.insertion_point.x, text.insertion_point.y);
+                    SourceLetter {
+                        handle,
+                        value: value.to_string(),
+                        at: lifted(attached, up, text.rotation),
+                        anchor,
+                        rotation: text.rotation,
+                    }
+                }
+                _ => continue,
+            };
+            letters.push(letter);
+        }
+        let by_handle = letters
+            .iter()
+            .enumerate()
+            .map(|(index, letter)| (letter.handle, index))
+            .collect();
+        Self { letters, by_handle }
+    }
+
+    pub(super) fn by_handle(&self, handle: u64) -> Option<&SourceLetter> {
+        self.by_handle
+            .get(&handle)
+            .map(|index| &self.letters[*index])
+    }
+
+    /// 内容是 `value` 的字里离 `near` 最近、又不在 `taken` 里的一处。
+    pub(super) fn nearest(
+        &self,
+        value: &str,
+        near: (f64, f64),
+        taken: &BTreeSet<u64>,
+    ) -> Option<&SourceLetter> {
+        let wanted = value.trim();
+        let gap = |letter: &SourceLetter| (letter.at.0 - near.0).hypot(letter.at.1 - near.1);
+        self.letters
+            .iter()
+            .filter(|letter| letter.value == wanted && !taken.contains(&letter.handle))
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)))
+    }
+
+    /// 原图里有没有内容是 `value` 的字。
+    pub(super) fn says(&self, value: &str) -> bool {
+        let wanted = value.trim();
+        self.letters.iter().any(|letter| letter.value == wanted)
+    }
+}
+
+/// 写进 `.pid` 的一处位号或线号，和它在原图里的出处。
+#[derive(Debug, Clone)]
+pub(super) struct PlacedLabel {
+    pub spec: AddedTextSpec,
+    /// 照着写的那处原图文字；原图里没找到对应的字时为空。
+    pub handle: Option<u64>,
+    /// 原图里的位置：照着写的是那处字所在的点，否则是识别给的定位点。图纸单位。
+    pub near: (f64, f64),
+}
+
+/// 把位号和线号写进 `.pid`：原图里有对应的字就照原图写，写在原图的位置上、朝原图的方向、
+/// 从原图对齐的那一头写起。原图里的一处字只写一次。
+pub(super) struct LabelWriter<'a> {
+    lettering: &'a Lettering,
+    layout: &'a SheetLayout,
+    page_mm: (f64, f64),
+    style_index: u32,
+    lettered: BTreeSet<u64>,
+    labels: Vec<PlacedLabel>,
+    /// 已经有符号照原图的字写过的位号。
+    said: BTreeSet<String>,
+    /// 原图里没有自己的字的位号和符号的定位点，等符号都过完再定写不写。
+    unlettered: Vec<(String, (f64, f64))>,
+}
+
+impl<'a> LabelWriter<'a> {
+    pub(super) fn new(
+        lettering: &'a Lettering,
+        layout: &'a SheetLayout,
+        page_mm: (f64, f64),
+        style_index: u32,
+    ) -> Self {
+        Self {
+            lettering,
+            layout,
+            page_mm,
+            style_index,
+            lettered: BTreeSet::new(),
+            labels: Vec::new(),
+            said: BTreeSet::new(),
+            unlettered: Vec::new(),
+        }
+    }
+
+    fn as_drawn(&mut self, letter: &SourceLetter) {
+        if !self.lettered.insert(letter.handle) {
+            return;
+        }
+        self.labels.push(PlacedLabel {
+            spec: AddedTextSpec {
+                preferred_oid: None,
+                text: letter.value.clone(),
+                insertion_mm: self.layout.map(letter.at),
+                rotation_rad: letter.rotation,
+                anchor: letter.anchor,
+                style_index: self.style_index,
+            },
+            handle: Some(letter.handle),
+            near: letter.at,
+        });
+    }
+
+    /// 一个符号的位号（或去向）文字。`handles` 是原图里属于它的实体：识别时配给它的位号文字，
+    /// 和画它的那些实体（圆圈仪表的位号就写在圈里）；不是文字的不管。`at` 是符号的定位点。
+    /// 原图里有这些字就照原图一处一处写；没有的按内容就近找；还找不到的留到 [`Self::finish`] 再定。
+    pub(super) fn symbol_label(&mut self, handles: &[u64], label: Option<&str>, at: (f64, f64)) {
+        let label = label.map(str::trim).filter(|label| !label.is_empty());
+        let lettering = self.lettering;
+        let drawn: Vec<&SourceLetter> = handles
+            .iter()
+            .filter_map(|handle| lettering.by_handle(*handle))
+            .collect();
+        if !drawn.is_empty() {
+            for letter in drawn {
+                self.as_drawn(letter);
+            }
+            self.said.extend(label.map(str::to_string));
+            return;
+        }
+        let Some(label) = label else {
+            return;
+        };
+        if let Some(letter) = lettering.nearest(label, at, &self.lettered) {
+            self.as_drawn(letter);
+            self.said.insert(label.to_string());
+            return;
+        }
+        self.unlettered.push((label.to_string(), at));
+    }
+
+    /// 一条管线的线号，`at` 是识别时取的位置。原图上一处线号可以管好几段管线，这处字只写一次：
+    /// 已经写过就不再写。原图里根本没有这样的字，才写在 `at`。
+    pub(super) fn line_label(&mut self, text: &str, at: (f64, f64)) {
+        if let Some(letter) = self.lettering.nearest(text, at, &self.lettered) {
+            self.as_drawn(letter);
+            return;
+        }
+        if self.lettering.says(text) {
+            return;
+        }
+        self.labels.push(PlacedLabel {
+            spec: AddedTextSpec {
+                preferred_oid: None,
+                text: text.to_string(),
+                insertion_mm: self.layout.map(at),
+                rotation_rad: 0.0,
+                anchor: TextAnchor::Centre,
+                style_index: self.style_index,
+            },
+            handle: None,
+            near: at,
+        });
+    }
+
+    /// 写完。原图里没有自己的字的位号在这里定：阀门的位号是从旁边的仪表圆圈借来的，
+    /// 圆圈的字已经照原图写了，就不再另写；哪个符号的字都没写过这个位号，才写在符号上方。
+    pub(super) fn finish(mut self) -> Vec<PlacedLabel> {
+        for (label, at) in std::mem::take(&mut self.unlettered) {
+            if self.said.contains(&label) {
+                continue;
+            }
+            let above = self.layout.map(at);
+            self.labels.push(PlacedLabel {
+                spec: AddedTextSpec {
+                    preferred_oid: None,
+                    text: label,
+                    insertion_mm: (above.0, (above.1 + 3.0).min(self.page_mm.1 - 4.0)),
+                    rotation_rad: 0.0,
+                    anchor: TextAnchor::Centre,
+                    style_index: self.style_index,
+                },
+                handle: None,
+                near: at,
+            });
+        }
+        self.labels
     }
 }
 
@@ -989,6 +1283,121 @@ pub(super) mod tests {
         doc.header.model_space_extents_max = Vector3::new(772.0, 520.0, 0.0);
         let odd = SourcePaper::of(&doc);
         assert!(!odd.framed, "{odd:?}");
+    }
+
+    /// 原图的字写在哪一头、朝哪边，照着记下来：左对齐的记左端，居中的记正中，竖着写的方向跟着转；
+    /// 记的点都在字的半高处。按内容找时取近的那处，用过的不再给。
+    #[test]
+    fn a_label_is_placed_from_the_end_the_drawing_letters_it_from() {
+        use document::entities::Text;
+
+        let mut doc = Document::new();
+        // 左对齐、落在基线上，字高 3
+        let left = Text::with_value("150-FW", Vector3::new(100.0, 50.0, 0.0)).with_height(3.0);
+        let left_h = doc.add_entity(EntityType::Text(left)).unwrap().value();
+        // 居中，对齐点在 (200, 80)，竖着写，字高 4
+        let mut centred =
+            Text::with_value("TG-0101", Vector3::new(195.0, 80.0, 0.0)).with_height(4.0);
+        centred.horizontal_alignment = TextHorizontalAlignment::Center;
+        centred.alignment_point = Some(Vector3::new(200.0, 80.0, 0.0));
+        centred.rotation = FRAC_PI_2;
+        let centred_h = doc.add_entity(EntityType::Text(centred)).unwrap().value();
+        // 远处另有一处同样内容的字
+        let far = Text::with_value("150-FW", Vector3::new(400.0, 50.0, 0.0)).with_height(3.0);
+        let far_h = doc.add_entity(EntityType::Text(far)).unwrap().value();
+
+        let lettering = Lettering::of(&doc);
+        let left = lettering.by_handle(left_h).unwrap();
+        assert_eq!(left.anchor, TextAnchor::Left);
+        assert!(
+            close(left.at.0, 100.0) && close(left.at.1, 51.5),
+            "{left:?}"
+        );
+        assert!(close(left.rotation, 0.0));
+        // 竖着写时字的“上”是页面的左边：半高处在对齐点左边 2
+        let centred = lettering.by_handle(centred_h).unwrap();
+        assert_eq!(centred.anchor, TextAnchor::Centre);
+        assert!(
+            close(centred.at.0, 198.0) && close(centred.at.1, 80.0),
+            "{centred:?}"
+        );
+        assert!(close(centred.rotation, FRAC_PI_2));
+
+        let mut taken = BTreeSet::new();
+        let near = lettering
+            .nearest(" 150-FW ", (120.0, 60.0), &taken)
+            .unwrap();
+        assert_eq!(near.handle, left_h);
+        taken.insert(left_h);
+        let next = lettering.nearest("150-FW", (120.0, 60.0), &taken).unwrap();
+        assert_eq!(next.handle, far_h);
+        taken.insert(far_h);
+        assert!(lettering.nearest("150-FW", (120.0, 60.0), &taken).is_none());
+    }
+
+    /// 位号照原图的字写：两行拼成的位号一行一处，各在原图的位置上；两个符号共用的字只写一次；
+    /// 位号是借来的、那处字已经写过的不另写；原图里哪儿都没有的位号写在符号上方。
+    /// 线号按内容找原图里最近的那处字，一处字管几段管线也只写一次。
+    #[test]
+    fn labels_are_written_where_and_as_the_drawing_letters_them() {
+        use document::entities::Text;
+
+        let mut doc = Document::new();
+        let mut letter = |value: &str, at: (f64, f64), turn: f64| {
+            let mut text = Text::with_value(value, Vector3::new(at.0, at.1, 0.0)).with_height(2.0);
+            text.rotation = turn;
+            doc.add_entity(EntityType::Text(text)).unwrap().value()
+        };
+        let top = letter("XV", (300.0, 204.0), 0.0);
+        let bottom = letter("3101", (299.0, 200.0), 0.0);
+        let line = letter("150-FW", (500.0, 100.0), FRAC_PI_2);
+
+        let lettering = Lettering::of(&doc);
+        let layout = SheetLayout::new(
+            &SourcePaper {
+                rect: (0.0, 0.0, 841.0, 594.0),
+                framed: true,
+                upm: 1.0,
+            },
+            (841.0, 594.0),
+        );
+        let mut writer = LabelWriter::new(&lettering, &layout, (841.0, 594.0), 7);
+        writer.symbol_label(&[top, bottom], Some("XV-3101"), (302.0, 203.0));
+        // 另一个符号共用这两处字
+        writer.symbol_label(&[top, bottom], Some("XV-3101"), (310.0, 203.0));
+        // 原图里没有这个位号的字
+        writer.symbol_label(&[], Some("P-0101"), (400.0, 300.0));
+        // 阀门的位号是从上面那个圆圈借来的，自己旁边没有字
+        writer.symbol_label(&[], Some("XV-3101"), (320.0, 190.0));
+        writer.line_label("150-FW", (505.0, 110.0));
+        // 同一处线号管着的另一段管线：那处字已经写过，不再写
+        writer.line_label("150-FW", (505.0, 300.0));
+        // 原图里没有这个线号的字：写在给的位置上
+        writer.line_label("80-PG", (600.0, 400.0));
+        let labels = writer.finish();
+
+        let said: Vec<&str> = labels.iter().map(|l| l.spec.text.as_str()).collect();
+        assert_eq!(said, ["XV", "3101", "150-FW", "80-PG", "P-0101"]);
+        // 照原图写的：左端、半高处
+        assert_eq!(labels[0].handle, Some(top));
+        assert_eq!(labels[0].spec.anchor, TextAnchor::Left);
+        assert!(close(labels[0].spec.insertion_mm.0, 300.0));
+        assert!(close(labels[0].spec.insertion_mm.1, 205.0));
+        assert_eq!(labels[1].handle, Some(bottom));
+        // 竖着写的线号：方向跟着原图，半高处在插入点左边 1
+        assert_eq!(labels[2].handle, Some(line));
+        assert!(close(labels[2].spec.rotation_rad, FRAC_PI_2));
+        assert!(close(labels[2].spec.insertion_mm.0, 499.0));
+        assert!(close(labels[2].spec.insertion_mm.1, 100.0));
+        assert_eq!(labels[3].handle, None);
+        assert!(close(labels[3].spec.insertion_mm.0, 600.0));
+        assert!(close(labels[3].spec.insertion_mm.1, 400.0));
+        // 原图里哪儿都没有的位号：符号上方 3 毫米，居中、横着写，排在最后
+        assert_eq!(labels[4].handle, None);
+        assert_eq!(labels[4].spec.anchor, TextAnchor::Centre);
+        assert!(close(labels[4].spec.insertion_mm.0, 400.0));
+        assert!(close(labels[4].spec.insertion_mm.1, 303.0));
+        assert!(labels.iter().all(|l| l.spec.style_index == 7));
     }
 
     /// 符号库里没有的符号，放在原图图形的正中，比例跟整张图的比例走。

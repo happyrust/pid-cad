@@ -14,7 +14,9 @@ use super::recognize::{
     PipeSegmentHit, SheetRecognition, TitleBlockInfo,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use super::sheet_layout::{SheetLayout, SourcePaper, SymbolPlacer};
+use super::sheet_layout::{
+    LabelWriter, Lettering, PlacedLabel, SheetLayout, SourcePaper, SymbolPlacer,
+};
 use crate::io::pid_publish::{
     default_class_map, export_drawing_bundle_with_map, is_valid_hex32, load_class_map_from_json,
     parse_sppid_line_number, pipeline_uid, populate_item_tag_attributes, synthesize_piping_network,
@@ -1311,7 +1313,7 @@ pub fn convert_document_to_dual(
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
         apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec,
-        AddedSymbolSpec, AddedTextSpec, PidWriteIncrements, SeedOidPool,
+        AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{build_normalized_geometry, PidWriter, WritePlan};
 
@@ -1345,6 +1347,9 @@ pub fn convert_document_to_dual(
     let mut placer = SymbolPlacer::new(sym_dir.as_deref());
     let (line_style_id, text_style_id) = pick_seed_style_ids(&seed_pkg);
     let rep_uid_map = compute_representation_uid_map(&state.dwg);
+    // 位号和线号照原图的字写
+    let lettering = Lettering::of(doc);
+    let mut labels = LabelWriter::new(&lettering, &layout, page_mm, text_style_id);
 
     let item_by_goid: BTreeMap<u32, &ExportItem> = state
         .dwg
@@ -1362,7 +1367,6 @@ pub fn convert_document_to_dual(
 
     for ps in &state.placed_symbols {
         let sym = &state.rec.symbols[ps.sym_idx];
-        let pt_mm = layout.map(sym.at);
         let rel_sym = sym
             .symbol_path
             .clone()
@@ -1384,15 +1388,18 @@ pub fn convert_document_to_dual(
             style_ref: line_style_id,
         });
 
-        if let Some(label_txt) = sym.tag.as_deref().or(sym.to_from_text.as_deref()) {
-            inc.texts.push(AddedTextSpec {
-                preferred_oid: None,
-                text: label_txt.to_string(),
-                insertion_mm: (pt_mm.0, (pt_mm.1 + 3.0).min(page_mm.1 - 4.0)),
-                rotation_rad: 0.0,
-                style_index: text_style_id,
-            });
-        }
+        // 位号的字：配给它的，和画它的实体里的（圆圈仪表圈里的字）
+        let lettered: Vec<u64> = sym
+            .tag_handles
+            .iter()
+            .chain(&sym.member_handles)
+            .copied()
+            .collect();
+        labels.symbol_label(
+            &lettered,
+            sym.tag.as_deref().or(sym.to_from_text.as_deref()),
+            sym.at,
+        );
 
         if let Some(item) = item_by_goid.get(&ps.graphic_oid) {
             let rep_uid = rep_uid_map
@@ -1444,15 +1451,11 @@ pub fn convert_document_to_dual(
     }
 
     for lb in &state.rec.pipe_labels {
-        let pt_mm = layout.map(lb.at);
-        inc.texts.push(AddedTextSpec {
-            preferred_oid: None,
-            text: lb.raw_text.clone(),
-            insertion_mm: pt_mm,
-            rotation_rad: 0.0,
-            style_index: text_style_id,
-        });
+        labels.line_label(&lb.raw_text, lb.at);
     }
+    let labels = labels.finish();
+    inc.texts
+        .extend(labels.iter().map(|label| label.spec.clone()));
 
     apply_increments_to_seed(&mut seed_pkg, &inc, sym_dir.as_deref())?;
 
@@ -1474,7 +1477,7 @@ pub fn convert_document_to_dual(
     publish.coverage_json = serde_json::to_string_pretty(&state.report)
         .map_err(|e| format!("serialize coverage report: {e}"))?;
 
-    let sources = dual_sources(&state);
+    let sources = dual_sources(&state, &labels);
     Ok(DualConvertBundle {
         publish,
         pid_bytes: Some(pid_bytes),
@@ -1485,7 +1488,10 @@ pub fn convert_document_to_dual(
 
 /// 直接导出时写进 `.pid` 的图形，各自在原图里的出处。
 #[cfg(not(target_arch = "wasm32"))]
-fn dual_sources(state: &CoreConversionState) -> Vec<super::layout_audit::SourceGraphic> {
+fn dual_sources(
+    state: &CoreConversionState,
+    labels: &[PlacedLabel],
+) -> Vec<super::layout_audit::SourceGraphic> {
     use super::layout_audit::SourceGraphic;
 
     let mut sources = Vec::new();
@@ -1498,13 +1504,6 @@ fn dual_sources(state: &CoreConversionState) -> Vec<super::layout_audit::SourceG
             entity: sym.entity_handle,
             members: sym.member_handles.clone(),
         });
-        if let Some(label) = sym.tag.as_deref().or(sym.to_from_text.as_deref()) {
-            sources.push(SourceGraphic::Text {
-                text: label.to_string(),
-                handles: sym.tag_handles.clone(),
-                near: sym.at,
-            });
-        }
     }
     for pr in &state.placed_runs {
         sources.push(SourceGraphic::Run {
@@ -1512,13 +1511,7 @@ fn dual_sources(state: &CoreConversionState) -> Vec<super::layout_audit::SourceG
             points: pr.points.clone(),
         });
     }
-    for lb in &state.rec.pipe_labels {
-        sources.push(SourceGraphic::Text {
-            text: lb.raw_text.clone(),
-            handles: Vec::new(),
-            near: lb.at,
-        });
-    }
+    sources.extend(labels.iter().map(SourceGraphic::from));
     sources
 }
 
