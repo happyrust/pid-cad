@@ -16,13 +16,13 @@ use pid_parse::parsers::sheet_records::{
     decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
     decode_igtextboxes, parse_live_psm_header, SheetChain,
 };
-use pid_parse::style_link::text_styles_for_document;
+use pid_parse::style_link::{text_styles_for_document, DocumentStyleTable};
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 use pid_parse::{build_normalized_geometry, PidPackage, PidSymbolDefinitionRef};
 use serde::Serialize;
 
 use super::loose::{
-    arc_stroke, entity_strokes, is_shown, lies_on_runs, Frame, LooseCensus, Stroke,
+    arc_stroke, entity_drawn, is_shown, lies_on_runs, Frame, LooseCensus, Outer, SourceLook, Stroke,
 };
 use super::sheet_layout::{
     as_written, block_texts, symbol_graphic, PlacedLabel, Rect, SourcePaper, LEGIBLE_MM,
@@ -43,6 +43,13 @@ const TEXT_IN_PLACE_MM: f64 = 5.0;
 const TEXT_STRAYS_LISTED: usize = 40;
 /// 两个方向差在这以内算同一个方向，弧度，约 2 度。
 const TURN_SLACK: f64 = 0.035;
+/// 两条线的线宽差在这以内算一样粗，毫米。
+const WIDTH_SAME_MM: f64 = 0.02;
+/// 比粗细、虚实时，导出图上离原图的点这么近以内的线算画在那里，毫米。比 [`FOUND_WITHIN_MM`] 紧：
+/// 挑的是这条线自己，不是旁边的线。
+const LOOK_WITHIN_MM: f64 = 0.75;
+/// 粗细、虚实没照原图画的线，每张图最多列这么多处。
+const LOOK_STRAYS_LISTED: usize = 40;
 
 /// 写进 `.pid` 的一个图形在原图里的出处。坐标是原图的图纸单位。
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +305,20 @@ fn stray(
     }
 }
 
+/// 粗细或者虚实没照原图画的一处线。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LookStray {
+    /// 原图实体的句柄。
+    pub handle: u64,
+    /// 原图里的位置，图纸单位。
+    pub source_at: (f64, f64),
+    /// 原图上这条线写进 `.pid` 该有的线宽（毫米），和它是不是虚线。
+    pub width_mm: f64,
+    pub dashed: bool,
+    /// 导出图上那里的线是哪几种笔画的：各有多粗（毫米）、是不是虚线。
+    pub drawn: Vec<(f64, bool)>,
+}
+
 /// 原图画的东西有多少出现在导出图里。线条按识别成符号的、管线、图框和标题栏、其余分开数，
 /// 文字另数。原图里看不见的（图层关着、冻结、不打印）不算。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -315,6 +336,19 @@ pub struct CoverageAudit {
     /// 标题栏是模板自己的，原图的不带。
     #[serde(default)]
     pub frame_texts: Share,
+    /// 原图的线取的点里，导出图上那里画的线和它一样粗的（差在 0.02 毫米以内）。只数导出图上那里有线或折线的点；
+    /// 写成了符号的不数，符号库的符号有自己的线；填充的边界不数，原图上那里没有线。
+    #[serde(default)]
+    pub widths: Share,
+    /// 原图的虚线取的点里，导出图上那里画的也是虚线的。
+    #[serde(default)]
+    pub dashes: Share,
+    /// 原图的实线取的点里，导出图上那里画成了虚线的个数。
+    #[serde(default)]
+    pub solid_drawn_dashed: usize,
+    /// 粗细、虚实没照原图画的线，一个实体列一处，最多列 [`LOOK_STRAYS_LISTED`] 处。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub look_strays: Vec<LookStray>,
     /// 不会取点的实体个数，比如填充和标注。
     pub unsampled_entities: usize,
 }
@@ -689,6 +723,8 @@ struct Page {
     runs: BTreeMap<u32, Stroke>,
     /// 页面上所有画出来的线，连模板自带的和符号本体。
     strokes: Vec<Stroke>,
+    /// 顶层图纸上的线和折线，连同读回来的线宽（毫米）、是不是虚线。
+    inked: Vec<(Stroke, f64, bool)>,
     texts: Vec<PageText>,
     /// 顶层图纸流里的活记录，和其中在图纸对象表里有位置的。
     listed: ListedAudit,
@@ -731,6 +767,17 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
         .filter(|((stream, _), _)| !stream.trim_start_matches('/').contains('/'))
         .filter_map(|((_, oid), style)| Some((*oid, style.effective()?.height_mm())))
         .collect();
+    // 顶层图纸里各条线、折线读回来的线宽和虚实：按图纸自己的样式表解析，同一个样式只解析一次
+    let style_table = pkg
+        .get_stream("/StyleCluster")
+        .map(|styles| DocumentStyleTable::from_stylecluster_bytes(&styles.data));
+    let mut pens: BTreeMap<u32, Option<(f64, bool)>> = BTreeMap::new();
+    let mut pen_of = |style: u32| {
+        *pens.entry(style).or_insert_with(|| {
+            let line = style_table.as_ref()?.resolve_line_style(style)?;
+            Some((line.symbology.width_mm(), line.dash.is_some()))
+        })
+    };
     let mut library: BTreeMap<String, Option<Vec<Stroke>>> = BTreeMap::new();
     let mut page = Page {
         page_mm: stated
@@ -740,6 +787,7 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
         symbols: BTreeMap::new(),
         runs: BTreeMap::new(),
         strokes: Vec::new(),
+        inked: Vec::new(),
         texts: Vec::new(),
         listed: ListedAudit::default(),
     };
@@ -777,11 +825,17 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
         }
         for line in decode_iglines(&raw.data) {
             let stroke = vec![to_mm(line.start), to_mm(line.end)];
+            if let Some((width, dashed)) = pen_of(line.index) {
+                page.inked.push((stroke.clone(), width, dashed));
+            }
             page.runs.insert(line.oid, stroke.clone());
             page.strokes.push(stroke);
         }
         for string in decode_iglinestrings(&raw.data) {
             let stroke: Stroke = string.vertices.iter().map(|v| to_mm(*v)).collect();
+            if let Some((width, dashed)) = pen_of(string.index) {
+                page.inked.push((stroke.clone(), width, dashed));
+            }
             page.runs.insert(string.oid, stroke.clone());
             page.strokes.push(stroke);
         }
@@ -1111,6 +1165,62 @@ impl Grid {
                     .is_some_and(|points| points.iter().any(|q| distance(*q, p) <= self.cell))
             })
         })
+    }
+}
+
+/// 一条线的笔：线宽（毫米）和是不是虚线。
+type Pen = (f64, bool);
+
+/// 导出图上的线取的点，按格子放，每个点记着它那条线的笔。
+struct PenGrid {
+    cell: f64,
+    cells: HashMap<(i64, i64), Vec<((f64, f64), Pen)>>,
+}
+
+impl PenGrid {
+    fn new(cell: f64) -> Self {
+        Self {
+            cell,
+            cells: HashMap::new(),
+        }
+    }
+
+    fn key(&self, p: (f64, f64)) -> (i64, i64) {
+        (
+            (p.0 / self.cell).floor() as i64,
+            (p.1 / self.cell).floor() as i64,
+        )
+    }
+
+    fn insert(&mut self, p: (f64, f64), pen: Pen) {
+        self.cells.entry(self.key(p)).or_default().push((p, pen));
+    }
+
+    /// 离这个点不超过一格远的线，一条一条把它的笔给 `seen` 看；`seen` 返回真就不再往下看。
+    /// 签名、徽标那样线很密的地方，几格里的点成千上万，问的事有了答案就该停。
+    fn visit(&self, p: (f64, f64), mut seen: impl FnMut(Pen) -> bool) {
+        let (cx, cy) = self.key(p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for (q, pen) in self.cells.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                    if distance(p, *q) <= self.cell && seen(*pen) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 离这个点不超过一格远的线各是什么笔画的，一样的笔只算一种。交叉的地方会有好几种。
+    fn near(&self, p: (f64, f64)) -> Vec<Pen> {
+        let mut pens: Vec<Pen> = Vec::new();
+        self.visit(p, |pen| {
+            if !pens.contains(&pen) {
+                pens.push(pen);
+            }
+            false
+        });
+        pens
     }
 }
 
@@ -1623,14 +1733,25 @@ fn audit_coverage(
         Loose,
     }
 
-    let mut strokes = Vec::new();
+    // 导出图顶层的线和折线取点，每个点记着那条线的笔：比原图的线在导出图上是不是照样的粗细、虚实
+    let mut pens = PenGrid::new(LOOK_WITHIN_MM);
+    for (stroke, width_mm, dashed) in &page.inked {
+        points.clear();
+        sample(stroke, EXPORT_STEP_MM, &mut points);
+        for point in &points {
+            pens.insert(*point, (*width_mm, *dashed));
+        }
+    }
+
+    let mut strokes: Vec<(Stroke, SourceLook)> = Vec::new();
     for entity in doc.model_space_entities() {
         // 原图里看不见的不算
         if !is_shown(doc, entity) {
             continue;
         }
         strokes.clear();
-        entity_strokes(doc, entity, 0, &mut strokes, &mut audit.unsampled_entities);
+        let unsampled = &mut audit.unsampled_entities;
+        entity_drawn(doc, entity, 0, &Outer::TOP, &mut strokes, unsampled);
         if strokes.is_empty() {
             continue;
         }
@@ -1640,7 +1761,7 @@ fn audit_coverage(
         } else if !matches!(entity, EntityType::Insert(_))
             && strokes
                 .iter()
-                .all(|stroke| lies_on_runs(stroke, &run_segments, on_run))
+                .all(|(stroke, _)| lies_on_runs(stroke, &run_segments, on_run))
         {
             Kind::Pipe
         } else if frame.draws(handle) {
@@ -1648,7 +1769,12 @@ fn audit_coverage(
         } else {
             Kind::Loose
         };
-        for stroke in &strokes {
+        let mut strayed = false;
+        for (stroke, look) in &strokes {
+            // 导出时这条线该写成什么样子
+            let written = look.written(mapping.scale);
+            let width_mm = written.pen_width_mm().unwrap_or(0.0);
+            let dashed = written.is_dashed();
             let on_page: Stroke = stroke.iter().map(|p| mapping.apply(*p)).collect();
             points.clear();
             sample(&on_page, SOURCE_STEP_MM, &mut points);
@@ -1662,9 +1788,47 @@ fn audit_coverage(
                     Kind::Loose => &mut audit.others,
                 };
                 share.count(drawn.near(*point));
+                // 写成了符号的不比粗细：符号库的符号有自己的线。填充的边界也不比：原图上那里没有线
+                if matches!(kind, Kind::Symbol) || look.fill {
+                    continue;
+                }
+                // 那个点跟前的线里有一条样子对的就算：交叉处还有别的线经过
+                let (mut width_kept, mut dashed_there, mut solid_there) = (false, false, false);
+                pens.visit(*point, |pen| {
+                    width_kept |= (pen.0 - width_mm).abs() <= WIDTH_SAME_MM;
+                    dashed_there |= pen.1;
+                    solid_there |= !pen.1;
+                    // 粗细对的、虚实对的都见到了，不用再看
+                    width_kept && if dashed { dashed_there } else { solid_there }
+                });
+                if !(dashed_there || solid_there) {
+                    continue;
+                }
+                audit.widths.count(width_kept);
+                // 原图的虚线，那里有虚线就算；原图的实线，那里的线全是虚线才算画成了虚线
+                let dash_kept = if dashed { dashed_there } else { solid_there };
+                if dashed {
+                    audit.dashes.count(dash_kept);
+                } else {
+                    audit.solid_drawn_dashed += usize::from(!dash_kept);
+                }
+                // 没照原图画的列出来，一个实体列一处
+                let listed = strayed || audit.look_strays.len() >= LOOK_STRAYS_LISTED;
+                if !(width_kept && dash_kept) && !listed {
+                    strayed = true;
+                    audit.look_strays.push(LookStray {
+                        handle,
+                        source_at: mapping.back(*point),
+                        width_mm,
+                        dashed,
+                        drawn: pens.near(*point),
+                    });
+                }
             }
         }
     }
+    audit.widths.close();
+    audit.dashes.close();
     audit.symbols.close();
     audit.pipes.close();
     audit.frame.close();
@@ -1744,6 +1908,7 @@ mod tests {
             symbols: BTreeMap::new(),
             runs: BTreeMap::new(),
             strokes: Vec::new(),
+            inked: Vec::new(),
             texts: Vec::new(),
             listed: ListedAudit::default(),
         }
@@ -2102,6 +2267,104 @@ mod tests {
         assert!(carried.coverage.frame.found > 1000, "{carried:?}");
     }
 
+    /// 原图的线在导出图上是不是照样的粗细、虚实：粗线还是那么粗、虚线还是虚线才算。填充的边界原图上不是线，不比。
+    #[test]
+    fn a_line_is_checked_for_the_width_and_the_dash_the_drawing_gives_it() {
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, LineEdge};
+        use document::tables::linetype::{LineType, LineTypeElement};
+        use document::types::{LineWeight, Vector2};
+
+        let mut doc = Document::new();
+        border(&mut doc, (0.0, 0.0, 841.0, 594.0));
+        let mut dashed = LineType::new("DASHED");
+        dashed.add_element(LineTypeElement::dash(4.0));
+        dashed.add_element(LineTypeElement::space(2.0));
+        doc.line_types.add(dashed).unwrap();
+        // 一根 0.5 粗的实线，一根默认线宽的虚线，都是 100 长
+        let mut thick = Line::from_points(
+            Vector3::new(100.0, 300.0, 0.0),
+            Vector3::new(200.0, 300.0, 0.0),
+        );
+        thick.common.line_weight = LineWeight::Value(50);
+        let thick = doc.add_entity(EntityType::Line(thick)).unwrap().value();
+        let mut broken = Line::from_points(
+            Vector3::new(100.0, 400.0, 0.0),
+            Vector3::new(200.0, 400.0, 0.0),
+        );
+        broken.common.linetype = "DASHED".to_string();
+        doc.add_entity(EntityType::Line(broken)).unwrap();
+        // 一块三角形的填充，带进去的是它的轮廓
+        let outline = vec![
+            (300.0, 300.0),
+            (340.0, 300.0),
+            (320.0, 330.0),
+            (300.0, 300.0),
+        ];
+        let mut ring = BoundaryPath::new();
+        for pair in outline.windows(2) {
+            ring.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(pair[0].0, pair[0].1),
+                end: Vector2::new(pair[1].0, pair[1].1),
+            }));
+        }
+        let mut fill = Hatch::new();
+        fill.paths = vec![ring];
+        doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed, "{paper:?}");
+        let mut page = empty_page((841.0, 594.0));
+        let (upper, lower) = (
+            vec![(100.0, 400.0), (200.0, 400.0)],
+            vec![(100.0, 300.0), (200.0, 300.0)],
+        );
+        page.strokes
+            .extend([lower.clone(), upper.clone(), outline.clone()]);
+        // 导出图上两根都是 0.35 的实线：粗细都不对，虚线也没了。填充的轮廓画成什么粗细都不数
+        page.inked = vec![
+            (lower.clone(), 0.35, false),
+            (upper.clone(), 0.35, false),
+            (outline.clone(), 0.7, false),
+        ];
+        let plain = audit_page(&doc, &[], &paper, &page);
+        assert_eq!(
+            (plain.coverage.widths.samples, plain.coverage.widths.found),
+            (102, 0)
+        );
+        assert_eq!(
+            (plain.coverage.dashes.samples, plain.coverage.dashes.found),
+            (51, 0)
+        );
+        // 没照原图画的两根线各列一处：原图该是什么样子，导出图上画成了什么样子
+        let strays = &plain.coverage.look_strays;
+        assert_eq!(strays.len(), 2, "{strays:?}");
+        assert_eq!(
+            (strays[0].handle, strays[0].width_mm, strays[0].dashed),
+            (thick, 0.5, false)
+        );
+        assert_eq!(strays[0].drawn, vec![(0.35, false)]);
+        assert!((strays[0].source_at.1 - 300.0).abs() < 1e-6, "{strays:?}");
+        assert_eq!((strays[1].width_mm, strays[1].dashed), (0.25, true));
+        // 照原图画：0.5 的实线、0.25 的虚线
+        page.inked = vec![
+            (lower.clone(), 0.5, false),
+            (upper.clone(), 0.25, true),
+            (outline, 0.7, false),
+        ];
+        let kept = audit_page(&doc, &[], &paper, &page);
+        assert_eq!(
+            (kept.coverage.widths.samples, kept.coverage.widths.found),
+            (102, 102)
+        );
+        assert_eq!(kept.coverage.dashes.found, 51);
+        assert_eq!(kept.coverage.solid_drawn_dashed, 0);
+        assert!(kept.coverage.look_strays.is_empty());
+        // 实线画成了虚线也数得出来
+        page.inked = vec![(lower, 0.5, true), (upper, 0.25, true)];
+        let wrong = audit_page(&doc, &[], &paper, &page);
+        assert_eq!(wrong.coverage.solid_drawn_dashed, 51);
+    }
+
     /// 标题栏的格线、内框外面的线被认成了管线：整条画在那里的管线单独数出来。图上的管线、从图上画进标题栏的不算。
     #[test]
     fn a_run_drawn_wholly_in_the_frame_s_own_area_is_counted_apart() {
@@ -2291,6 +2554,10 @@ mod tests {
         drawn_texts: Share,
         /// 图框标题栏里的字，只数原图的图框照样带进来的图。
         drawn_frame_texts: Share,
+        /// 原图的线在导出图上是不是一样粗、原图的虚线是不是还是虚线，和实线画成虚线的点数。
+        drawn_widths: Share,
+        drawn_dashes: Share,
+        solid_drawn_dashed: usize,
         /// 原图上认出标题栏的图纸张数。
         title_blocks_found: usize,
         /// 带进去的其余图形和没带的，各张图加起来。
@@ -2378,6 +2645,9 @@ mod tests {
                 add(&mut t.drawn_others, &a.coverage.others);
                 add(&mut t.drawn_texts, &a.coverage.texts);
                 add(&mut t.drawn_frame_texts, &a.coverage.frame_texts);
+                add(&mut t.drawn_widths, &a.coverage.widths);
+                add(&mut t.drawn_dashes, &a.coverage.dashes);
+                t.solid_drawn_dashed += a.coverage.solid_drawn_dashed;
                 t.title_blocks_found += usize::from(a.loose.title_block_found);
                 t.loose_strokes += a.loose.strokes;
                 t.loose_texts += a.loose.texts;
@@ -2511,11 +2781,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\t图框用原图的\t图框标题栏文字出现/应有\t带入的块内文字\t索引一致\t标题栏图框里的管线\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\t图框用原图的\t图框标题栏文字出现/应有\t带入的块内文字\t索引一致\t标题栏图框里的管线\t线宽一致率\t虚线还是虚线/原图虚线\t实线画成虚线\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2560,6 +2830,10 @@ mod tests {
                 a.loose.block_texts,
                 a.sheet_table.index_consistent,
                 a.runs.in_frame,
+                a.coverage.widths.ratio,
+                a.coverage.dashes.found,
+                a.coverage.dashes.samples,
+                a.coverage.solid_drawn_dashed,
             ));
         }
         out

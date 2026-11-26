@@ -175,6 +175,18 @@ impl LineLook {
             .map(|width| microns(width.clamp(LINE_WIDTH_MIN_MM, LINE_WIDTH_MAX_MM)) as f64 / 1000.0)
     }
 
+    /// 写进 `.pid` 以后是不是虚线：图案画得成虚线才是。
+    pub fn is_dashed(&self) -> bool {
+        !self.dash_um().is_empty()
+    }
+
+    /// 写进样式表是不是同一种笔：线宽（取到百分之一毫米）、虚线图案、颜色都一样。
+    pub fn same_pen(&self, other: &LineLook) -> bool {
+        self.pen_width_mm().map(microns) == other.pen_width_mm().map(microns)
+            && self.dash_um() == other.dash_um()
+            && self.colour == other.colour
+    }
+
     /// 写进样式表的虚线图案，各段的长度，微米。画不成虚线的都当实线，返回空：段数是单数或者太多的、
     /// 有一段是负的或者太长的、空的那段是零长的、一个周期不到 [`DASH_PERIOD_MIN_MM`] 的。
     fn dash_um(&self) -> Vec<i64> {

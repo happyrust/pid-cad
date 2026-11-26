@@ -4,10 +4,12 @@
 //! （[`SheetBorder`]）。原图里看不见的（图层关着、冻结、不打印）不带；已经写成符号、管线的不再带一遍。
 //! 文字由 [`super::sheet_layout::LabelWriter`] 写，这里只管线条和“哪些算图框”。
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 use document::entities::BoundaryEdge;
+use document::types::LineWeight;
 use document::{Document, EntityType, Handle};
 use pid_parse::parsers::sheet_records::{decode_iglines, decode_iglinestrings};
 use pid_parse::{build_normalized_geometry, PidPackage};
@@ -16,8 +18,9 @@ use serde::Serialize;
 use super::sheet_layout::{
     insert_box, placed, rectangle_of, LabelWriter, Rect, SheetLayout, SourceLetter, SourcePaper,
 };
+use crate::io::pid_write::styles::LINE_WIDTH_MIN_MM;
 use crate::io::pid_write::{
-    drop_template_frame, AddedLineSpec, AddedPolylineSpec, PidWriteIncrements,
+    drop_template_frame, AddedLineSpec, AddedPolylineSpec, LineLook, PidWriteIncrements,
 };
 
 /// 一条折线。
@@ -32,6 +35,8 @@ const ALONG_SIN: f64 = 0.1;
 const OFF_RUN_STEPS: usize = 4096;
 /// 一段直线上有一截顺着管线走的，剩下没顺着的各截里不到这么多倍“贴着”距离长的不带。贴着距离是半毫米，这就是 2 毫米。
 const OFF_RUN_MIN: f64 = 4.0;
+/// 两条线写进 `.pid` 的线宽差在这以内算一样粗，毫米。
+const SAME_WIDTH_MM: f64 = 0.02;
 
 fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
@@ -89,6 +94,188 @@ pub(super) fn is_shown(doc: &Document, entity: &EntityType) -> bool {
         .is_none_or(|layer| layer.is_visible() && layer.is_plottable)
 }
 
+/// 没记线宽的线按这么宽画，毫米：AutoCAD 的默认线宽。
+const DEFAULT_WEIGHT_MM: f64 = 0.25;
+
+/// 原图上一条线的样子。多段线的宽度和虚线各段的长度是图纸单位，写进 `.pid` 时再按版面的比例换成毫米。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct SourceLook {
+    /// 实体或图层记的线宽，毫米。没记（用默认线宽）是空。
+    pub weight_mm: Option<f64>,
+    /// 多段线自己的宽度，图纸单位。没有是 0。
+    pub width: f64,
+    /// 虚线：一划一空交替的长度，图纸单位，从划起，已经乘上线型比例。实线是空的。
+    pub dash: Vec<f64>,
+    /// 是不是一块实心图形的替身：填充的边界，或者一头粗一头细的多段线（实心的箭头）的中线。
+    /// 原图上那里画的不是线。
+    pub fill: bool,
+}
+
+impl SourceLook {
+    /// 写进 `.pid` 的样子。`mm_per_unit` 是原图的一个图纸单位在页面上有几毫米。
+    /// 多段线有宽度的按宽度画，没有的按线宽画；记的线宽是 0（最细）的按最细的线画。颜色不带，都是黑的。
+    pub(super) fn written(&self, mm_per_unit: f64) -> LineLook {
+        let width_mm = if self.width > 0.0 {
+            self.width * mm_per_unit
+        } else {
+            self.weight_mm.unwrap_or(DEFAULT_WEIGHT_MM)
+        };
+        LineLook {
+            width_mm: Some(width_mm.max(LINE_WIDTH_MIN_MM)),
+            dash_mm: self.dash.iter().map(|part| part * mm_per_unit).collect(),
+            colour: None,
+        }
+    }
+}
+
+/// 外层块引用交给块里实体的东西：块里“随块”的线宽和虚线，块引用所在的图层（块里画在 0 层的实体跟着它），
+/// 和累计的放大倍数（多段线的宽度、虚线各段的长度跟着放大）。
+#[derive(Debug, Clone)]
+pub(super) struct Outer<'a> {
+    weight_mm: Option<f64>,
+    dash: Vec<f64>,
+    layer: Option<&'a str>,
+    scale: f64,
+}
+
+impl Outer<'_> {
+    /// 模型空间里的实体：外面没有块引用。
+    pub(super) const TOP: Outer<'static> = Outer {
+        weight_mm: None,
+        dash: Vec::new(),
+        layer: None,
+        scale: 1.0,
+    };
+}
+
+/// 一种线型的虚线图案：一划一空交替的长度，图纸单位，从划起。实线、图上没有的线型、从空起头的图案返回空。
+/// `scale` 是这个实体的线型比例；全图的线型比例在这里乘。
+fn dashes_of(doc: &Document, name: &str, scale: f64) -> Vec<f64> {
+    let scale = scale * doc.header.linetype_scale;
+    // 线型表按名字查不分大小写
+    let linetype = doc.line_types.get(name);
+    let Some(linetype) = linetype.filter(|_| scale.is_finite() && scale > 0.0) else {
+        return Vec::new();
+    };
+    // 划和点是画的，空是不画的。连着的画的并成一段，连着的空也并成一段（线型里嵌的形和字不带）
+    let mut parts: Vec<f64> = Vec::new();
+    for element in &linetype.elements {
+        let drawn = element.length >= 0.0;
+        let length = element.length.abs() * scale;
+        if drawn == (parts.len() % 2 == 0) {
+            parts.push(length);
+        } else if let Some(last) = parts.last_mut() {
+            *last += length;
+        } else {
+            return Vec::new();
+        }
+    }
+    // 以划收尾的：下一个周期的头一划紧接着它，并进头一划
+    if parts.len() % 2 == 1 {
+        let tail = parts.pop().unwrap_or(0.0);
+        if let Some(first) = parts.first_mut() {
+            *first += tail;
+        }
+    }
+    parts
+}
+
+/// 整条一样宽的宽度：各段起止宽度都是同一个正数才算，没有宽度、一头粗一头细的是 0。
+fn even_width(widths: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let mut width: Option<f64> = None;
+    for (start, end) in widths {
+        let uneven = start <= 0.0
+            || (start - end).abs() > 1e-9
+            || width.is_some_and(|known| (known - start).abs() > 1e-9);
+        if uneven {
+            return 0.0;
+        }
+        width = Some(start);
+    }
+    width.unwrap_or(0.0)
+}
+
+/// 多段线各段的起止宽度，图纸单位。不闭合的多段线，最后一个顶点后面没有线段，它记的宽度不算。
+/// 老式多段线的顶点没记宽度的，用多段线记的默认宽度。不是多段线返回空。
+fn segment_widths(entity: &EntityType) -> Vec<(f64, f64)> {
+    match entity {
+        EntityType::LwPolyline(pl) if pl.constant_width > 0.0 => {
+            vec![(pl.constant_width, pl.constant_width)]
+        }
+        EntityType::LwPolyline(pl) => {
+            let segments =
+                pl.vertices.len() - usize::from(!pl.is_closed && !pl.vertices.is_empty());
+            pl.vertices
+                .iter()
+                .take(segments)
+                .map(|vertex| (vertex.start_width, vertex.end_width))
+                .collect()
+        }
+        EntityType::Polyline2D(pl) => {
+            let closed = pl.flags.is_closed();
+            let segments = pl.vertices.len() - usize::from(!closed && !pl.vertices.is_empty());
+            pl.vertices
+                .iter()
+                .take(segments)
+                .map(|vertex| {
+                    if vertex.start_width > 0.0 || vertex.end_width > 0.0 {
+                        (vertex.start_width, vertex.end_width)
+                    } else {
+                        (pl.start_width, pl.end_width)
+                    }
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 一个实体算在哪个图层上：块里画在 0 层的实体跟着块引用所在的图层。
+fn layer_of<'a>(entity: &'a EntityType, outer: &Outer<'a>) -> &'a str {
+    let own = entity.common().layer.as_str();
+    match outer.layer {
+        Some(of_insert) if own == "0" => of_insert,
+        _ => own,
+    }
+}
+
+/// 一个实体的样子：线宽、多段线的宽度、虚线。实体自己没说的（随层、随块）按图层、按外层块引用的来。
+fn look_of(doc: &Document, entity: &EntityType, outer: &Outer<'_>) -> SourceLook {
+    let common = entity.common();
+    let layer = doc.layers.get(layer_of(entity, outer));
+    let weight_mm = match common.line_weight {
+        LineWeight::ByLayer => layer.and_then(|layer| layer.line_weight.millimeters()),
+        LineWeight::ByBlock => outer.weight_mm,
+        stated => stated.millimeters(),
+    };
+    let named = common.linetype.trim();
+    let own_scale = if common.linetype_scale > 0.0 {
+        common.linetype_scale
+    } else {
+        1.0
+    };
+    let scale = own_scale * outer.scale;
+    let dash = if named.is_empty() || named.eq_ignore_ascii_case("ByLayer") {
+        layer.map_or_else(Vec::new, |layer| dashes_of(doc, &layer.line_type, scale))
+    } else if named.eq_ignore_ascii_case("ByBlock") {
+        outer.dash.clone()
+    } else {
+        dashes_of(doc, named, scale)
+    };
+    let widths = segment_widths(entity);
+    let width = even_width(widths.iter().copied());
+    // 填充的线型管的是里面的图案，它的边界原图上没有线；一头粗一头细的多段线是个实心的箭头，带进去的只是
+    // 它的中线。这两样带进去的都是实线
+    let tapered = width == 0.0 && widths.iter().any(|(start, end)| *start > 0.0 || *end > 0.0);
+    let fill = tapered || matches!(entity, EntityType::Hatch(_));
+    SourceLook {
+        weight_mm,
+        width: width * outer.scale,
+        dash: if fill { Vec::new() } else { dash },
+        fill,
+    }
+}
+
 /// 原图一个实体画出来的线，图纸单位。块引用展开到块里看得见的实体；填充只算它的边界。
 /// 不会化成线的实体（标注、样条等）记到 `unknown` 里。
 pub(super) fn entity_strokes(
@@ -98,6 +285,57 @@ pub(super) fn entity_strokes(
     out: &mut Vec<Stroke>,
     unknown: &mut usize,
 ) {
+    let mut drawn = Vec::new();
+    entity_drawn(doc, entity, depth, &Outer::TOP, &mut drawn, unknown);
+    out.extend(drawn.into_iter().map(|(stroke, _)| stroke));
+}
+
+/// 和 [`entity_strokes`] 一样，每条线连同它的样子。`outer` 是外层块引用交下来的东西，模型空间里的实体给
+/// [`Outer::TOP`]。
+pub(super) fn entity_drawn(
+    doc: &Document,
+    entity: &EntityType,
+    depth: usize,
+    outer: &Outer<'_>,
+    out: &mut Vec<(Stroke, SourceLook)>,
+    unknown: &mut usize,
+) {
+    let look = look_of(doc, entity, outer);
+    let EntityType::Insert(insert) = entity else {
+        let mut strokes = Vec::new();
+        plain_strokes(entity, &mut strokes, unknown);
+        out.extend(strokes.into_iter().map(|stroke| (stroke, look.clone())));
+        return;
+    };
+    if depth >= 4 {
+        return;
+    }
+    let Some(record) = doc.block_records.get(&insert.block_name) else {
+        return;
+    };
+    let base = (record.base_point.x, record.base_point.y);
+    let within = Outer {
+        weight_mm: look.weight_mm,
+        dash: look.dash,
+        layer: Some(layer_of(entity, outer)),
+        scale: outer.scale * insert.x_scale().abs().max(insert.y_scale().abs()),
+    };
+    let mut inner = Vec::new();
+    for member in doc.entities_in_block(&insert.block_name) {
+        if is_shown(doc, member) {
+            entity_drawn(doc, member, depth + 1, &within, &mut inner, unknown);
+        }
+    }
+    // 块里一段接一段画的线接成一条折线：签名、徽标这样的块是成千上万段小线拼的，一段一个对象
+    // 会把图纸的编号占满。画出来的线一根不多一根不少
+    for (stroke, look) in chained(inner) {
+        let placed_stroke = stroke.into_iter().map(|p| placed(p, base, insert));
+        out.push((placed_stroke.collect(), look));
+    }
+}
+
+/// 一个不是块引用的实体画出来的线，图纸单位。块引用在 [`entity_drawn`] 里展开。
+fn plain_strokes(entity: &EntityType, out: &mut Vec<Stroke>, unknown: &mut usize) {
     match entity {
         EntityType::Line(line) => {
             out.push(vec![(line.start.x, line.start.y), (line.end.x, line.end.y)]);
@@ -195,31 +433,7 @@ pub(super) fn entity_strokes(
             }
             out.push(stroke);
         }
-        EntityType::Insert(insert) => {
-            if depth >= 4 {
-                return;
-            }
-            let Some(record) = doc.block_records.get(&insert.block_name) else {
-                return;
-            };
-            let base = (record.base_point.x, record.base_point.y);
-            let mut inner = Vec::new();
-            for member in doc.entities_in_block(&insert.block_name) {
-                if is_shown(doc, member) {
-                    entity_strokes(doc, member, depth + 1, &mut inner, unknown);
-                }
-            }
-            // 块里一段接一段画的线接成一条折线：签名、徽标这样的块是成千上万段小线拼的，一段一个对象
-            // 会把图纸的编号占满。画出来的线一根不多一根不少
-            for stroke in chained(inner) {
-                out.push(
-                    stroke
-                        .into_iter()
-                        .map(|p| placed(p, base, insert))
-                        .collect(),
-                );
-            }
-        }
+        EntityType::Insert(_) => {}
         // 填充只带边界：实心的箭头带进去是空心的。一条条边首尾相接的接成一圈
         EntityType::Hatch(hatch) => {
             for path in &hatch.paths {
@@ -306,16 +520,17 @@ pub(super) fn entity_strokes(
 
 /// 把一段接一段画的线接成折线：后一条的起点（或者终点）正好是前一条的终点就接上去，次序不变。
 /// 接起来的折线不超过 [`MAX_STROKE_POINTS`] 个点。
-fn chained(strokes: Vec<Stroke>) -> Vec<Stroke> {
-    let mut out: Vec<Stroke> = Vec::new();
-    for stroke in strokes {
-        let joined = out.last_mut().is_some_and(|run| {
+fn chained(strokes: Vec<(Stroke, SourceLook)>) -> Vec<(Stroke, SourceLook)> {
+    let mut out: Vec<(Stroke, SourceLook)> = Vec::new();
+    for (stroke, look) in strokes {
+        let joined = out.last_mut().is_some_and(|(run, drawn)| {
             let (Some(&tail), Some(&first), Some(&last)) =
                 (run.last(), stroke.first(), stroke.last())
             else {
                 return false;
             };
-            if stroke.len() < 2 || run.len() + stroke.len() > MAX_STROKE_POINTS {
+            // 样子不一样的不接：一条折线只有一种粗细、一种虚实
+            if *drawn != look || stroke.len() < 2 || run.len() + stroke.len() > MAX_STROKE_POINTS {
                 return false;
             }
             if tail == first {
@@ -329,7 +544,7 @@ fn chained(strokes: Vec<Stroke>) -> Vec<Stroke> {
             }
         });
         if !joined {
-            out.push(stroke);
+            out.push((stroke, look));
         }
     }
     out
@@ -979,6 +1194,9 @@ pub struct LooseCensus {
     pub no_room: usize,
 }
 
+/// 一条线写进 `.pid` 的笔：线宽（毫米）和是不是虚线。
+type Pen = (f64, bool);
+
 /// 原图里没被用掉、要照原样带进去的线条。
 pub(super) struct LooseStrokes<'a> {
     doc: &'a Document,
@@ -987,8 +1205,20 @@ pub(super) struct LooseStrokes<'a> {
     used: &'a BTreeSet<u64>,
     /// 已经写进去的管线，一段一段，图纸单位。
     runs: Vec<Span>,
+    /// 各条管线有几段，按给进来的次序。
+    run_sizes: Vec<usize>,
+    /// `runs` 里每一段是原图的哪个实体画的（[`Self::made_from`]），不知道是空。
+    owners: Vec<Option<u64>>,
+    /// `runs` 里每一段，画它的那个实体的样子。不知道是哪个实体、那个实体是块引用或者实心图形的替身，是空。
+    own_looks: Vec<Option<SourceLook>>,
     /// 多近算画在管线上，图纸单位。
     on_run: f64,
+    /// 原图的一个图纸单位在页面上有几毫米，比线的粗细用（[`Self::scaled`]）。
+    mm_per_unit: f64,
+    /// `runs` 里每一段定下来的样子和笔（[`Self::run_looks`]），走一遍原图定，只定一次。
+    settled: OnceCell<Vec<Option<(SourceLook, Pen)>>>,
+    /// 整张图要带的线（[`Self::drawn`]），只走一遍。
+    walk: OnceCell<(Vec<(Stroke, SourceLook)>, LooseCensus)>,
 }
 
 impl<'a> LooseStrokes<'a> {
@@ -1000,16 +1230,156 @@ impl<'a> LooseStrokes<'a> {
         used: &'a BTreeSet<u64>,
         runs: &[Stroke],
     ) -> Self {
+        let spans: Vec<Span> = runs
+            .iter()
+            .flat_map(|run| run.windows(2).map(|pair| (pair[0], pair[1])))
+            .collect();
         Self {
             doc,
             frame,
             used,
-            runs: runs
-                .iter()
-                .flat_map(|run| run.windows(2).map(|pair| (pair[0], pair[1])))
-                .collect(),
+            run_sizes: runs.iter().map(|run| run.len().saturating_sub(1)).collect(),
+            owners: vec![None; spans.len()],
+            own_looks: vec![None; spans.len()],
+            runs: spans,
             on_run: 0.5 * paper.upm,
+            mm_per_unit: 1.0 / paper.upm.max(1e-9),
+            settled: OnceCell::new(),
+            walk: OnceCell::new(),
         }
+    }
+
+    /// 原图画到页面上缩放过的：原图的一个图纸单位在页面上有 `mm_per_unit` 毫米。不说就按原图自己的毫米数。
+    pub(super) fn scaled(mut self, mm_per_unit: f64) -> Self {
+        self.mm_per_unit = mm_per_unit;
+        self
+    }
+
+    /// 认管线时记下了各条管线的每一段是原图的哪个实体画的（`entities`，和给 [`Self::new`] 的管线一一对应，
+    /// 一条管线一段一个，不知道的是空）：那一段照那个实体的样子画（[`Self::run_looks`]）。块引用和实心图形的替身
+    /// （填充、实心箭头）的样子不算：块引用自己的样子不是里面那条线的，实心图形那里原图上没有线。
+    pub(super) fn made_from(mut self, entities: &[Vec<Option<u64>>]) -> Self {
+        let mut segments_of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut first = 0;
+        for (size, of_run) in self.run_sizes.iter().zip(entities) {
+            for (segment, entity) in (first..first + size).zip(of_run) {
+                self.owners[segment] = *entity;
+                if let Some(handle) = entity {
+                    segments_of.entry(*handle).or_default().push(segment);
+                }
+            }
+            first += size;
+        }
+        if !segments_of.is_empty() {
+            let doc = self.doc;
+            for entity in doc.model_space_entities() {
+                if matches!(entity, EntityType::Insert(_)) {
+                    continue;
+                }
+                let Some(segments) = segments_of.get(&entity.common().handle.value()) else {
+                    continue;
+                };
+                let look = look_of(doc, entity, &Outer::TOP);
+                if look.fill {
+                    continue;
+                }
+                for segment in segments {
+                    self.own_looks[*segment] = Some(look.clone());
+                }
+            }
+        }
+        self
+    }
+
+    /// 各条管线（按给进来的次序）的每一段照谁的样子画，走一遍原图定下来：
+    ///
+    /// - 画这一段的那个实体自己顺着它走过的，照那个实体；
+    /// - 那个实体带到了、却没有顺着这一段走的（这一段其实是别的线画的，记在了它名下；那个实体是实心箭头），
+    ///   照头一条顺着这一段走的别的线；
+    /// - 那个实体没带到的（写成了符号、算图框、原图里看不见），照记下的那个实体；
+    /// - 不知道是哪个实体画的，照头一条顺着它走的线。
+    ///
+    /// 都没有的是空。实心图形的替身顺着走不算：那里原图上没有线。
+    pub(super) fn run_looks(&self) -> Vec<Vec<Option<SourceLook>>> {
+        let settled = self.settled();
+        let mut first = 0;
+        let mut out = Vec::with_capacity(self.run_sizes.len());
+        for size in &self.run_sizes {
+            let of_run = settled[first..first + size]
+                .iter()
+                .map(|look| look.as_ref().map(|(look, _)| look.clone()))
+                .collect();
+            out.push(of_run);
+            first += size;
+        }
+        out
+    }
+
+    /// 一条这样的线写进 `.pid` 的笔。
+    fn pen_of(&self, look: &SourceLook) -> Pen {
+        let written = look.written(self.mm_per_unit);
+        (written.pen_width_mm().unwrap_or(0.0), written.is_dashed())
+    }
+
+    /// `runs` 里每一段定下来的样子（[`Self::run_looks`] 的规则）和它的笔。
+    fn settled(&self) -> &[Option<(SourceLook, Pen)>] {
+        self.settled.get_or_init(|| {
+            // 走一遍原图，看哪条线顺着哪一段走：`seen` 是画那一段的实体自己走过，`other` 是头一条顺着它走的
+            // 别的线，`walked` 是带到的实体
+            let count = self.runs.len();
+            let mut seen = vec![false; count];
+            let mut other: Vec<Option<SourceLook>> = vec![None; count];
+            let mut walked: BTreeSet<u64> = BTreeSet::new();
+            if count > 0 {
+                for entity in self.doc.model_space_entities() {
+                    if matches!(entity, EntityType::Insert(_)) {
+                        continue;
+                    }
+                    let Ok(strokes) = self.strokes_of(entity, &mut 0) else {
+                        continue;
+                    };
+                    let handle = entity.common().handle.value();
+                    walked.insert(handle);
+                    for (stroke, look) in strokes.iter().filter(|(_, look)| !look.fill) {
+                        let _ = self.off_runs(stroke, &|_| true, |segment| {
+                            if self.owners[segment] == Some(handle) {
+                                seen[segment] = true;
+                            } else if other[segment].is_none() {
+                                other[segment] = Some(look.clone());
+                            }
+                        });
+                    }
+                }
+            }
+            (0..count)
+                .map(|segment| {
+                    let own = self.own_looks[segment].clone();
+                    let absent = self.owners[segment].is_some_and(|owner| !walked.contains(&owner));
+                    let look = if seen[segment] || absent {
+                        own.or_else(|| other[segment].take())
+                    } else {
+                        other[segment].take().or(own)
+                    };
+                    look.map(|look| {
+                        let pen = self.pen_of(&look);
+                        (look, pen)
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// 第 `segment` 段管线把不把顺着它走的一条线收下、不再另带：管线不比它细，也不是管线是虚线而它是实线。
+    /// 收不下的线照样带——原图上两条线叠着画，看到的是粗的、实的那条。画这一段的实体自己、还没有样子的管线，
+    /// 都收下。`handle` 是画这条线的实体，`pen` 是这条线的笔。
+    fn takes(&self, segment: usize, handle: u64, pen: Pen) -> bool {
+        if self.owners[segment] == Some(handle) {
+            return true;
+        }
+        let Some((_, (run_width, run_dashed))) = &self.settled()[segment] else {
+            return true;
+        };
+        *run_width + SAME_WIDTH_MM >= pen.0 && (!*run_dashed || pen.1)
     }
 
     /// 一条线里没有顺着管线走的部分。
@@ -1020,7 +1390,15 @@ impl<'a> LooseStrokes<'a> {
     /// 那一截在同一段直线上、又不到 2 毫米长的零头不带（取点的误差，和管线在符号接口处的出入）。
     ///
     /// 顺着管线走：和管线的夹角不到约 6 度，又贴在管线的边上（[`beside`]）。接在管线端点上往外走的不算。
-    fn off_runs(&self, stroke: &[(f64, f64)]) -> Vec<Stroke> {
+    ///
+    /// `taken_by` 说哪几段管线收得下这条线（[`Self::takes`]），收不下的那几段当没有。这条线顺着哪一段管线走，
+    /// 就拿那一段的序号叫 `along`，定各段管线的样子用（[`Self::settled`]）。
+    fn off_runs(
+        &self,
+        stroke: &[(f64, f64)],
+        taken_by: &dyn Fn(usize) -> bool,
+        mut along: impl FnMut(usize),
+    ) -> Vec<Stroke> {
         let slack = self.on_run;
         // 挨得着这条线的管线。一条也没有的（图上大多数线都是）不用一段一段看
         let mut low = (f64::INFINITY, f64::INFINITY);
@@ -1029,10 +1407,11 @@ impl<'a> LooseStrokes<'a> {
             low = (low.0.min(p.0), low.1.min(p.1));
             high = (high.0.max(p.0), high.1.max(p.1));
         }
-        let close: Vec<&Span> = self
+        let close: Vec<(usize, &Span)> = self
             .runs
             .iter()
-            .filter(|run| reaches(run, low, high, slack))
+            .enumerate()
+            .filter(|(segment, run)| reaches(run, low, high, slack) && taken_by(*segment))
             .collect();
         if close.is_empty() {
             return vec![stroke.to_vec()];
@@ -1050,10 +1429,10 @@ impl<'a> LooseStrokes<'a> {
             // 只和顺着这一段走、又挨得着它的管线比
             let low = (a.0.min(b.0), a.1.min(b.1));
             let high = (a.0.max(b.0), a.1.max(b.1));
-            let near: Vec<&Span> = close
+            let near: Vec<(usize, &Span)> = close
                 .iter()
                 .copied()
-                .filter(|run| {
+                .filter(|(_, run)| {
                     let (p, q) = **run;
                     let (vx, vy) = (q.0 - p.0, q.1 - p.1);
                     let run_length = vx.hypot(vy);
@@ -1077,7 +1456,7 @@ impl<'a> LooseStrokes<'a> {
                     (a.0 + ux * t, a.1 + uy * t)
                 }
             };
-            let on_a_run = |p: (f64, f64)| near.iter().any(|run| beside(p, run, slack));
+            let on_a_run = |p: (f64, f64)| near.iter().any(|(_, run)| beside(p, run, slack));
             // 相邻两个取点都贴着管线，中间这一小截才算顺着管线走。`start` 是正在走的、没顺着管线的一截从哪个取点起
             // 这一段上没顺着管线的各截：从第几个取点到第几个取点
             let mut off: Vec<(usize, usize)> = Vec::new();
@@ -1090,6 +1469,13 @@ impl<'a> LooseStrokes<'a> {
                     along_here = true;
                     if let Some(from) = start.take() {
                         off.push((from, k - 1));
+                    }
+                    // 这一小截顺着哪几段管线走。两头都贴着同一段才算顺着那一段：只搭在它端点上的不算
+                    let (from, to) = (at(k - 1), at(k));
+                    for (segment, run) in &near {
+                        if beside(from, run, slack) && beside(to, run, slack) {
+                            along(*segment);
+                        }
                     }
                 } else if start.is_none() {
                     start = Some(k - 1);
@@ -1126,42 +1512,70 @@ impl<'a> LooseStrokes<'a> {
         pieces
     }
 
-    /// 一个实体带不带，连同它画出来、要带的线（图纸单位）。`unknown` 记化不成线的实体。
-    pub(super) fn of(&self, entity: &EntityType, unknown: &mut usize) -> (Fate, Vec<Stroke>) {
+    /// 一个实体画出来的线，图纸单位；带不到的实体（原图里看不见、算图框、写成了符号）说明是哪一种。
+    /// `unknown` 记化不成线的实体。
+    fn strokes_of(
+        &self,
+        entity: &EntityType,
+        unknown: &mut usize,
+    ) -> Result<Vec<(Stroke, SourceLook)>, Fate> {
         let handle = entity.common().handle.value();
         if !is_shown(self.doc, entity) {
-            return (Fate::Hidden, Vec::new());
+            return Err(Fate::Hidden);
         }
         if self.frame.draws(handle) {
-            return (Fate::Frame, Vec::new());
+            return Err(Fate::Frame);
         }
         if self.used.contains(&handle) {
-            return (Fate::Used, Vec::new());
+            return Err(Fate::Used);
         }
         let mut strokes = Vec::new();
-        entity_strokes(self.doc, entity, 0, &mut strokes, unknown);
-        strokes.retain(|stroke| stroke.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
+        entity_drawn(self.doc, entity, 0, &Outer::TOP, &mut strokes, unknown);
+        strokes.retain(|(stroke, _)| stroke.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
+        Ok(strokes)
+    }
+
+    /// 一个实体带不带，连同它画出来、要带的线（图纸单位）。`unknown` 记化不成线的实体。
+    pub(super) fn of(
+        &self,
+        entity: &EntityType,
+        unknown: &mut usize,
+    ) -> (Fate, Vec<(Stroke, SourceLook)>) {
+        let mut strokes = match self.strokes_of(entity, unknown) {
+            Ok(strokes) => strokes,
+            Err(fate) => return (fate, Vec::new()),
+        };
         if strokes.is_empty() {
             return (Fate::Carried, strokes);
         }
         if !matches!(entity, EntityType::Insert(_)) {
-            // 顺着管线走的部分已经另写成管线了，不再带一遍
+            let handle = entity.common().handle.value();
+            // 顺着管线走的部分已经另写成管线了，不再带一遍。管线收不下的（比管线粗、管线是虚线而它是实线）照样带；
+            // 实心图形的替身都算收得下，那里原图上没有线
             strokes = strokes
                 .iter()
-                .flat_map(|stroke| self.off_runs(stroke))
+                .flat_map(|(stroke, look)| {
+                    let pen = self.pen_of(look);
+                    let taken_by = |segment: usize| look.fill || self.takes(segment, handle, pen);
+                    let pieces = self.off_runs(stroke, &taken_by, |_| {});
+                    pieces.into_iter().map(move |piece| (piece, look.clone()))
+                })
                 .collect();
             if strokes.is_empty() {
                 return (Fate::Used, Vec::new());
             }
         }
-        strokes.retain(|stroke| stroke.iter().any(|p| self.frame.on_sheet(*p)));
+        strokes.retain(|(stroke, _)| stroke.iter().any(|p| self.frame.on_sheet(*p)));
         if strokes.is_empty() {
             return (Fate::OffSheet, strokes);
         }
         // 画进标题栏、画到内框外面的部分裁掉
-        let kept: Vec<Stroke> = strokes
+        let kept: Vec<(Stroke, SourceLook)> = strokes
             .iter()
-            .flat_map(|stroke| self.frame.trim(stroke))
+            .flat_map(|(stroke, look)| {
+                let pieces = self.frame.trim(stroke);
+                pieces.into_iter().map(move |piece| (piece, look.clone()))
+            })
             .collect();
         if kept.is_empty() {
             return (Fate::Frame, kept);
@@ -1170,8 +1584,13 @@ impl<'a> LooseStrokes<'a> {
     }
 
     /// 整张图要带的线，图纸单位，连同没带的各有多少。图框也带的时候，图框自己的线（图框线、标题栏里的）
-    /// 排在后面：图纸的编号不够用时，先保住图上的东西。
-    pub(super) fn all(&self) -> (Vec<Stroke>, LooseCensus) {
+    /// 排在后面：图纸的编号不够用时，先保住图上的东西。原图只走一遍，再调还是那一遍的结果。
+    pub(super) fn drawn(&self) -> (&[(Stroke, SourceLook)], &LooseCensus) {
+        let (strokes, census) = self.walk.get_or_init(|| self.walk_drawing());
+        (strokes, census)
+    }
+
+    fn walk_drawing(&self) -> (Vec<(Stroke, SourceLook)>, LooseCensus) {
         let mut census = LooseCensus::default();
         let mut out = Vec::new();
         let mut border = Vec::new();
@@ -1181,7 +1600,7 @@ impl<'a> LooseStrokes<'a> {
                 Fate::Carried if self.frame.carried => {
                     let handle = entity.common().handle.value();
                     for stroke in strokes {
-                        if self.frame.owns(handle, &stroke) {
+                        if self.frame.owns(handle, &stroke.0) {
                             border.push(stroke);
                         } else {
                             out.push(stroke);
@@ -1197,6 +1616,14 @@ impl<'a> LooseStrokes<'a> {
         }
         out.extend(border);
         (out, census)
+    }
+
+    /// [`Self::drawn`] 里的线，不要样子。
+    #[cfg(test)]
+    pub(super) fn all(&self) -> (Vec<Stroke>, LooseCensus) {
+        let (drawn, census) = self.drawn();
+        let strokes = drawn.iter().map(|(stroke, _)| stroke.clone()).collect();
+        (strokes, census.clone())
     }
 }
 
@@ -1253,15 +1680,18 @@ pub(super) fn carry_loose(
         room,
     );
     room -= block_texts;
-    let (strokes, mut census) = loose.all();
+    let (strokes, census) = loose.drawn();
+    let mut census = census.clone();
+    let mm_per_unit = layout.mm_per_unit();
     census.title_block_found = frame.title_block.is_some();
     census.frame_carried = frame.carried;
     census.title_texts = title_texts;
     census.texts = own_texts + block_texts;
     census.block_texts = block_texts;
     census.no_room = own_left_out + block_left_out;
-    for stroke in strokes {
-        for piece in page_strokes(stroke.into_iter().map(|p| layout.map(p))) {
+    for (stroke, look) in strokes {
+        let look = Some(look.written(mm_per_unit));
+        for piece in page_strokes(stroke.iter().map(|p| layout.map(*p))) {
             if room == 0 {
                 census.no_room += 1;
                 continue;
@@ -1274,14 +1704,14 @@ pub(super) fn carry_loose(
                     start_mm,
                     end_mm,
                     style_index: line_style,
-                    look: None,
+                    look: look.clone(),
                 });
             } else {
                 inc.polylines.push(AddedPolylineSpec {
                     preferred_oid: None,
                     vertices_mm: piece,
                     style_index: line_style,
-                    look: None,
+                    look: look.clone(),
                 });
             }
         }
@@ -1329,6 +1759,286 @@ mod tests {
             line.common.layer = layer.to_string();
         }
         doc.add_entity(EntityType::Line(line)).unwrap().value()
+    }
+
+    /// 线的样子：线宽是实体自己记的，没记的随图层；多段线整条一样宽的按宽度，一头粗一头细的是实心箭头的替身；
+    /// 虚线的图案乘上全图和实体的线型比例。
+    /// 块里“随块”的线跟着块引用，块里画在 0 层的线跟着块引用所在的图层，宽度和虚线跟着块引用放大。
+    #[test]
+    fn a_line_looks_as_the_drawing_its_layer_and_the_block_reference_say() {
+        use document::tables::linetype::{LineType, LineTypeElement};
+
+        let mut doc = Document::new();
+        doc.header.linetype_scale = 6.0;
+        let mut hidden = LineType::new("HIDDEN");
+        hidden.add_element(LineTypeElement::dash(0.25));
+        hidden.add_element(LineTypeElement::space(0.125));
+        doc.line_types.add(hidden).unwrap();
+        // 点划线，收尾的那一划并进头一划
+        let mut centre = LineType::new("CENTER");
+        for element in [
+            LineTypeElement::dash(1.0),
+            LineTypeElement::space(0.25),
+            LineTypeElement::dot(),
+            LineTypeElement::space(0.25),
+            LineTypeElement::dash(0.5),
+        ] {
+            centre.add_element(element);
+        }
+        doc.line_types.add(centre).unwrap();
+        let mut pipes = Layer::new("PIPES");
+        pipes.line_weight = LineWeight::Value(50);
+        pipes.line_type = "hidden".to_string();
+        doc.layers.add(pipes).unwrap();
+
+        let look = |doc: &Document, handle: u64| {
+            let entity = doc.get_entity(Handle::new(handle)).unwrap();
+            let mut drawn = Vec::new();
+            entity_drawn(doc, entity, 0, &Outer::TOP, &mut drawn, &mut 0);
+            drawn
+        };
+        // 没记线宽、画在 0 层：默认线宽的实线
+        let plain = add_line(&mut doc, (0.0, 0.0), (10.0, 0.0), "");
+        assert_eq!(look(&doc, plain)[0].1, SourceLook::default());
+        assert_eq!(look(&doc, plain)[0].1.written(1.0).width_mm, Some(0.25));
+        // 随层：图层的线宽和线型（线型名不分大小写），图案乘全图的比例 6
+        let on_layer = add_line(&mut doc, (0.0, 10.0), (10.0, 10.0), "PIPES");
+        let by_layer = look(&doc, on_layer)[0].1.clone();
+        assert_eq!(by_layer.weight_mm, Some(0.5));
+        assert_eq!(by_layer.dash, vec![1.5, 0.75]);
+        // 实体自己记的压过图层的；实体的线型比例再乘一道
+        let mut own =
+            Line::from_points(Vector3::new(0.0, 20.0, 0.0), Vector3::new(10.0, 20.0, 0.0));
+        own.common.layer = "PIPES".to_string();
+        own.common.line_weight = LineWeight::Value(0);
+        own.common.linetype = "CENTER".to_string();
+        own.common.linetype_scale = 0.5;
+        let own = doc.add_entity(EntityType::Line(own)).unwrap().value();
+        let stated = look(&doc, own)[0].1.clone();
+        assert_eq!(stated.weight_mm, Some(0.0));
+        assert_eq!(stated.dash, vec![4.5, 0.75, 0.0, 0.75]);
+        // 记着 0 的按最细的线写；版面缩小一半，虚线跟着缩，线宽不跟
+        let written = stated.written(0.5);
+        assert_eq!(written.width_mm, Some(LINE_WIDTH_MIN_MM));
+        assert_eq!(written.dash_mm, vec![2.25, 0.375, 0.0, 0.375]);
+        // 多段线：整条一样宽的按宽度（图纸单位，跟着版面缩放），一头粗一头细的不算
+        let mut wide =
+            LwPolyline::from_points(vec![Vector2::new(0.0, 30.0), Vector2::new(10.0, 30.0)]);
+        wide.constant_width = 0.7;
+        let wide = doc
+            .add_entity(EntityType::LwPolyline(wide))
+            .unwrap()
+            .value();
+        assert_eq!(look(&doc, wide)[0].1.width, 0.7);
+        assert!(!look(&doc, wide)[0].1.fill);
+        assert_eq!(look(&doc, wide)[0].1.written(0.5).width_mm, Some(0.35));
+        let mut arrow =
+            LwPolyline::from_points(vec![Vector2::new(0.0, 40.0), Vector2::new(3.0, 40.0)]);
+        arrow.vertices[0].start_width = 1.0;
+        let arrow = doc
+            .add_entity(EntityType::LwPolyline(arrow))
+            .unwrap()
+            .value();
+        assert_eq!(look(&doc, arrow)[0].1.width, 0.0);
+        // 那是个实心的箭头，带进去的只是它的中线
+        assert!(look(&doc, arrow)[0].1.fill);
+
+        // 块里一根画在 0 层、线宽“随块”的线：块引用放在 PIPES 层、放大两倍
+        define_block(&mut doc, "SPOOL", (0.0, 0.0, 10.0, 0.0));
+        let mut spool =
+            Insert::new("SPOOL", Vector3::new(100.0, 100.0, 0.0)).with_scale(2.0, 2.0, 1.0);
+        spool.common.layer = "PIPES".to_string();
+        let spool = doc.add_entity(EntityType::Insert(spool)).unwrap().value();
+        let inside = look(&doc, spool);
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[0].0, vec![(100.0, 100.0), (120.0, 100.0)]);
+        // 线宽跟块引用（它随层，0.5）；线型随层，跟块引用所在的图层，图案再放大两倍
+        assert_eq!(inside[0].1.weight_mm, Some(0.5));
+        assert_eq!(inside[0].1.dash, vec![3.0, 1.5]);
+    }
+
+    /// 没记是哪个实体画的管线，照顺着它走的那条原图线的样子画：粗的多段线写成管线还是粗的。没有原图线顺着的
+    /// 管线没有样子。带进去的线各带各的样子。
+    #[test]
+    fn a_run_is_drawn_as_the_line_it_runs_along_and_loose_lines_keep_their_looks() {
+        let mut doc = Document::new();
+        let mut pipe =
+            LwPolyline::from_points(vec![Vector2::new(100.0, 200.0), Vector2::new(500.0, 200.0)]);
+        pipe.constant_width = 0.5;
+        doc.add_entity(EntityType::LwPolyline(pipe)).unwrap();
+        let mut thin = Line::from_points(
+            Vector3::new(300.0, 200.0, 0.0),
+            Vector3::new(300.0, 260.0, 0.0),
+        );
+        thin.common.line_weight = LineWeight::Value(13);
+        doc.add_entity(EntityType::Line(thin)).unwrap();
+
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: false,
+            upm: 1.0,
+        };
+        let frame = Frame::of(&doc, &paper);
+        let used = BTreeSet::new();
+        let runs = vec![
+            vec![(100.0, 200.0), (300.0, 200.0)],
+            vec![(300.0, 200.0), (500.0, 200.0)],
+            vec![(600.0, 300.0), (700.0, 300.0)],
+        ];
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &runs);
+        let (drawn, _) = loose.drawn();
+        // 粗线整条顺着管线，不再带；细线照样带，带着它的线宽
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].1.weight_mm, Some(0.13));
+        // 没记是哪个实体画的管线，照顺着它走的那根粗线；只搭在管线端点上的细线不算；没有线顺着的没有样子
+        let looks = loose.run_looks();
+        assert_eq!(looks[0][0].as_ref().map(|look| look.width), Some(0.5));
+        assert_eq!(looks[1], looks[0]);
+        assert_eq!(looks[2], vec![None]);
+
+        // 写进去：那根细线的样子跟着写
+        let page_mm = (841.0, 594.0);
+        let layout = SheetLayout::new(&paper, page_mm);
+        let lettering = Lettering::of(&doc);
+        let mut labels = LabelWriter::new(&lettering, &layout, page_mm, 1);
+        let mut inc = PidWriteIncrements::default();
+        let bare = PidPackage::new(None, BTreeMap::new(), pid_parse::PidDocument::default());
+        let template = Frame::of_template(&bare, page_mm);
+        carry_loose(&loose, &template, &layout, &mut labels, &mut inc, 1, 100);
+        assert_eq!(inc.lines.len(), 1);
+        let look = inc.lines[0].look.clone().expect("带着样子");
+        assert_eq!((look.width_mm, look.dash_mm.len()), (Some(0.13), 0));
+    }
+
+    /// 管线一段一个样子，照画那一段的原图实体：叠在一起的细实线和虚线各认成一条管线，各照各的；记着是实心箭头画的、
+    /// 没记是谁画的，照顺着它走的头一根线；几条线并成一条管线、都记在头一条名下的，后一段照真正画它的那根线；
+    /// 画它的实体写成了符号的，照记下的那个实体。填充的边界和实心箭头不给管线样子，带进去的轮廓是实线。
+    /// 顺着管线走的线不再带，管线收不下的（比管线粗、管线是虚线而它是实线）照样带。
+    #[test]
+    fn a_run_is_drawn_segment_by_segment_as_the_entity_that_draws_it() {
+        use document::entities::{BoundaryPath, Hatch, LineEdge};
+        use document::tables::linetype::{LineType, LineTypeElement};
+
+        let mut doc = Document::new();
+        let mut dashed = LineType::new("DASHED");
+        dashed.add_element(LineTypeElement::dash(3.0));
+        dashed.add_element(LineTypeElement::space(1.5));
+        doc.line_types.add(dashed).unwrap();
+        // 画一根记着线宽（百分之一毫米）、线型（空的是随层）的线，返回句柄
+        let weighted =
+            |doc: &mut Document, a: (f64, f64), b: (f64, f64), weight: i16, linetype: &str| {
+                let mut line =
+                    Line::from_points(Vector3::new(a.0, a.1, 0.0), Vector3::new(b.0, b.1, 0.0));
+                line.common.line_weight = LineWeight::Value(weight);
+                if !linetype.is_empty() {
+                    line.common.linetype = linetype.to_string();
+                }
+                doc.add_entity(EntityType::Line(line)).unwrap().value()
+            };
+        let (a, b, apex) = ((100.0, 200.0), (130.0, 200.0), (115.0, 220.0));
+        // 同一处叠着画的四样：一块填充（一条边在这条线上，线型记的是虚线）、一根最细的实线、一根虚线、一个实心箭头
+        let mut ring = BoundaryPath::new();
+        for (from, to) in [(a, b), (b, apex), (apex, a)] {
+            ring.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(from.0, from.1),
+                end: Vector2::new(to.0, to.1),
+            }));
+        }
+        let mut fill = Hatch::new();
+        fill.paths = vec![ring];
+        fill.common.linetype = "DASHED".to_string();
+        doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+        let fine = weighted(&mut doc, a, b, 0, "");
+        let broken = weighted(&mut doc, a, b, 13, "DASHED");
+        let mut arrow =
+            LwPolyline::from_points(vec![Vector2::new(a.0, a.1), Vector2::new(b.0, b.1)]);
+        arrow.vertices[0].end_width = 2.0;
+        let arrow = doc
+            .add_entity(EntityType::LwPolyline(arrow))
+            .unwrap()
+            .value();
+        // 一根粗线接着一根细虚线，认成了一条两段的管线，两段都记在粗线名下
+        let (c, d, e) = ((300.0, 200.0), (400.0, 200.0), (450.0, 200.0));
+        let main = weighted(&mut doc, c, d, 50, "");
+        weighted(&mut doc, d, e, 13, "DASHED");
+        // 写成了符号的一根粗线，上面还叠着一根细线
+        let (f, g) = ((300.0, 300.0), (400.0, 300.0));
+        let symbol = weighted(&mut doc, f, g, 70, "");
+        weighted(&mut doc, f, g, 13, "");
+        // 一根细线认成了管线，上面叠着一根粗的多段线和一根更细的线；一根虚线认成了管线，上面叠着一根实线
+        let (h, i) = ((500.0, 300.0), (600.0, 300.0));
+        let thin = weighted(&mut doc, h, i, 25, "");
+        let mut thick =
+            LwPolyline::from_points(vec![Vector2::new(h.0, h.1), Vector2::new(i.0, i.1)]);
+        thick.constant_width = 0.5;
+        doc.add_entity(EntityType::LwPolyline(thick)).unwrap();
+        weighted(&mut doc, h, i, 13, "");
+        let (j, k) = ((500.0, 400.0), (600.0, 400.0));
+        let dotted = weighted(&mut doc, j, k, 25, "DASHED");
+        weighted(&mut doc, j, k, 25, "");
+
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: false,
+            upm: 1.0,
+        };
+        let frame = Frame::of(&doc, &paper);
+        let used = BTreeSet::from([symbol]);
+        let runs = vec![
+            vec![a, b],
+            vec![a, b],
+            vec![a, b],
+            vec![a, b],
+            vec![c, d, e],
+            vec![f, g],
+            vec![h, i],
+            vec![j, k],
+        ];
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &runs).made_from(&[
+            vec![Some(broken)],
+            vec![Some(fine)],
+            vec![Some(arrow)],
+            vec![None],
+            vec![Some(main), Some(main)],
+            vec![Some(symbol)],
+            vec![Some(thin)],
+            vec![Some(dotted)],
+        ]);
+        let looks = loose.run_looks();
+        let told = |look: &Option<SourceLook>| {
+            look.as_ref()
+                .map(|look| (look.weight_mm, look.dash.clone()))
+        };
+        let thin_solid = Some((Some(0.0), Vec::new()));
+        let thin_dashed = Some((Some(0.13), vec![3.0, 1.5]));
+        // 叠在一起的两条管线各照各的
+        assert_eq!(told(&looks[0][0]), thin_dashed);
+        assert_eq!(told(&looks[1][0]), thin_solid);
+        // 实心箭头画的、没记是谁画的：照顺着它走的头一根线（填充排在前面，不算）
+        assert_eq!(told(&looks[2][0]), thin_solid);
+        assert_eq!(told(&looks[3][0]), thin_solid);
+        // 并成一条的管线：头一段是粗线自己的，后一段照真正画它的那根虚线
+        assert_eq!(told(&looks[4][0]), Some((Some(0.5), Vec::new())));
+        assert_eq!(told(&looks[4][1]), thin_dashed);
+        // 画它的实体写成了符号、没带到：照记下的那个实体，不照叠在上面的细线
+        assert_eq!(told(&looks[5][0]), Some((Some(0.7), Vec::new())));
+
+        // 叠着别的线的那两条管线还是照画它的线：细实线、虚线
+        assert_eq!(told(&looks[6][0]), Some((Some(0.25), Vec::new())));
+        assert_eq!(told(&looks[7][0]), Some((Some(0.25), vec![3.0, 1.5])));
+
+        // 顺着管线的线不带。管线收不下的照样带：比管线粗的那根多段线、虚线管线上的那根实线；比管线细的不带。
+        // 填充剩下的两条边也带，是实线的轮廓
+        let (drawn, _) = loose.drawn();
+        assert_eq!(drawn.len(), 3);
+        assert_eq!(drawn[0].0, vec![b, apex, a]);
+        assert!(drawn[0].1.fill && drawn[0].1.dash.is_empty());
+        assert_eq!((&drawn[1].0, drawn[1].1.width), (&vec![h, i], 0.5));
+        assert_eq!(drawn[2].0, vec![j, k]);
+        assert_eq!(
+            (drawn[2].1.weight_mm, drawn[2].1.dash.len()),
+            (Some(0.25), 0)
+        );
     }
 
     /// 画一条不闭合的折线。
@@ -1741,7 +2451,18 @@ mod tests {
     fn strokes_a_block_draws_end_to_end_are_carried_as_one() {
         let a = (0.0, 0.0);
         let (b, c, d) = ((1.0, 0.0), (1.0, 1.0), (0.0, 1.0));
-        let joined = chained(vec![
+        // 样子都一样的线
+        let plain = |strokes: Vec<Stroke>| -> Vec<Stroke> {
+            let looked = strokes
+                .into_iter()
+                .map(|stroke| (stroke, SourceLook::default()))
+                .collect();
+            chained(looked)
+                .into_iter()
+                .map(|(stroke, _)| stroke)
+                .collect()
+        };
+        let joined = plain(vec![
             vec![a, b],
             vec![b, c],
             // 倒着画的一段：终点接在前一段的终点上
@@ -1761,8 +2482,20 @@ mod tests {
         let long: Vec<Stroke> = (0..3000)
             .map(|k| vec![(f64::from(k), 0.0), (f64::from(k + 1), 0.0)])
             .collect();
-        let runs = chained(long);
+        let runs = plain(long);
         assert_eq!(runs.len(), 2);
+        // 粗细不一样的两段不接
+        let thick = SourceLook {
+            weight_mm: Some(0.5),
+            ..SourceLook::default()
+        };
+        let apart = chained(vec![
+            (vec![a, b], SourceLook::default()),
+            (vec![b, c], thick.clone()),
+            (vec![c, d], thick),
+        ]);
+        assert_eq!(apart.len(), 2);
+        assert_eq!(apart[1].0, vec![b, c, d]);
         assert!(runs.iter().all(|run| run.len() <= MAX_STROKE_POINTS));
         assert_eq!(runs[0].last(), runs[1].first());
 

@@ -25,6 +25,8 @@ use crate::io::pid_publish::{
     ClassMapSpec, ExportBundle, ExportDrawing, ExportItem, PipeRunInput, PipingSynthesisStats,
     SymbolEndpointRef, UidAllocator, UnmappedItem, VariantResolutionSummary,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::io::pid_write::LineLook;
 
 /// Options controlling DWG/DXF-to-publish (and optional `.pid` dual-output) conversion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +490,8 @@ fn point_to_segment_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 struct ChainedRun {
     points: Vec<(f64, f64)>,
     layer: String,
+    /// 它的每一段是原图哪个实体画的，一段一个。跨过断口补的那一段不是哪个实体画的，是空。
+    entities: Vec<Option<u64>>,
 }
 
 fn point_in_bbox(p: (f64, f64), bb: (f64, f64, f64, f64), margin: f64) -> bool {
@@ -534,6 +538,8 @@ fn chain_pipe_segments(
     };
 
     let mut edges: Vec<(usize, usize, String)> = Vec::new();
+    // 每条边是原图哪个实体的；跨过断口补的边不是哪个实体的
+    let mut edge_entity: Vec<Option<u64>> = Vec::new();
     let mut adj: Vec<Vec<(usize, usize)>> = Vec::new();
     for seg in filtered {
         let u = intern_node(seg.start, &mut node_coords);
@@ -546,6 +552,7 @@ fn chain_pipe_segments(
         }
         let ei = edges.len();
         edges.push((u, v, seg.layer.trim().to_string()));
+        edge_entity.push(seg.entity_handle);
         adj[u].push((v, ei));
         adj[v].push((u, ei));
     }
@@ -627,6 +634,7 @@ fn chain_pipe_segments(
         bridged_node[v] = true;
         let ei = edges.len();
         edges.push((u, v, lay));
+        edge_entity.push(None);
         adj[u].push((v, ei));
         adj[v].push((u, ei));
         collinear_bridges += 1;
@@ -642,6 +650,10 @@ fn chain_pipe_segments(
 
     let mut used_edge = vec![false; edges.len()];
     let mut raw_runs = Vec::new();
+    // 一条管线的各段是原图哪个实体画的，写进 `.pid` 时一段一段照着画
+    let drawn_by = |run_edges: &[usize]| -> Vec<Option<u64>> {
+        run_edges.iter().map(|&ei| edge_entity[ei]).collect()
+    };
 
     for start_v in 0..v_count {
         if !is_stop[start_v] {
@@ -654,6 +666,7 @@ fn chain_pipe_segments(
             used_edge[first_ei] = true;
             let lay = edges[first_ei].2.clone();
             let mut pts = vec![node_coords[start_v], node_coords[next_v]];
+            let mut run_edges = vec![first_ei];
             let mut cur = next_v;
             while !is_stop[cur] {
                 let Some(&(nxt, nei)) = adj[cur].iter().find(|&&(_, ei)| !used_edge[ei]) else {
@@ -661,6 +674,7 @@ fn chain_pipe_segments(
                 };
                 used_edge[nei] = true;
                 pts.push(node_coords[nxt]);
+                run_edges.push(nei);
                 cur = nxt;
             }
             raw_runs.push((
@@ -669,6 +683,7 @@ fn chain_pipe_segments(
                 ChainedRun {
                     points: pts,
                     layer: lay,
+                    entities: drawn_by(&run_edges),
                 },
             ));
         }
@@ -681,6 +696,7 @@ fn chain_pipe_segments(
         used_edge[start_ei] = true;
         let (u, v, ref lay) = edges[start_ei];
         let mut pts = vec![node_coords[u], node_coords[v]];
+        let mut run_edges = vec![start_ei];
         let mut cur = v;
         while cur != u {
             let Some(&(nxt, nei)) = adj[cur].iter().find(|&&(_, ei)| !used_edge[ei]) else {
@@ -688,6 +704,7 @@ fn chain_pipe_segments(
             };
             used_edge[nei] = true;
             pts.push(node_coords[nxt]);
+            run_edges.push(nei);
             cur = nxt;
         }
         raw_runs.push((
@@ -696,6 +713,7 @@ fn chain_pipe_segments(
             ChainedRun {
                 points: pts,
                 layer: lay.clone(),
+                entities: drawn_by(&run_edges),
             },
         ));
     }
@@ -764,6 +782,8 @@ struct PlacedSymbolRef {
 struct PlacedRunRef {
     points: Vec<(f64, f64)>,
     graphic_oid: u32,
+    /// 它的每一段是原图哪个实体画的，写进 `.pid` 时一段一段照着粗细、虚实画。
+    entities: Vec<Option<u64>>,
 }
 
 struct CoreConversionState {
@@ -980,6 +1000,7 @@ fn build_core_conversion(
         placed_runs.push(PlacedRunRef {
             points: cr.points.clone(),
             graphic_oid: rgoid,
+            entities: cr.entities.clone(),
         });
     }
 
@@ -1425,24 +1446,69 @@ pub fn convert_document_to_dual(
         }
     }
 
-    for pr in &state.placed_runs {
+    // 已经写成符号的实体、各条管线：没识别的图形照原样带进去时要避开它们，管线的样子也从这里定
+    let used: BTreeSet<u64> = state
+        .placed_symbols
+        .iter()
+        .flat_map(|ps| {
+            let sym = &state.rec.symbols[ps.sym_idx];
+            sym.member_handles.iter().copied().chain(sym.entity_handle)
+        })
+        .collect();
+    let run_lines: Vec<Stroke> = state
+        .placed_runs
+        .iter()
+        .map(|pr| pr.points.clone())
+        .collect();
+    let run_entities: Vec<Vec<Option<u64>>> = state
+        .placed_runs
+        .iter()
+        .map(|pr| pr.entities.clone())
+        .collect();
+    let mm_per_unit = layout.mm_per_unit();
+    let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
+        .made_from(&run_entities)
+        .scaled(mm_per_unit);
+
+    // 管线一段一段照画它的那条原图线的粗细、虚实画；原图上没有线顺着它的还是 Normal。认管线时把样子不同的
+    // 几条线接成了一条的，分几截写：最长的那一截是这条管线自己的图形（用它的编号），其余几截是普通的线。
+    // `run_drawn` 记各条管线自己的图形是原图上的哪几个点
+    let mut run_drawn: Vec<Stroke> = Vec::new();
+    for (pr, looks) in state.placed_runs.iter().zip(loose_strokes.run_looks()) {
         let mapped_pts: Vec<(f64, f64)> = pr.points.iter().map(|&p| layout.map(p)).collect();
-        if mapped_pts.len() == 2 {
-            inc.lines.push(AddedLineSpec {
-                preferred_oid: Some(pr.graphic_oid),
-                start_mm: mapped_pts[0],
-                end_mm: mapped_pts[1],
-                style_index: line_style_id,
-                look: None,
-            });
-        } else if mapped_pts.len() >= 3 {
-            inc.polylines.push(AddedPolylineSpec {
-                preferred_oid: Some(pr.graphic_oid),
-                vertices_mm: mapped_pts,
-                style_index: line_style_id,
-                look: None,
-            });
+        let pens: Vec<Option<LineLook>> = looks
+            .iter()
+            .map(|look| look.as_ref().map(|look| look.written(mm_per_unit)))
+            .collect();
+        let stretches = stretches_by_pen(&pens);
+        let length = |stretch: &(usize, usize, Option<&LineLook>)| {
+            polyline_length(&mapped_pts[stretch.0..=stretch.1])
+        };
+        let own = (0..stretches.len())
+            .max_by(|a, b| length(&stretches[*a]).total_cmp(&length(&stretches[*b])));
+        for (index, (from, to, pen)) in stretches.iter().enumerate() {
+            let preferred_oid = (Some(index) == own).then_some(pr.graphic_oid);
+            let points = &mapped_pts[*from..=*to];
+            if let [start_mm, end_mm] = *points {
+                inc.lines.push(AddedLineSpec {
+                    preferred_oid,
+                    start_mm,
+                    end_mm,
+                    style_index: line_style_id,
+                    look: pen.cloned(),
+                });
+            } else {
+                inc.polylines.push(AddedPolylineSpec {
+                    preferred_oid,
+                    vertices_mm: points.to_vec(),
+                    style_index: line_style_id,
+                    look: pen.cloned(),
+                });
+            }
         }
+        run_drawn.push(own.map_or_else(Vec::new, |index| {
+            pr.points[stretches[index].0..=stretches[index].1].to_vec()
+        }));
 
         if let Some(item) = item_by_goid.get(&pr.graphic_oid) {
             let rep_uid = rep_uid_map
@@ -1465,19 +1531,6 @@ pub fn convert_document_to_dual(
     }
 
     // 没识别的图形（罐体轮廓、说明、引线）照原样带进去；图框和标题栏用原图的就一起带，用模板的就不带
-    let used: BTreeSet<u64> = state
-        .placed_symbols
-        .iter()
-        .flat_map(|ps| {
-            let sym = &state.rec.symbols[ps.sym_idx];
-            sym.member_handles.iter().copied().chain(sym.entity_handle)
-        })
-        .collect();
-    let run_lines: Vec<Stroke> = state
-        .placed_runs
-        .iter()
-        .map(|pr| pr.points.clone())
-        .collect();
     let named = 2 * inc.symbols.len()
         + inc.lines.len()
         + inc.polylines.len()
@@ -1488,7 +1541,7 @@ pub fn convert_document_to_dual(
             inc.attributes.len()
         };
     let loose = carry_loose(
-        &LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines),
+        &loose_strokes,
         &Frame::of_template(&seed_pkg, page_mm),
         &layout,
         &mut labels,
@@ -1521,7 +1574,7 @@ pub fn convert_document_to_dual(
     publish.coverage_json = serde_json::to_string_pretty(&state.report)
         .map_err(|e| format!("serialize coverage report: {e}"))?;
 
-    let sources = dual_sources(&state, &labels);
+    let sources = dual_sources(&state, &labels, &run_drawn);
     Ok(DualConvertBundle {
         publish,
         pid_bytes: Some(pid_bytes),
@@ -1531,11 +1584,44 @@ pub fn convert_document_to_dual(
     })
 }
 
-/// 直接导出时写进 `.pid` 的图形，各自在原图里的出处。
+/// 一条管线按笔分成几截：相邻两段的笔（线宽、虚实、颜色）一样的在同一截里。`pens` 一段一个，返回各截
+/// 从第几个点到第几个点、用什么笔。没有样子的段（跨过断口补的，原图上那里没有线）跟前一段，开头的跟后一段。
+#[cfg(not(target_arch = "wasm32"))]
+fn stretches_by_pen(pens: &[Option<LineLook>]) -> Vec<(usize, usize, Option<&LineLook>)> {
+    let mut filled: Vec<Option<&LineLook>> = pens.iter().map(Option::as_ref).collect();
+    for k in 1..filled.len() {
+        if filled[k].is_none() {
+            filled[k] = filled[k - 1];
+        }
+    }
+    for k in (1..filled.len()).rev() {
+        if filled[k - 1].is_none() {
+            filled[k - 1] = filled[k];
+        }
+    }
+    let same = |a: Option<&LineLook>, b: Option<&LineLook>| match (a, b) {
+        (Some(a), Some(b)) => a.same_pen(b),
+        (None, None) => true,
+        _ => false,
+    };
+    let mut stretches = Vec::new();
+    let mut from = 0;
+    for k in 1..=filled.len() {
+        if k == filled.len() || !same(filled[k], filled[from]) {
+            stretches.push((from, k, filled[from]));
+            from = k;
+        }
+    }
+    stretches
+}
+
+/// 直接导出时写进 `.pid` 的图形，各自在原图里的出处。`run_drawn` 是各条管线自己的图形在原图上的那几个点：
+/// 样子不同的几段分开写的管线，只有最长的那一截用管线的编号。
 #[cfg(not(target_arch = "wasm32"))]
 fn dual_sources(
     state: &CoreConversionState,
     labels: &[PlacedLabel],
+    run_drawn: &[Stroke],
 ) -> Vec<super::layout_audit::SourceGraphic> {
     use super::layout_audit::SourceGraphic;
 
@@ -1550,10 +1636,10 @@ fn dual_sources(
             members: sym.member_handles.clone(),
         });
     }
-    for pr in &state.placed_runs {
+    for (pr, drawn) in state.placed_runs.iter().zip(run_drawn) {
         sources.push(SourceGraphic::Run {
             oid: pr.graphic_oid,
-            points: pr.points.clone(),
+            points: drawn.clone(),
         });
     }
     sources.extend(labels.iter().map(SourceGraphic::from));
@@ -2148,6 +2234,78 @@ mod tests {
     use document::tables::BlockRecord;
     use document::types::Vector3;
     use document::{EntityType, Handle};
+
+    /// 接成一条的管线记着每一段是原图哪个实体画的；跨过断口补的那一段不是哪个实体画的。
+    #[test]
+    fn a_chained_run_remembers_the_entity_that_draws_each_segment() {
+        let segment = |a: (f64, f64), b: (f64, f64), handle: u64| PipeSegmentHit {
+            start: a,
+            end: b,
+            layer: "PIPE".to_string(),
+            entity_handle: Some(handle),
+        };
+        // 三根线首尾相接，后两根之间留了 3 毫米的断口
+        let segments = vec![
+            segment((0.0, 0.0), (100.0, 0.0), 11),
+            segment((100.0, 0.0), (100.0, 50.0), 12),
+            segment((100.0, 53.0), (100.0, 120.0), 13),
+        ];
+        let (runs, bridges, _) =
+            chain_pipe_segments(&segments, &["PIPE".to_string()], &[], &[], 1.0, 1.0);
+        assert_eq!((runs.len(), bridges), (1, 1));
+        assert_eq!(
+            runs[0].points,
+            vec![
+                (0.0, 0.0),
+                (100.0, 0.0),
+                (100.0, 50.0),
+                (100.0, 53.0),
+                (100.0, 120.0)
+            ]
+        );
+        assert_eq!(runs[0].entities, vec![Some(11), Some(12), None, Some(13)]);
+    }
+
+    /// 一条管线按笔分成几截：相邻两段笔一样的在同一截（线宽取到百分之一毫米），没有样子的段跟旁边的。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_run_is_cut_where_its_pen_changes() {
+        let pen = |width_mm: f64, dashed: bool| {
+            Some(LineLook {
+                width_mm: Some(width_mm),
+                dash_mm: if dashed { vec![3.0, 1.5] } else { Vec::new() },
+                colour: None,
+            })
+        };
+        // 整条一种笔、整条没有样子：一截
+        assert_eq!(
+            stretches_by_pen(&[pen(0.7, false), pen(0.7, false)]).len(),
+            1
+        );
+        let bare = stretches_by_pen(&[None, None, None]);
+        assert_eq!(bare.len(), 1);
+        assert_eq!((bare[0].0, bare[0].1, bare[0].2.is_none()), (0, 3, true));
+        assert!(stretches_by_pen(&[]).is_empty());
+        // 开头没有样子的一段、粗实线、断口、粗实线、细虚线：前四段一截，细虚线另一截
+        let pens = [
+            None,
+            pen(0.7, false),
+            None,
+            pen(0.7004, false),
+            pen(0.13, true),
+        ];
+        let told: Vec<(usize, usize, Option<f64>, bool)> = stretches_by_pen(&pens)
+            .iter()
+            .map(|(from, to, pen)| {
+                let pen = pen.expect("有笔");
+                (*from, *to, pen.pen_width_mm(), pen.is_dashed())
+            })
+            .collect();
+        assert_eq!(
+            told,
+            vec![(0, 4, Some(0.7), false), (4, 5, Some(0.13), true)]
+        );
+    }
 
     fn define_block(doc: &mut Document, name: &str, w: f64, h: f64) {
         if doc.block_records.get(name).is_some() {

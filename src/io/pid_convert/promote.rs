@@ -2015,6 +2015,8 @@ pub fn save_author_document_to_dual(
     let mut loose = LooseCensus::default();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
     let mut seg_draws = Vec::new();
+    // 每一段管线记在原图哪个实体名下，和 `seg_draws` 一一对应（一段就是一条只有一段的管线）
+    let mut seg_entities: Vec<Vec<Option<u64>>> = Vec::new();
 
     let handles_and_geom: Vec<_> = doc
         .model_space_entities()
@@ -2056,6 +2058,7 @@ pub fn save_author_document_to_dual(
                             graphic_oid: Some(goid),
                         });
                         seg_draws.push((goid, (ax, ay), (bx, by)));
+                        seg_entities.push(vec![Some(h.value())]);
                     }
                 }
             } else if !poly_segs.is_empty() {
@@ -2072,6 +2075,7 @@ pub fn save_author_document_to_dual(
                         graphic_oid: Some(goid),
                     });
                     seg_draws.push((goid, a, b));
+                    seg_entities.push(vec![Some(h.value())]);
                 }
             }
             continue;
@@ -2339,6 +2343,8 @@ pub fn save_author_document_to_dual(
             }
         }
 
+        // 管线一段写一条直线，从这里起按次序排
+        let first_run_line = inc.lines.len();
         for &(goid, a, b) in &seg_draws {
             inc.lines.push(AddedLineSpec {
                 preferred_oid: Some(goid),
@@ -2380,8 +2386,11 @@ pub fn save_author_document_to_dual(
             } else {
                 inc.attributes.len()
             };
+        let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
+            .made_from(&seg_entities)
+            .scaled(layout.mm_per_unit());
         loose = carry_loose(
-            &LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines),
+            &loose_strokes,
             &Frame::of_template(seed_pkg, page_mm),
             &layout,
             &mut labels,
@@ -2389,6 +2398,12 @@ pub fn save_author_document_to_dual(
             line_style_id,
             oid_room(first_new, named),
         );
+        // 管线一段一段照画它的那条原图线的粗细、虚实画；块引用里的、原图上也没有线顺着它的还是 Normal
+        for (at, looks) in loose_strokes.run_looks().iter().enumerate() {
+            if let Some(Some(look)) = looks.first() {
+                inc.lines[first_run_line + at].look = Some(look.written(layout.mm_per_unit()));
+            }
+        }
 
         placed_labels = labels.finish();
         inc.texts
