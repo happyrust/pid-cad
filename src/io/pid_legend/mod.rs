@@ -227,6 +227,10 @@ pub struct RangeAnnotation {
 #[derive(Debug, Clone)]
 pub struct UnknownShape {
     pub id: String,
+    /// The shape's id with its size taken out: one symbol drawn 2 mm long on
+    /// one sheet and 3.5 mm on the next has two ids and one family. The
+    /// dictionary takes either as a key.
+    pub family: String,
     pub count: usize,
     /// Width and height of one placement, paper mm.
     pub size_mm: (f64, f64),
@@ -313,6 +317,11 @@ struct Lettering {
     /// valve and let it run on towards the next one, so the insertion point
     /// is the end that sits by the valve.
     at: (f64, f64),
+    /// Roughly the middle of the lettering. What is written inside a circle
+    /// is found by it as well as by the anchor: a seven-digit loop number is
+    /// wider than its bubble, and when it is lettered from its left end the
+    /// anchor lies outside the circle it is plainly written in.
+    mid: (f64, f64),
     value: String,
 }
 
@@ -460,7 +469,11 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             .iter()
             .enumerate()
             .filter(|(k, l)| {
-                !taken_text[*k] && (l.at.0 - cx).hypot(l.at.1 - cy) <= r * INNER_TEXT_RADIUS
+                // By its anchor, or by its middle: the anchor of a number
+                // wider than the bubble lies outside the circle.
+                !taken_text[*k]
+                    && ((l.at.0 - cx).hypot(l.at.1 - cy) <= r * INNER_TEXT_RADIUS
+                        || (l.mid.0 - cx).hypot(l.mid.1 - cy) <= r)
             })
             .map(|(_, l)| l)
             .collect();

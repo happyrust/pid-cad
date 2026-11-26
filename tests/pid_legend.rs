@@ -2,8 +2,9 @@
 //! sheets when they are on this machine.
 //!
 //! The real sheets live beside the OCS checkout
-//! (`../0版重新处理dxf-12张/`); those tests soft-skip when the folder is not
-//! there, the in-memory one always runs.
+//! (`../0版重新处理dxf-12张/`), or in the folder `OCS_PID_LEGEND_SHEETS` names;
+//! those tests soft-skip when the folder is not there, the in-memory one
+//! always runs.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -319,6 +320,59 @@ fn a_lone_letter_inside_a_spray_point_is_not_a_tag() {
         .iter()
         .filter(|s| s.class == "s-point")
         .all(|s| s.wants_tag));
+}
+
+/// A loop number wider than its bubble, lettered from its left end, has its
+/// anchor outside the circle. It is read by where its middle is: the bubble
+/// composes its tag and owns the number. The same number lettered beside a
+/// circle, its middle well outside, is not what that circle says.
+#[test]
+fn a_loop_number_wider_than_its_bubble_is_read_by_its_middle() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    let lettered = |value: &str, x: f64, y: f64, height: f64| {
+        EntityType::Text(Text::with_value(value, Vector3::new(x, y, 0.0)).with_height(height))
+    };
+
+    // Seven digits 1.5 mm high run about 8.4 mm. Starting 4.2 mm left of the
+    // centre of a 3.7 mm bubble and 2 mm below it, the anchor is 4.65 mm from
+    // the centre -- past the rim -- and the middle 1.25 mm from it.
+    doc.add_entity(circle(50.0, 50.0, 3.7)).unwrap();
+    doc.add_entity(lettered("PT", 48.6, 50.6, 1.7)).unwrap();
+    let number = doc
+        .add_entity(lettered("0103401", 45.8, 48.0, 1.5))
+        .unwrap();
+
+    // The same lettering starting right of another circle: the anchor as far
+    // from that centre, the middle 8.8 mm from it.
+    doc.add_entity(circle(80.0, 50.0, 3.7)).unwrap();
+    doc.add_entity(lettered("PG", 78.6, 50.6, 1.7)).unwrap();
+    let beside = doc
+        .add_entity(lettered("0103402", 84.6, 49.25, 1.5))
+        .unwrap();
+
+    let recognition = pid_legend::recognise(&doc, &Rules::builtin());
+    assert_eq!(tags_of(&recognition, "bubble"), ["PT-0103401"]);
+    let bubble = recognition
+        .symbols
+        .iter()
+        .find(|s| s.class == "bubble")
+        .unwrap();
+    assert_eq!(bubble.inner_text, ["PT", "0103401"]);
+    assert!(
+        bubble.handles.contains(&number),
+        "the bubble owns its number"
+    );
+    assert!(
+        recognition
+            .symbols
+            .iter()
+            .all(|s| !s.handles.contains(&beside)),
+        "lettering beside a circle is not inside it"
+    );
 }
 
 /// Unclaimed lettering with the shape of a tag is sorted, not lumped: a
@@ -1576,6 +1630,72 @@ fn the_shape_dictionary_names_or_drops_a_shape_by_its_id() {
     assert_eq!(dropped.symbols.len(), first.symbols.len() - 3);
 }
 
+/// A shape several classes are drawn with. Named without `any_tag`, it sits
+/// out the pairing of other classes' tags: the tag lettered beside it goes to
+/// the unnamed shape further off. With `any_tag` -- under its id or under its
+/// family -- the nearer shape takes the tag and the tag's class, and the ones
+/// with no tag are what the dictionary says.
+#[test]
+fn a_named_shape_takes_another_classes_tag_only_with_any_tag() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    triangle(&mut doc, 150.0, 100.0);
+    triangle(&mut doc, 190.0, 100.0);
+    triangle(&mut doc, 210.0, 100.0);
+    bowtie(&mut doc, 156.0, 100.0, |(x, y)| (x, y));
+
+    // No dictionary but this test's own, whatever the built-in one names.
+    let mut rules = Rules::builtin();
+    rules.shapes.as_mut().unwrap().dictionary.clear();
+    let first = pid_legend::recognise(&doc, &rules);
+    assert_eq!(first.unknown_shapes.len(), 1, "{:?}", first.unknown_shapes);
+    assert_eq!(first.unknown_shapes[0].count, 3);
+    let id = first.unknown_shapes[0].id.clone();
+    let family = first.unknown_shapes[0].family.clone();
+    assert!(family.starts_with('~') && family != id);
+
+    // A ball valve's tag 2.7 mm from the first triangle, 7.4 mm from the bowtie.
+    doc.add_entity(layered(text("BV0301", 149.0, 102.5), "DEVICE"))
+        .unwrap();
+    let with = |key: &str, rule: &str| {
+        let mut rules = rules.clone();
+        rules
+            .shapes
+            .as_mut()
+            .unwrap()
+            .dictionary
+            .insert(key.to_string(), serde_json::from_str(rule).unwrap());
+        pid_legend::recognise(&doc, &rules)
+    };
+    let tagged_x = |recognition: &pid_legend::Recognition| {
+        assert_eq!(tags_of(recognition, "ball-valve"), ["BV0301"]);
+        assert_eq!(count(recognition, "ball-valve"), 1);
+        recognition
+            .symbols
+            .iter()
+            .find(|s| s.class == "ball-valve")
+            .unwrap()
+            .at
+            .0
+    };
+
+    let own_class_only = with(&id, r#"{"class":"gate","label":"闸阀","color":[1,2,3]}"#);
+    assert_eq!(count(&own_class_only, "gate"), 3);
+    assert!((tagged_x(&own_class_only) - 156.0).abs() < 0.01);
+
+    for key in [&id, &family] {
+        let any = with(
+            key,
+            r#"{"class":"gate","label":"闸阀","color":[1,2,3],"any_tag":true}"#,
+        );
+        assert_eq!(count(&any, "gate"), 2, "{key}");
+        assert!((tagged_x(&any) - 150.0).abs() < 0.01, "{key}");
+    }
+}
+
 /// A sheet whose symbols touch the pipe they sit on: a check valve and a
 /// ball valve joined by a 1.5 mm piece of pipe, three ball valves each with a
 /// different length of pipe stub left touching them, and a valve with a stem
@@ -1991,11 +2111,17 @@ fn a_broken_rules_override_falls_back_to_the_builtin_rules() {
 
 // ── real sheets ─────────────────────────────────────────────────────────
 
+/// A real sheet by its file name: in the folder `OCS_PID_LEGEND_SHEETS`
+/// names when that is set (a checkout that does not sit beside the corpus),
+/// else in `0版重新处理dxf-12张` beside the checkout.
 fn sheet(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()?
-        .join("0版重新处理dxf-12张")
-        .join(name);
+    let folder = match std::env::var_os("OCS_PID_LEGEND_SHEETS") {
+        Some(folder) => PathBuf::from(folder),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("0版重新处理dxf-12张"),
+    };
+    let path = folder.join(name);
     path.is_file().then_some(path)
 }
 

@@ -909,6 +909,7 @@ mod tests {
             unknown_blocks: BTreeMap::from([("BLOCK on 0".to_string(), 2)]),
             unknown_shapes: vec![UnknownShape {
                 id: "abc".to_string(),
+                family: String::new(),
                 count: 3,
                 size_mm: (2.0, 3.0),
                 strokes: 4,

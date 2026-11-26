@@ -101,6 +101,7 @@ pub fn to_json(recognition: &Recognition) -> Value {
         "unknown_blocks": recognition.unknown_blocks,
         "unknown_shapes": recognition.unknown_shapes.iter().map(|shape| json!({
             "id": shape.id,
+            "family": shape.family,
             "count": shape.count,
             "size_mm": [shape.size_mm.0, shape.size_mm.1],
             "strokes": shape.strokes,
@@ -348,6 +349,7 @@ mod tests {
             unknown_blocks: BTreeMap::from([("MYSTERY on 0".to_string(), 2)]),
             unknown_shapes: vec![UnknownShape {
                 id: "abc123".to_string(),
+                family: "~def456".to_string(),
                 count: 2,
                 size_mm: (2.0, 3.0),
                 strokes: 4,

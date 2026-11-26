@@ -882,6 +882,22 @@ fn signature(prims: &[Prim], idxs: &[usize], centre: (f64, f64), q: f64) -> Stri
     best.unwrap_or_default()
 }
 
+/// How many units the longest side of a shape is divided into for its
+/// family id: coarse enough that the same symbol drawn a little taller or
+/// shorter stays in the family, fine enough to tell a ball valve from a gate.
+const FAMILY_GRID: f64 = 12.0;
+
+/// A shape's family id: its signature with the size taken out -- strokes
+/// about the box centre in twelfths of the longest side rather than in
+/// tenths of a millimetre. One symbol drawn 2 mm long on one sheet and
+/// 3.5 mm on the next has two shape ids and one family. Written with a
+/// leading `~`, so that it is never taken for a shape id.
+fn family_id(prims: &[Prim], idxs: &[usize], bbox: BBox, centre: (f64, f64)) -> String {
+    let longest = (bbox.2 - bbox.0).max(bbox.3 - bbox.1);
+    let hash = fnv1a(signature(prims, idxs, centre, longest / FAMILY_GRID).as_bytes());
+    format!("~{:08x}", (hash >> 32) as u32 ^ hash as u32)
+}
+
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
@@ -915,6 +931,8 @@ struct Component {
     bbox: (f64, f64, f64, f64),
     centre: (f64, f64),
     id: String,
+    /// The id with the size taken out ([`family_id`]).
+    family: String,
     hash: u64,
     /// The strokes, as indices into the pass's stroke list.
     idxs: Vec<usize>,
@@ -936,9 +954,19 @@ impl Component {
             bbox,
             centre,
             id: format!("{:08x}", (hash >> 32) as u32 ^ hash as u32),
+            family: family_id(prims, &idxs, bbox, centre),
             hash,
             idxs,
         })
+    }
+
+    /// What the dictionary says this shape is: under its id, else under its
+    /// family -- a rule for one size of a symbol outranks the rule for all.
+    fn named<'a>(&self, rules: &'a ShapeRules) -> Option<&'a BlockRule> {
+        rules
+            .dictionary
+            .get(&self.id)
+            .or_else(|| rules.dictionary.get(&self.family))
     }
 
     fn strokes(&self) -> usize {
@@ -1112,10 +1140,9 @@ pub(super) fn exploded_symbols(
             let (_, _, ci, ri) = claims[e];
             let rule = &rules.tag_classes[ri];
             found.contains(rule.class.as_str())
-                && !shape_rules
-                    .dictionary
-                    .get(&comps[ci].id)
-                    .is_some_and(|named| named.class != rule.class)
+                && !comps[ci]
+                    .named(shape_rules)
+                    .is_some_and(|named| !named.any_tag && named.class != rule.class)
         })
         .collect();
     let pairs: Vec<(f64, usize, usize)> = eligible
@@ -1191,7 +1218,7 @@ pub(super) fn exploded_symbols(
     for (ci, c) in comps.iter().enumerate() {
         let (w, h) = c.size();
         if !claimed.contains_key(&ci)
-            && !shape_rules.dictionary.contains_key(&c.id)
+            && c.named(shape_rules).is_none()
             && w.min(h) >= shape_rules.min_side_mm
         {
             *counts.entry(c.id.as_str()).or_default() += 1;
@@ -1211,7 +1238,7 @@ pub(super) fn exploded_symbols(
         let at = (c.centre.0 * upm, c.centre.1 * upm);
         let source = format!("shape {} ({} strokes)", c.id, c.strokes());
         let repeated = counts.get(c.id.as_str()).copied().unwrap_or(0) >= shape_rules.min_count;
-        if claimed.contains_key(&ci) || shape_rules.dictionary.contains_key(&c.id) || repeated {
+        if claimed.contains_key(&ci) || c.named(shape_rules).is_some() || repeated {
             for &i in &c.idxs {
                 in_symbol[i] = true;
             }
@@ -1246,7 +1273,7 @@ pub(super) fn exploded_symbols(
                 },
                 TagRule::default(),
             ));
-        } else if let Some(rule) = shape_rules.dictionary.get(&c.id) {
+        } else if let Some(rule) = c.named(shape_rules) {
             if rule.class == IGNORE_CLASS {
                 continue;
             }
@@ -1298,6 +1325,7 @@ pub(super) fn exploded_symbols(
                 .entry(c.id.as_str())
                 .or_insert_with(|| UnknownShape {
                     id: c.id.clone(),
+                    family: c.family.clone(),
                     count: 0,
                     size_mm: (w, h),
                     strokes: c.strokes(),
@@ -1365,7 +1393,7 @@ pub(super) fn exploded_symbols(
             upm,
             taken_text,
         ) {
-            if claim.is_some() || shape_rules.dictionary.contains_key(&comp.id) {
+            if claim.is_some() || comp.named(shape_rules).is_some() {
                 recovered_symbol_handles.extend(handles.iter().copied());
             }
             let symbol_index = symbols.len();
@@ -1398,7 +1426,7 @@ pub(super) fn exploded_symbols(
                     },
                     TagRule::default(),
                 ));
-            } else if let Some(rule) = shape_rules.dictionary.get(&comp.id) {
+            } else if let Some(rule) = comp.named(shape_rules) {
                 // Named by the dictionary, as a first-pass component would be;
                 // one of these that no tag took is still the symbol it is.
                 if rule.class == IGNORE_CLASS {
@@ -1661,10 +1689,9 @@ fn recovered_symbols(
     let eligible: Vec<usize> = (0..claims.len())
         .filter(|&e| {
             let (_, _, ci, ri) = claims[e];
-            !shape_rules
-                .dictionary
-                .get(&comps[ci].id)
-                .is_some_and(|named| named.class != rules.tag_classes[ri].class)
+            !comps[ci]
+                .named(shape_rules)
+                .is_some_and(|named| !named.any_tag && named.class != rules.tag_classes[ri].class)
         })
         .collect();
     let pairs: Vec<(f64, usize, usize)> = eligible
@@ -1748,6 +1775,53 @@ mod tests {
         assert_eq!(id(&upright), id(&quarter));
         assert_eq!(id(&upright), id(&mirrored));
         assert_ne!(id(&upright), id(&other), "a wider valve is another shape");
+    }
+
+    /// One symbol drawn at two sizes has two ids and one family, however it
+    /// is turned; a symbol of other proportions is another family. The
+    /// dictionary takes either key, and the id outranks the family.
+    #[test]
+    fn a_family_is_a_shape_whatever_its_size() {
+        let rules = ShapeRules::default();
+        let of = |prims: Vec<Prim>| {
+            let idxs: Vec<usize> = (0..prims.len()).collect();
+            Component::of(&prims, idxs, &rules).expect("a symbol-sized box")
+        };
+        let small = of(bowtie(10.0, 10.0, |(x, y)| (x, y)));
+        let large = of(bowtie(50.0, 80.0, |(x, y)| (x * 1.75, y * 1.75)));
+        let turned = of(bowtie(90.0, 20.0, |(x, y)| (-y * 1.3, x * 1.3)));
+        let wider = of(bowtie(90.0, 50.0, |(x, y)| (x * 1.5, y)));
+        assert_ne!(small.id, large.id, "the sizes differ, so do the ids");
+        assert_eq!(small.family, large.family);
+        assert_eq!(small.family, turned.family);
+        assert_ne!(
+            small.family, wider.family,
+            "a wider valve is another family"
+        );
+        assert!(small.family.starts_with('~') && small.family != small.id);
+
+        let rule = |class: &str| -> BlockRule {
+            serde_json::from_str(&format!(
+                r#"{{"class": "{class}", "label": "-", "color": [0, 0, 0]}}"#
+            ))
+            .unwrap()
+        };
+        let class = |c: &Component, rules: &ShapeRules| c.named(rules).map(|r| r.class.clone());
+        let mut named = ShapeRules::default();
+        assert_eq!(class(&large, &named), None);
+        named.dictionary.insert(small.family.clone(), rule("gate"));
+        assert_eq!(class(&large, &named).as_deref(), Some("gate"));
+        assert_eq!(class(&turned, &named).as_deref(), Some("gate"));
+        assert_eq!(class(&wider, &named), None);
+        named
+            .dictionary
+            .insert(large.id.clone(), rule("globe-valve"));
+        assert_eq!(class(&large, &named).as_deref(), Some("globe-valve"));
+        assert_eq!(class(&small, &named).as_deref(), Some("gate"));
+        assert!(
+            !rule("gate").any_tag,
+            "a named shape takes tags of its own class only"
+        );
     }
 
     #[test]

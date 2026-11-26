@@ -87,7 +87,7 @@ pub fn report(recognition: &Recognition) -> Vec<String> {
             })
             .collect();
         lines.push(format!(
-            "  UNKNOWN SHAPE {} x{}  {:.1}x{:.1} mm  {} strokes  e.g. at ({:.0}, {:.0}){} -- name it under shapes.dictionary",
+            "  UNKNOWN SHAPE {} x{}  {:.1}x{:.1} mm  {} strokes  e.g. at ({:.0}, {:.0}){}  family {} -- name it under shapes.dictionary, by id or by family",
             shape.id,
             shape.count,
             shape.size_mm.0,
@@ -99,7 +99,8 @@ pub fn report(recognition: &Recognition) -> Vec<String> {
                 String::new()
             } else {
                 format!("  near: {}", near.join(", "))
-            }
+            },
+            shape.family
         ));
     }
     if recognition.unknown_shapes.len() > REPORTED_SHAPES {

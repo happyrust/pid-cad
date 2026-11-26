@@ -207,6 +207,11 @@ pub(super) fn placed_block(
     Some(PlacedBlock { bbox, at, ports })
 }
 
+/// How far one character of a tag advances, as a share of the text height at
+/// width factor 1 -- for estimating where the middle of a line of lettering
+/// is without reading its font.
+const TEXT_ADVANCE: f64 = 0.8;
+
 /// The lettering an entity is, when it is one: a TEXT's value at its
 /// alignment point (else its insertion point), an MTEXT's value with its
 /// paragraph breaks as spaces at its insertion point. Blank lettering, and
@@ -220,9 +225,23 @@ pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
                 return None;
             }
             let anchor = text.alignment_point.unwrap_or(text.insertion_point);
+            // The insertion point is the left end of the baseline however the
+            // text is justified; half the run along it and half the height up
+            // is the middle. The run is an estimate (the font is not read): a
+            // capital or a digit advances about 0.8 of the height.
+            let run = value.chars().count() as f64
+                * text.height
+                * text.width_factor.max(0.1)
+                * TEXT_ADVANCE;
+            let (sin, cos) = text.rotation.sin_cos();
+            let (along, up) = (run / 2.0, text.height / 2.0);
             Some(Lettering {
                 handle: text.common.handle,
                 at: (anchor.x, anchor.y),
+                mid: (
+                    text.insertion_point.x + along * cos - up * sin,
+                    text.insertion_point.y + along * sin + up * cos,
+                ),
                 value: value.to_string(),
             })
         }
@@ -235,6 +254,7 @@ pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
             Some(Lettering {
                 handle: mtext.common.handle,
                 at: (mtext.insertion_point.x, mtext.insertion_point.y),
+                mid: (mtext.insertion_point.x, mtext.insertion_point.y),
                 value: value.to_string(),
             })
         }
@@ -425,5 +445,32 @@ mod tests {
             Vector3::ZERO
         )))
         .is_none());
+    }
+
+    /// The middle of a line of text is half its run along the baseline from
+    /// the insertion point and half its height up, whichever way the text is
+    /// turned. The run is an estimate: 0.8 of the height for each character
+    /// at width factor 1. An alignment point moves the anchor, not the middle.
+    #[test]
+    fn the_middle_of_lettering_is_reckoned_from_where_it_starts() {
+        use document::entities::Text;
+        use document::types::Vector3;
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        let read = |text: &Text| lettering_value(&EntityType::Text(text.clone())).unwrap();
+
+        // Eight characters 2 mm high: 12.8 mm of run.
+        let mut text = Text::with_value("0103401A", Vector3::new(10.0, 20.0, 0.0)).with_height(2.0);
+        assert_eq!(read(&text).at, (10.0, 20.0));
+        assert!(near(read(&text).mid, (16.4, 21.0)), "{:?}", read(&text).mid);
+        // Narrow lettering runs half as far.
+        text.width_factor = 0.5;
+        assert!(near(read(&text).mid, (13.2, 21.0)), "{:?}", read(&text).mid);
+        // Turned a quarter, the run goes up and the height to the left.
+        text.rotation = std::f64::consts::FRAC_PI_2;
+        assert!(near(read(&text).mid, (9.0, 23.2)), "{:?}", read(&text).mid);
+        text.alignment_point = Some(Vector3::new(30.0, 40.0, 0.0));
+        assert_eq!(read(&text).at, (30.0, 40.0));
+        assert!(near(read(&text).mid, (9.0, 23.2)), "{:?}", read(&text).mid);
     }
 }

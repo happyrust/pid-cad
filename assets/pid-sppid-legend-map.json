@@ -82,6 +82,26 @@
       "variant_id": "PIDPipingComponent#06",
       "symbol_path": "Piping\\Valves\\2 Way Common\\Globe Valve Type 1.sym"
     },
+    "plug-valve": {
+      "class": "PIDPipingComponent",
+      "variant_id": "PIDPipingComponent#17",
+      "symbol_path": "Piping\\Valves\\2 Way Common\\Plug Valve Type 1.sym"
+    },
+    "root-valve": {
+      "class": "PIDInlineInstrument",
+      "variant_id": "PIDInlineInstrument#01",
+      "symbol_path": "Instrumentation\\In-Line\\Valves\\2 Way Common\\2 Way Generic Body Type 1.sym"
+    },
+    "insulating-joint": {
+      "class": "PIDPipingComponent",
+      "variant_id": "PIDPipingComponent#07",
+      "symbol_path": "Piping\\Specialty Components\\Misc\\Insulation Joint.sym"
+    },
+    "interlock": {
+      "class": "PIDControlSystemFunction",
+      "variant_id": "PIDControlSystemFunction#01",
+      "symbol_path": "Instrumentation\\System Functions\\Interlocks\\Undefined Interlock Logic.sym"
+    },
     "butterfly": {
       "class": "PIDInlineInstrument",
       "variant_id": "PIDInlineInstrument#01",

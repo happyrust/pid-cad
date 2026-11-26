@@ -127,6 +127,12 @@ pub struct BlockRule {
     pub color: [u8; 3],
     #[serde(default)]
     pub tag: TagRule,
+    /// A shape several classes are drawn with (the plain valve body that is
+    /// a gate valve under a `GV` tag and a globe valve under a `GLV` one): a
+    /// tag of any class may claim it, and `class` is what it is when none
+    /// does. Without this a named shape takes only tags of its own class.
+    #[serde(default)]
+    pub any_tag: bool,
     /// Where pipe joins the block when it has no `POINT`; absent = its
     /// insertion point.
     #[serde(default)]
@@ -304,7 +310,9 @@ pub struct ShapeRules {
     /// holding at least this many of those runs may be claimed by a tag no
     /// component of the first pass took. 0 turns the second pass off.
     pub recover_min_runs: usize,
-    /// Shape id -> what it is. Ids come from the report (`UNKNOWN SHAPE`).
+    /// Shape id, or family id (`~` and eight digits: the shape whatever its
+    /// size) -> what it is. Both come from the report (`UNKNOWN SHAPE`); a
+    /// shape is looked up by its id first, then by its family.
     /// Class [`IGNORE_CLASS`] drops the shape: neither boxed nor reported
     /// (the square a panel bubble sits in is not a symbol of its own).
     pub dictionary: BTreeMap<String, BlockRule>,
