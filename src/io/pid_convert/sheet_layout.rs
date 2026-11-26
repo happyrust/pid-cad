@@ -8,17 +8,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
+use document::entities::attribute_definition::{HorizontalAlignment, VerticalAlignment};
 use document::entities::mtext_format::{parse_mtext, parse_plain_text};
 use document::entities::{
-    AttachmentPoint, Insert, LwPolyline, TextHorizontalAlignment, TextVerticalAlignment,
+    AttachmentPoint, AttributeEntity, Insert, LwPolyline, MText, Text, TextHorizontalAlignment,
+    TextVerticalAlignment,
 };
+use document::types::Vector3;
 use document::{Document, EntityType, Handle};
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
 
 use super::loose::is_shown;
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_write::{
-    AddedTextSpec, TextAnchor, TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM,
+    stated_paper_mm, AddedTextSpec, TextAnchor, TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM,
 };
 
 /// 横平竖直的矩形 `(min_x, min_y, max_x, max_y)`。
@@ -204,6 +207,11 @@ fn sheet_in_header(doc: &Document, upm: f64) -> Option<Rect> {
     (at_origin && a_sheet).then_some((low.x, low.y, high.x, high.y))
 }
 
+/// 原图的图纸照原样大小当页面，至少要这么大（宽、高，毫米）：比横放的 A4 略小。
+const OWN_PAGE_MIN_MM: (f64, f64) = (200.0, 140.0);
+/// 原图的图纸照原样大小当页面，对角要不到这么长，毫米：离两米留一点余量。
+const OWN_PAGE_REACH_MM: f64 = 1990.0;
+
 /// 原图的图纸，图纸单位。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct SourcePaper {
@@ -282,6 +290,20 @@ impl SourcePaper {
             (self.rect.2 - self.rect.0) / self.upm,
             (self.rect.3 - self.rect.1) / self.upm,
         )
+    }
+
+    /// 原图的图纸照原样大小当 `.pid` 的页面时，页面有多大（宽、高，毫米）：就是原图的图纸，加长的图幅也是；
+    /// 离标准图幅不到 3 毫米的取标准图幅，和写进 `.pid` 的纸张一致。
+    ///
+    /// 图上没画图框（范围是按内容估的）、或者大小不像一张图纸的返回空，这样的图还用模板的图幅。图纸的对角要
+    /// 不到两米：图纸对象表里范围盒的量程，SPPID 自己存的图里只见过一米和两米的。
+    pub(super) fn own_page_mm(&self) -> Option<(f64, f64)> {
+        if !self.framed {
+            return None;
+        }
+        let (w, h) = self.size_mm();
+        let a_sheet = w >= OWN_PAGE_MIN_MM.0 && h >= OWN_PAGE_MIN_MM.1;
+        (a_sheet && w.hypot(h) < OWN_PAGE_REACH_MM).then(|| stated_paper_mm(w, h))
     }
 
     /// 这么大的图纸用种子包里的哪个空白模板。
@@ -389,6 +411,223 @@ pub(super) struct SourceLetter {
     pub shown: bool,
     /// 多行文字第一行之后的各行，和各自对着摆的点。
     pub more: Vec<(String, (f64, f64))>,
+    /// 这处字是块引用画出来的（块里的文字、块引用带的属性）时，是模型空间里的哪个块引用；这时 `handle`
+    /// 是它的编号（[`BlockText::key`]），不是实体的句柄。模型空间里自己的文字为空。
+    pub within: Option<u64>,
+}
+
+/// 块引用画出来的字的编号从这里起，不和实体的句柄重。
+const BLOCK_TEXT_KEY: u64 = 1 << 63;
+
+/// 平面上的一个摆放：块里的点放到图上，`图上的点 = x · x 轴 + y · y 轴 + 平移`。块引用套块引用时一层层接起来。
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    /// 块里的 x 轴、y 轴落到图上的方向和长度。
+    x_axis: (f64, f64),
+    y_axis: (f64, f64),
+    shift: (f64, f64),
+}
+
+impl Placement {
+    const IDENTITY: Self = Self {
+        x_axis: (1.0, 0.0),
+        y_axis: (0.0, 1.0),
+        shift: (0.0, 0.0),
+    };
+
+    /// 一个块引用把块里的点放到它所在的图上：先减基点，再缩放、旋转，最后挪到插入点。和 [`placed`] 是一回事。
+    fn of(insert: &Insert, base: (f64, f64)) -> Self {
+        let (sin, cos) = insert.rotation.sin_cos();
+        let (sx, sy) = (insert.x_scale(), insert.y_scale());
+        let x_axis = (sx * cos, sx * sin);
+        let y_axis = (-sy * sin, sy * cos);
+        Self {
+            x_axis,
+            y_axis,
+            shift: (
+                insert.insert_point.x - base.0 * x_axis.0 - base.1 * y_axis.0,
+                insert.insert_point.y - base.0 * x_axis.1 - base.1 * y_axis.1,
+            ),
+        }
+    }
+
+    fn vector(&self, v: (f64, f64)) -> (f64, f64) {
+        (
+            v.0 * self.x_axis.0 + v.1 * self.y_axis.0,
+            v.0 * self.x_axis.1 + v.1 * self.y_axis.1,
+        )
+    }
+
+    fn point(&self, p: (f64, f64)) -> (f64, f64) {
+        let v = self.vector(p);
+        (v.0 + self.shift.0, v.1 + self.shift.1)
+    }
+
+    /// 先按 `inner` 放，再按自己放。
+    fn after(&self, inner: &Self) -> Self {
+        Self {
+            x_axis: self.vector(inner.x_axis),
+            y_axis: self.vector(inner.y_axis),
+            shift: self.point(inner.shift),
+        }
+    }
+
+    /// 朝 `rotation` 方向写、高 `height` 的字放过去以后：方向、字高，和字宽系数变成原来的多少倍。
+    fn lettering(&self, rotation: f64, height: f64) -> (f64, f64, f64) {
+        let (sin, cos) = rotation.sin_cos();
+        let along = self.vector((cos, sin));
+        let up = self.vector((-sin, cos));
+        let (stretch, lift) = (along.0.hypot(along.1), up.0.hypot(up.1));
+        let turned = if stretch > 0.0 {
+            along.1.atan2(along.0)
+        } else {
+            rotation
+        };
+        let widened = if lift > 0.0 { stretch / lift } else { 1.0 };
+        (turned, height * lift, widened)
+    }
+
+    fn moved(&self, p: Vector3) -> Vector3 {
+        let at = self.point((p.x, p.y));
+        Vector3::new(at.0, at.1, p.z)
+    }
+}
+
+/// 块里的一处单行文字，照 `placement` 放到图上。
+fn placed_text(text: &Text, placement: &Placement) -> Text {
+    let (rotation, height, widened) = placement.lettering(text.rotation, text.height.abs());
+    let mut placed = text.clone();
+    placed.insertion_point = placement.moved(text.insertion_point);
+    placed.alignment_point = text.alignment_point.map(|point| placement.moved(point));
+    placed.rotation = rotation;
+    placed.height = height;
+    placed.width_factor = text.width_factor * widened;
+    placed
+}
+
+/// 块里的一处多行文字，照 `placement` 放到图上。
+fn placed_mtext(text: &MText, placement: &Placement) -> MText {
+    let (rotation, height, _) = placement.lettering(text.rotation, text.height.abs());
+    let mut placed = text.clone();
+    placed.insertion_point = placement.moved(text.insertion_point);
+    placed.rotation = rotation;
+    placed.height = height;
+    placed
+}
+
+/// 块引用带的一个属性当一处单行文字看：内容是属性的值。
+fn attribute_text(attribute: &AttributeEntity) -> Text {
+    let mut text = Text::with_value(attribute.value.clone(), attribute.insertion_point);
+    text.common = attribute.common.clone();
+    text.alignment_point = Some(attribute.alignment_point);
+    text.height = attribute.height;
+    text.rotation = attribute.rotation;
+    text.width_factor = attribute.width_factor;
+    text.style = attribute.text_style.clone();
+    text.horizontal_alignment = match attribute.horizontal_alignment {
+        HorizontalAlignment::Left => TextHorizontalAlignment::Left,
+        HorizontalAlignment::Center => TextHorizontalAlignment::Center,
+        HorizontalAlignment::Right => TextHorizontalAlignment::Right,
+        HorizontalAlignment::Aligned => TextHorizontalAlignment::Aligned,
+        HorizontalAlignment::Middle => TextHorizontalAlignment::Middle,
+        HorizontalAlignment::Fit => TextHorizontalAlignment::Fit,
+    };
+    text.vertical_alignment = match attribute.vertical_alignment {
+        VerticalAlignment::Baseline => TextVerticalAlignment::Baseline,
+        VerticalAlignment::Bottom => TextVerticalAlignment::Bottom,
+        VerticalAlignment::Middle => TextVerticalAlignment::Middle,
+        VerticalAlignment::Top => TextVerticalAlignment::Top,
+    };
+    text
+}
+
+/// 块引用画出来的一处字：块里的文字，或者块引用带的属性，已经放到图上。
+pub(super) struct BlockText {
+    /// 这处字的编号，当句柄用：不和实体的句柄重，同一张图每次数出来都一样。
+    pub key: u64,
+    /// 画它的那个模型空间里的块引用。
+    pub within: u64,
+    /// 放到图上以后的样子：单行文字或多行文字。属性算单行文字。
+    pub entity: EntityType,
+    /// 原图上看不看得见：块引用和块里这处字都看得见才算。
+    pub shown: bool,
+}
+
+/// 模型空间里各个块引用画出来的字：块里的单行、多行文字（块里套的块也算，和展开线条时一样到四层为止），
+/// 和块引用带的看得见的属性。块里的属性定义不算：它只是属性的样板，不画出来。
+///
+/// 图框、标题栏常常是一个块，标题栏里的字就在这里；带不带进 `.pid` 由 [`super::loose::carry_loose`] 定。
+pub(super) fn block_texts(doc: &Document) -> Vec<BlockText> {
+    let mut out = Vec::new();
+    for entity in doc.model_space_entities() {
+        if let EntityType::Insert(insert) = entity {
+            let within = entity.common().handle.value();
+            let shown = is_shown(doc, entity);
+            insert_texts(
+                doc,
+                insert,
+                &Placement::IDENTITY,
+                0,
+                shown,
+                within,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// 一个块引用画出来的字。`outer` 是它所在的块（模型空间就是原样）放到图上的摆放。
+fn insert_texts(
+    doc: &Document,
+    insert: &Insert,
+    outer: &Placement,
+    depth: usize,
+    shown: bool,
+    within: u64,
+    out: &mut Vec<BlockText>,
+) {
+    let push = |entity: EntityType, shown: bool, out: &mut Vec<BlockText>| {
+        out.push(BlockText {
+            key: BLOCK_TEXT_KEY | out.len() as u64,
+            within,
+            entity,
+            shown,
+        });
+    };
+    // 属性跟着块引用存，位置已经是块引用所在的图上的
+    for attribute in &insert.attributes {
+        if !attribute.is_visible() || attribute.value.trim().is_empty() {
+            continue;
+        }
+        let entity = EntityType::Text(placed_text(&attribute_text(attribute), outer));
+        let seen = shown && is_shown(doc, &entity);
+        push(entity, seen, out);
+    }
+    if depth >= 4 {
+        return;
+    }
+    let Some(record) = doc.block_records.get(&insert.block_name) else {
+        return;
+    };
+    let base = (record.base_point.x, record.base_point.y);
+    let placement = outer.after(&Placement::of(insert, base));
+    for member in doc.entities_in_block(&insert.block_name) {
+        let seen = shown && is_shown(doc, member);
+        match member {
+            EntityType::Text(text) => {
+                push(EntityType::Text(placed_text(text, &placement)), seen, out);
+            }
+            EntityType::MText(text) => {
+                let placed = placed_mtext(text, &placement);
+                push(EntityType::MText(Box::new(placed)), seen, out);
+            }
+            EntityType::Insert(nested) => {
+                insert_texts(doc, nested, &placement, depth + 1, seen, within, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 单行文字写出来的样子：`%%c`、`%%d` 这类代码换成它代表的字符，划线的开关去掉。
@@ -448,7 +687,8 @@ fn lifted(origin: (f64, f64), up: f64, rotation: f64) -> (f64, f64) {
     (origin.0 - up * sin, origin.1 + up * cos)
 }
 
-/// 原图模型空间里的文字，按句柄、按内容都找得到。
+/// 原图上的文字：模型空间里自己的，按句柄、按内容都找得到；块引用画出来的（[`block_texts`]）排在后面，
+/// 只在带其余文字时用，配位号、线号时不找它们。
 pub(super) struct Lettering {
     letters: Vec<SourceLetter>,
     by_handle: BTreeMap<u64, usize>,
@@ -457,9 +697,15 @@ pub(super) struct Lettering {
 impl Lettering {
     pub(super) fn of(doc: &Document) -> Self {
         let mut letters = Vec::new();
-        for entity in doc.model_space_entities() {
+        let from_blocks = block_texts(doc);
+        let own = doc.model_space_entities().map(|entity| {
             let handle = entity.common().handle.value();
-            let shown = is_shown(doc, entity);
+            (entity, handle, is_shown(doc, entity), None::<u64>)
+        });
+        let drawn = from_blocks
+            .iter()
+            .map(|text| (&text.entity, text.key, text.shown, Some(text.within)));
+        for (entity, handle, shown, within) in own.chain(drawn) {
             let letter = match entity {
                 EntityType::Text(text) => {
                     let value = text.value.trim();
@@ -506,6 +752,7 @@ impl Lettering {
                         width: text.width_factor,
                         shown,
                         more: Vec::new(),
+                        within,
                     }
                 }
                 EntityType::MText(text) => {
@@ -575,6 +822,7 @@ impl Lettering {
                             .map_or(1.0, |style| style.width_factor),
                         shown,
                         more: placed_lines.collect(),
+                        within,
                     }
                 }
                 _ => continue,
@@ -595,7 +843,7 @@ impl Lettering {
             .map(|index| &self.letters[*index])
     }
 
-    /// 内容是 `value` 的字里离 `near` 最近、又不在 `taken` 里的一处。
+    /// 模型空间里内容是 `value` 的字里离 `near` 最近、又不在 `taken` 里的一处。
     pub(super) fn nearest(
         &self,
         value: &str,
@@ -606,14 +854,17 @@ impl Lettering {
         let gap = |letter: &SourceLetter| (letter.at.0 - near.0).hypot(letter.at.1 - near.1);
         self.letters
             .iter()
+            .filter(|letter| letter.within.is_none())
             .filter(|letter| letter.value == wanted && !taken.contains(&letter.handle))
             .min_by(|a, b| gap(a).total_cmp(&gap(b)))
     }
 
-    /// 原图里有没有内容是 `value` 的字。
+    /// 原图模型空间里有没有内容是 `value` 的字。
     pub(super) fn says(&self, value: &str) -> bool {
         let wanted = value.trim();
-        self.letters.iter().any(|letter| letter.value == wanted)
+        self.letters
+            .iter()
+            .any(|letter| letter.within.is_none() && letter.value == wanted)
     }
 }
 
@@ -1154,6 +1405,20 @@ pub(super) mod tests {
         doc.add_entity(EntityType::Line(member)).unwrap();
     }
 
+    /// 往已经定义的块里加一处左对齐的单行文字。
+    pub(in crate::io::pid_convert) fn letter_in_block(
+        doc: &mut Document,
+        name: &str,
+        value: &str,
+        at: (f64, f64),
+        height: f64,
+    ) {
+        let record = doc.block_records.get(name).unwrap().handle;
+        let mut text = Text::with_value(value, Vector3::new(at.0, at.1, 0.0)).with_height(height);
+        text.common.owner_handle = record;
+        doc.add_entity(EntityType::Text(text)).unwrap();
+    }
+
     /// 一个已经知道某符号本体范围的摆放器，省得读符号库。
     fn placer_knowing(rel_path: &str, extent: Rect) -> SymbolPlacer {
         let mut placer = SymbolPlacer::new(None);
@@ -1692,6 +1957,103 @@ pub(super) mod tests {
         // 原图里没有这行线号：写在识别给的位置上，用模板的字
         assert_eq!(labels[2].spec.text, "300-PG-0001");
         assert_eq!(labels[2].spec.look, None);
+    }
+
+    /// 原图自己的图纸当页面：加长的图幅原样大小，比标准图幅大出一点点的取标准图幅；没画图框的、
+    /// 大得或小得不像一张图纸的不算。页面就是图纸时，图上的东西原样大小落上去，图纸的角对着页面的角。
+    #[test]
+    fn a_framed_sheet_is_its_own_page_whatever_its_length() {
+        // 一毫米一百个单位，图纸的左下角不在原点
+        let paper = |w: f64, h: f64, framed: bool| SourcePaper {
+            rect: (500.0, 200.0, 500.0 + w * 100.0, 200.0 + h * 100.0),
+            framed,
+            upm: 100.0,
+        };
+        assert_eq!(
+            paper(742.5, 420.0, true).own_page_mm(),
+            Some((742.5, 420.0))
+        );
+        assert_eq!(
+            paper(594.3, 420.4, true).own_page_mm(),
+            Some((594.0, 420.0))
+        );
+        assert_eq!(
+            paper(1800.0, 841.0, true).own_page_mm(),
+            Some((1800.0, 841.0))
+        );
+        assert_eq!(paper(742.5, 420.0, false).own_page_mm(), None);
+        assert_eq!(paper(2400.0, 841.0, true).own_page_mm(), None);
+        assert_eq!(paper(120.0, 80.0, true).own_page_mm(), None);
+
+        let long = paper(742.5, 420.0, true);
+        let layout = SheetLayout::new(&long, long.own_page_mm().unwrap());
+        assert!(close(layout.scale(), 1.0));
+        let corner = layout.map((500.0, 200.0));
+        assert!(close(corner.0, 0.0) && close(corner.1, 0.0), "{corner:?}");
+        let far = layout.map((74_750.0, 42_200.0));
+        assert!(close(far.0, 742.5) && close(far.1, 420.0), "{far:?}");
+    }
+
+    /// 块引用画出来的字：块里的文字照块引用的比例、转角放到图上，块引用带的看得见的属性原地算一处字；
+    /// 它们记着是哪个块引用画的，配位号、线号时不找它们。
+    #[test]
+    fn lettering_inside_a_block_reference_is_placed_where_the_reference_draws_it() {
+        let mut doc = Document::new();
+        define_block(&mut doc, "TITLE", (0.0, 0.0, 180.0, 0.0));
+        letter_in_block(&mut doc, "TITLE", "设计", (10.0, 4.0), 3.0);
+        // 放大两倍、逆时针转四分之一圈，插在 (600, 100)；带两个属性，一个看得见、一个看不见
+        let mut reference = Insert::new("TITLE", Vector3::new(600.0, 100.0, 0.0))
+            .with_scale(2.0, 2.0, 1.0)
+            .with_rotation(FRAC_PI_2);
+        let mut number = AttributeEntity::simple("DWG_NO", "DWG-0101");
+        number.insertion_point = Vector3::new(580.0, 130.0, 0.0);
+        number.height = 5.0;
+        number.rotation = FRAC_PI_2;
+        let mut revision = AttributeEntity::simple("REV", "A");
+        revision.flags.invisible = true;
+        reference.attributes = vec![number, revision];
+        let handle = doc
+            .add_entity(EntityType::Insert(reference))
+            .unwrap()
+            .value();
+        // 模型空间里另有一处同样内容的字
+        let own = Text::with_value("设计", Vector3::new(100.0, 50.0, 0.0)).with_height(3.0);
+        let own_handle = doc.add_entity(EntityType::Text(own)).unwrap().value();
+
+        let drawn = block_texts(&doc);
+        assert_eq!(drawn.len(), 2);
+        assert!(drawn.iter().all(|text| text.within == handle && text.shown));
+        assert!(drawn.iter().all(|text| text.key >= BLOCK_TEXT_KEY));
+
+        let lettering = Lettering::of(&doc);
+        let inside: Vec<&SourceLetter> = lettering
+            .letters
+            .iter()
+            .filter(|letter| letter.within == Some(handle))
+            .collect();
+        assert_eq!(inside.len(), 2);
+        // 属性在前：原地，朝上写，记的点在字的半高处（朝上写时是往左 2.5）
+        let number = inside[0];
+        assert_eq!(number.text, "DWG-0101");
+        assert!(close(number.height, 5.0) && close(number.rotation, FRAC_PI_2));
+        assert!(
+            close(number.at.0, 577.5) && close(number.at.1, 130.0),
+            "{number:?}"
+        );
+        // 块里的字：(10, 4) 放大两倍转过去是 (592, 120)，字高 6，朝上写
+        let stamp = inside[1];
+        assert_eq!(stamp.text, "设计");
+        assert!(close(stamp.height, 6.0) && close(stamp.rotation, FRAC_PI_2));
+        assert!(
+            close(stamp.at.0, 589.0) && close(stamp.at.1, 120.0),
+            "{stamp:?}"
+        );
+        assert_eq!(stamp.anchor, TextAnchor::Left);
+
+        // 配位号时只找模型空间里的字，哪怕块里那处更近
+        let found = lettering.nearest("设计", (590.0, 120.0), &BTreeSet::new());
+        assert_eq!(found.map(|letter| letter.handle), Some(own_handle));
+        assert!(lettering.says("设计") && !lettering.says("DWG-0101"));
     }
 
     /// 符号库里没有的符号，放在原图图形的正中，比例跟整张图的比例走。

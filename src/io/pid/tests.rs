@@ -6002,3 +6002,34 @@ pub(super) mod placements_as_blocks {
         );
     }
 }
+
+/// A drawing with no border frame is on the paper its sheet record states:
+/// an elongated sheet reads as its own size and not as the standard sheet
+/// its template is named after. A drawing that states no paper has none to
+/// read, and sheets that state different papers do not state the page
+/// between them.
+#[test]
+fn a_sheet_without_a_border_frame_is_on_the_paper_its_record_states() {
+    use pid_parse::parsers::sheet_display_order::{SheetDisplayOrder, SheetPaper};
+
+    let on = |width_m: f64, height_m: f64| SheetDisplayOrder {
+        paper: Some(SheetPaper {
+            height_m,
+            size_code: 0xFFFF_FFFE,
+            width_m,
+        }),
+        ..Default::default()
+    };
+    let mut parsed = pid_parse::PidDocument::default();
+    assert_eq!(unframed_paper_mm(&parsed), None);
+
+    parsed
+        .sheet_display_order
+        .insert("/Sheet6".to_string(), on(0.75, 0.5));
+    assert_eq!(unframed_paper_mm(&parsed), Some((750.0, 500.0)));
+
+    parsed
+        .sheet_display_order
+        .insert("/Sheet7".to_string(), on(1.0, 0.5));
+    assert_eq!(unframed_paper_mm(&parsed), None);
+}

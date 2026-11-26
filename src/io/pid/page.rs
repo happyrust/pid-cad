@@ -51,6 +51,35 @@ pub(super) fn draw_page_border(
     let _ = doc.add_entity(border);
 }
 
+/// The page of a drawing that wears no border frame: the paper its sheet
+/// record states, in millimetres.
+///
+/// `pid-parse` reports a page from a decoded border frame and, failing one,
+/// from the size the template's name stands for. A drawing whose border was
+/// deleted, or was never the template's -- one this program wrote from a
+/// drawing that draws its own frame and title block -- has no frame to
+/// measure, and its template's name is the size it started from rather than
+/// the sheet it is on: an elongated sheet still names an A-series template.
+/// The `JSheet` record states the paper either way, and `pid-plot` prints on
+/// it, so that is the page.
+///
+/// `None` for a drawing a frame of which gives the page, for one whose sheet
+/// record states no paper, and for one whose sheets state different papers.
+pub(super) fn unframed_paper_mm(parsed: &pid_parse::PidDocument) -> Option<(f64, f64)> {
+    if pid_parse::framed_page_dimensions_mm(parsed).is_some() {
+        return None;
+    }
+    let mut papers = parsed
+        .sheet_display_order
+        .values()
+        .filter_map(|order| order.paper);
+    let stated = papers.next()?;
+    papers.all(|other| other == stated).then_some((
+        stated.width_m * MM_PER_METRE,
+        stated.height_m * MM_PER_METRE,
+    ))
+}
+
 /// How a drawing's source coordinates become millimetres on its sheet.
 ///
 /// Both halves used to be constants written into this file. `pid-parse` now

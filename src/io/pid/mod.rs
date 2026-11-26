@@ -496,7 +496,14 @@ pub fn load_pid_with(path: &Path, options: &PidImportOptions) -> Result<PidImpor
             )
             .into_owned()
         })?;
-    let geometry = build_normalized_geometry(&parsed);
+    let mut geometry = build_normalized_geometry(&parsed);
+    // A drawing that wears no border frame is on the paper its sheet record
+    // states, not on the size its template's name stands for: the border,
+    // the opening view and the on-sheet band all follow that page.
+    if let Some(paper_mm) = unframed_paper_mm(&parsed) {
+        geometry.page_dimensions_mm = Some(paper_mm);
+    }
+    let geometry = geometry;
 
     let mut doc = prepare_document(&parsed);
     let mut library = discover_symbol_library(path);

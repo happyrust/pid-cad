@@ -18,7 +18,7 @@ use super::export::{
 };
 use super::export::{ConvertOptions, ConvertSheetReport, DeadEndAttribution, PipeNetworkCensus};
 #[cfg(not(target_arch = "wasm32"))]
-use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, Stroke};
+use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, SheetBorder, Stroke};
 use super::recognize::{recognise_sppid_sheet, ConfidenceSummary, ConfidenceTier, TitleBlockInfo};
 #[cfg(not(target_arch = "wasm32"))]
 use super::sheet_layout::{
@@ -1973,7 +1973,7 @@ pub fn save_author_document_to_dual(
         apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec,
         PidWriteIncrements, SeedOidPool,
     };
-    use pid_parse::{build_normalized_geometry, PidWriter, WritePlan};
+    use pid_parse::{PidWriter, WritePlan};
 
     let upm = guess_units_per_mm(doc).max(1e-6);
     let mut seed_opt = if opts.wants_dual_pid() {
@@ -1981,6 +1981,11 @@ pub fn save_author_document_to_dual(
     } else {
         None
     };
+    // 图框和标题栏用谁的、页面多大：原图自己画了图框的，模板自带的图框这就从种子包里拿掉
+    let paper = SourcePaper::of(doc);
+    let border = seed_opt
+        .as_mut()
+        .map(|(seed_pkg, _)| SheetBorder::settle(doc, &paper, seed_pkg));
 
     let mut alloc = UidAllocator::new(&opts.plant, doc_name);
     if let Some((ref seed_pkg, _)) = seed_opt {
@@ -2274,9 +2279,10 @@ pub fn save_author_document_to_dual(
     let (mut publish, var_res) = export_drawing_bundle_with_map(&dwg, &eff_map)?;
     report.variant_resolution = var_res;
 
-    let pid_bytes = if let Some((ref mut seed_pkg, ref inferred_tpl)) = seed_opt {
-        let seed_geom = build_normalized_geometry(&seed_pkg.parsed);
-        let page_mm = seed_geom.page_dimensions_mm.unwrap_or((841.0, 594.0));
+    let pid_bytes = if let (Some((seed_pkg, inferred_tpl)), Some(border)) =
+        (seed_opt.as_mut(), border.as_ref())
+    {
+        let page_mm = border.page_mm;
         let (line_style_id, text_style_id) = pick_seed_style_ids(seed_pkg);
         let rep_uid_map = compute_representation_uid_map(&dwg);
         let item_by_goid: BTreeMap<u32, &ExportItem> = dwg
@@ -2285,7 +2291,6 @@ pub fn save_author_document_to_dual(
             .flat_map(|it| it.graphic_oids.iter().copied().map(move |oid| (oid, it)))
             .collect();
 
-        let paper = SourcePaper::of(doc);
         let layout = SheetLayout::new(&paper, page_mm);
         let sym_dir = opts
             .sym_library_dir
@@ -2302,6 +2307,7 @@ pub fn save_author_document_to_dual(
             doc_uid: Some(doc_uid.clone()),
             plant_name: Some(opts.plant.clone()),
             template_name: inferred_tpl.clone(),
+            paper_mm: border.paper_mm(),
             ..Default::default()
         };
 
@@ -2356,8 +2362,7 @@ pub fn save_author_document_to_dual(
             }
         }
 
-        // 没识别的图形（罐体轮廓、说明、引线、线号）照原样带进去；图框和标题栏不带，模板自己有
-        let frame = Frame::of(doc, &paper);
+        // 没识别的图形（罐体轮廓、说明、引线、线号）照原样带进去；图框和标题栏用原图的就一起带，用模板的就不带
         let used: BTreeSet<u64> = sym_draws
             .iter()
             .flat_map(|sd| expand_author_member_handles(doc, &[sd.entity]))
@@ -2375,7 +2380,7 @@ pub fn save_author_document_to_dual(
                 inc.attributes.len()
             };
         loose = carry_loose(
-            &LooseStrokes::new(doc, &paper, &frame, &used, &run_lines),
+            &LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines),
             &Frame::of_template(seed_pkg, page_mm),
             &layout,
             &mut labels,

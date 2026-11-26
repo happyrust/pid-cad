@@ -11,21 +11,25 @@ use std::path::Path;
 use document::entities::mtext_format::parse_mtext;
 use document::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
 use document::{Document, EntityType, Handle};
-use pid_parse::parsers::sheet_display_order::sheet_display_order_or_why;
+use pid_parse::parsers::sheet_display_order::{find_sheet_child_table, sheet_display_order_or_why};
 use pid_parse::parsers::sheet_records::{
     decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
     decode_igtextboxes, parse_live_psm_header, SheetChain,
 };
 use pid_parse::style_link::text_styles_for_document;
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
-use pid_parse::{build_normalized_geometry, PidSymbolDefinitionRef};
+use pid_parse::{build_normalized_geometry, PidPackage, PidSymbolDefinitionRef};
 use serde::Serialize;
 
 use super::loose::{
     arc_stroke, entity_strokes, is_shown, lies_on_runs, Frame, LooseCensus, Stroke,
 };
-use super::sheet_layout::{as_written, symbol_graphic, PlacedLabel, Rect, SourcePaper, LEGIBLE_MM};
-use crate::io::pid_write::{load_seed_from_bytes, sheet_oid_segments};
+use super::sheet_layout::{
+    as_written, block_texts, symbol_graphic, PlacedLabel, Rect, SourcePaper, LEGIBLE_MM,
+};
+use crate::io::pid_write::{
+    load_seed_from_bytes, sheet_oid_segments, verify_package_index_consistency,
+};
 
 /// 原图的线每隔这么远取一个点，页面毫米。
 const SOURCE_STEP_MM: f64 = 2.0;
@@ -297,12 +301,17 @@ fn stray(
 pub struct CoverageAudit {
     pub symbols: Share,
     pub pipes: Share,
-    /// 图框和标题栏。模板自己有，导出时不带，按说不该出现。
+    /// 图框和标题栏的线。导出的图纸用模板自带的图框时不带，按说不该出现；用原图的图框时照样带，该都出现。
     pub frame: Share,
     /// 没识别的图形：罐体轮廓、引线、表格线这些。
     pub others: Share,
     /// 原图的字，图框标题栏里的不算。导出图里同样内容的字离原图位置不到 5 毫米算出现。
+    /// 块引用画出来的字（块里的文字、块引用带的属性）也算，写成了符号的块引用的除外。
     pub texts: Share,
+    /// 图框标题栏里的字。只在导出的图纸不带模板的图框、用原图的图框时数：模板的图框还在的图上，
+    /// 标题栏是模板自己的，原图的不带。
+    #[serde(default)]
+    pub frame_texts: Share,
     /// 不会取点的实体个数，比如填充和标注。
     pub unsampled_entities: usize,
 }
@@ -318,6 +327,10 @@ pub struct ListedAudit {
     /// 图里没有簇表（读不出哪张表用哪几段）时都算在。
     #[serde(default)]
     pub in_segment: usize,
+    /// 整个 `.pid` 的各项索引对不对得上：记录链、编号索引里的引用、图层的对象数、符号的站点、图纸对象表、
+    /// 编号段（[`verify_package_index_consistency`]）。
+    #[serde(default)]
+    pub index_consistent: bool,
 }
 
 /// 一张图导出后的图面和原图比的结果。
@@ -331,6 +344,9 @@ pub struct SheetLayoutAudit {
     pub page_mm: (f64, f64),
     /// 页面和原图图纸是不是同一个图幅，宽高都差在 3% 以内。
     pub page_fits_paper: bool,
+    /// 导出的 `.pid` 里还有没有模板自带的图框对象。原图的图框照样带进来的图里没有。
+    #[serde(default)]
+    pub border_frame: bool,
     /// 按什么算“原图位置”：`paper` 是把原图图框贴到页面上；原图没有图框时是 `fit`，
     /// 按导出图自己的整体位置，只比各图形之间的相对位置。
     pub reference: &'static str,
@@ -663,6 +679,8 @@ struct PageText {
 /// 读回来的一页。坐标都是页面毫米。
 struct Page {
     page_mm: (f64, f64),
+    /// 图纸上还有没有模板自带的图框对象。
+    border_frame: bool,
     symbols: BTreeMap<u32, PageSymbol>,
     /// 线和折线，按 OID。
     runs: BTreeMap<u32, Stroke>,
@@ -673,9 +691,28 @@ struct Page {
     listed: ListedAudit,
 }
 
+/// 图纸记录里写的纸张（宽、高，毫米）：顶层第一张图纸的。读不出来返回空。
+fn sheet_paper_mm(pkg: &PidPackage) -> Option<(f64, f64)> {
+    let cluster = pkg.get_stream("/PSMcluster0")?;
+    let sheet_oid = pkg
+        .streams
+        .keys()
+        .find_map(|path| path.strip_prefix("/Sheet")?.parse::<u32>().ok())?;
+    let paper = find_sheet_child_table(&cluster.data, sheet_oid, |_| true)?.paper?;
+    Some((paper.width_m * 1000.0, paper.height_m * 1000.0))
+}
+
 fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, String> {
     let pkg = load_seed_from_bytes(pid_bytes)?;
     let geometry = build_normalized_geometry(&pkg.parsed);
+    // 图纸上有图框对象的，页面是图框的大小；没有的（原图的图框照样带进来的图），页面是图纸记录里写的纸张，
+    // 和程序打开 `.pid`、出图时一样；都没有才用模板名字代表的大小
+    let border_frame = pid_parse::framed_page_dimensions_mm(&pkg.parsed).is_some();
+    let stated = if border_frame {
+        None
+    } else {
+        sheet_paper_mm(&pkg)
+    };
     let site_paths: BTreeMap<u32, String> = pkg
         .parsed
         .jsites
@@ -693,13 +730,18 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
         .collect();
     let mut library: BTreeMap<String, Option<Vec<Stroke>>> = BTreeMap::new();
     let mut page = Page {
-        page_mm: geometry.page_dimensions_mm.unwrap_or((841.0, 594.0)),
+        page_mm: stated
+            .or(geometry.page_dimensions_mm)
+            .unwrap_or((841.0, 594.0)),
+        border_frame,
         symbols: BTreeMap::new(),
         runs: BTreeMap::new(),
         strokes: Vec::new(),
         texts: Vec::new(),
         listed: ListedAudit::default(),
     };
+    page.listed.index_consistent =
+        verify_package_index_consistency(&pkg).is_ok_and(|check| check.is_consistent());
     let cluster = pkg.get_stream("/PSMcluster0");
     let sheet_segments = sheet_oid_segments(&pkg);
     for (path, raw) in &pkg.streams {
@@ -831,7 +873,10 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
 
 /// 原图里的一行字：内容、中心、半宽、方向。多行文字一行一条，句柄相同。
 struct SourceText {
+    /// 文字实体的句柄；块引用画出来的字是它的编号，和导出时记的出处是同一个数。
     handle: u64,
+    /// 块引用画出来的字是模型空间里的哪个块引用画的；模型空间里自己的文字为空。
+    within: Option<u64>,
     /// 写出来的样子：`%%c` 这类代码已经换成字符，多行文字的格式代码已经去掉。
     value: String,
     centre: (f64, f64),
@@ -876,12 +921,19 @@ fn text_width(value: &str, height: f64) -> f64 {
         * height
 }
 
-/// 原图模型空间里的文字。中心是估的：没有字体，字宽按字数算。
+/// 原图上的文字：模型空间里自己的，和块引用画出来的（块里的文字、块引用带的属性）。
+/// 中心是估的：没有字体，字宽按字数算。
 fn source_texts(doc: &Document) -> Vec<SourceText> {
     let mut out = Vec::new();
-    for entity in doc.model_space_entities() {
+    let from_blocks = block_texts(doc);
+    let own = doc.model_space_entities().map(|entity| {
         let handle = entity.common().handle.value();
-        let shown = is_shown(doc, entity);
+        (entity, handle, is_shown(doc, entity), None::<u64>)
+    });
+    let drawn = from_blocks
+        .iter()
+        .map(|text| (&text.entity, text.key, text.shown, Some(text.within)));
+    for (entity, handle, shown, within) in own.chain(drawn) {
         match entity {
             EntityType::Text(text) => {
                 if text.value.trim().is_empty() {
@@ -927,6 +979,7 @@ fn source_texts(doc: &Document) -> Vec<SourceText> {
                 let offset = rotated((across, up), text.rotation);
                 out.push(SourceText {
                     handle,
+                    within,
                     value: value.to_string(),
                     centre: (origin.0 + offset.0, origin.1 + offset.1),
                     half_width: width * 0.5,
@@ -978,6 +1031,7 @@ fn source_texts(doc: &Document) -> Vec<SourceText> {
                     let offset = rotated((across, up), text.rotation);
                     out.push(SourceText {
                         handle,
+                        within,
                         value: line.clone(),
                         centre: (
                             text.insertion_point.x + offset.0,
@@ -1135,6 +1189,7 @@ fn audit_page(
         paper_mm: (r3(paper_mm.0), r3(paper_mm.1)),
         page_mm: (r3(page.page_mm.0), r3(page.page_mm.1)),
         page_fits_paper: fits(page.page_mm.0, paper_mm.0) && fits(page.page_mm.1, paper_mm.1),
+        border_frame: page.border_frame,
         reference,
         fitted_scale: fitted.map(|fit| r3(fit.scale * paper.upm)),
         layout_residual_mm: Spread::of(residuals),
@@ -1604,14 +1659,17 @@ fn audit_coverage(
     // 原图的字：导出图里同样内容的字，写起的那一头离原图位置不到 5 毫米的算出现
     let mut taken = vec![false; page.texts.len()];
     for text in source_texts(doc) {
-        // 关掉的图层上的、小到只剩一个点的、图框标题栏里的都不算
+        // 关掉的图层上的、小到只剩一个点的不算；写成了符号的块引用里的字不算，符号库的符号自己有
         let too_small = text.height > 0.0 && text.height * mapping.scale < LEGIBLE_MM;
-        if !text.shown
-            || too_small
-            || !frame.on_sheet(text.centre)
-            || frame.holds(text.centre)
-            || frame.draws(text.handle)
-        {
+        let of_a_symbol = text
+            .within
+            .is_some_and(|insert| symbol_members.contains(&insert));
+        if !text.shown || too_small || of_a_symbol || !frame.on_sheet(text.centre) {
+            continue;
+        }
+        // 图框标题栏里的字：模板的图框还在的图上不算（模板自己有标题栏），用原图图框的图上另数
+        let framed = frame.holds(text.centre) || frame.draws(text.within.unwrap_or(text.handle));
+        if framed && page.border_frame {
             continue;
         }
         let lettered = Lettered {
@@ -1634,9 +1692,15 @@ fn audit_coverage(
         if let Some((index, _)) = nearest {
             taken[index] = true;
         }
-        audit.texts.count(nearest.is_some());
+        let share = if framed {
+            &mut audit.frame_texts
+        } else {
+            &mut audit.texts
+        };
+        share.count(nearest.is_some());
     }
     audit.texts.close();
+    audit.frame_texts.close();
     audit
 }
 
@@ -1658,9 +1722,11 @@ mod tests {
         (a - b).abs() < 1e-6
     }
 
+    /// 一张空页，带着模板自己的图框对象。
     fn empty_page(page_mm: (f64, f64)) -> Page {
         Page {
             page_mm,
+            border_frame: true,
             symbols: BTreeMap::new(),
             runs: BTreeMap::new(),
             strokes: Vec::new(),
@@ -1918,6 +1984,108 @@ mod tests {
             (audit.coverage.texts.samples, audit.coverage.texts.found),
             (2, 1)
         );
+        assert!(audit.border_frame);
+        assert_eq!(audit.coverage.frame_texts.samples, 0);
+    }
+
+    /// 原图的图框照样带进来的图（图纸上没有模板的图框对象）：图框的线该出现，标题栏里的字另数一项，
+    /// 标题栏块里的字也在里面；模板的图框还在的图上，这些字都不数。
+    #[test]
+    fn the_title_block_lettering_counts_once_the_sheet_wears_the_drawing_s_own_frame() {
+        use document::entities::{Block, BlockEnd};
+        use document::tables::BlockRecord;
+
+        let mut doc = Document::new();
+        border(&mut doc, (0.0, 0.0, 841.0, 594.0));
+        border(&mut doc, (25.0, 10.0, 831.0, 584.0));
+        // 标题栏：右下角 180×60 的一格，里面一处模型空间的字
+        for (a, b) in [
+            ((651.0, 10.0), (651.0, 70.0)),
+            ((651.0, 70.0), (831.0, 70.0)),
+        ] {
+            line(&mut doc, a, b);
+        }
+        let stamp = Text::with_value("设计", Vector3::new(660.0, 50.0, 0.0)).with_height(3.0);
+        doc.add_entity(EntityType::Text(stamp)).unwrap();
+        // 图上的一处说明
+        let note = Text::with_value("说明", Vector3::new(500.0, 400.0, 0.0)).with_height(3.0);
+        doc.add_entity(EntityType::Text(note)).unwrap();
+        // 标题栏里另有一个块，块里一处字，放大两倍插在 (700, 20)
+        let next = doc.next_handle();
+        let (record_h, block_h, end_h) = (
+            Handle::new(next),
+            Handle::new(next + 1),
+            Handle::new(next + 2),
+        );
+        let mut record = BlockRecord::new("STAMP");
+        record.handle = record_h;
+        record.block_entity_handle = block_h;
+        record.block_end_handle = end_h;
+        doc.block_records.add(record).unwrap();
+        let mut block = Block::new("STAMP", Vector3::ZERO);
+        block.common.handle = block_h;
+        block.common.owner_handle = record_h;
+        doc.add_entity(EntityType::Block(block)).unwrap();
+        let mut end = BlockEnd::new();
+        end.common.handle = end_h;
+        end.common.owner_handle = record_h;
+        doc.add_entity(EntityType::BlockEnd(end)).unwrap();
+        let mut inside = Text::with_value("图号", Vector3::new(5.0, 2.0, 0.0)).with_height(1.5);
+        inside.common.owner_handle = record_h;
+        doc.add_entity(EntityType::Text(inside)).unwrap();
+        let placed = Insert::new("STAMP", Vector3::new(700.0, 20.0, 0.0)).with_scale(2.0, 2.0, 1.0);
+        doc.add_entity(EntityType::Insert(placed)).unwrap();
+
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed, "{paper:?}");
+        let mut page = empty_page((841.0, 594.0));
+        // 导出图里：纸边、说明、标题栏里的两处字（块里的字放大两倍，左端在 (710, 24)，字高 3）
+        page.strokes.push(vec![
+            (0.0, 0.0),
+            (841.0, 0.0),
+            (841.0, 594.0),
+            (0.0, 594.0),
+            (0.0, 0.0),
+        ]);
+        for (text, at) in [
+            ("说明", (500.0, 401.5)),
+            ("设计", (660.0, 51.5)),
+            ("图号", (710.0, 25.5)),
+        ] {
+            page.texts.push(PageText {
+                text: text.to_string(),
+                at,
+                rotation: 0.0,
+                end: -1,
+                height_mm: None,
+            });
+        }
+
+        // 模板的图框还在：标题栏里的字不数
+        let kept = audit_page(&doc, &[], &paper, &page);
+        assert_eq!(
+            (kept.coverage.texts.samples, kept.coverage.texts.found),
+            (1, 1)
+        );
+        assert_eq!(kept.coverage.frame_texts.samples, 0);
+
+        // 模板的图框拿掉了：标题栏里的两处字另数，都在；纸边的线也在
+        page.border_frame = false;
+        let carried = audit_page(&doc, &[], &paper, &page);
+        assert!(!carried.border_frame);
+        assert_eq!(
+            (carried.coverage.texts.samples, carried.coverage.texts.found),
+            (1, 1)
+        );
+        assert_eq!(
+            (
+                carried.coverage.frame_texts.samples,
+                carried.coverage.frame_texts.found
+            ),
+            (2, 2),
+            "{carried:?}"
+        );
+        assert!(carried.coverage.frame.found > 1000, "{carried:?}");
     }
 
     /// 原图里竖着写的线号：导出后横着写在别处，位置和方向都算不对；
@@ -2033,6 +2201,9 @@ mod tests {
         sheets: usize,
         framed: usize,
         page_fits_paper: usize,
+        /// 导出的 `.pid` 里还带着模板图框对象的张数，和原图的图框标题栏照样带进来的张数。
+        border_frames: usize,
+        frames_carried: usize,
         symbols_written: usize,
         symbols_read_back: usize,
         symbols_with_body: usize,
@@ -2064,16 +2235,22 @@ mod tests {
         sheet_records: usize,
         sheet_records_listed: usize,
         sheet_records_in_segment: usize,
+        /// 导出的 `.pid` 各项索引都对得上的张数。
+        index_consistent: usize,
         drawn_symbols: Share,
         drawn_pipes: Share,
         drawn_frame: Share,
         drawn_others: Share,
         drawn_texts: Share,
+        /// 图框标题栏里的字，只数原图的图框照样带进来的图。
+        drawn_frame_texts: Share,
         /// 原图上认出标题栏的图纸张数。
         title_blocks_found: usize,
         /// 带进去的其余图形和没带的，各张图加起来。
         loose_strokes: usize,
         loose_texts: usize,
+        /// 带进去的文字里块引用画出来的。
+        loose_block_texts: usize,
         loose_title_texts: usize,
         loose_frame_entities: usize,
         loose_hidden_entities: usize,
@@ -2114,6 +2291,8 @@ mod tests {
             for (_, a) in rows {
                 t.framed += usize::from(a.paper_framed);
                 t.page_fits_paper += usize::from(a.page_fits_paper);
+                t.border_frames += usize::from(a.border_frame);
+                t.frames_carried += usize::from(a.loose.frame_carried);
                 t.symbols_written += a.symbols.written;
                 t.symbols_read_back += a.symbols.read_back;
                 t.symbols_with_body += a.symbols.with_body;
@@ -2144,14 +2323,17 @@ mod tests {
                 t.sheet_records += a.sheet_table.records;
                 t.sheet_records_listed += a.sheet_table.listed;
                 t.sheet_records_in_segment += a.sheet_table.in_segment;
+                t.index_consistent += usize::from(a.sheet_table.index_consistent);
                 add(&mut t.drawn_symbols, &a.coverage.symbols);
                 add(&mut t.drawn_pipes, &a.coverage.pipes);
                 add(&mut t.drawn_frame, &a.coverage.frame);
                 add(&mut t.drawn_others, &a.coverage.others);
                 add(&mut t.drawn_texts, &a.coverage.texts);
+                add(&mut t.drawn_frame_texts, &a.coverage.frame_texts);
                 t.title_blocks_found += usize::from(a.loose.title_block_found);
                 t.loose_strokes += a.loose.strokes;
                 t.loose_texts += a.loose.texts;
+                t.loose_block_texts += a.loose.block_texts;
                 t.loose_title_texts += a.loose.title_texts;
                 t.loose_frame_entities += a.loose.frame_entities;
                 t.loose_hidden_entities += a.loose.hidden_entities;
@@ -2281,11 +2463,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\t图框用原图的\t图框标题栏文字出现/应有\t带入的块内文字\t索引一致\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}/{}\t{}\t{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2324,6 +2506,11 @@ mod tests {
                 a.sheet_table.listed,
                 a.sheet_table.records,
                 a.sheet_table.in_segment,
+                a.loose.frame_carried,
+                a.coverage.frame_texts.found,
+                a.coverage.frame_texts.samples,
+                a.loose.block_texts,
+                a.sheet_table.index_consistent,
             ));
         }
         out

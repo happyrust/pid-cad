@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::class_map::default_legend_class_map;
 #[cfg(not(target_arch = "wasm32"))]
-use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, Stroke};
+use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, SheetBorder, Stroke};
 use super::recognize::{
     recognise_sppid_sheet, ConfidenceSummary, ConfidenceThresholds, ConfidenceTier, PipeLabelHit,
     PipeSegmentHit, SheetRecognition, TitleBlockInfo,
@@ -1319,7 +1319,7 @@ pub fn convert_document_to_dual(
         apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec,
         AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
-    use pid_parse::{build_normalized_geometry, PidWriter, WritePlan};
+    use pid_parse::{PidWriter, WritePlan};
 
     if !opts.wants_dual_pid() {
         let (publish, report) = convert_document_to_publish(doc, doc_name, opts)?;
@@ -1333,6 +1333,10 @@ pub fn convert_document_to_dual(
     }
 
     let (mut seed_pkg, inferred_tpl) = load_configured_seed(doc, opts)?;
+    // 图框和标题栏用谁的、页面多大：原图自己画了图框的，模板自带的图框这就从种子包里拿掉
+    let paper = SourcePaper::of(doc);
+    let border = SheetBorder::settle(doc, &paper, &mut seed_pkg);
+    let page_mm = border.page_mm;
     let pool = SeedOidPool::from_seed(&seed_pkg);
     // 新图形的编号排在图纸的编号段里已用编号的后面，和 SPPID 自己存的图一样；属性行另有自己的段
     let min_next_oid = pool.next_graphic_oid();
@@ -1340,9 +1344,6 @@ pub fn convert_document_to_dual(
     let mut state =
         build_core_conversion(doc, doc_name, opts, Some((min_next_oid, pool.used_oids())))?;
 
-    let seed_geom = build_normalized_geometry(&seed_pkg.parsed);
-    let page_mm = seed_geom.page_dimensions_mm.unwrap_or((841.0, 594.0));
-    let paper = SourcePaper::of(doc);
     let layout = SheetLayout::new(&paper, page_mm);
     let sym_dir = opts
         .sym_library_dir
@@ -1368,6 +1369,7 @@ pub fn convert_document_to_dual(
         doc_uid: Some(state.report.doc_uid.clone()),
         plant_name: Some(opts.plant.clone()),
         template_name: inferred_tpl,
+        paper_mm: border.paper_mm(),
         ..Default::default()
     };
 
@@ -1460,8 +1462,7 @@ pub fn convert_document_to_dual(
         labels.line_label(&lb.raw_text, lb.at);
     }
 
-    // 没识别的图形（罐体轮廓、说明、引线）照原样带进去；图框和标题栏不带，模板自己有
-    let frame = Frame::of(doc, &paper);
+    // 没识别的图形（罐体轮廓、说明、引线）照原样带进去；图框和标题栏用原图的就一起带，用模板的就不带
     let used: BTreeSet<u64> = state
         .placed_symbols
         .iter()
@@ -1485,7 +1486,7 @@ pub fn convert_document_to_dual(
             inc.attributes.len()
         };
     let loose = carry_loose(
-        &LooseStrokes::new(doc, &paper, &frame, &used, &run_lines),
+        &LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines),
         &Frame::of_template(&seed_pkg, page_mm),
         &layout,
         &mut labels,

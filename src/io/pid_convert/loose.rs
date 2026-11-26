@@ -1,8 +1,8 @@
 //! 原图里没被识别用掉的图形：罐体轮廓、说明、引线这些，照原样按普通线条和文字带进 `.pid`。
 //!
-//! 图框和标题栏不带，模板自己有；原图里看不见的（图层关着、冻结、不打印）不带；
-//! 已经写成符号、管线的不再带一遍。文字由 [`super::sheet_layout::LabelWriter`] 写，
-//! 这里只管线条和“哪些算图框”。
+//! 图框和标题栏：原图自己画了的照样带，模板自带的那套拿掉，页面就是原图的图纸；原图没画的用模板的
+//! （[`SheetBorder`]）。原图里看不见的（图层关着、冻结、不打印）不带；已经写成符号、管线的不再带一遍。
+//! 文字由 [`super::sheet_layout::LabelWriter`] 写，这里只管线条和“哪些算图框”。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
@@ -10,13 +10,15 @@ use std::f64::consts::TAU;
 use document::entities::BoundaryEdge;
 use document::{Document, EntityType, Handle};
 use pid_parse::parsers::sheet_records::{decode_iglines, decode_iglinestrings};
-use pid_parse::PidPackage;
+use pid_parse::{build_normalized_geometry, PidPackage};
 use serde::Serialize;
 
 use super::sheet_layout::{
-    insert_box, placed, rectangle_of, LabelWriter, Rect, SheetLayout, SourcePaper,
+    insert_box, placed, rectangle_of, LabelWriter, Rect, SheetLayout, SourceLetter, SourcePaper,
 };
-use crate::io::pid_write::{AddedLineSpec, AddedPolylineSpec, PidWriteIncrements};
+use crate::io::pid_write::{
+    drop_template_frame, AddedLineSpec, AddedPolylineSpec, PidWriteIncrements,
+};
 
 /// 一条折线。
 pub(super) type Stroke = Vec<(f64, f64)>;
@@ -200,7 +202,9 @@ pub(super) fn entity_strokes(
                     entity_strokes(doc, member, depth + 1, &mut inner, unknown);
                 }
             }
-            for stroke in inner {
+            // 块里一段接一段画的线接成一条折线：签名、徽标这样的块是成千上万段小线拼的，一段一个对象
+            // 会把图纸的编号占满。画出来的线一根不多一根不少
+            for stroke in chained(inner) {
                 out.push(
                     stroke
                         .into_iter()
@@ -291,6 +295,37 @@ pub(super) fn entity_strokes(
         | EntityType::Viewport(_) => {}
         _ => *unknown += 1,
     }
+}
+
+/// 把一段接一段画的线接成折线：后一条的起点（或者终点）正好是前一条的终点就接上去，次序不变。
+/// 接起来的折线不超过 [`MAX_STROKE_POINTS`] 个点。
+fn chained(strokes: Vec<Stroke>) -> Vec<Stroke> {
+    let mut out: Vec<Stroke> = Vec::new();
+    for stroke in strokes {
+        let joined = out.last_mut().is_some_and(|run| {
+            let (Some(&tail), Some(&first), Some(&last)) =
+                (run.last(), stroke.first(), stroke.last())
+            else {
+                return false;
+            };
+            if stroke.len() < 2 || run.len() + stroke.len() > MAX_STROKE_POINTS {
+                return false;
+            }
+            if tail == first {
+                run.extend(stroke.iter().skip(1));
+                true
+            } else if tail == last {
+                run.extend(stroke.iter().rev().skip(1));
+                true
+            } else {
+                false
+            }
+        });
+        if !joined {
+            out.push(stroke);
+        }
+    }
+    out
 }
 
 fn distance_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -393,8 +428,8 @@ impl Rule {
     }
 }
 
-/// 原图的图框：图框线、图框块、标题栏，连同它们占的地方。模板自己带图框和标题栏，
-/// 这些不带进 `.pid`。
+/// 原图的图框：图框线、图框块、标题栏，连同它们占的地方。导出的图纸用模板自带的图框和标题栏时，
+/// 这些不带进 `.pid`；用原图的时照样带（[`Frame::carry`]）。
 #[derive(Debug, Clone)]
 pub(super) struct Frame {
     /// 图纸的边。
@@ -407,6 +442,12 @@ pub(super) struct Frame {
     title_block: Option<Rect>,
     /// 多近算贴着，图纸单位。
     slack: f64,
+    /// 原图上画没画图框：有盖住整张图纸的图框块或矩形，或者四边都有贴着纸边、通长的图框线。
+    /// 只有一两根贴着纸边的长线不算：那可能是沿着图边走的管线。
+    drawn: bool,
+    /// 图框和标题栏也照样带进 `.pid`。这时没有哪个实体、哪块地方算图框的：图纸上画的都带，只有画到
+    /// 图纸外面的裁掉。
+    carried: bool,
 }
 
 impl Frame {
@@ -419,6 +460,8 @@ impl Frame {
             members: BTreeSet::new(),
             title_block: None,
             slack,
+            drawn: false,
+            carried: false,
         };
         if !paper.framed {
             return frame;
@@ -452,6 +495,7 @@ impl Frame {
             };
             if whole {
                 frame.members.insert(handle);
+                frame.drawn = true;
             }
             let name = entity.common().layer.as_str();
             let layer = layers
@@ -486,7 +530,8 @@ impl Frame {
             })
             .collect();
 
-        let on_border = frame.find_inner(&rules, (w, h));
+        let (on_border, ringed) = frame.find_inner(&rules, (w, h));
+        frame.drawn |= ringed;
         // 整条都是图框线的实体（一根直线、一个矩形）算图框
         let mut drawn_by: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
         for (index, rule) in rules.iter().enumerate() {
@@ -546,18 +591,23 @@ impl Frame {
             members: BTreeSet::new(),
             title_block: None,
             slack,
+            drawn: false,
+            carried: false,
         };
-        let on_border = frame.find_inner(&rules, page_mm);
+        let (on_border, ringed) = frame.find_inner(&rules, page_mm);
+        frame.drawn = ringed;
         frame.find_title_block(&rules, &on_border, page_mm, &[]);
         frame
     }
 
-    /// 内框：贴着纸边、几乎和图纸一样长的线里，最靠里的四条。返回哪些线段是图框线。
-    fn find_inner(&mut self, rules: &[Rule], size: (f64, f64)) -> BTreeSet<usize> {
+    /// 内框：贴着纸边、几乎和图纸一样长的线里，最靠里的四条。返回哪些线段是图框线，和四边是不是都有。
+    fn find_inner(&mut self, rules: &[Rule], size: (f64, f64)) -> (BTreeSet<usize>, bool) {
         let (w, h) = size;
         let (sheet, slack) = (self.sheet, self.slack);
         let near = (0.08 * w, 0.08 * h);
         let mut on_border = BTreeSet::new();
+        // 下、上、左、右四边有没有图框线
+        let mut sides = [false; 4];
         for (index, rule) in rules.iter().enumerate() {
             if rule.lies_flat() {
                 if rule.length() < 0.8 * w {
@@ -567,9 +617,11 @@ impl Frame {
                 if y >= sheet.1 - slack && y - sheet.1 <= near.1 {
                     self.inner.1 = self.inner.1.max(y);
                     on_border.insert(index);
+                    sides[0] = true;
                 } else if y <= sheet.3 + slack && sheet.3 - y <= near.1 {
                     self.inner.3 = self.inner.3.min(y);
                     on_border.insert(index);
+                    sides[1] = true;
                 }
             } else {
                 if rule.length() < 0.8 * h {
@@ -579,13 +631,15 @@ impl Frame {
                 if x >= sheet.0 - slack && x - sheet.0 <= near.0 {
                     self.inner.0 = self.inner.0.max(x);
                     on_border.insert(index);
+                    sides[2] = true;
                 } else if x <= sheet.2 + slack && sheet.2 - x <= near.0 {
                     self.inner.2 = self.inner.2.min(x);
                     on_border.insert(index);
+                    sides[3] = true;
                 }
             }
         }
-        on_border
+        (on_border, sides.iter().all(|side| *side))
     }
 
     /// 标题栏：从内框下边的右段站起来的竖线出发，沿同一些图层上横平竖直的线连出去的那一片格子。
@@ -674,10 +728,37 @@ impl Frame {
         self.title_block = Some(extent);
     }
 
+    /// 原图上画没画图框：有盖住整张图纸的图框块或矩形，或者四边都有图框线。图纸范围是从文件头读来的、
+    /// 图框块是空的那种图没有。
+    pub(super) fn is_drawn(&self) -> bool {
+        self.drawn
+    }
+
+    /// 图框和标题栏也照样带进 `.pid`：导出的图纸用原图的图框、模板自带的图框拿掉的时候。
+    pub(super) fn carry(&mut self) {
+        self.carried = true;
+    }
+
+    /// 图框和标题栏是不是照样带进 `.pid`。
+    pub(super) fn is_carried(&self) -> bool {
+        self.carried
+    }
+
     /// 裁线的界线：线留在第一个矩形里面、第二个矩形（标题栏）外面的部分。
     /// 画在标题栏边上的线也算标题栏的，留一点余量免得差一丝没裁到。
+    /// 图框也带的时候，界线是图纸的边，没有标题栏这块不带的地方。
     fn bounds(&self) -> (Rect, Option<Rect>) {
         let slack = self.slack;
+        if self.carried {
+            let sheet = self.sheet;
+            let within = (
+                sheet.0 - slack,
+                sheet.1 - slack,
+                sheet.2 + slack,
+                sheet.3 + slack,
+            );
+            return (within, None);
+        }
         let within = (
             self.inner.0 - slack,
             self.inner.1 - slack,
@@ -751,23 +832,80 @@ impl Frame {
         out
     }
 
-    /// 这个实体是不是图框、标题栏的一部分。
+    /// 这个实体是不是图框、标题栏的一部分，不带进 `.pid` 的。图框也带的时候没有这样的实体。
     pub(super) fn draws(&self, handle: u64) -> bool {
-        self.members.contains(&handle)
+        !self.carried && self.members.contains(&handle)
     }
 
-    /// 这个点是不是落在图框自己的地方：标题栏里，或者内框外面的边条上。
+    /// 这个点是不是落在图框自己的地方：标题栏里，或者内框外面的边条上。图框也带的时候，只有图纸外面算。
     pub(super) fn holds(&self, p: (f64, f64)) -> bool {
+        if self.carried {
+            return !inside(self.sheet, p, self.slack);
+        }
+        self.in_own_area(p)
+    }
+
+    /// 这个点是不是在图框占的地方：标题栏里，或者内框外面。图框带不带都一样。
+    fn in_own_area(&self, p: (f64, f64)) -> bool {
         !inside(self.inner, p, self.slack)
             || self
                 .title_block
                 .is_some_and(|panel| inside(panel, p, self.slack))
     }
 
+    /// 这条线是不是图框自己的：画它的实体是图框线、图框块，或者它整条画在图框占的地方。图框带不带都一样。
+    fn owns(&self, handle: u64, stroke: &[(f64, f64)]) -> bool {
+        self.members.contains(&handle) || stroke.iter().all(|p| self.in_own_area(*p))
+    }
+
     /// 这个点在不在图纸上。
     pub(super) fn on_sheet(&self, p: (f64, f64)) -> bool {
         let margin = 0.005 * (self.sheet.2 - self.sheet.0);
         inside(self.sheet, p, margin)
+    }
+}
+
+/// 导出的图纸上，图框和标题栏用谁的，页面多大。
+pub(super) struct SheetBorder {
+    /// 原图的图框。用原图的图框时它是照样带进去的（[`Frame::is_carried`]）。
+    pub frame: Frame,
+    /// 页面的宽高，毫米。
+    pub page_mm: (f64, f64),
+}
+
+impl SheetBorder {
+    /// 定下来，并把种子包改成那样。
+    ///
+    /// 原图自己画了图框、图纸又像一张图纸那么大的：模板自带的图框从种子包里拿掉，原图的图框和标题栏照样带进来，
+    /// 页面就是原图的图纸，加长的图幅也是（[`SourcePaper::own_page_mm`]）。别的图（没画图框的、图框块是空的、
+    /// 大得不像图纸的、种子包里的图框拿不干净的）还用模板的图框和图幅，原图的图框不带。
+    ///
+    /// 要在往种子包里写东西、给新对象排编号之前调。
+    pub(super) fn settle(doc: &Document, paper: &SourcePaper, seed: &mut PidPackage) -> Self {
+        let mut frame = Frame::of(doc, paper);
+        let template_page = build_normalized_geometry(&seed.parsed)
+            .page_dimensions_mm
+            .unwrap_or((841.0, 594.0));
+        if let Some(page_mm) = paper.own_page_mm().filter(|_| frame.is_drawn()) {
+            match drop_template_frame(seed) {
+                Ok(_) => {
+                    frame.carry();
+                    return Self { frame, page_mm };
+                }
+                Err(why) => {
+                    log::warn!("the template's border frame stays on the sheet: {why}");
+                }
+            }
+        }
+        Self {
+            frame,
+            page_mm: template_page,
+        }
+    }
+
+    /// 写进 `.pid` 的纸张：用原图的图框时是原图的图纸，否则不改种子包里的。
+    pub(super) fn paper_mm(&self) -> Option<(f64, f64)> {
+        self.frame.is_carried().then_some(self.page_mm)
     }
 }
 
@@ -792,8 +930,14 @@ pub struct LooseCensus {
     /// 带进去的线条（一条折线算一条）和文字。
     pub strokes: usize,
     pub texts: usize,
+    /// 带进去的文字里，块引用画出来的（块里的文字、块引用带的属性）有多少。
+    #[serde(default)]
+    pub block_texts: usize,
     /// 原图上有没有认出标题栏。
     pub title_block_found: bool,
+    /// 原图的图框和标题栏是不是照样带进去了（模板自带的图框拿掉，页面就是原图的图纸）。
+    #[serde(default)]
+    pub frame_carried: bool,
     /// 没带的实体：图框标题栏的、原图里看不见的、不在图纸上的。
     pub frame_entities: usize,
     pub hidden_entities: usize,
@@ -878,13 +1022,25 @@ impl<'a> LooseStrokes<'a> {
         (Fate::Carried, kept)
     }
 
-    /// 整张图要带的线，图纸单位，连同没带的各有多少。
+    /// 整张图要带的线，图纸单位，连同没带的各有多少。图框也带的时候，图框自己的线（图框线、标题栏里的）
+    /// 排在后面：图纸的编号不够用时，先保住图上的东西。
     pub(super) fn all(&self) -> (Vec<Stroke>, LooseCensus) {
         let mut census = LooseCensus::default();
         let mut out = Vec::new();
+        let mut border = Vec::new();
         for entity in self.doc.model_space_entities() {
             let (fate, strokes) = self.of(entity, &mut census.unsampled_entities);
             match fate {
+                Fate::Carried if self.frame.carried => {
+                    let handle = entity.common().handle.value();
+                    for stroke in strokes {
+                        if self.frame.owns(handle, &stroke) {
+                            border.push(stroke);
+                        } else {
+                            out.push(stroke);
+                        }
+                    }
+                }
                 Fate::Carried => out.extend(strokes),
                 Fate::Hidden => census.hidden_entities += 1,
                 Fate::Frame => census.frame_entities += 1,
@@ -892,6 +1048,7 @@ impl<'a> LooseStrokes<'a> {
                 Fate::Used => {}
             }
         }
+        out.extend(border);
         (out, census)
     }
 }
@@ -917,22 +1074,45 @@ pub(super) fn carry_loose(
     mut room: usize,
 ) -> LooseCensus {
     let frame = loose.frame;
-    // 原图没画标题栏（图框块是空的）时，标题栏里的字散在图上：落在模板标题栏里的当作它们，不带
-    let title_panel = template.title_block.filter(|_| frame.title_block.is_none());
+    // 原图没画标题栏（图框块是空的）时，标题栏里的字散在图上：落在模板标题栏里的当作它们，不带。
+    // 原图的图框照样带进来时没有这回事：模板的图框已经拿掉了
+    let title_panel = template
+        .title_block
+        .filter(|_| !frame.carried && frame.title_block.is_none());
     let in_title =
         |at: (f64, f64)| title_panel.is_some_and(|panel| inside(panel, layout.map(at), 0.0));
     let on_drawing = |at: (f64, f64)| frame.on_sheet(at) && !frame.holds(at);
-    let title_texts = labels.unwritten(|letter| on_drawing(letter.at) && in_title(letter.at));
-    let (texts, texts_left_out) = labels.the_rest(
-        |letter| on_drawing(letter.at) && !in_title(letter.at) && !frame.draws(letter.handle),
+    // 块引用画出来的字跟着块引用走：块引用写成了符号、或者算图框不带的，它的字也不带
+    let of_a_loose_block = |letter: &SourceLetter| {
+        letter
+            .within
+            .is_some_and(|insert| !loose.used.contains(&insert) && !frame.draws(insert))
+    };
+    let title_texts = labels.unwritten(|letter| {
+        letter.within.is_none() && on_drawing(letter.at) && in_title(letter.at)
+    });
+    let (own_texts, own_left_out) = labels.the_rest(
+        |letter| {
+            letter.within.is_none()
+                && on_drawing(letter.at)
+                && !in_title(letter.at)
+                && !frame.draws(letter.handle)
+        },
         room,
     );
-    room -= texts;
+    room -= own_texts;
+    let (block_texts, block_left_out) = labels.the_rest(
+        |letter| of_a_loose_block(letter) && on_drawing(letter.at) && !in_title(letter.at),
+        room,
+    );
+    room -= block_texts;
     let (strokes, mut census) = loose.all();
     census.title_block_found = frame.title_block.is_some();
+    census.frame_carried = frame.carried;
     census.title_texts = title_texts;
-    census.texts = texts;
-    census.no_room = texts_left_out;
+    census.texts = own_texts + block_texts;
+    census.block_texts = block_texts;
+    census.no_room = own_left_out + block_left_out;
     for stroke in strokes {
         for piece in page_strokes(stroke.into_iter().map(|p| layout.map(p))) {
             if room == 0 {
@@ -986,7 +1166,8 @@ pub(super) fn page_strokes(points: impl IntoIterator<Item = (f64, f64)>) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::super::sheet_layout::tests::define_block;
+    use super::super::sheet_layout::tests::{define_block, letter_in_block};
+    use super::super::sheet_layout::Lettering;
     use super::*;
     use document::entities::{Circle, Insert, Line, LwPolyline, Text};
     use document::tables::layer::Layer;
@@ -1278,5 +1459,262 @@ mod tests {
         assert_eq!(pieces[0].len(), MAX_STROKE_POINTS);
         assert_eq!(pieces[0].last(), pieces[1].first());
         assert_eq!(pieces[2].last(), Some(&(4499.0, 0.0)));
+    }
+
+    /// 用原图的图框时，图框线、标题栏的线都带，没有哪块地方算图框的；只有画到图纸外面的裁掉。
+    #[test]
+    fn a_carried_frame_keeps_its_own_lines_and_its_title_block() {
+        let (mut doc, frame_handles) = framed_sheet();
+        // 标题栏里的一根线，丢在图纸外面的一根线，一头画出图纸的一根线
+        add_line(&mut doc, (700.0, 20.0), (720.0, 30.0), "");
+        add_line(&mut doc, (2000.0, 100.0), (2100.0, 100.0), "");
+        add_line(&mut doc, (800.0, 300.0), (900.0, 300.0), "");
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        let mut frame = Frame::of(&doc, &paper);
+        assert!(frame.is_drawn() && !frame.is_carried());
+        assert!(frame.draws(frame_handles[0]) && frame.holds((700.0, 30.0)));
+
+        frame.carry();
+        assert!(frame.is_carried());
+        assert!(frame_handles.iter().all(|handle| !frame.draws(*handle)));
+        assert!(!frame.holds((700.0, 30.0)) && !frame.holds((10.0, 300.0)));
+        assert!(frame.holds((900.0, 300.0)));
+        // 标题栏还认得，只是不再裁掉：里面的线原样留着
+        assert_eq!(frame.title_block, Some((651.0, 10.0, 831.0, 70.0)));
+        assert_eq!(
+            frame.trim(&[(741.0, 10.0), (741.0, 70.0)]),
+            vec![vec![(741.0, 10.0), (741.0, 70.0)]]
+        );
+
+        let used = BTreeSet::new();
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &[]);
+        let (strokes, census) = loose.all();
+        // 画出图纸的那根（裁到纸边）排在前面，它是图上的东西；纸边、内框、标题栏四根线、标题栏里的那根
+        // 是图框自己的，排在后面
+        assert_eq!(strokes.len(), 8, "{strokes:?}");
+        assert_eq!((census.frame_entities, census.off_sheet_entities), (0, 1));
+        let cut = &strokes[0];
+        assert_eq!(cut[0], (800.0, 300.0));
+        assert!((cut[1].0 - 841.5).abs() < 1e-9 && cut[1].1 == 300.0);
+        assert_eq!(strokes[1].len(), 5, "纸边是闭合的矩形");
+    }
+
+    /// 块里一段接一段画的小线接成一条折线，正着接、倒着接都算；不相接的另起一条；太长了也另起一条。
+    /// 模型空间里一根根的线不接。
+    #[test]
+    fn strokes_a_block_draws_end_to_end_are_carried_as_one() {
+        let a = (0.0, 0.0);
+        let (b, c, d) = ((1.0, 0.0), (1.0, 1.0), (0.0, 1.0));
+        let joined = chained(vec![
+            vec![a, b],
+            vec![b, c],
+            // 倒着画的一段：终点接在前一段的终点上
+            vec![d, c],
+            // 不相接
+            vec![(5.0, 5.0), (6.0, 5.0)],
+            vec![(6.0, 5.0), (6.0, 6.0), (7.0, 6.0)],
+        ]);
+        assert_eq!(
+            joined,
+            vec![
+                vec![a, b, c, d],
+                vec![(5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (7.0, 6.0)]
+            ]
+        );
+        // 接起来不超过一条折线能写的点数
+        let long: Vec<Stroke> = (0..3000)
+            .map(|k| vec![(f64::from(k), 0.0), (f64::from(k + 1), 0.0)])
+            .collect();
+        let runs = chained(long);
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.len() <= MAX_STROKE_POINTS));
+        assert_eq!(runs[0].last(), runs[1].first());
+
+        // 块引用展开时就是这样接的；模型空间里相接的两根线还是两根
+        let mut doc = Document::new();
+        define_block(&mut doc, "SIGNATURE", (0.0, 0.0, 2.0, 0.0));
+        let record = doc.block_records.get("SIGNATURE").unwrap().handle;
+        for (from, to) in [((2.0, 0.0), (2.0, 3.0)), ((2.0, 3.0), (0.0, 3.0))] {
+            let mut piece = Line::from_points(
+                Vector3::new(from.0, from.1, 0.0),
+                Vector3::new(to.0, to.1, 0.0),
+            );
+            piece.common.owner_handle = record;
+            doc.add_entity(EntityType::Line(piece)).unwrap();
+        }
+        let reference = Insert::new("SIGNATURE", Vector3::new(100.0, 50.0, 0.0));
+        let reference = EntityType::Insert(reference);
+        let (mut strokes, mut unknown) = (Vec::new(), 0);
+        entity_strokes(&doc, &reference, 0, &mut strokes, &mut unknown);
+        assert_eq!(
+            strokes,
+            vec![vec![
+                (100.0, 50.0),
+                (102.0, 50.0),
+                (102.0, 53.0),
+                (100.0, 53.0)
+            ]]
+        );
+        add_line(&mut doc, (0.0, 0.0), (10.0, 0.0), "");
+        add_line(&mut doc, (10.0, 0.0), (10.0, 10.0), "");
+        let mut loose = Vec::new();
+        for entity in doc.model_space_entities() {
+            entity_strokes(&doc, entity, 0, &mut loose, &mut unknown);
+        }
+        assert_eq!(loose.len(), 2);
+    }
+
+    /// 标题栏里的字跟着图框走：用模板的图框时不带，用原图的图框时带，标题栏块里的字也带。
+    /// 图上没识别的块里的字跟着块引用照样带；写成了符号的块引用里的字不带。
+    #[test]
+    fn title_block_lettering_goes_with_the_frame_and_block_lettering_with_its_block() {
+        use pid_parse::PidDocument;
+
+        let (mut doc, _) = framed_sheet();
+        let mut letter = |value: &str, at: (f64, f64)| {
+            let text = Text::with_value(value, Vector3::new(at.0, at.1, 0.0)).with_height(3.0);
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        };
+        // 标题栏里一处字，图上一处说明
+        letter("设计", (660.0, 50.0));
+        letter("说明", (300.0, 400.0));
+        // 三个带字的块：标题栏里的图章，图上没识别的备注，图上写成了符号的泵
+        let mut place = |name: &str, value: &str, at: (f64, f64)| {
+            define_block(&mut doc, name, (0.0, 0.0, 10.0, 0.0));
+            letter_in_block(&mut doc, name, value, (2.0, 2.0), 3.0);
+            let reference = Insert::new(name, Vector3::new(at.0, at.1, 0.0));
+            doc.add_entity(EntityType::Insert(reference))
+                .unwrap()
+                .value()
+        };
+        place("STAMP", "图号", (700.0, 20.0));
+        place("REMARK", "备注", (200.0, 300.0));
+        let pump = place("PUMP", "P-101", (400.0, 300.0));
+
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        let page_mm = (841.0, 594.0);
+        let layout = SheetLayout::new(&paper, page_mm);
+        let lettering = Lettering::of(&doc);
+        let used = BTreeSet::from([pump]);
+        // 模板自己没有标题栏的种子包
+        let bare = PidPackage::new(None, BTreeMap::new(), PidDocument::default());
+        let template = Frame::of_template(&bare, page_mm);
+        let carried_with = |frame: &Frame| {
+            let mut labels = LabelWriter::new(&lettering, &layout, page_mm, 1);
+            let mut inc = PidWriteIncrements::default();
+            let loose = LooseStrokes::new(&doc, &paper, frame, &used, &[]);
+            let census = carry_loose(&loose, &template, &layout, &mut labels, &mut inc, 1, 10_000);
+            let mut written: Vec<String> = labels
+                .finish()
+                .into_iter()
+                .map(|label| label.spec.text)
+                .collect();
+            written.sort();
+            (written, census, inc.lines.len() + inc.polylines.len())
+        };
+
+        // 用模板的图框：标题栏里的字和线都不带，图上的说明和备注块里的字带
+        let mut frame = Frame::of(&doc, &paper);
+        let (written, census, strokes) = carried_with(&frame);
+        assert_eq!(written, ["备注", "说明"]);
+        assert_eq!(
+            (census.texts, census.block_texts, census.frame_carried),
+            (2, 1, false)
+        );
+        // 线只带备注块里的那一笔：图章块在标题栏里，泵块写成了符号
+        assert_eq!(strokes, 1);
+
+        // 用原图的图框：标题栏里的字、图章块里的字也带，图框和标题栏的线也带
+        frame.carry();
+        let (written, census, strokes) = carried_with(&frame);
+        assert_eq!(written, ["图号", "备注", "设计", "说明"]);
+        assert_eq!(
+            (census.texts, census.block_texts, census.frame_carried),
+            (4, 2, true)
+        );
+        assert!(census.title_block_found);
+        // 纸边、内框、标题栏四根线，图章块和备注块里的那一笔
+        assert_eq!(strokes, 8);
+    }
+
+    /// 图框用谁的：原图画了图框、种子包里模板的图框拿得掉（这里的种子包本来就没有），就用原图的，页面是
+    /// 原图的图纸，加长的图幅也是；原图没画图框的实体、或者种子包里没有图纸，还用模板的，页面是模板的。
+    #[test]
+    fn the_sheet_wears_its_own_frame_when_it_draws_one_and_the_template_s_comes_off() {
+        use pid_parse::{PidDocument, RawStream};
+
+        let seed_with = |paths: &[&str]| {
+            let mut chain = 0x6C90_F544u32.to_le_bytes().to_vec();
+            chain.extend_from_slice(&0u32.to_le_bytes());
+            let streams = paths
+                .iter()
+                .map(|path| {
+                    let stream = RawStream {
+                        path: path.to_string(),
+                        data: chain.clone(),
+                        modified: false,
+                    };
+                    (path.to_string(), stream)
+                })
+                .collect();
+            PidPackage::new(None, streams, PidDocument::default())
+        };
+        // 加长的 A2：742.5 × 420
+        let mut doc = Document::new();
+        add_border(&mut doc, (0.0, 0.0, 742.5, 420.0));
+        add_line(&mut doc, (100.0, 100.0), (600.0, 300.0), "");
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 742.5, 420.0),
+            framed: true,
+            upm: 1.0,
+        };
+
+        let mut seed = seed_with(&["/Sheet6"]);
+        let own = SheetBorder::settle(&doc, &paper, &mut seed);
+        assert!(own.frame.is_carried());
+        assert_eq!(own.page_mm, (742.5, 420.0));
+        assert_eq!(own.paper_mm(), Some((742.5, 420.0)));
+
+        // 种子包里没有图纸：模板的图框拿不掉，还用模板的
+        let mut odd = seed_with(&[]);
+        let kept = SheetBorder::settle(&doc, &paper, &mut odd);
+        assert!(!kept.frame.is_carried());
+        assert_eq!((kept.page_mm, kept.paper_mm()), ((841.0, 594.0), None));
+
+        // 图纸范围是从文件头读来的，图上没有画图框的实体：还用模板的
+        let bare = Document::new();
+        let stated = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: true,
+            upm: 1.0,
+        };
+        let kept = SheetBorder::settle(&bare, &stated, &mut seed);
+        assert!(!kept.frame.is_carried() && kept.paper_mm().is_none());
+
+        // 图上只有一根贴着下边的长线（沿着图边走的管线）：不算画了图框，模板的图框不动
+        let mut piped = Document::new();
+        add_line(&mut piped, (20.0, 15.0), (820.0, 15.0), "");
+        let kept = SheetBorder::settle(&piped, &stated, &mut seed);
+        assert!(!kept.frame.is_drawn() && !kept.frame.is_carried());
+
+        // 四边都有通长的图框线（一根根直线画的）：算画了图框
+        for (a, b) in [
+            ((20.0, 15.0), (20.0, 580.0)),
+            ((20.0, 580.0), (820.0, 580.0)),
+            ((820.0, 580.0), (820.0, 15.0)),
+        ] {
+            add_line(&mut piped, a, b, "");
+        }
+        let own = SheetBorder::settle(&piped, &stated, &mut seed);
+        assert!(own.frame.is_drawn() && own.frame.is_carried());
+        assert_eq!(own.page_mm, (841.0, 594.0));
     }
 }
