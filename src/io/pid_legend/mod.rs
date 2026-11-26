@@ -322,6 +322,11 @@ struct Lettering {
     /// wider than its bubble, and when it is lettered from its left end the
     /// anchor lies outside the circle it is plainly written in.
     mid: (f64, f64),
+    /// Which way the lettering reads (a unit vector) and how tall it
+    /// stands, for a line of text; a paragraph's box is not read. A line
+    /// number is lettered along its pipe, and this is how the pipe pass
+    /// tells the pipe from one that crosses beside it.
+    reads: Option<((f64, f64), f64)>,
     value: String,
 }
 
@@ -800,8 +805,14 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     }
 
     // ── the pipe: runs between the symbols' connection points, numbered
-    let letter_points: Vec<((f64, f64), &str)> =
-        lettering.iter().map(|l| (l.at, l.value.as_str())).collect();
+    let letter_points: Vec<pid_pipes::Label<'_>> = lettering
+        .iter()
+        .map(|l| pid_pipes::Label {
+            at: l.at,
+            reads: l.reads,
+            value: l.value.as_str(),
+        })
+        .collect();
     // On exploded sheets, most recognised circles are instrument bubbles or
     // actuator marks. Their leaders are not process pipe. Block/trimmed-stub
     // ports are `At`; only process endpoint circles keep their rim ports.

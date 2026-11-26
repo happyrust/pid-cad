@@ -242,6 +242,7 @@ pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
                     text.insertion_point.x + along * cos - up * sin,
                     text.insertion_point.y + along * sin + up * cos,
                 ),
+                reads: Some(((cos, sin), text.height)),
                 value: value.to_string(),
             })
         }
@@ -255,6 +256,7 @@ pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
                 handle: mtext.common.handle,
                 at: (mtext.insertion_point.x, mtext.insertion_point.y),
                 mid: (mtext.insertion_point.x, mtext.insertion_point.y),
+                reads: None,
                 value: value.to_string(),
             })
         }

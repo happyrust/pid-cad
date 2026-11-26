@@ -266,6 +266,11 @@ pub struct ShapeRules {
     /// Line-number reach for exploded-sheet candidate pipe, paper mm.
     /// Absent keeps `pipes.number_mm`.
     pub pipe_number_mm: Option<f64>,
+    /// Pipe is drawn broken where another line crosses it without joining
+    /// it. Two pieces on one line with a gap of no more than this (paper mm)
+    /// between them are one pipe when a stroke at right angles passes
+    /// through the gap. 0 leaves the pieces as they are drawn.
+    pub pipe_gap_mm: f64,
     /// Layers left out of clustering (frame, title block, dimensions).
     pub skip_layers: Vec<String>,
     /// A stroke with a segment longer than this is pipe, not symbol.
@@ -328,6 +333,7 @@ impl Default for ShapeRules {
             sheets_without_block_layers: false,
             pipe_layers: Vec::new(),
             pipe_number_mm: None,
+            pipe_gap_mm: 0.0,
             skip_layers: Vec::new(),
             max_stroke_mm: 14.0,
             pipe_stub_mm: 0.0,
@@ -592,15 +598,34 @@ mod tests {
         assert_eq!(rules.blocks["11111"].tag.shape.as_deref(), Some("LA-9999*"));
         assert_eq!(rules.blocks["11111"].tag.radius_mm, Some(25.0));
         let shapes = rules.shapes.as_ref().unwrap();
+        // The oil depot's pipe layers, then the layers the gas storage
+        // sheets draw numbered lines on: whichever was current beside the
+        // pump, the equipment, the fitting or the valve being drawn.
         assert_eq!(
             shapes.pipe_layers,
-            ["0", "-0", "工艺外线", "T-PIPE_DIESEL O"]
+            [
+                "0",
+                "-0",
+                "工艺外线",
+                "T-PIPE_DIESEL O",
+                "BC",
+                "SBC",
+                "GJC",
+                "FMC",
+                "1",
+                "2",
+                "Default"
+            ]
         );
         assert_eq!(shapes.pipe_number_mm, Some(10.0));
-        for layer in ["DEVICE", "0", "-0", "工艺外线", "T-PIPE_DIESEL O"] {
+        assert_eq!(shapes.pipe_gap_mm, 4.0);
+        for layer in ["DEVICE", "0", "-0", "工艺外线", "T-PIPE_DIESEL O", "BC", "Default"] {
             assert!(shapes.is_pipe_source_layer(layer), "{layer}");
         }
+        // The frame and the annotation layer stay out: a line under a
+        // number on `BZC` is the shelf of its leader, not the pipe.
         assert!(!shapes.is_pipe_source_layer("A"));
+        assert!(!shapes.is_pipe_source_layer("BZC"));
         assert_eq!(shapes.recover_min_runs, 1);
         let arm = &shapes.dictionary["b6f54271"];
         assert_eq!(arm.class, "loading-arm");

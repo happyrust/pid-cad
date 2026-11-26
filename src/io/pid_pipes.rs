@@ -36,6 +36,37 @@ pub struct PipeStroke {
     pub end: Point,
 }
 
+/// A piece of the sheet's lettering as the pipe pass reads it, drawing units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Label<'a> {
+    /// Where it is anchored.
+    pub at: Point,
+    /// Which way it reads (a unit vector) and how tall it stands, when the
+    /// sheet says: a line of text does, a paragraph's box is not read.
+    pub reads: Option<(Point, f64)>,
+    pub value: &'a str,
+}
+
+impl<'a> Label<'a> {
+    /// Lettering anchored at `at` that does not say which way it reads.
+    pub fn at(at: Point, value: &'a str) -> Self {
+        Label {
+            at,
+            reads: None,
+            value,
+        }
+    }
+}
+
+/// A run lies along lettering when it is within 20 degrees of the way the
+/// lettering reads.
+const ALONG_COS: f64 = 0.94;
+
+/// Lettering stands on its pipe or hangs under it; under, its baseline is a
+/// letter's height and the gap between away. A run within this many letter
+/// heights of the anchor is one the lettering is written against.
+const LETTERED_HEIGHTS: f64 = 1.6;
+
 /// Rules for the pipe pass, `pipes` in the rules JSON.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -55,9 +86,11 @@ pub struct PipeRules {
     /// pattern matches the whole of it (the patterns are anchored; the
     /// first that matches is the one `family` reads). A pattern names the
     /// groups `family` refers to, `(?<service>...)` and `(?<seq>...)`. The
-    /// default is the two spellings this corpus uses: `80-FS`, `150-FW`,
-    /// `200-FS-31001-A2` with a 5-digit sequence, and the loading islands'
-    /// `100-CGA-0319-A1` with 4.
+    /// default is the spellings this corpus uses: `80-FS`, `150-FW`,
+    /// `200-FS-31001-A2` with a 5-digit sequence, the oil depot's
+    /// `100-CGA-0319-A1` and `300-LG95-0101A-A1` with 4, the gas storage
+    /// sheets' `300-PG-5201119-E5-P40` with up to 7 and an insulation code,
+    /// and the water sheets' `150-PW-10601-1.0VF03`.
     pub number_pattern: Vec<String>,
     /// The family a line number belongs to, written from the groups its
     /// pattern captured: `{service}-{seq}` makes `200-FS-31001-A2` and
@@ -89,11 +122,21 @@ impl Default for PipeRules {
 
 /// The line numbers of the corpus: `<size>-<service>` with an optional
 /// `-<5 digits>-<class letter><digit>`, as in `80-FS`, `150-FW`,
-/// `200-FS-31001-A2`; and the loading islands' `<size>-<service>-<4
-/// digits>-<class>`, as in `100-CGA-0319-A1`.
-pub const DEFAULT_NUMBER_PATTERN: [&str; 2] = [
+/// `200-FS-31001-A2`; the oil depot's `<size>-<service>-<4 digits>-<class>`,
+/// as in `100-CGA-0319-A1`, where the service may end in the grade of the
+/// product and the sequence number in the letter of a branch, as in
+/// `150-LG92-0401-A1`, `300-LD0-0504-A1` and `200-LD20-0407B-A1`; the gas
+/// storage sheets' `<size>-<service>-<5 to 7 digits>-<class letter><1 or 2
+/// digits>` with an optional insulation code, as in `25-CI-0802103-B5`,
+/// `200-TWO-34031-B11` and `300-PG-5201119-E5-P40` (`25-CI-0402301-B2H40`,
+/// the hyphen before the code left out, is the same line number); and the
+/// water sheets' class of a pressure and a material, with the sequence
+/// number or without, as in `150-PW-10601-1.0VF03` and `400-OD-1.6AR06`.
+pub const DEFAULT_NUMBER_PATTERN: [&str; 4] = [
     "(?<size>[0-9]+)-(?<service>[A-Z]{1,3})(?:-(?<seq>[0-9]{5})-(?<class>[A-Z][0-9]))?",
-    "(?<size>[0-9]+)-(?<service>[A-Z]{2,3})-(?<seq>[0-9]{4})-(?<class>[A-Z][0-9])",
+    "(?<size>[0-9]+)-(?<service>[A-Z]{2,3}[0-9]{0,2})-(?<seq>[0-9]{4}[A-Z]?)-(?<class>[A-Z][0-9])",
+    "(?<size>[0-9]+)-(?<service>[A-Z]{1,3})-(?<seq>[0-9]{5,7})-(?<class>[A-Z][0-9]{1,2})(?:-?(?<insulation>[A-Z]{1,2}[0-9]{2}))?",
+    "(?<size>[0-9]+)-(?<service>[A-Z]{1,3})(?:-(?<seq>[0-9]{5}))?-(?<class>[0-9][.][0-9][A-Z]{2}[0-9]{2})",
 ];
 
 impl PipeRules {
@@ -402,7 +445,7 @@ fn pipe_segments(doc: &Document, rules: &PipeRules) -> Vec<PipeStroke> {
 fn relevant_candidate_strokes(
     strokes: &[PipeStroke],
     ports: &[(usize, Port)],
-    lettering: &[(Point, &str)],
+    lettering: &[Label<'_>],
     rules: &PipeRules,
     snap: f64,
     number_reach: f64,
@@ -425,9 +468,10 @@ fn relevant_candidate_strokes(
         .map(|stroke| {
             endpoint_at_port(stroke.start)
                 || endpoint_at_port(stroke.end)
-                || lettering.iter().any(|(point, value)| {
-                    rules.is_line_number(value)
-                        && point_segment_distance(*point, stroke.start, stroke.end) <= number_reach
+                || lettering.iter().any(|label| {
+                    rules.is_line_number(label.value)
+                        && point_segment_distance(label.at, stroke.start, stroke.end)
+                            <= number_reach
                 })
         })
         .collect();
@@ -515,13 +559,13 @@ fn snap_vertices(segments: &[(Point, Point)], snap: f64) -> (Vec<Point>, Vec<(us
 /// Pipe strokes joined into runs, cut at the symbols' connection points and
 /// at tees, with the line numbers lettered along them. `ports` are the
 /// symbols' connection points by symbol index; `lettering` is the sheet's
-/// text with its anchor.
+/// text.
 pub fn trace(
     doc: &Document,
     upm: f64,
     rules: &PipeRules,
     ports: &[(usize, Port)],
-    lettering: &[(Point, &str)],
+    lettering: &[Label<'_>],
 ) -> Pipes {
     if rules.layer_prefixes.is_empty() {
         return Pipes::default();
@@ -537,7 +581,7 @@ pub fn trace_with_strokes(
     upm: f64,
     rules: &PipeRules,
     ports: &[(usize, Port)],
-    lettering: &[(Point, &str)],
+    lettering: &[Label<'_>],
     additional: &[PipeStroke],
 ) -> Pipes {
     let snap = rules.snap_mm * upm;
@@ -556,7 +600,7 @@ fn trace_segments(
     upm: f64,
     rules: &PipeRules,
     ports: &[(usize, Port)],
-    lettering: &[(Point, &str)],
+    lettering: &[Label<'_>],
     mut segments: Vec<PipeStroke>,
 ) -> Pipes {
     let snap = rules.snap_mm * upm;
@@ -722,27 +766,48 @@ fn trace_segments(
         });
     }
 
-    // Line numbers onto the nearest run.
+    // Line numbers onto runs. A number is lettered along its pipe, so a run
+    // that lies the way the lettering reads and is written against has it,
+    // however near another line crosses: a number begun beside a riser its
+    // header steps over is the header's. Failing that, the nearest run in
+    // reach -- but a run across the lettering only when the lettering is
+    // written against it, as a number standing beside a riser is: one that
+    // merely passes some way off the start of a number is not its pipe.
+    // Lettering that does not say which way it reads goes to the nearest.
     let reach = rules.number_mm * upm;
-    for &(at, value) in lettering {
-        if !rules.is_line_number(value) {
+    for label in lettering {
+        if !rules.is_line_number(label.value) {
             continue;
         }
-        let nearest = runs
-            .iter_mut()
-            .map(|run| {
-                let d = run
-                    .path
-                    .windows(2)
-                    .map(|w| point_segment_distance(at, w[0], w[1]))
-                    .fold(f64::INFINITY, f64::min);
-                (d, run)
-            })
-            .filter(|(d, _)| *d <= reach)
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, run)) = nearest {
-            if !run.numbers.iter().any(|n| n == value) {
-                run.numbers.push(value.to_string());
+        let mut nearest: Option<(f64, usize)> = None;
+        let mut along: Option<(f64, usize)> = None;
+        for (index, run) in runs.iter().enumerate() {
+            for w in run.path.windows(2) {
+                let d = point_segment_distance(label.at, w[0], w[1]);
+                if d > reach {
+                    continue;
+                }
+                if let Some((reads, height)) = label.reads {
+                    let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                    let lies_along =
+                        (dx * reads.0 + dy * reads.1).abs() >= ALONG_COS * dx.hypot(dy);
+                    let against = d <= LETTERED_HEIGHTS * height;
+                    if lies_along && against && along.is_none_or(|(best, _)| d < best) {
+                        along = Some((d, index));
+                    }
+                    if !lies_along && !against {
+                        continue;
+                    }
+                }
+                if nearest.is_none_or(|(best, _)| d < best) {
+                    nearest = Some((d, index));
+                }
+            }
+        }
+        if let Some((_, index)) = along.or(nearest) {
+            let run = &mut runs[index];
+            if !run.numbers.iter().any(|n| n == label.value) {
+                run.numbers.push(label.value.to_string());
             }
         }
     }
@@ -885,7 +950,7 @@ mod tests {
         let kept = relevant_candidate_strokes(
             &strokes,
             &[(0, Port::At((0.0, 0.0)))],
-            &[((105.0, 1.0), "100-CGA-0319-A1")],
+            &[Label::at((105.0, 1.0), "100-CGA-0319-A1")],
             &PipeRules::default(),
             0.3,
             10.0,
@@ -899,6 +964,83 @@ mod tests {
         );
     }
 
+    /// A header and a riser that cross without joining, and numbers lettered
+    /// beside the crossing. The one that reads along the header a millimetre
+    /// above it is the header's, though its anchor is nearer the riser, and
+    /// so is one hanging under the header; the one that stands beside the
+    /// riser well clear of the header is the riser's; one that begins 7 mm
+    /// off the riser with nothing along it is nobody's; and lettering that
+    /// does not say which way it reads goes to whatever is nearest.
+    #[test]
+    fn a_line_number_goes_to_the_run_it_is_lettered_along() {
+        let stroke = |handle, start, end| PipeStroke {
+            handles: vec![Handle::new(handle)],
+            start,
+            end,
+        };
+        let strokes = vec![
+            stroke(1, (0.0, 0.0), (100.0, 0.0)),
+            stroke(2, (50.0, -30.0), (50.0, 30.0)),
+        ];
+        let reading_right = Some(((1.0, 0.0), 3.0));
+        let trace = |lettering: &[Label<'_>]| {
+            let rules = PipeRules {
+                number_mm: 10.0,
+                ..PipeRules::default()
+            };
+            trace_segments(1.0, &rules, &[], lettering, strokes.clone())
+        };
+        let numbers_of = |pipes: &Pipes, handle: u64| -> Vec<String> {
+            pipes
+                .runs
+                .iter()
+                .find(|run| run.handles.iter().any(|h| h.value() == handle))
+                .map(|run| run.numbers.clone())
+                .unwrap_or_default()
+        };
+
+        let pipes = trace(&[
+            Label {
+                at: (50.6, 1.0),
+                reads: reading_right,
+                value: "200-FS-31001-A2",
+            },
+            Label {
+                at: (50.8, 12.0),
+                reads: reading_right,
+                value: "100-FW-32002-B1",
+            },
+        ]);
+        assert_eq!(pipes.runs.len(), 2, "{:?}", pipes.runs);
+        assert_eq!(numbers_of(&pipes, 1), ["200-FS-31001-A2"]);
+        assert_eq!(numbers_of(&pipes, 2), ["100-FW-32002-B1"]);
+
+        // Under the header: the baseline 4.2 mm below it, the letters 3 mm
+        // tall, the riser 3.5 mm from where the number begins.
+        let pipes = trace(&[Label {
+            at: (53.5, -4.2),
+            reads: reading_right,
+            value: "200-FS-31001-A2",
+        }]);
+        assert_eq!(numbers_of(&pipes, 1), ["200-FS-31001-A2"]);
+        assert!(numbers_of(&pipes, 2).is_empty(), "{:?}", pipes.runs);
+
+        let pipes = trace(&[Label {
+            at: (57.0, 20.0),
+            reads: reading_right,
+            value: "100-CGA-0319-A1",
+        }]);
+        assert!(
+            pipes.runs.iter().all(|run| run.numbers.is_empty()),
+            "{:?}",
+            pipes.runs
+        );
+
+        let pipes = trace(&[Label::at((50.6, 1.0), "200-FS-31001-A2")]);
+        assert!(numbers_of(&pipes, 1).is_empty(), "{:?}", pipes.runs);
+        assert_eq!(numbers_of(&pipes, 2), ["200-FS-31001-A2"]);
+    }
+
     #[test]
     fn line_numbers_have_a_size_a_service_and_maybe_a_number_and_class() {
         let rules = PipeRules::default();
@@ -907,9 +1049,30 @@ mod tests {
             "150-FW",
             "200-FS-31001-A2",
             "100-FW-32002-B1",
-            // The loading islands' spelling: a 4-digit sequence number.
+            // The oil depot's spelling: a 4-digit sequence number, the grade
+            // of the product on the service, the letter of a branch on the
+            // sequence number.
             "100-CGA-0319-A1",
             "200-FS-3100-A2",
+            "150-LG92-0401-A1",
+            "300-LD0-0504-A1",
+            "200-LD20-0407B-A1",
+            "10-LD-0301C-B1",
+            "200-CGA-0311A-A1",
+            // The water sheets' class: a pressure and a material.
+            "150-PW-10601-1.0VF03",
+            "400-OD-1.6AR06",
+            // The gas storage sheets' spelling: a sequence number of up to
+            // seven digits, a class of one or two digits, an insulation code
+            // -- once with the hyphen before it left out.
+            "25-CI-0802103-B5",
+            "80-PG-080104-F9",
+            "200-TWO-34031-B11",
+            "20-N-0103104-B2",
+            "300-PG-5201119-E5-P40",
+            "25-CI-0802102-B5-EH40",
+            "500-CI-0103107-A11-C40",
+            "25-CI-0402301-B2H40",
         ] {
             assert!(rules.is_line_number(good), "{good}");
         }
@@ -927,6 +1090,23 @@ mod tests {
             "100-CGA-0319",
             "1/2\"NPT",
             "5000m",
+            // Eight digits is no sequence number, three no class, and what
+            // follows the class is an insulation code or nothing.
+            "25-CI-08021031-B5",
+            "25-CI-0802103-B123",
+            "25-CI-0802103-B5-",
+            "25-CI-0802103-B5-EH",
+            "25-CI-0802103-B5-EHX40",
+            "25-CI-0802103",
+            // A grade is one or two digits after two or three letters, a
+            // branch one letter; the water class is spelt out in full.
+            "150-LG923-0401-A1",
+            "150-L92-0401-A1",
+            "200-LD20-0407BC-A1",
+            "150-LG92-0401",
+            "150-PW-10601-1.0VF",
+            "150-PW-10601-10VF03",
+            "150-PW-1060-1.0VF03",
         ] {
             assert!(!rules.is_line_number(bad), "{bad}");
         }
@@ -940,6 +1120,22 @@ mod tests {
         assert_eq!(rules.line_family("100-FW-32002-B1"), "FW-32002");
         assert_eq!(rules.line_family("100-CGA-0319-A1"), "CGA-0319");
         assert_eq!(rules.line_family("80-CGA-0319-B2"), "CGA-0319");
+        // The grade is part of the service and the branch letter part of the
+        // number: 92# and 95# petrol are two lines, and so are branches A
+        // and B.
+        assert_eq!(rules.line_family("150-LG92-0401-A1"), "LG92-0401");
+        assert_eq!(rules.line_family("100-LG92-0401-B1"), "LG92-0401");
+        assert_eq!(rules.line_family("150-LG95-0401-A1"), "LG95-0401");
+        assert_eq!(rules.line_family("200-LD20-0407A-A1"), "LD20-0407A");
+        assert_eq!(rules.line_family("200-LD20-0407B-A1"), "LD20-0407B");
+        assert_eq!(rules.line_family("150-PW-10601-1.0VF03"), "PW-10601");
+        assert_eq!(rules.line_family("400-OD-1.6AR06"), "400-OD-1.6AR06");
+        // A line is the same line with its insulation code and without, and
+        // either side of a reducer.
+        assert_eq!(rules.line_family("25-CI-0802102-B5"), "CI-0802102");
+        assert_eq!(rules.line_family("25-CI-0802102-B5-EH40"), "CI-0802102");
+        assert_eq!(rules.line_family("40-CI-0802102-B11"), "CI-0802102");
+        assert_eq!(rules.line_family("300-PG-5201119-E5-P40"), "PG-5201119");
         // No sequence number: nothing to family by, the code stands alone.
         assert_eq!(rules.line_family("80-FS"), "80-FS");
         assert_eq!(rules.line_family("150-FW"), "150-FW");

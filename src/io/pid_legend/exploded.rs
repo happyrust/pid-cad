@@ -353,7 +353,28 @@ fn loose_prims(
                 pipe_source,
             }),
             Some(run) if stub => pipes.push((prim, run)),
-            _ if too_long => {}
+            // Too long and not one straight run: pipe drawn as a single
+            // polyline round its corners. Each straight piece of it along an
+            // axis is a run. A closed one is a box -- a skid's edge, a
+            // vessel -- and no pipe.
+            _ if too_long => {
+                if prim.kind == PrimKind::Poly && prim.pts.first() != prim.pts.last() {
+                    let pipe_source =
+                        rules.pipe_stub_mm > 0.0 && rules.is_pipe_source_layer(layer);
+                    for piece in prim.pts.windows(2) {
+                        if let Some(run) = AxisRun::of(piece[0], piece[1]) {
+                            out.runs.push(SheetRun {
+                                run,
+                                prim: None,
+                                pipe: None,
+                                ends: [piece[0], piece[1]],
+                                handle,
+                                pipe_source,
+                            });
+                        }
+                    }
+                }
+            }
             _ => kept.push((prim, run)),
         }
     }
@@ -414,19 +435,21 @@ fn loose_prims(
         .enumerate()
         .filter_map(|(index, is_instrument)| (*is_instrument).then_some(index))
         .collect();
-    let connected = |a: &SheetRun, b: &SheetRun| {
-        a.ends
-            .iter()
-            .any(|point| point_segment_distance(*point, b.ends[0], b.ends[1]) <= rules.touch_mm)
-            || b.ends
-                .iter()
-                .any(|point| point_segment_distance(*point, a.ends[0], a.ends[1]) <= rules.touch_mm)
+    // A leader hands its mark on to the strokes that carry it on or hang off
+    // it -- an end of theirs lies on it -- and not to the stroke it ends on:
+    // a leader runs to the pipe it taps, and the pipe is no leader. Handing
+    // the mark both ways took the header a gauge sits on, and through it
+    // every pipe of the sheet that joins that header.
+    let hangs_off = |leader: &SheetRun, other: &SheetRun| {
+        other.ends.iter().any(|point| {
+            point_segment_distance(*point, leader.ends[0], leader.ends[1]) <= rules.touch_mm
+        })
     };
     while let Some(current) = queue.pop() {
         for (candidate, is_instrument) in instrument.iter_mut().enumerate() {
             if !*is_instrument
                 && out.runs[candidate].pipe_source
-                && connected(&out.runs[current], &out.runs[candidate])
+                && hangs_off(&out.runs[current], &out.runs[candidate])
             {
                 *is_instrument = true;
                 queue.push(candidate);
@@ -1475,13 +1498,16 @@ pub(super) fn exploded_symbols(
             .flat_map(|(index, _)| prims[index].handles.iter().copied()),
     );
     symbol_handles.extend(recovered_symbol_handles);
-    let mut pipe_strokes: Vec<pid_pipes::PipeStroke> = Vec::new();
-    for run in loose.runs.iter().filter(|run| run.pipe_source) {
-        let handles: Vec<Handle> = match (run.prim, run.pipe) {
+    let handles_of = |run: &SheetRun| -> Vec<Handle> {
+        match (run.prim, run.pipe) {
             (Some(prim), _) => loose.prims[prim].handles.clone(),
             (None, Some(pipe)) => loose.pipe_prims[pipe].handles.clone(),
             (None, None) => vec![run.handle],
-        };
+        }
+    };
+    let mut pipe_strokes: Vec<pid_pipes::PipeStroke> = Vec::new();
+    for run in loose.runs.iter().filter(|run| run.pipe_source) {
+        let handles = handles_of(run);
         if handles.iter().any(|handle| symbol_handles.contains(handle)) {
             continue;
         }
@@ -1508,6 +1534,74 @@ pub(super) fn exploded_symbols(
             });
         }
     }
+    if shape_rules.pipe_gap_mm > 0.0 {
+        let free = |run: &&SheetRun| {
+            !handles_of(run)
+                .iter()
+                .any(|handle| symbol_handles.contains(handle))
+        };
+        // The piece of a line between two crossings close together is too
+        // short to have been offered as pipe.
+        let links: Vec<pid_pipes::PipeStroke> = loose
+            .runs
+            .iter()
+            .filter(|run| run.prim.is_some())
+            .filter(free)
+            .filter(|run| {
+                handles_of(run).iter().any(|handle| {
+                    doc.get_entity(*handle).is_some_and(|entity| {
+                        shape_rules.is_pipe_source_layer(&entity.common().layer)
+                    })
+                })
+            })
+            .map(|run| pid_pipes::PipeStroke {
+                handles: handles_of(run),
+                start: (run.ends[0].0 * upm, run.ends[0].1 * upm),
+                end: (run.ends[1].0 * upm, run.ends[1].1 * upm),
+            })
+            .collect();
+        // What a pipe steps over: any long stroke of the sheet, pipe or not,
+        // that is no part of a symbol.
+        let crossers: Vec<AxisRun> = loose
+            .runs
+            .iter()
+            .filter(|run| run.prim.is_none())
+            .filter(free)
+            .map(|run| run.run)
+            .collect();
+        // What stands in a gap and makes it a symbol's place instead: any
+        // short stroke, a pipe-length one a symbol holds, a recognised
+        // circle.
+        let no_handles: &[Handle] = &[];
+        let obstacles: Vec<(BBox, &[Handle])> = loose
+            .prims
+            .iter()
+            .chain(loose.pipe_prims.iter().filter(|prim| {
+                prim.handles
+                    .iter()
+                    .any(|handle| symbol_handles.contains(handle))
+            }))
+            .map(|prim| (prim.bbox, prim.handles.as_slice()))
+            .chain(loose.circles.iter().map(|&(centre, r)| {
+                (
+                    (centre.0 - r, centre.1 - r, centre.0 + r, centre.1 + r),
+                    no_handles,
+                )
+            }))
+            .collect();
+        pipe_strokes = join_across_crossings(
+            pipe_strokes,
+            links,
+            &crossers,
+            &obstacles,
+            upm,
+            CrossingRules {
+                gap_mm: shape_rules.pipe_gap_mm,
+                clear_mm: rules.pipes.snap_mm,
+                eps,
+            },
+        );
+    }
     Exploded {
         symbols,
         unknown,
@@ -1515,6 +1609,226 @@ pub(super) fn exploded_symbols(
         ports,
         pipe_strokes,
     }
+}
+
+/// The distances [`join_across_crossings`] works to, paper mm.
+#[derive(Clone, Copy)]
+struct CrossingRules {
+    /// The widest gap a line is drawn with where it steps over another.
+    gap_mm: f64,
+    /// An end nearer a stroke than this is on it: a tee, not a crossing.
+    clear_mm: f64,
+    /// Two strokes this close across their axis are on one line.
+    eps: f64,
+}
+
+/// Pipe is drawn broken where another line crosses it without joining it,
+/// and the pieces are one pipe. Two on one line with a gap of no more than
+/// `gap_mm` between them and nothing else of that line in it are joined when
+/// a stroke at right angles passes through the gap: clear of both ends by
+/// more than `clear_mm`, and out past the line on both sides by as much --
+/// an end nearer than that is a tee onto the stroke and not a step over it.
+/// The gap has nothing else in it: one that an `obstacles` box reaches into
+/// along the line is where a symbol sits (a valve on a skid's edge has the
+/// edge running through it), and the pipe ends at the symbol.
+///
+/// `links` are pieces too short to have been offered as pipe. One joins only
+/// with a crossing on each side of it, as the piece between two lines
+/// crossed close together has; one with a crossing on one side alone is left
+/// where it was.
+///
+/// A joined stroke runs from the first piece's far end to the last's,
+/// carries the handles of them all in that order, and takes the first one's
+/// place among `strokes`. `crossers` and `obstacles` (a box and the handles
+/// of what it bounds) are in paper mm, the strokes in drawing units.
+fn join_across_crossings(
+    strokes: Vec<pid_pipes::PipeStroke>,
+    links: Vec<pid_pipes::PipeStroke>,
+    crossers: &[AxisRun],
+    obstacles: &[(BBox, &[Handle])],
+    upm: f64,
+    rules: CrossingRules,
+) -> Vec<pid_pipes::PipeStroke> {
+    let CrossingRules {
+        gap_mm,
+        clear_mm,
+        eps,
+    } = rules;
+    let pipes = strokes.len();
+    let mut pieces = strokes;
+    pieces.extend(links);
+    let runs: Vec<Option<AxisRun>> = pieces
+        .iter()
+        .map(|piece| {
+            AxisRun::of(
+                (piece.start.0 / upm, piece.start.1 / upm),
+                (piece.end.0 / upm, piece.end.1 / upm),
+            )
+        })
+        .collect();
+    // The pieces line by line: one axis then the other, and across it.
+    let mut order: Vec<(usize, AxisRun)> = runs
+        .iter()
+        .enumerate()
+        .filter_map(|(piece, run)| run.map(|run| (piece, run)))
+        .collect();
+    order.sort_by(|(_, a), (_, b)| {
+        (a.axis == Axis::Vertical)
+            .cmp(&(b.axis == Axis::Vertical))
+            .then(a.at.total_cmp(&b.at))
+            .then(a.lo.total_cmp(&b.lo))
+    });
+
+    // The gaps a crossing stroke passes through: (piece before, piece after).
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    for (k, &(i, a)) in order.iter().enumerate() {
+        // The pieces on this one's line sit next to it in `order`.
+        let on_line = |b: &AxisRun| b.axis == a.axis && (b.at - a.at).abs() <= eps;
+        let first = order[..k]
+            .iter()
+            .rposition(|(_, b)| !on_line(b))
+            .map_or(0, |p| p + 1);
+        let last = order[k + 1..]
+            .iter()
+            .position(|(_, b)| !on_line(b))
+            .map_or(order.len(), |p| k + 1 + p);
+        let line = &order[first..last];
+        for &(j, b) in line {
+            let gap = b.lo - a.hi;
+            if j == i || gap <= 0.0 || gap > gap_mm {
+                continue;
+            }
+            let at = (a.at + b.at) / 2.0;
+            let stepped_over = crossers.iter().any(|c| {
+                c.axis != a.axis
+                    && c.at > a.hi + clear_mm
+                    && c.at < b.lo - clear_mm
+                    && c.lo < at - clear_mm
+                    && c.hi > at + clear_mm
+            });
+            let filled = line
+                .iter()
+                .any(|&(m, c)| m != i && m != j && c.lo < b.lo && c.hi > a.hi);
+            if !stepped_over || filled {
+                continue;
+            }
+            // The gap as a box: its length along the line, a hair across.
+            let reach = match a.axis {
+                Axis::Horizontal => (a.hi - eps, at - eps, b.lo + eps, at + eps),
+                Axis::Vertical => (at - eps, a.hi - eps, at + eps, b.lo + eps),
+            };
+            let own = |handle: &Handle| {
+                pieces[i].handles.contains(handle) || pieces[j].handles.contains(handle)
+            };
+            let occupied = obstacles.iter().any(|(bbox, handles)| {
+                bbox.0 <= reach.2
+                    && bbox.2 >= reach.0
+                    && bbox.1 <= reach.3
+                    && bbox.3 >= reach.1
+                    && !handles.iter().any(own)
+            });
+            if !occupied {
+                gaps.push((i, j));
+            }
+        }
+    }
+
+    // A link stays only in the middle of a chain. Taking one out can leave
+    // the next one at an end, so round and round until none goes.
+    let mut live = vec![true; gaps.len()];
+    loop {
+        let mut before = vec![false; pieces.len()];
+        let mut after = vec![false; pieces.len()];
+        for (&(a, b), _) in gaps.iter().zip(&live).filter(|(_, live)| **live) {
+            after[a] = true;
+            before[b] = true;
+        }
+        let at_an_end = |piece: usize| piece >= pipes && !(before[piece] && after[piece]);
+        let mut changed = false;
+        for (&(a, b), live) in gaps.iter().zip(live.iter_mut()) {
+            if *live && (at_an_end(a) || at_an_end(b)) {
+                *live = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Chains, each under its lowest piece: a stroke, since every chain ends
+    // in strokes and the links come after them.
+    let mut chain: Vec<usize> = (0..pieces.len()).collect();
+    fn head(chain: &mut [usize], mut piece: usize) -> usize {
+        while chain[piece] != piece {
+            chain[piece] = chain[chain[piece]];
+            piece = chain[piece];
+        }
+        piece
+    }
+    for (&(a, b), _) in gaps.iter().zip(&live).filter(|(_, live)| **live) {
+        let (a, b) = (head(&mut chain, a), head(&mut chain, b));
+        chain[a.max(b)] = a.min(b);
+    }
+    let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for piece in 0..pieces.len() {
+        let first = head(&mut chain, piece);
+        if first != piece {
+            members
+                .entry(first)
+                .or_insert_with(|| vec![first])
+                .push(piece);
+        }
+    }
+
+    let along = |point: Point, axis: Axis| match axis {
+        Axis::Horizontal => point.0,
+        Axis::Vertical => point.1,
+    };
+    let mut out = Vec::with_capacity(pipes);
+    for piece in 0..pipes {
+        if head(&mut chain, piece) != piece {
+            continue;
+        }
+        let Some(joined) = members.get(&piece) else {
+            out.push(pieces[piece].clone());
+            continue;
+        };
+        let mut joined: Vec<(usize, AxisRun)> = joined
+            .iter()
+            .filter_map(|&member| runs[member].map(|run| (member, run)))
+            .collect();
+        joined.sort_by(|(_, a), (_, b)| a.lo.total_cmp(&b.lo));
+        let (Some(&(first, AxisRun { axis, .. })), Some(&(last, _))) = (
+            joined.first(),
+            joined.iter().max_by(|(_, a), (_, b)| a.hi.total_cmp(&b.hi)),
+        ) else {
+            out.push(pieces[piece].clone());
+            continue;
+        };
+        let ends = |member: usize| {
+            let stroke = &pieces[member];
+            if along(stroke.start, axis) <= along(stroke.end, axis) {
+                (stroke.start, stroke.end)
+            } else {
+                (stroke.end, stroke.start)
+            }
+        };
+        let mut handles: Vec<Handle> = Vec::new();
+        for (member, _) in &joined {
+            for handle in &pieces[*member].handles {
+                if !handles.contains(handle) {
+                    handles.push(*handle);
+                }
+            }
+        }
+        out.push(pid_pipes::PipeStroke {
+            handles,
+            start: ends(first).0,
+            end: ends(last).1,
+        });
+    }
+    out
 }
 
 /// A tag's claim on a component: `(tag rule, text, mm)`.

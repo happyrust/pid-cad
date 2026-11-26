@@ -9,10 +9,10 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use document::entities::{Block, BlockEnd, Circle, Insert, Line, Point, Text};
+use document::entities::{Block, BlockEnd, Circle, Insert, Line, LwPolyline, Point, Text};
 use document::objects::{Group, ObjectType};
 use document::tables::BlockRecord;
-use document::types::{Color, Vector3};
+use document::types::{Color, Vector2, Vector3};
 use document::xdata::{ExtendedDataRecord, XDataValue};
 use document::{Document, EntityType, Handle};
 use OpenCADStudio::io;
@@ -58,6 +58,13 @@ fn point(x: f64, y: f64) -> EntityType {
     let mut p = Point::new();
     p.location = Vector3::new(x, y, 0.0);
     EntityType::Point(p)
+}
+
+fn polyline(points: &[(f64, f64)], closed: bool) -> EntityType {
+    let mut polyline =
+        LwPolyline::from_points(points.iter().map(|&(x, y)| Vector2::new(x, y)).collect());
+    polyline.is_closed = closed;
+    EntityType::LwPolyline(polyline)
 }
 
 fn text(value: &str, x: f64, y: f64) -> EntityType {
@@ -1229,7 +1236,7 @@ fn loading_island_pipe_sheet() -> Document {
 fn loading_island_line_numbers_with_a_four_digit_sequence_are_read_and_familied() {
     let doc = loading_island_pipe_sheet();
     let rules = Rules::builtin();
-    // The compiled-in JSON spells the same two patterns as the code's default.
+    // The compiled-in JSON spells the same patterns as the code's default.
     assert!(rules
         .pipes
         .number_pattern
@@ -1694,6 +1701,286 @@ fn a_named_shape_takes_another_classes_tag_only_with_any_tag() {
         assert_eq!(count(&any, "gate"), 2, "{key}");
         assert!((tagged_x(&any) - 150.0).abs() < 0.01, "{key}");
     }
+}
+
+/// A gauge taps a header between two valves: its leader runs from the
+/// bubble's rim down to the pipe and ends on it, and a signal line hangs off
+/// the leader. The leader and what hangs off it are instrumentation; the
+/// header it ends on is not -- it is traced from valve to valve and carries
+/// the line number lettered along it, sequence number of seven digits,
+/// insulation code and all.
+#[test]
+fn a_gauge_leader_does_not_take_the_header_it_taps() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    ball_valve(&mut doc, 20.0, 20.0, |point| point);
+    ball_valve(&mut doc, 80.0, 20.0, |point| point);
+    doc.add_entity(layered(text("BV0301", 18.0, 22.5), "DEVICE"))
+        .unwrap();
+    doc.add_entity(layered(text("BV0302", 78.0, 22.5), "DEVICE"))
+        .unwrap();
+    // The header, from one valve's upright to the other's.
+    doc.add_entity(layered(line(21.4, 20.0, 78.6, 20.0), "0"))
+        .unwrap();
+    doc.add_entity(layered(text("25-CI-0802103-B5-EH40", 30.0, 21.0), "0"))
+        .unwrap();
+    // The gauge 12 mm above it, its leader down to the header, and a signal
+    // line off the leader.
+    doc.add_entity(circle(50.0, 32.0, 2.45)).unwrap();
+    doc.add_entity(text("PG", 50.0, 32.8)).unwrap();
+    doc.add_entity(text("0301", 50.0, 31.0)).unwrap();
+    doc.add_entity(layered(line(50.0, 29.55, 50.0, 20.0), "0"))
+        .unwrap();
+    doc.add_entity(layered(line(50.0, 25.0, 62.0, 25.0), "0"))
+        .unwrap();
+
+    let recognition = pid_legend::recognise(&doc, &Rules::builtin());
+    assert_eq!(tags_of(&recognition, "ball-valve"), ["BV0301", "BV0302"]);
+    assert_eq!(tags_of(&recognition, "bubble"), ["PG-0301"]);
+    let valve = |tag: &str| {
+        recognition
+            .symbols
+            .iter()
+            .position(|s| s.tag.as_deref() == Some(tag))
+            .unwrap_or_else(|| panic!("no symbol tagged {tag}"))
+    };
+    let (first, second) = (valve("BV0301"), valve("BV0302"));
+    let pipes = &recognition.pipes;
+    use pid_pipes::End::Symbol;
+    let header = pipes
+        .runs
+        .iter()
+        .find(|r| {
+            r.ends == [Symbol(first), Symbol(second)] || r.ends == [Symbol(second), Symbol(first)]
+        })
+        .unwrap_or_else(|| panic!("no run from valve to valve in {:?}", pipes.runs));
+    assert!((header.length_mm - 57.2).abs() < 0.01, "{header:?}");
+    assert_eq!(header.numbers, ["25-CI-0802103-B5-EH40"]);
+    assert_eq!(pipes.family_of("25-CI-0802103-B5-EH40"), "CI-0802103");
+    assert_eq!(
+        pipes.runs.len(),
+        1,
+        "the leader and the signal line off it are not pipe: {:?}",
+        pipes.runs
+    );
+}
+
+/// A pipe drawn as one polyline round its corners: from a valve along, up
+/// and along again to the next valve. Each straight piece of it is pipe and
+/// the three are one run, lettered. A closed polyline is a box -- a skid's
+/// edge -- and stays out though a line number is lettered right on it.
+#[test]
+fn a_pipe_drawn_as_one_polyline_round_its_corners_is_one_run() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    ball_valve(&mut doc, 20.0, 20.0, |point| point);
+    ball_valve(&mut doc, 100.0, 50.0, |point| point);
+    doc.add_entity(layered(text("BV0301", 18.0, 22.5), "DEVICE"))
+        .unwrap();
+    doc.add_entity(layered(text("BV0302", 98.0, 52.5), "DEVICE"))
+        .unwrap();
+    let pipe = doc
+        .add_entity(layered(
+            polyline(
+                &[(21.4, 20.0), (60.0, 20.0), (60.0, 50.0), (98.6, 50.0)],
+                false,
+            ),
+            "0",
+        ))
+        .unwrap();
+    doc.add_entity(layered(text("100-CGA-0319-A1", 30.0, 21.0), "0"))
+        .unwrap();
+    doc.add_entity(layered(
+        polyline(
+            &[(10.0, 5.0), (110.0, 5.0), (110.0, 65.0), (10.0, 65.0)],
+            true,
+        ),
+        "0",
+    ))
+    .unwrap();
+    doc.add_entity(layered(text("200-FS-31001-A2", 40.0, 6.0), "0"))
+        .unwrap();
+
+    let recognition = pid_legend::recognise(&doc, &Rules::builtin());
+    assert_eq!(tags_of(&recognition, "ball-valve"), ["BV0301", "BV0302"]);
+    let valve = |tag: &str| {
+        recognition
+            .symbols
+            .iter()
+            .position(|s| s.tag.as_deref() == Some(tag))
+            .unwrap_or_else(|| panic!("no symbol tagged {tag}"))
+    };
+    let pipes = &recognition.pipes;
+    assert_eq!(pipes.runs.len(), 1, "{:?}", pipes.runs);
+    let run = &pipes.runs[0];
+    use pid_pipes::End::Symbol;
+    let (first, second) = (Symbol(valve("BV0301")), Symbol(valve("BV0302")));
+    assert!(
+        run.ends == [first, second] || run.ends == [second, first],
+        "{run:?}"
+    );
+    assert_eq!(run.segments, 3, "{run:?}");
+    assert!((run.length_mm - 107.2).abs() < 0.01, "{run:?}");
+    assert_eq!(run.numbers, ["100-CGA-0319-A1"]);
+    assert_eq!(run.handles, [pipe]);
+}
+
+/// A header drawn broken where other lines cross it. Between its two valves
+/// it steps over one pipe -- a 3 mm gap, the crossing stroke through the
+/// middle -- and then over two more 4 mm apart, which leaves a piece of 1 mm
+/// between their gaps, too short to be offered as pipe on its own. It is one
+/// run from valve to valve all the same, and the pipe it steps over does not
+/// join it. On the header below, a gap nothing crosses stays a gap, and so
+/// does one a stroke ends at instead of crossing. On the third, a check
+/// valve sits in the line where a skid's edge crosses it: the edge runs
+/// through the gap the valve is drawn in, and the pipe still ends at the
+/// valve on either side.
+#[test]
+fn a_pipe_drawn_broken_where_lines_cross_it_is_one_run() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    for (x, y, tag) in [
+        (20.0, 20.0, "BV0301"),
+        (120.0, 20.0, "BV0302"),
+        (20.0, 60.0, "BV0303"),
+        (120.0, 60.0, "BV0304"),
+        (20.0, 100.0, "BV0305"),
+        (120.0, 100.0, "BV0306"),
+    ] {
+        ball_valve(&mut doc, x, y, |point| point);
+        doc.add_entity(layered(text(tag, x - 2.0, y + 2.5), "DEVICE"))
+            .unwrap();
+    }
+    // The header that steps over three lines, in four pieces.
+    let header: Vec<Handle> = [
+        (21.4, 48.5),
+        (51.5, 68.5),
+        (71.5, 72.5),
+        (75.5, 118.6),
+    ]
+    .into_iter()
+    .map(|(from, to)| {
+        doc.add_entity(layered(line(from, 20.0, to, 20.0), "0"))
+            .unwrap()
+    })
+    .collect();
+    for x in [50.0, 70.0, 74.0] {
+        doc.add_entity(layered(line(x, 5.0, x, 35.0), "0")).unwrap();
+    }
+    doc.add_entity(layered(text("100-CGA-0319-A1", 52.0, 30.0), "0"))
+        .unwrap();
+    // The header below: a gap with nothing in it, and one a stub ends at.
+    for (from, to) in [(21.4, 48.5), (51.5, 78.5), (81.5, 118.6)] {
+        doc.add_entity(layered(line(from, 60.0, to, 60.0), "0"))
+            .unwrap();
+    }
+    doc.add_entity(layered(line(80.0, 60.0, 80.0, 45.0), "0"))
+        .unwrap();
+    // The third: a check valve in the line, and a skid's edge through it.
+    bowtie(&mut doc, 50.0, 100.0, |point| point);
+    doc.add_entity(layered(text("CV0301", 48.0, 102.5), "DEVICE"))
+        .unwrap();
+    for (from, to) in [(21.4, 48.8), (51.2, 118.6)] {
+        doc.add_entity(layered(line(from, 100.0, to, 100.0), "0"))
+            .unwrap();
+    }
+    doc.add_entity(layered(line(50.0, 85.0, 50.0, 115.0), "0"))
+        .unwrap();
+
+    let rules = Rules::builtin();
+    let recognition = pid_legend::recognise(&doc, &rules);
+    assert_eq!(
+        tags_of(&recognition, "ball-valve"),
+        ["BV0301", "BV0302", "BV0303", "BV0304", "BV0305", "BV0306"]
+    );
+    assert_eq!(tags_of(&recognition, "check-valve"), ["CV0301"]);
+    let valve = |recognition: &pid_legend::Recognition, tag: &str| {
+        recognition
+            .symbols
+            .iter()
+            .position(|s| s.tag.as_deref() == Some(tag))
+            .unwrap_or_else(|| panic!("no symbol tagged {tag}"))
+    };
+    use pid_pipes::End::{Open, Symbol};
+    let run_from = |recognition: &pid_legend::Recognition, tag: &str| {
+        let symbol = valve(recognition, tag);
+        recognition
+            .pipes
+            .runs
+            .iter()
+            .find(|r| r.ends.contains(&Symbol(symbol)))
+            .unwrap_or_else(|| panic!("no run from {tag} in {:?}", recognition.pipes.runs))
+            .clone()
+    };
+    let other_end = |recognition: &pid_legend::Recognition, run: &pid_pipes::Run, tag: &str| {
+        let symbol = valve(recognition, tag);
+        if run.ends[0] == Symbol(symbol) {
+            run.ends[1]
+        } else {
+            run.ends[0]
+        }
+    };
+
+    let pipes = &recognition.pipes;
+    let stepped = run_from(&recognition, "BV0301");
+    assert_eq!(
+        other_end(&recognition, &stepped, "BV0301"),
+        Symbol(valve(&recognition, "BV0302")),
+        "{stepped:?}"
+    );
+    assert!((stepped.length_mm - 97.2).abs() < 0.01, "{stepped:?}");
+    let mut handles = stepped.handles.clone();
+    handles.sort_unstable_by_key(|h| h.value());
+    let mut expected = header.clone();
+    expected.sort_unstable_by_key(|h| h.value());
+    assert_eq!(handles, expected, "every piece is the run's, the short one too");
+    // The lettered line it steps over passes without joining it.
+    let crossing = pipes
+        .runs
+        .iter()
+        .find(|r| r.numbers == ["100-CGA-0319-A1"])
+        .unwrap_or_else(|| panic!("no run lettered 100-CGA-0319-A1 in {:?}", pipes.runs));
+    assert_eq!(crossing.ends, [Open, Open], "{crossing:?}");
+    assert!((crossing.length_mm - 30.0).abs() < 0.01, "{crossing:?}");
+    assert!(stepped.numbers.is_empty(), "{stepped:?}");
+    // Below, the pipe stops at the gap nothing crosses and at the one the
+    // stub ends at.
+    let left = run_from(&recognition, "BV0303");
+    assert_eq!(other_end(&recognition, &left, "BV0303"), Open, "{left:?}");
+    assert!((left.length_mm - 27.1).abs() < 0.01, "{left:?}");
+    let right = run_from(&recognition, "BV0304");
+    assert_eq!(other_end(&recognition, &right, "BV0304"), Open, "{right:?}");
+    assert!((right.length_mm - 37.1).abs() < 0.01, "{right:?}");
+    // And at the valve a skid's edge runs through.
+    let check = Symbol(valve(&recognition, "CV0301"));
+    let into = run_from(&recognition, "BV0305");
+    assert_eq!(other_end(&recognition, &into, "BV0305"), check, "{into:?}");
+    assert!((into.length_mm - 27.4).abs() < 0.01, "{into:?}");
+    let out_of = run_from(&recognition, "BV0306");
+    assert_eq!(
+        other_end(&recognition, &out_of, "BV0306"),
+        check,
+        "{out_of:?}"
+    );
+    assert!((out_of.length_mm - 67.4).abs() < 0.01, "{out_of:?}");
+    assert_eq!(pipes.runs.len(), 6, "{:?}", pipes.runs);
+
+    // Without the rule the header ends at its first gap.
+    let mut as_drawn = Rules::builtin();
+    as_drawn.shapes.as_mut().unwrap().pipe_gap_mm = 0.0;
+    let recognition = pid_legend::recognise(&doc, &as_drawn);
+    let first = run_from(&recognition, "BV0301");
+    assert_eq!(other_end(&recognition, &first, "BV0301"), Open, "{first:?}");
+    assert!((first.length_mm - 27.1).abs() < 0.01, "{first:?}");
 }
 
 /// A sheet whose symbols touch the pipe they sit on: a check valve and a
@@ -2380,85 +2667,250 @@ const EXPLODED_PIPES: &[ExplodedPipeExpected] = &[
     ExplodedPipeExpected {
         file: "DWG-0100SP02-05 发油泵棚(二)工艺自控流程图.dxf",
         symbols: 254,
-        segments: 179,
-        runs: 226,
-        connected_ports: 101,
-        ports: 121,
-        open_ends: 48,
-        lines: &[],
+        segments: 264,
+        runs: 321,
+        connected_ports: 146,
+        ports: 161,
+        open_ends: 49,
+        lines: &[
+            "150-LD0-0410A-A1",
+            "150-LD0-0410E-A1",
+            "150-LD10-0410C-A1",
+            "150-LD10-0410F-A1",
+            "150-LD20-0407F-A1",
+            "150-LD20-0410B-A1",
+            "150-LD20-0410G-A1",
+            "150-LD35-0410D-A1",
+            "150-LD35-0410H-A1",
+            "150-LD35-0411A-A1",
+            "150-LD35-0411B-A1",
+            "150-LD35-0414-A1",
+            "150-LD35-0415-A1",
+            "150-LG98-0406-A1",
+            "150-LG98-0407-A1",
+            "200-LD0-0407A-A1",
+            "200-LD0-0407D-A1",
+            "200-LD0-0408A-A1",
+            "200-LD0-0408C-A1",
+            "200-LD0-0408E-A1",
+            "200-LD0-0409A-A1",
+            "200-LD0-0409C-A1",
+            "200-LD0-0412-A1",
+            "200-LD10-0407C-A1",
+            "200-LD10-0407E-A1",
+            "200-LD10-0407H-A1",
+            "200-LD10-0408B-A1",
+            "200-LD10-0408D-A1",
+            "200-LD10-0409B-A1",
+            "200-LD10-0409D-A1",
+            "200-LD10-0411-A1",
+            "200-LD20-0407B-A1",
+            "200-LD20-0407G-A1",
+            "200-LD20-0410-A1",
+            "200-LD20-0418-A1",
+            "200-LG98-0407-A1",
+            "200-LG98-0408-A1",
+            "250-LD10-0417-A1",
+            "250-LD20-0409-A1",
+            "300-LD0-0416-A1",
+            "300-LD10-0408-A1",
+            "400-LD0-0413-A1",
+        ],
     },
     ExplodedPipeExpected {
         file: "DWG-0100SP02-06 汽车装卸岛(一)工艺自控流程图.dxf",
         symbols: 131,
-        segments: 164,
-        runs: 216,
-        connected_ports: 181,
-        ports: 219,
-        open_ends: 59,
+        segments: 179,
+        runs: 244,
+        connected_ports: 196,
+        ports: 233,
+        open_ends: 47,
         lines: &[
+            "10-LD-0301C-B1",
+            "10-LD-0302D-B1",
             "100-CGA-0319-A1",
+            "100-LD0-0301A-A1",
+            "100-LD0-0302A-A1",
+            "100-LD10-0302B-A1",
+            "100-LD20-0301B-A1",
+            "100-LD35-0302C-A1",
+            "100-LG92-0301-A1",
+            "100-LG92-0302-A1",
             "100-QGA-0303-A1",
+            "150-LD0-0307-A1",
+            "150-LD10-0308-A1",
+            "150-LD20-0309-A1",
+            "150-LD35-0306-A1",
+            "150-LD35-0415-A1",
+            "150-LG92-0304-A1",
+            "150-LG95-0305-A1",
+            "150-LG98-0310-A1",
+            "200-CGA-0311A-A1",
+            "200-LD20-0418-A1",
+            "200-LG98-0421-A1",
             "25-LD-0314-B1",
             "250-CGA-0311-A1",
+            "250-LD10-0417-A1",
+            "250-LG95-0420-A1",
+            "300-LD0-0416-A1",
+            "300-LG92-0419-A1",
             "300-QGA-0312-A1",
         ],
     },
     ExplodedPipeExpected {
         file: "DWG-0100SP02-07 汽车装卸岛(二)工艺自控流程图.dxf",
         symbols: 217,
-        segments: 193,
-        runs: 231,
-        connected_ports: 226,
-        ports: 308,
-        open_ends: 72,
+        segments: 232,
+        runs: 291,
+        connected_ports: 261,
+        ports: 339,
+        open_ends: 38,
         lines: &[
+            "10-LD-0304D-B1",
+            "10-LD-0306D-B1",
+            "10-LD-0307C-B1",
+            "10-LG-0303B-B1",
+            "10-LG-0305B-B1",
+            "100-CGA-0320B-A1",
+            "100-CGA-0321B-A1",
+            "100-LD0-0304A-A1",
+            "100-LD0-0306C-A1",
+            "100-LD0-0307A-A1",
+            "100-LD10-0304C-A1",
+            "100-LD10-0306A-A1",
+            "100-LD10-0307B-A1",
+            "100-LD20-0304B-A1",
+            "100-LD20-0306B-A1",
+            "100-LG92-0305A-A1",
+            "100-LG95-0303A-A1",
+            "100-QGA-0320A-A1",
+            "100-QGA-0321A-A1",
+            "150-LD0-0307-A1",
+            "150-LD10-0308-A1",
+            "150-LD20-0309-A1",
+            "150-LD35-0306-A1",
+            "150-LG92-0304-A1",
+            "150-LG95-0305-A1",
+            "150-LG98-0310-A1",
+            "200-LD20-0418-A1",
+            "200-LG98-0421-A1",
             "25-LD-0314-B1",
             "25-LG-0313-B1",
             "250-CGA-0311-A1",
+            "250-LD10-0417-A1",
+            "250-LG95-0420-A1",
+            "300-LD0-0416-A1",
+            "300-LG92-0419-A1",
             "300-QGA-0312-A1",
         ],
     },
     ExplodedPipeExpected {
         file: "DWG-0100SP02-08 汽车装卸岛(三)工艺自控流程图.dxf",
         symbols: 227,
-        segments: 185,
-        runs: 223,
-        connected_ports: 223,
-        ports: 325,
-        open_ends: 73,
+        segments: 241,
+        runs: 287,
+        connected_ports: 264,
+        ports: 362,
+        open_ends: 53,
         lines: &[
+            "10-LD-0310C-B1",
+            "10-LG-0308B-B1",
+            "10-LG-0309B-B1",
+            "10-LG-0311C-B1",
+            "10-LG-0312B-B1",
+            "10-LG-0313B-B1",
+            "100-CGA-0322B-A1",
+            "100-LD0-0310A-A1",
+            "100-LD10-0310B-A1",
+            "100-LG92-0308A-A1",
+            "100-LG92-0309A-A1",
+            "100-LG92-0311A-A1",
+            "100-LG95-0311B-A1",
+            "100-LG95-0312A-A1",
+            "100-LG98-0313A-A1",
+            "100-QGA-0322A-A1",
             "100-QGA-0323-A1",
+            "150-LD0-0307-A1",
+            "150-LD10-0308-A1",
+            "150-LD20-0309-A1",
+            "150-LD35-0306-A1",
+            "150-LG92-0304-A1",
+            "150-LG95-0305-A1",
+            "150-LG98-0310-A1",
+            "200-LG98-0421-A1",
             "25-LD-0314-B1",
             "25-LG-0313-B1",
             "250-CGA-0311-A1",
+            "250-LD10-0417-A1",
+            "250-LG95-0420-A1",
+            "300-LD0-0416-A1",
+            "300-LG92-0419-A1",
             "300-QGA-0312-A1",
         ],
     },
     ExplodedPipeExpected {
         file: "DWG-0100SP02-09 汽车装卸岛(四)工艺自控流程图.dxf",
         symbols: 178,
-        segments: 153,
-        runs: 181,
-        connected_ports: 173,
-        ports: 259,
-        open_ends: 62,
+        segments: 196,
+        runs: 226,
+        connected_ports: 208,
+        ports: 289,
+        open_ends: 47,
         lines: &[
+            "10-LG-0314B-B1",
+            "10-LG-0315B-B1",
+            "10-LG-0316B-B1",
+            "10-LG-0317B-B1",
+            "10-LG-0318B-B1",
+            "100-LG92-0314A-A1",
+            "100-LG92-0317A-A1",
+            "100-LG95-0315A-A1",
+            "100-LG95-0318A-A1",
+            "100-LG98-0316A-A1",
             "100-QGA-0324-A1",
             "100-QGA-0325-A1",
+            "150-LD0-0307-A1",
+            "150-LD10-0308-A1",
+            "150-LD20-0309-A1",
+            "150-LD35-0306-A1",
+            "150-LG92-0304-A1",
+            "150-LG95-0305-A1",
+            "150-LG98-0310-A1",
+            "200-LG98-0421-A1",
             "25-LD-0314-B1",
             "25-LG-0313-B1",
+            "250-LG95-0420-A1",
+            "300-LG92-0419-A1",
             "300-QGA-0312-A1",
         ],
     },
     ExplodedPipeExpected {
         file: "DWG-0100SP02-10 汽车装卸岛(五)工艺自控流程图.dxf",
         symbols: 120,
-        segments: 93,
-        runs: 113,
-        connected_ports: 74,
-        ports: 104,
-        open_ends: 58,
-        lines: &["25-LD-0314-B1", "25-LG-0313-B1"],
+        segments: 124,
+        runs: 144,
+        connected_ports: 98,
+        ports: 127,
+        open_ends: 53,
+        lines: &[
+            "100-LD0-0327-A1",
+            "150-LD0-0307-A1",
+            "150-LD10-0308-A1",
+            "150-LD20-0309-A1",
+            "150-LD35-0306-A1",
+            "150-LG92-0304-A1",
+            "150-LG95-0305-A1",
+            "150-LG98-0310-A1",
+            "25-LD-0314-B1",
+            "25-LG-0313-B1",
+            "80-LD0-0327B-A1",
+            "80-LD10-0327C-A1",
+            "80-LD20-0327D-A1",
+            "80-LD35-0327A-A1",
+            "80-LG92-0326A-A1",
+            "80-LG95-0326B-A1",
+            "80-LG98-0326C-A1",
+        ],
     },
 ];
 
@@ -2799,10 +3251,19 @@ fn cpecc_exploded_sheets_trace_process_pipe_and_numbered_families() {
                 ["CVV0319", "FA0319"],
                 "the breathing-gas line reaches its breather valve and flame arrester"
             );
+            // Each of the lines in from the previous sheet is lettered just
+            // above itself, 7 mm from the next. The QGA line's number is its
+            // own and not the petrol line's above it, whose reference arrow
+            // it used to be given: it runs to its own valve.
             assert_eq!(
                 tags_on("100-QGA-0303-A1"),
+                ["XV-0301"],
+                "the QGA line runs from its arrow to its own valve"
+            );
+            assert_eq!(
+                tags_on("100-LG92-0302-A1"),
                 ["接图 DWG-0100SP02-04"],
-                "the QGA line reaches the previous-sheet reference"
+                "the petrol line above it has the previous-sheet reference"
             );
             assert_eq!(
                 tags_on("25-LD-0314-B1"),
@@ -2825,6 +3286,15 @@ fn cpecc_exploded_sheets_trace_process_pipe_and_numbered_families() {
                 classes_on("300-QGA-0312-A1"),
                 BTreeSet::from(["evalve", "flow-arrow"])
             );
+            assert_eq!(
+                classes_on("100-QGA-0303-A1"),
+                BTreeSet::from(["evalve", "flow-arrow"])
+            );
+            // The drain branches of the two arms, lettered with the letter
+            // of the branch, each between its own pair of ball valves.
+            assert_eq!(tags_on("10-LD-0301C-B1"), ["BV0301A", "BV0301B"]);
+            assert_eq!(tags_on("10-LD-0302D-B1"), ["BV0302A", "BV0302B"]);
+            assert_eq!(pipes.family_of("10-LD-0301C-B1"), "LD-0301C");
             assert_eq!(pipes.family_of("100-CGA-0319-A1"), "CGA-0319");
             assert!(pipes.by_family().contains_key("CGA-0319"));
         }
