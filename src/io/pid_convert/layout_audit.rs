@@ -236,6 +236,9 @@ pub struct RunAudit {
     pub read_back: usize,
     /// 折点数和原图不一样的。
     pub reshaped: usize,
+    /// 整条画在原图图框自己的地方（标题栏里、内框外面）的。那里没有管线，是标题栏、图框的线被认成了管线。
+    #[serde(default)]
+    pub in_frame: usize,
     /// 折点离原图位置多远。
     pub offset_mm: Spread,
 }
@@ -1184,6 +1187,7 @@ fn audit_page(
 
     let paper_mm = paper.size_mm();
     let fits = |page: f64, paper: f64| paper > 0.0 && (page / paper - 1.0).abs() <= 0.03;
+    let frame = Frame::of(doc, paper);
     SheetLayoutAudit {
         paper_framed: paper.framed,
         paper_mm: (r3(paper_mm.0), r3(paper_mm.1)),
@@ -1196,9 +1200,9 @@ fn audit_page(
         content_offset_mm,
         content_size_ratio,
         symbols: audit_symbols(doc, sources, page, mapping, fitted),
-        runs: audit_runs(sources, page, mapping),
+        runs: audit_runs(sources, page, mapping, &frame),
         texts: audit_texts(doc, sources, page, mapping),
-        coverage: audit_coverage(doc, sources, paper, page, mapping),
+        coverage: audit_coverage(doc, sources, paper, page, mapping, &frame),
         loose: LooseCensus::default(),
         sheet_table: page.listed,
     }
@@ -1373,7 +1377,13 @@ fn audit_symbols(
     audit
 }
 
-fn audit_runs(sources: &[SourceGraphic], page: &Page, mapping: Option<Mapping>) -> RunAudit {
+/// `frame` 是原图的图框（[`Frame::of`]，不管导出时带没带）。
+fn audit_runs(
+    sources: &[SourceGraphic],
+    page: &Page,
+    mapping: Option<Mapping>,
+    frame: &Frame,
+) -> RunAudit {
     let mut audit = RunAudit::default();
     let mut offsets = Vec::new();
     for source in sources {
@@ -1381,6 +1391,9 @@ fn audit_runs(sources: &[SourceGraphic], page: &Page, mapping: Option<Mapping>) 
             continue;
         };
         audit.written += 1;
+        if !points.is_empty() && points.iter().all(|p| frame.holds(*p)) {
+            audit.in_frame += 1;
+        }
         let Some(stroke) = page.runs.get(oid) else {
             continue;
         };
@@ -1545,12 +1558,14 @@ fn audit_texts(
     audit
 }
 
+/// `frame` 是原图的图框（[`Frame::of`]，不管导出时带没带）。
 fn audit_coverage(
     doc: &Document,
     sources: &[SourceGraphic],
     paper: &SourcePaper,
     page: &Page,
     mapping: Option<Mapping>,
+    frame: &Frame,
 ) -> CoverageAudit {
     let mut audit = CoverageAudit::default();
     let Some(mapping) = mapping else {
@@ -1598,7 +1613,6 @@ fn audit_coverage(
             && p.1 <= high.1 + margin
     };
     let on_run = 0.5 * paper.upm;
-    let frame = Frame::of(doc, paper);
 
     /// 原图一个实体算哪一类。
     #[derive(Clone, Copy)]
@@ -2088,6 +2102,37 @@ mod tests {
         assert!(carried.coverage.frame.found > 1000, "{carried:?}");
     }
 
+    /// 标题栏的格线、内框外面的线被认成了管线：整条画在那里的管线单独数出来。图上的管线、从图上画进标题栏的不算。
+    #[test]
+    fn a_run_drawn_wholly_in_the_frame_s_own_area_is_counted_apart() {
+        let mut doc = Document::new();
+        border(&mut doc, (0.0, 0.0, 841.0, 594.0));
+        border(&mut doc, (25.0, 10.0, 831.0, 584.0));
+        for (a, b) in [
+            ((651.0, 10.0), (651.0, 70.0)),
+            ((651.0, 70.0), (831.0, 70.0)),
+        ] {
+            line(&mut doc, a, b);
+        }
+        let run = |oid: u32, a: (f64, f64), b: (f64, f64)| SourceGraphic::Run {
+            oid,
+            points: vec![a, b],
+        };
+        let sources = vec![
+            run(201, (100.0, 200.0), (300.0, 200.0)),
+            // 标题栏里的一条竖格线
+            run(202, (741.0, 10.0), (741.0, 70.0)),
+            // 内框外面、会签栏里的一条线
+            run(203, (5.0, 300.0), (20.0, 300.0)),
+            // 从图上画进标题栏的
+            run(204, (600.0, 40.0), (700.0, 40.0)),
+        ];
+        let paper = SourcePaper::of(&doc);
+        assert!(paper.framed, "{paper:?}");
+        let audit = audit_page(&doc, &sources, &paper, &empty_page((841.0, 594.0)));
+        assert_eq!((audit.runs.written, audit.runs.in_frame), (4, 2));
+    }
+
     /// 原图里竖着写的线号：导出后横着写在别处，位置和方向都算不对；
     /// 照原样写，都算对。
     #[test]
@@ -2223,6 +2268,8 @@ mod tests {
         mirrored_wrongly: usize,
         runs_written: usize,
         runs_read_back: usize,
+        /// 整条画在原图标题栏里、内框外面的管线：标题栏、图框的线被认成了管线。
+        runs_in_frame: usize,
         texts_listed: usize,
         texts_located: usize,
         texts_read_back: usize,
@@ -2312,6 +2359,7 @@ mod tests {
                 t.mirrored_wrongly += a.symbols.mirrored_wrongly;
                 t.runs_written += a.runs.written;
                 t.runs_read_back += a.runs.read_back;
+                t.runs_in_frame += a.runs.in_frame;
                 t.texts_listed += a.texts.listed;
                 t.texts_located += a.texts.located;
                 t.texts_read_back += a.texts.read_back;
@@ -2463,11 +2511,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\t图框用原图的\t图框标题栏文字出现/应有\t带入的块内文字\t索引一致\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\t图框用原图的\t图框标题栏文字出现/应有\t带入的块内文字\t索引一致\t标题栏图框里的管线\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}/{}\t{}\t{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2511,6 +2559,7 @@ mod tests {
                 a.coverage.frame_texts.samples,
                 a.loose.block_texts,
                 a.sheet_table.index_consistent,
+                a.runs.in_frame,
             ));
         }
         out

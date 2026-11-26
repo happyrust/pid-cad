@@ -22,7 +22,7 @@ use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, Shee
 use super::recognize::{recognise_sppid_sheet, ConfidenceSummary, ConfidenceTier, TitleBlockInfo};
 #[cfg(not(target_arch = "wasm32"))]
 use super::sheet_layout::{
-    LabelWriter, Lettering, PlacedLabel, SheetLayout, SourcePaper, SymbolPlacer,
+    symbol_graphic, LabelWriter, Lettering, PlacedLabel, SheetLayout, SourcePaper, SymbolPlacer,
 };
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_publish::{
@@ -2368,6 +2368,11 @@ pub fn save_author_document_to_dual(
             .flat_map(|sd| expand_author_member_handles(doc, &[sd.entity]))
             .map(|handle| handle.value())
             .collect();
+        // 这些符号在原图上各自占的地方：是块引用的，以块引用自己画出来的范围为准
+        let symbol_boxes: Vec<_> = sym_draws
+            .iter()
+            .map(|sd| symbol_graphic(doc, Some(sd.entity), sd.graphic))
+            .collect();
         let run_lines: Vec<Stroke> = seg_draws.iter().map(|&(_, a, b)| vec![a, b]).collect();
         let pool = SeedOidPool::from_seed(seed_pkg);
         let first_new = pool.next_graphic_oid();
@@ -2380,7 +2385,7 @@ pub fn save_author_document_to_dual(
                 inc.attributes.len()
             };
         loose = carry_loose(
-            &LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines),
+            &LooseStrokes::new(doc, &paper, &border.frame, &used, &symbol_boxes, &run_lines),
             &Frame::of_template(seed_pkg, page_mm),
             &layout,
             &mut labels,

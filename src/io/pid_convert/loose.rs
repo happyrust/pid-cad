@@ -26,6 +26,21 @@ pub(super) type Stroke = Vec<(f64, f64)>;
 /// 一条折线最多写这么多个点，再长的拆开写。读图的一方认到一万个点。
 const MAX_STROKE_POINTS: usize = 2000;
 
+/// 顺着管线走：和管线的夹角的正弦不到这么多，约 6 度。交叉的、只搭一头的不算。
+const ALONG_SIN: f64 = 0.1;
+/// 查一段线有没有顺着管线走，沿线最多取这么多个点。
+const OFF_RUN_STEPS: usize = 4096;
+/// 没顺着管线走的一截，不到这么多倍“贴着”距离长的不带。贴着距离是半毫米，这就是 2 毫米。
+const OFF_RUN_MIN: f64 = 4.0;
+
+/// 一条折线的长度。
+fn path_length(stroke: &[(f64, f64)]) -> f64 {
+    stroke
+        .windows(2)
+        .map(|pair| distance(pair[0], pair[1]))
+        .sum()
+}
+
 fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -338,12 +353,20 @@ fn distance_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     distance(p, (a.0 + t * vx, a.1 + t * vy))
 }
 
+/// 一段直线的两个端点。
+type Span = ((f64, f64), (f64, f64));
+
+/// 线段挨不挨得着 `low`、`high` 围的这块地方，四边各放宽 `slack`。
+fn reaches(span: &Span, low: (f64, f64), high: (f64, f64), slack: f64) -> bool {
+    let (p, q) = *span;
+    p.0.max(q.0) >= low.0 - slack
+        && p.0.min(q.0) <= high.0 + slack
+        && p.1.max(q.1) >= low.1 - slack
+        && p.1.min(q.1) <= high.1 + slack
+}
+
 /// 这条线是不是画在管线上：各个折点都贴着某条管线。
-pub(super) fn lies_on_runs(
-    stroke: &[(f64, f64)],
-    runs: &[((f64, f64), (f64, f64))],
-    slack: f64,
-) -> bool {
+pub(super) fn lies_on_runs(stroke: &[(f64, f64)], runs: &[Span], slack: f64) -> bool {
     !stroke.is_empty()
         && stroke.iter().all(|p| {
             runs.iter()
@@ -957,17 +980,22 @@ pub(super) struct LooseStrokes<'a> {
     /// 已经写成符号的实体。
     used: &'a BTreeSet<u64>,
     /// 已经写进去的管线，一段一段，图纸单位。
-    runs: Vec<((f64, f64), (f64, f64))>,
+    runs: Vec<Span>,
     /// 多近算画在管线上，图纸单位。
     on_run: f64,
+    /// 写成了符号的图形各自占的地方，图纸单位。管线从符号底下穿过去、伸进符号里的那一截，
+    /// 符号库的符号盖着，不另带。
+    footprints: Vec<Rect>,
 }
 
 impl<'a> LooseStrokes<'a> {
+    /// `used` 是已经写成符号的实体，`symbols` 是这些符号在原图上各自占的地方，`runs` 是已经写进去的管线。
     pub(super) fn new(
         doc: &'a Document,
         paper: &SourcePaper,
         frame: &'a Frame,
         used: &'a BTreeSet<u64>,
+        symbols: &[Rect],
         runs: &[Stroke],
     ) -> Self {
         Self {
@@ -979,7 +1007,120 @@ impl<'a> LooseStrokes<'a> {
                 .flat_map(|run| run.windows(2).map(|pair| (pair[0], pair[1])))
                 .collect(),
             on_run: 0.5 * paper.upm,
+            footprints: symbols.to_vec(),
         }
+    }
+
+    /// 一条线里没有顺着管线走的部分。
+    ///
+    /// 顺着管线走的部分已经另写成管线了，不再带一遍。没有哪一截顺着管线走的线原样返回：只有两头搭在管线上的
+    /// （搭在两条管线之间的设备轮廓和连线、画在管线上的阀门）、和管线交叉的，都是这样。有一截顺着管线走的，
+    /// 剩下的各截照样带，两种除外：不到 2 毫米长的零头（取点的误差，和管线在符号接口处的出入）；整截落在
+    /// 写成了符号的图形底下的（管线从符号底下穿过去、伸进符号里的那一截，符号库的符号盖着）。
+    fn off_runs(&self, stroke: &[(f64, f64)]) -> Vec<Stroke> {
+        let slack = self.on_run;
+        // 挨得着这条线的管线。一条也没有的（图上大多数线都是）不用一段一段看
+        let mut low = (f64::INFINITY, f64::INFINITY);
+        let mut high = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for p in stroke {
+            low = (low.0.min(p.0), low.1.min(p.1));
+            high = (high.0.max(p.0), high.1.max(p.1));
+        }
+        let close: Vec<&Span> = self
+            .runs
+            .iter()
+            .filter(|run| reaches(run, low, high, slack))
+            .collect();
+        if close.is_empty() {
+            return vec![stroke.to_vec()];
+        }
+        let mut pieces: Vec<Stroke> = Vec::new();
+        let mut open: Stroke = Vec::new();
+        let mut along_any = false;
+        for pair in stroke.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (ux, uy) = (b.0 - a.0, b.1 - a.1);
+            let length = ux.hypot(uy);
+            if length <= 0.0 {
+                continue;
+            }
+            // 只和顺着这一段走、又挨得着它的管线比
+            let low = (a.0.min(b.0), a.1.min(b.1));
+            let high = (a.0.max(b.0), a.1.max(b.1));
+            let near: Vec<&Span> = close
+                .iter()
+                .copied()
+                .filter(|run| {
+                    let (p, q) = **run;
+                    let (vx, vy) = (q.0 - p.0, q.1 - p.1);
+                    let run_length = vx.hypot(vy);
+                    run_length > 0.0
+                        && reaches(run, low, high, slack)
+                        && (ux * vy - uy * vx).abs() <= ALONG_SIN * length * run_length
+                })
+                .collect();
+            let steps = if near.is_empty() {
+                1
+            } else {
+                ((length / slack).ceil() as usize).clamp(1, OFF_RUN_STEPS)
+            };
+            let at = |k: usize| {
+                if k == 0 {
+                    a
+                } else if k == steps {
+                    b
+                } else {
+                    let t = k as f64 / steps as f64;
+                    (a.0 + ux * t, a.1 + uy * t)
+                }
+            };
+            let on_a_run = |p: (f64, f64)| {
+                near.iter()
+                    .any(|(p0, p1)| distance_to_segment(p, *p0, *p1) <= slack)
+            };
+            // 相邻两个取点都贴着管线，中间这一小截才算顺着管线走。`start` 是正在走的、没顺着管线的一截从哪个取点起
+            let mut before = on_a_run(a);
+            let mut start: Option<usize> = None;
+            for k in 1..=steps {
+                let here = on_a_run(at(k));
+                if before && here {
+                    along_any = true;
+                    if let Some(from) = start.take() {
+                        if open.last() != Some(&at(from)) {
+                            open.push(at(from));
+                        }
+                        open.push(at(k - 1));
+                    }
+                    if !open.is_empty() {
+                        pieces.push(std::mem::take(&mut open));
+                    }
+                } else if start.is_none() {
+                    start = Some(k - 1);
+                }
+                before = here;
+            }
+            // 走到这一段的末尾还没顺上管线：接着看下一段
+            if let Some(from) = start {
+                if open.last() != Some(&at(from)) {
+                    open.push(at(from));
+                }
+                open.push(b);
+            }
+        }
+        if !open.is_empty() {
+            pieces.push(open);
+        }
+        if !along_any {
+            return vec![stroke.to_vec()];
+        }
+        pieces.retain(|piece| {
+            path_length(piece) > OFF_RUN_MIN * slack
+                && !self
+                    .footprints
+                    .iter()
+                    .any(|symbol| piece.iter().all(|point| inside(*symbol, *point, slack)))
+        });
+        pieces
     }
 
     /// 一个实体带不带，连同它画出来、要带的线（图纸单位）。`unknown` 记化不成线的实体。
@@ -1000,12 +1141,15 @@ impl<'a> LooseStrokes<'a> {
         if strokes.is_empty() {
             return (Fate::Carried, strokes);
         }
-        if !matches!(entity, EntityType::Insert(_))
-            && strokes
+        if !matches!(entity, EntityType::Insert(_)) {
+            // 顺着管线走的部分已经另写成管线了，不再带一遍
+            strokes = strokes
                 .iter()
-                .all(|stroke| lies_on_runs(stroke, &self.runs, self.on_run))
-        {
-            return (Fate::Used, Vec::new());
+                .flat_map(|stroke| self.off_runs(stroke))
+                .collect();
+            if strokes.is_empty() {
+                return (Fate::Used, Vec::new());
+            }
         }
         strokes.retain(|stroke| stroke.iter().any(|p| self.frame.on_sheet(*p)));
         if strokes.is_empty() {
@@ -1180,6 +1324,12 @@ mod tests {
             line.common.layer = layer.to_string();
         }
         doc.add_entity(EntityType::Line(line)).unwrap().value()
+    }
+
+    /// 画一条不闭合的折线。
+    fn add_path(doc: &mut Document, points: &[(f64, f64)]) {
+        let path = LwPolyline::from_points(points.iter().map(|p| Vector2::new(p.0, p.1)).collect());
+        doc.add_entity(EntityType::LwPolyline(path)).unwrap();
     }
 
     /// 画一个闭合的矩形，返回它的句柄。
@@ -1377,7 +1527,7 @@ mod tests {
         let frame = Frame::of(&doc, &paper);
         let used = BTreeSet::from([member]);
         let runs = vec![vec![(100.0, 200.0), (500.0, 200.0)]];
-        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &runs);
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &[], &runs);
         let (strokes, census) = loose.all();
 
         // 圆和块里的那根线
@@ -1491,7 +1641,7 @@ mod tests {
         );
 
         let used = BTreeSet::new();
-        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &[]);
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &[], &[]);
         let (strokes, census) = loose.all();
         // 画出图纸的那根（裁到纸边）排在前面，它是图上的东西；纸边、内框、标题栏四根线、标题栏里的那根
         // 是图框自己的，排在后面
@@ -1501,6 +1651,85 @@ mod tests {
         assert_eq!(cut[0], (800.0, 300.0));
         assert!((cut[1].0 - 841.5).abs() < 1e-9 && cut[1].1 == 300.0);
         assert_eq!(strokes[1].len(), 5, "纸边是闭合的矩形");
+    }
+
+    /// 顺着管线走的线已经另写成管线了，不再带一遍，别的照样带。以前各个折点都贴着管线的线一律当成管线不带，
+    /// 只有两头搭在管线上的（卧式容器的筒体线、两条管线之间的连线）就丢了；有一个折点不贴着管线的又整条带，
+    /// 和管线叠着画了两遍。管线断开的地方漏下的一截也带，除非那里有写成了符号的图形盖着，或者不到 2 毫米。
+    #[test]
+    fn what_runs_along_a_written_run_is_left_to_the_run_and_the_rest_is_carried() {
+        let mut doc = Document::new();
+        // 顺着管线画的一根线
+        let pipe = add_line(&mut doc, (100.0, 200.0), (500.0, 200.0), "");
+        // 筒体线：竖着搭在上下两条管线之间，中间还穿过一条管线
+        let shell = add_line(&mut doc, (300.0, 100.0), (300.0, 300.0), "");
+        // 原图是一根通长的线，写成管线时在阀门处断成了两段，中间空着 8
+        add_line(&mut doc, (100.0, 100.0), (500.0, 100.0), "");
+        define_block(&mut doc, "VALVE", (0.0, -3.0, 8.0, 3.0));
+        let valve = doc
+            .add_entity(EntityType::Insert(Insert::new(
+                "VALVE",
+                Vector3::new(396.0, 100.0, 0.0),
+            )))
+            .unwrap()
+            .value();
+        // 也是一根通长的线，写成管线时一处断开了 1.5，另一处断开了 20（没认全）
+        add_line(&mut doc, (100.0, 300.0), (500.0, 300.0), "");
+        // 拐了弯的折线：前一段顺着管线，后一段竖着搭到另一条管线上
+        add_path(&mut doc, &[(100.0, 400.0), (200.0, 400.0), (200.0, 300.0)]);
+        // 画到符号中心的一根线：管线只写到符号的接口，这根线伸进符号里 4
+        let stub = add_line(&mut doc, (100.0, 450.0), (304.0, 450.0), "");
+        // 前一段顺着管线、后一段甩出去不搭着什么的折线
+        add_path(&mut doc, &[(300.0, 500.0), (400.0, 500.0), (400.0, 470.0)]);
+
+        let paper = SourcePaper {
+            rect: (0.0, 0.0, 841.0, 594.0),
+            framed: false,
+            upm: 1.0,
+        };
+        let frame = Frame::of(&doc, &paper);
+        let runs = vec![
+            vec![(100.0, 200.0), (500.0, 200.0)],
+            vec![(100.0, 100.0), (396.0, 100.0)],
+            vec![(404.0, 100.0), (500.0, 100.0)],
+            vec![(100.0, 300.0), (250.0, 300.0)],
+            vec![(251.5, 300.0), (400.0, 300.0)],
+            vec![(420.0, 300.0), (500.0, 300.0)],
+            vec![(100.0, 400.0), (200.0, 400.0)],
+            vec![(100.0, 450.0), (300.0, 450.0)],
+            vec![(300.0, 500.0), (400.0, 500.0)],
+        ];
+        let near = |got: (f64, f64), want: (f64, f64)| distance(got, want) <= 0.5 + 1e-9;
+        let fate = |loose: &LooseStrokes<'_>, handle: u64| {
+            let entity = doc.get_entity(Handle::new(handle)).unwrap();
+            loose.of(entity, &mut 0).0
+        };
+
+        // 阀门和另一个符号（不是块引用，是几根线认出来的）都写成了符号：它们底下的那一截不带
+        let used = BTreeSet::from([valve]);
+        let symbols = [(396.0, 97.0, 404.0, 103.0), (300.0, 447.0, 308.0, 453.0)];
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &symbols, &runs);
+        let (strokes, _) = loose.all();
+        assert_eq!(strokes.len(), 4, "{strokes:?}");
+        // 筒体线整条带，穿过管线的地方不断开
+        assert_eq!(strokes[0], vec![(300.0, 100.0), (300.0, 300.0)]);
+        // 没认全漏下的 20：两头各搭着管线半毫米以内；断开 1.5 的那处不带
+        assert_eq!(strokes[1].len(), 2);
+        assert!(near(strokes[1][0], (400.0, 300.0)) && near(strokes[1][1], (420.0, 300.0)));
+        // 两条折线都只带没顺着管线的那一段
+        assert_eq!(strokes[2], vec![(200.0, 400.0), (200.0, 300.0)]);
+        assert_eq!(strokes[3], vec![(400.0, 500.0), (400.0, 470.0)]);
+        assert_eq!(fate(&loose, shell), Fate::Carried);
+        assert_eq!(fate(&loose, pipe), Fate::Used);
+        assert_eq!(fate(&loose, stub), Fate::Used);
+
+        // 都没写成符号（阀门的块引用自己也按普通图形带）：管线断开处的那一截、伸出管线的那一截照样带
+        let used = BTreeSet::new();
+        let loose = LooseStrokes::new(&doc, &paper, &frame, &used, &[], &runs);
+        let (strokes, _) = loose.all();
+        assert_eq!(strokes.len(), 7, "{strokes:?}");
+        assert!(near(strokes[1][0], (396.0, 100.0)) && near(strokes[1][1], (404.0, 100.0)));
+        assert!(near(strokes[5][0], (300.0, 450.0)) && strokes[5][1] == (304.0, 450.0));
     }
 
     /// 块里一段接一段画的小线接成一条折线，正着接、倒着接都算；不相接的另起一条；太长了也另起一条。
@@ -1610,7 +1839,7 @@ mod tests {
         let carried_with = |frame: &Frame| {
             let mut labels = LabelWriter::new(&lettering, &layout, page_mm, 1);
             let mut inc = PidWriteIncrements::default();
-            let loose = LooseStrokes::new(&doc, &paper, frame, &used, &[]);
+            let loose = LooseStrokes::new(&doc, &paper, frame, &used, &[], &[]);
             let census = carry_loose(&loose, &template, &layout, &mut labels, &mut inc, 1, 10_000);
             let mut written: Vec<String> = labels
                 .finish()
