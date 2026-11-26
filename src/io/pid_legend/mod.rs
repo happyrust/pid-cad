@@ -72,7 +72,7 @@ mod rules;
 mod tags;
 mod xdata;
 
-pub use blocks::guess_units_per_mm;
+pub use blocks::{guess_units_per_mm, symbol_units_per_mm};
 pub use exploded::hash_color;
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::write as write_export;
@@ -88,8 +88,9 @@ pub use legend::{
 pub use manual_groups::{group_details, GroupDetails};
 pub use report::report;
 pub use rules::{
-    shape_matches, BlockRule, CircleRule, LayerPrefixRule, ManualGroupRule, OrphanRules,
-    PanelBubbleRule, PortRule, Rules, ShapeRules, TagClassRule, TagRule, IGNORE_CLASS,
+    shape_matches, BlockRule, CircleRule, LabelBubbleRule, LayerPrefixRule, ManualGroupRule,
+    OrphanRules, PanelBubbleRule, PortRule, Rules, ShapeRules, TagClassRule, TagRule, TagWritten,
+    IGNORE_CLASS,
 };
 pub use tags::{
     class_for_tag, derive_group_tag, derive_handles_tag, tag_from_lettering, GroupTag, TagClass,
@@ -97,13 +98,13 @@ pub use tags::{
 };
 pub use xdata::{attach, attached_handles, purge};
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use document::{Document, EntityType, Handle};
 
 use super::pid_pipes::{self, End, Pipes, Port};
-use blocks::{lettering_of, placed_block};
-use exploded::{exploded_symbols, ExplodedExclusions};
+use blocks::{compose_tag, lettering_of, placed_block};
+use exploded::{exploded_symbols, BubbleTag, ExplodedExclusions};
 use manual_groups::recognise_manual_groups;
 use pairing::match_pairs;
 
@@ -149,6 +150,10 @@ const INNER_TEXT_RADIUS: f64 = 1.15;
 /// A motorised valve's bubble may sit a little further away than a tag
 /// lettered beside a valve body.
 const BUBBLE_RADIUS_FACTOR: f64 = 1.5;
+
+/// A stroke that ends this close to a bubble's rim, paper mm, is drawn to
+/// the bubble: a leader starts there.
+const BUBBLE_TOUCH_MM: f64 = 0.3;
 
 /// Grid cell, paper mm, for finding touching strokes.
 const COMPONENT_CELL_MM: f64 = 5.0;
@@ -330,9 +335,10 @@ struct Lettering {
     value: String,
 }
 
-/// Recognise the symbols on `doc` with `rules`, detecting the sheet's units.
+/// Recognise the symbols on `doc` with `rules`, at the scale the sheet's
+/// symbols are drawn to ([`symbol_units_per_mm`]).
 pub fn recognise(doc: &Document, rules: &Rules) -> Recognition {
-    recognise_with_units(doc, rules, guess_units_per_mm(doc))
+    recognise_with_units(doc, rules, symbol_units_per_mm(doc))
 }
 
 /// [`recognise`] with the drawing-units-per-millimetre given.
@@ -440,27 +446,58 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     // ── loose circles
     // Straight strokes, for the square a panel-mounted bubble sits in: lines,
     // and the sides of polylines (one family draws the square as two of them).
-    let mut lines: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut lines: Vec<(Handle, (f64, f64), (f64, f64))> = Vec::new();
     for entity in doc.model_space_entities() {
-        if excluded_handles.contains(&entity.common().handle) {
+        let handle = entity.common().handle;
+        if excluded_handles.contains(&handle) {
             continue;
         }
         match entity {
-            EntityType::Line(l) => lines.push(((l.start.x, l.start.y), (l.end.x, l.end.y))),
+            EntityType::Line(l) => {
+                lines.push((handle, (l.start.x, l.start.y), (l.end.x, l.end.y)))
+            }
             EntityType::LwPolyline(p) => {
                 let pts: Vec<(f64, f64)> = p
                     .vertices
                     .iter()
                     .map(|v| (v.location.x, v.location.y))
                     .collect();
-                lines.extend(pts.windows(2).map(|w| (w[0], w[1])));
+                lines.extend(pts.windows(2).map(|w| (handle, w[0], w[1])));
                 if p.is_closed && pts.len() > 2 {
-                    lines.push((pts[pts.len() - 1], pts[0]));
+                    lines.push((handle, pts[pts.len() - 1], pts[0]));
                 }
             }
             _ => {}
         }
     }
+    // How many straight pieces each of those entities has. A polyline is a
+    // bubble's frame when every side of it is; one side of the square next
+    // door runs along this bubble's frame too, and is not part of it.
+    let mut pieces_of: HashMap<Handle, usize> = HashMap::new();
+    for (handle, _, _) in &lines {
+        *pieces_of.entry(*handle).or_default() += 1;
+    }
+    // The square may also be a block reference: one whose body is a box the
+    // size of the circle's own, whatever the block is called and whether or
+    // not the rules count it a symbol.
+    let insert_boxes: Vec<(Handle, (f64, f64, f64, f64))> = doc
+        .model_space_entities()
+        .filter_map(|entity| {
+            let EntityType::Insert(insert) = entity else {
+                return None;
+            };
+            if excluded_handles.contains(&insert.common.handle) || xdata::is_imported_symbol(insert)
+            {
+                return None;
+            }
+            placed_block(doc, insert, upm, None).map(|placed| (insert.common.handle, placed.bbox))
+        })
+        .collect();
+    // The strokes that frame a panel-mounted bubble belong to its symbol:
+    // they are kept out of the exploded pass, and a stroke ending on a frame
+    // is an instrument leader as one ending on a bubble's rim is.
+    let mut frame_handles: HashSet<Handle> = HashSet::new();
+    let mut frames: Vec<(f64, f64, f64, f64)> = Vec::new();
     for entity in doc.model_space_entities() {
         let EntityType::Circle(circle) = entity else {
             continue;
@@ -496,21 +533,64 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
         };
         used_circles.insert(circle.common.handle);
 
+        // The straight strokes about the circle that could frame it: the
+        // sides of the square it sits in, the line across its middle.
+        let framing: Vec<&(Handle, (f64, f64), (f64, f64))> = match &rules.panel_bubble {
+            Some(panel) if panel.from == rule.class => lines
+                .iter()
+                .filter(|(_, a, b)| {
+                    let near = |p: &(f64, f64)| (p.0 - cx).hypot(p.1 - cy) <= 1.6 * r;
+                    let len = (a.0 - b.0).hypot(a.1 - b.1);
+                    near(a) && near(b) && (len - 2.0 * r).abs() < 0.5 * r
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let boxed: Option<&(Handle, (f64, f64, f64, f64))> = match &rules.panel_bubble {
+            Some(panel) if panel.from == rule.class => insert_boxes.iter().find(|(_, b)| {
+                let centre = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
+                ((b.2 - b.0) - 2.0 * r).abs() < 0.5 * r
+                    && ((b.3 - b.1) - 2.0 * r).abs() < 0.5 * r
+                    && (centre.0 - cx).hypot(centre.1 - cy) < 0.5 * r
+            }),
+            _ => None,
+        };
         let (class, label, color) = match &rules.panel_bubble {
-            Some(panel) if panel.from == rule.class => {
-                let framed = lines
-                    .iter()
-                    .filter(|(a, b)| {
-                        let near = |p: &(f64, f64)| (p.0 - cx).hypot(p.1 - cy) <= 1.6 * r;
-                        let len = (a.0 - b.0).hypot(a.1 - b.1);
-                        near(a) && near(b) && (len - 2.0 * r).abs() < 0.5 * r
-                    })
-                    .count();
-                if framed >= panel.min_lines {
-                    (panel.class.clone(), panel.label.clone(), panel.color)
-                } else {
-                    (rule.class.clone(), rule.label.clone(), rule.color)
+            Some(panel)
+                if panel.from == rule.class
+                    && (framing.len() >= panel.min_lines || boxed.is_some()) =>
+            {
+                let mut frame = (cx - r, cy - r, cx + r, cy + r);
+                if let Some((handle, b)) = boxed {
+                    frame = (
+                        frame.0.min(b.0),
+                        frame.1.min(b.1),
+                        frame.2.max(b.2),
+                        frame.3.max(b.3),
+                    );
+                    if frame_handles.insert(*handle) {
+                        handles.push(*handle);
+                    }
                 }
+                for (i, (handle, a, b)) in framing.iter().enumerate() {
+                    for p in [a, b] {
+                        frame = (
+                            frame.0.min(p.0),
+                            frame.1.min(p.1),
+                            frame.2.max(p.0),
+                            frame.3.max(p.1),
+                        );
+                    }
+                    if framing[..i].iter().any(|(earlier, _, _)| earlier == handle) {
+                        continue;
+                    }
+                    let framed = framing.iter().filter(|(h, _, _)| h == handle).count();
+                    if framed == pieces_of[handle] && frame_handles.insert(*handle) {
+                        handles.push(*handle);
+                    }
+                }
+                frames.push(frame);
+                (panel.class.clone(), panel.label.clone(), panel.color)
             }
             _ => (rule.class.clone(), rule.label.clone(), rule.color),
         };
@@ -550,9 +630,45 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     let mut unknown_shapes = Vec::new();
     let mut exploded_pipe_strokes = Vec::new();
     let mut exploded_pipe_number_mm = None;
+    // The bubbles whose tag a symbol took over, by index into `symbols`.
+    let mut tag_given: HashSet<usize> = HashSet::new();
     if let Some(shape_rules) = &rules.shapes {
         if shape_rules.applies(doc, &rules.layer_prefixes) {
             exploded_pipe_number_mm = shape_rules.pipe_number_mm;
+            // What is written in the bubbles: the bubble drawn at a valve's
+            // actuator names the valve, so these go in with the lettering.
+            let bubble_tags: Vec<BubbleTag> = symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, symbol)| symbol.class.starts_with("bubble"))
+                .filter_map(|(index, symbol)| {
+                    let value = compose_tag(&symbol.inner_text)?;
+                    let (at, r) = (symbol.at, (symbol.bbox.2 - symbol.bbox.0) / 2.0);
+                    let on_rim = |p: &(f64, f64)| {
+                        ((p.0 - at.0).hypot(p.1 - at.1) - r).abs() <= BUBBLE_TOUCH_MM * upm
+                    };
+                    // Where the strokes drawn from the rim end: on whatever
+                    // layer they are, a leader from a bubble points at what
+                    // the bubble names.
+                    let leads = lines
+                        .iter()
+                        .filter_map(|(_, a, b)| match (on_rim(a), on_rim(b)) {
+                            (true, false) => Some(*b),
+                            (false, true) => Some(*a),
+                            _ => None,
+                        })
+                        .collect();
+                    Some(BubbleTag {
+                        symbol: index,
+                        at,
+                        r,
+                        leads,
+                        value,
+                    })
+                })
+                .collect();
+            let mut kept_out = excluded_handles.clone();
+            kept_out.extend(frame_handles.iter().copied());
             let found = exploded_symbols(
                 doc,
                 upm,
@@ -561,10 +677,18 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
                 &ExplodedExclusions {
                     circles: &used_circles,
                     process_circles: &process_circles,
-                    handles: &excluded_handles,
+                    handles: &kept_out,
+                    frames: &frames,
                 },
                 &lettering,
                 &mut taken_text,
+                &bubble_tags,
+            );
+            tag_given.extend(
+                found
+                    .named_by_bubble
+                    .iter()
+                    .map(|&bubble| bubble_tags[bubble].symbol),
             );
             let symbol_offset = symbols.len();
             ports.extend(
@@ -635,6 +759,7 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             let prefix = format!("{letters}-");
             for (j, other) in symbols.iter().enumerate() {
                 if other.class.starts_with("bubble")
+                    && !tag_given.contains(&j)
                     && other.tag.as_ref().is_some_and(|t| t.starts_with(&prefix))
                 {
                     let d = (other.at.0 - symbol.at.0).hypot(other.at.1 - symbol.at.1);
@@ -664,6 +789,7 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             symbols[i].tag_handles = vec![lettering[key].handle];
             lettering[key].value.clone()
         } else {
+            tag_given.insert(key - lettering.len());
             symbols[key - lettering.len()]
                 .tag
                 .clone()
@@ -671,6 +797,28 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
         };
         symbols[i].tag = Some(tag);
         symbols[i].tag_distance_mm = Some(d / upm);
+    }
+
+    // ── a bubble that names a valve is the valve's label
+    // The bubble at an actuator carries the valve's tag and nothing of its
+    // own: once a symbol has taken the tag, the bubble is that symbol's
+    // lettering, not a second instrument with the same number. A bubble a
+    // flow meter shares its tag with is the transmitter it says it is, and
+    // stays one -- the rule goes by the function letters.
+    if let Some(rule) = &rules.valve_label {
+        for &bubble in &tag_given {
+            let symbol = &mut symbols[bubble];
+            let names_valve = symbol
+                .tag
+                .as_deref()
+                .and_then(|tag| tag.split('-').next())
+                .is_some_and(|letters| letters.ends_with(rule.letters_end.as_str()));
+            if names_valve {
+                symbol.class = rule.class.clone();
+                symbol.label = rule.label.clone();
+                symbol.color = rule.color;
+            }
+        }
     }
 
     // ── lettering that looks like a tag but found no symbol

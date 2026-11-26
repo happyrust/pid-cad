@@ -211,11 +211,43 @@ pub struct TagClassRule {
     /// Search radius, paper mm; absent = `Rules::radius_mm`. Zero = the
     /// shape is an equipment number this pass cannot pair (a skid's QK
     /// number names an outline too big to be a component): claims nothing.
+    /// Lettering is measured from its anchor to the component's centre; a
+    /// bubble (`written`) from its rim to the component's box.
     #[serde(default)]
     pub radius_mm: Option<f64>,
     /// List lettering of this shape that no component claimed.
     #[serde(default = "default_true")]
     pub report_orphans: bool,
+    /// Where a tag of this shape is written: beside the symbol as lettering
+    /// (the default), or inside a recognised bubble drawn at it (`MOV` over
+    /// `0201101A` reads `MOV-0201101A`). An actuated valve is tagged by the
+    /// bubble at its actuator, not by lettering beside its body.
+    #[serde(default)]
+    pub written: TagWritten,
+}
+
+/// Where the tags of a [`TagClassRule`] are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TagWritten {
+    /// As lettering beside the symbol.
+    #[default]
+    Lettering,
+    /// Inside a bubble drawn at the symbol.
+    Bubble,
+}
+
+/// A bubble whose tag a symbol took over is that symbol's label, and no
+/// instrument of its own, when its function letters end in `letters_end`
+/// (`V`: the bubble at a valve's actuator says which valve it is). It
+/// becomes this class. A bubble whose letters end otherwise -- the `FT` a
+/// flow meter shares its number with -- stays the instrument it is.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LabelBubbleRule {
+    pub class: String,
+    pub label: String,
+    pub color: [u8; 3],
+    pub letters_end: String,
 }
 
 fn default_min_side_mm() -> f64 {
@@ -401,6 +433,9 @@ pub struct Rules {
     pub layer_prefixes: Vec<LayerPrefixRule>,
     pub circles: Vec<CircleRule>,
     pub panel_bubble: Option<PanelBubbleRule>,
+    /// What a bubble becomes once a valve has taken its tag; absent = it
+    /// stays a bubble.
+    pub valve_label: Option<LabelBubbleRule>,
     /// Lettering shapes that name the exploded symbol beside them.
     pub tag_classes: Vec<TagClassRule>,
     pub shapes: Option<ShapeRules>,
@@ -424,6 +459,7 @@ impl Default for Rules {
             layer_prefixes: Vec::new(),
             circles: Vec::new(),
             panel_bubble: None,
+            valve_label: None,
             tag_classes: Vec::new(),
             shapes: None,
             pipes: PipeRules::default(),
@@ -831,5 +867,86 @@ mod tests {
             .tag_classes
             .iter()
             .any(|rule| shape_matches(&rule.shape, "GLV0113403A") && rule.class == "globe-valve"));
+    }
+
+    /// A bubble is a bubble by what is lettered inside it, on the sheets that
+    /// draw their symbols a size or two up as well: 4.8 mm on a refrigeration
+    /// skid's, 5.4 and 6.7 on others. The motor's circle grows with them. An
+    /// empty circle that size is still a pump, and one of 8 mm and more a
+    /// tank; a sheet whose bubbles are that big is drawn to another scale,
+    /// which is `symbol_units_per_mm`'s to find, not a wider rule's.
+    #[test]
+    fn a_bubble_drawn_a_size_up_is_still_a_bubble() {
+        let rules = Rules::builtin();
+        for radius in [4.81, 5.4, 6.74] {
+            assert!(
+                rules
+                    .circle_rule(radius, &words(&["PT", "0103401A"]))
+                    .is_some_and(|c| c.class == "bubble"),
+                "{radius}"
+            );
+        }
+        for radius in [1.0, 2.0, 2.8] {
+            assert!(
+                rules
+                    .circle_rule(radius, &words(&["M"]))
+                    .is_some_and(|c| c.class == "motor"),
+                "{radius}"
+            );
+        }
+        assert!(rules
+            .circle_rule(6.36, &[])
+            .is_some_and(|c| c.class == "pump"));
+        assert!(rules
+            .circle_rule(19.5, &words(&["PG", "34008"]))
+            .is_some_and(|c| c.class == "tank"));
+    }
+
+    /// An actuated valve is tagged by the bubble drawn at its actuator: the
+    /// rules for those tags read bubbles, not lettering, and say what kind of
+    /// valve each function names. The bubble then becomes the valve's label;
+    /// which bubbles do is told by the last of their function letters.
+    #[test]
+    fn a_valve_is_tagged_by_the_bubble_at_its_actuator() {
+        let rules = Rules::builtin();
+        let names = |tag: &str, written: TagWritten| -> Vec<&str> {
+            rules
+                .tag_classes
+                .iter()
+                .filter(|rule| rule.written == written && shape_matches(&rule.shape, tag))
+                .map(|rule| rule.class.as_str())
+                .collect()
+        };
+        for (tag, class) in [
+            ("MOV-0201101A", "evalve"),
+            ("ROV-0103303A", "evalve"),
+            ("XV-0301", "evalve"),
+            ("PV-0201101A", "control-valve"),
+            ("LV-0201401", "control-valve"),
+            ("FV-0112301", "control-valve"),
+            ("PCV-0104701", "control-valve"),
+            ("ESDV-0113101", "shutdown-valve"),
+            ("BDV-0114301", "shutdown-valve"),
+        ] {
+            assert_eq!(names(tag, TagWritten::Bubble), [class], "{tag}");
+        }
+        // Lettered as text, only the loading islands' `XV-0407A` names a valve.
+        assert_eq!(names("XV-0407A", TagWritten::Lettering), ["evalve"]);
+        assert!(names("MOV-0201101A", TagWritten::Lettering).is_empty());
+        // An instrument's bubble names no valve.
+        for tag in ["PT-0201101A", "HS-0301", "FT-0201101A", "PSV-0801401"] {
+            assert!(names(tag, TagWritten::Bubble).is_empty(), "{tag}");
+        }
+        // The reach of a bubble is the clear space to the valve's box.
+        assert!(rules
+            .tag_classes
+            .iter()
+            .filter(|rule| rule.written == TagWritten::Bubble)
+            .all(|rule| rule.radius_mm == Some(6.0) && rule.min_side_mm == 1.5));
+        let label = rules.valve_label.as_ref().expect("the valve's label");
+        assert_eq!(
+            (label.class.as_str(), label.letters_end.as_str()),
+            ("valve-label", "V")
+        );
     }
 }

@@ -1471,7 +1471,7 @@ pub fn recognise_sppid_sheet(
     }
 
     if !symbols.iter().any(|s| s.known) {
-        if let Some(fused) = fuse_legacy_autocad_recognition(doc, map, thresholds, upm) {
+        if let Some(fused) = fuse_legacy_autocad_recognition(doc, map, thresholds) {
             symbols = fused.symbols;
             summary = fused.summary;
             if let Some((segs, labels)) = fused.pipes {
@@ -1505,10 +1505,11 @@ fn fuse_legacy_autocad_recognition(
     doc: &Document,
     map: &LegendClassMap,
     thresholds: ConfidenceThresholds,
-    upm: f64,
 ) -> Option<LegacyFusion> {
     let rules = crate::io::pid_legend::Rules::load();
-    let legacy = crate::io::pid_legend::recognise_with_units(doc, &rules, upm);
+    // At the scale the sheet's symbols are drawn to, which is not always the
+    // scale of its page (`pid_legend::symbol_units_per_mm`).
+    let legacy = crate::io::pid_legend::recognise(doc, &rules);
 
     let mut fused_syms = Vec::new();
     let mut fused_sum = ConfidenceSummary {
@@ -1574,13 +1575,29 @@ fn fuse_legacy_autocad_recognition(
                 None => (None, None, None),
             }
         } else {
-            (ls.tag.clone(), None, None)
+            (
+                ls.tag.as_deref().map(|tag| map.legacy_tag(&ls.class, tag)),
+                None,
+                None,
+            )
         };
 
         let tag_handles: Vec<u64> = if !ls.tag_handles.is_empty() {
             ls.tag_handles.iter().map(|h| h.value()).collect()
-        } else if ls.handles.len() > 1 && ls.source.starts_with("circle") {
-            ls.handles[1..].iter().map(|h| h.value()).collect()
+        } else if ls.source.starts_with("circle") {
+            // A circle's entities are the circle, the lettering inside it
+            // and, for a panel-mounted bubble, the square it sits in. The
+            // tag is the lettering.
+            ls.handles
+                .iter()
+                .filter(|h| {
+                    matches!(
+                        doc.get_entity(**h),
+                        Some(EntityType::Text(_) | EntityType::MText(_))
+                    )
+                })
+                .map(|h| h.value())
+                .collect()
         } else {
             Vec::new()
         };

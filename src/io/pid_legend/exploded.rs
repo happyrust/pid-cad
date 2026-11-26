@@ -186,6 +186,8 @@ struct Loose {
     /// Recognised circles that are instrumentation or actuator marks rather
     /// than process endpoints.
     non_pipe_circles: Vec<(Point, f64)>,
+    /// The squares panel-mounted bubbles sit in.
+    frames: Vec<BBox>,
 }
 
 fn arc_points(c: (f64, f64), r: f64, start: f64, end: f64, n: usize) -> Vec<(f64, f64)> {
@@ -208,6 +210,89 @@ pub(super) struct ExplodedExclusions<'a> {
     pub circles: &'a HashSet<Handle>,
     pub process_circles: &'a HashSet<Handle>,
     pub handles: &'a HashSet<Handle>,
+    /// The squares panel-mounted bubbles sit in, drawing units. Their
+    /// strokes are among `handles`; a stroke that ends on one is a leader.
+    pub frames: &'a [BBox],
+}
+
+/// The tag written inside a recognised bubble, offered to the exploded pass
+/// as lettering is: which symbol the bubble is, where it stands (drawing
+/// units), what it reads.
+pub(super) struct BubbleTag {
+    pub symbol: usize,
+    pub at: Point,
+    /// The bubble's radius, drawing units.
+    pub r: f64,
+    /// Where the bubble's leaders point: the far ends of the straight
+    /// strokes drawn from its rim, drawing units.
+    pub leads: Vec<Point>,
+    pub value: String,
+}
+
+/// What can name a component: a piece of lettering, or a bubble's tag.
+struct Namer<'a> {
+    /// Where it stands, paper mm.
+    at: Point,
+    value: &'a str,
+    /// The lettering's entity. A bubble has none to give: it is a symbol of
+    /// its own, and the caller's to deal with once its tag is taken.
+    handle: Option<Handle>,
+    bubble: bool,
+    /// A bubble's radius, paper mm; 0 for lettering.
+    r: f64,
+    /// Where a bubble's leaders point, paper mm.
+    leads: Vec<Point>,
+}
+
+/// A leader ends in a component's box, or no further than this short of it
+/// (paper mm): on the stem a little above a valve's body.
+const LEADER_END_MM: f64 = 1.5;
+
+impl Namer<'_> {
+    /// Whether a bubble is drawn to a component: a stroke of the component
+    /// ends on the bubble's rim, or a leader from the rim ends in the
+    /// component's box -- at the middle of a ball valve no stroke passes
+    /// through, or on the stem just above the body. That is the bubble
+    /// saying which valve it names.
+    fn drawn_to(&self, component: &Component, prims: &[Prim]) -> bool {
+        if !self.bubble {
+            return false;
+        }
+        let b = component.bbox;
+        let pointed_at = self.leads.iter().any(|p| {
+            p.0 >= b.0 - LEADER_END_MM
+                && p.0 <= b.2 + LEADER_END_MM
+                && p.1 >= b.1 - LEADER_END_MM
+                && p.1 <= b.3 + LEADER_END_MM
+        });
+        pointed_at
+            || component.idxs.iter().any(|&i| {
+                let prim = &prims[i];
+                prim.kind != PrimKind::Circle
+                    && [prim.pts.first(), prim.pts.last()]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| {
+                            ((p.0 - self.at.0).hypot(p.1 - self.at.1) - self.r).abs()
+                                <= BUBBLE_TOUCH_MM
+                        })
+            })
+    }
+
+    /// How far this stands from a component, paper mm. Lettering is
+    /// measured from its anchor to the component's centre, as a tag is
+    /// written against the symbol it names. A bubble is as big as the valve
+    /// it stands at, and stands beside the actuator: what counts there is
+    /// the clear space between its rim and the component's box.
+    fn distance_to(&self, component: &Component) -> f64 {
+        if !self.bubble {
+            return (component.centre.0 - self.at.0).hypot(component.centre.1 - self.at.1);
+        }
+        let b = component.bbox;
+        let dx = (b.0 - self.at.0).max(0.0).max(self.at.0 - b.2);
+        let dy = (b.1 - self.at.1).max(0.0).max(self.at.1 - b.3);
+        (dx.hypot(dy) - self.r).max(0.0)
+    }
 }
 
 fn loose_prims(
@@ -227,6 +312,11 @@ fn loose_prims(
         runs: Vec::new(),
         circles: Vec::new(),
         non_pipe_circles: Vec::new(),
+        frames: excluded
+            .frames
+            .iter()
+            .map(|f| (mm(f.0), mm(f.1), mm(f.2), mm(f.3)))
+            .collect(),
     };
     for entity in doc.model_space_entities() {
         let handle = entity.common().handle;
@@ -417,16 +507,31 @@ fn loose_prims(
     }
     out.pipe_prims = pipe_prims;
     let non_pipe_circles = &out.non_pipe_circles;
+    // On the edge of a panel bubble's square, as on a bubble's rim.
+    let frames = &out.frames;
+    let on_frame = |point: &Point| {
+        frames.iter().any(|&(x0, y0, x1, y1)| {
+            let e = STEM_END_MM;
+            let within =
+                point.0 >= x0 - e && point.0 <= x1 + e && point.1 >= y0 - e && point.1 <= y1 + e;
+            within
+                && ((point.0 - x0).abs() <= e
+                    || (point.0 - x1).abs() <= e
+                    || (point.1 - y0).abs() <= e
+                    || (point.1 - y1).abs() <= e)
+        })
+    };
     let mut instrument: Vec<bool> = out
         .runs
         .iter()
         .map(|run| {
             run.pipe_source
                 && run.ends.iter().any(|point| {
-                    non_pipe_circles.iter().any(|&(centre, radius)| {
-                        ((point.0 - centre.0).hypot(point.1 - centre.1) - radius).abs()
-                            <= STEM_END_MM
-                    })
+                    on_frame(point)
+                        || non_pipe_circles.iter().any(|&(centre, radius)| {
+                            ((point.0 - centre.0).hypot(point.1 - centre.1) - radius).abs()
+                                <= STEM_END_MM
+                        })
                 })
         })
         .collect();
@@ -1060,6 +1165,9 @@ pub(super) struct Exploded {
     pub(super) unknown_locations: BTreeMap<String, Vec<ExceptionLocation>>,
     pub(super) ports: Vec<(usize, Port)>,
     pub(super) pipe_strokes: Vec<pid_pipes::PipeStroke>,
+    /// The bubbles whose tag named a component, as indices into the
+    /// `bubbles` the pass was given.
+    pub(super) named_by_bubble: Vec<usize>,
 }
 
 /// Components of loose geometry, named by the tag beside them or by the
@@ -1072,9 +1180,33 @@ pub(super) fn exploded_symbols(
     excluded: &ExplodedExclusions<'_>,
     lettering: &[Lettering],
     taken_text: &mut [bool],
+    bubbles: &[BubbleTag],
 ) -> Exploded {
     let loose = loose_prims(doc, upm, shape_rules, excluded);
     let prims = loose.prims.as_slice();
+    // Everything that can name a component, the lettering first so that its
+    // indices are the caller's, then the bubbles; `taken` runs alongside.
+    let namers: Vec<Namer<'_>> = lettering
+        .iter()
+        .map(|l| Namer {
+            at: (l.at.0 / upm, l.at.1 / upm),
+            value: l.value.as_str(),
+            handle: Some(l.handle),
+            bubble: false,
+            r: 0.0,
+            leads: Vec::new(),
+        })
+        .chain(bubbles.iter().map(|b| Namer {
+            at: (b.at.0 / upm, b.at.1 / upm),
+            value: b.value.as_str(),
+            handle: None,
+            bubble: true,
+            r: b.r / upm,
+            leads: b.leads.iter().map(|p| (p.0 / upm, p.1 / upm)).collect(),
+        }))
+        .collect();
+    let mut taken: Vec<bool> = taken_text.to_vec();
+    taken.resize(namers.len(), false);
     let mut comps: Vec<Component> = Vec::new();
     let eps = shape_rules.touch_mm;
     let min_strokes = shape_rules.split_min_strokes;
@@ -1113,37 +1245,77 @@ pub(super) fn exploded_symbols(
         if reach <= 0.0 {
             continue;
         }
-        for (k, l) in lettering.iter().enumerate() {
-            if taken_text[k]
-                || !rules.accepts_tag(&l.value)
-                || !shape_matches(&rule.shape, &l.value)
+        for (k, namer) in namers.iter().enumerate() {
+            if taken[k]
+                || namer.bubble != (rule.written == TagWritten::Bubble)
+                || !rules.accepts_tag(namer.value)
+                || !shape_matches(&rule.shape, namer.value)
             {
                 continue;
             }
-            let at = (l.at.0 / upm, l.at.1 / upm);
             for (ci, c) in comps.iter().enumerate() {
                 let (w, h) = c.size();
                 if w < rule.min_side_mm || h < rule.min_side_mm {
                     continue;
                 }
-                let d = (c.centre.0 - at.0).hypot(c.centre.1 - at.1);
-                if d <= reach {
+                // A component its leader runs to is a bubble's however far
+                // off the bubble stands.
+                let d = namer.distance_to(c);
+                if d <= reach || namer.drawn_to(c, prims) {
                     claims.push((d, k, ci, ri));
                 }
             }
         }
     }
     claims.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut text_used = vec![false; lettering.len()];
-    let mut comp_used = vec![false; comps.len()];
+    // First the bubbles that say which valve they name. A bubble's tag goes
+    // to the component the bubble is drawn to -- the leader from its rim --
+    // or to a shape the dictionary knows as the very thing the tag says, the
+    // valve drawn with its actuator. Either is better evidence than being
+    // nearest. Without it, lettering written beside the same valve (a relief
+    // valve's tag under a motorised valve) takes the valve.
+    let own: Vec<usize> = (0..claims.len())
+        .filter(|&e| {
+            let (_, k, ci, ri) = claims[e];
+            namers[k].bubble
+                && (namers[k].drawn_to(&comps[ci], prims)
+                    || comps[ci].named(shape_rules).is_some_and(|named| {
+                        !named.any_tag && named.class == rules.tag_classes[ri].class
+                    }))
+        })
+        .collect();
+    let own_pairs: Vec<(f64, usize, usize)> = own
+        .iter()
+        .map(|&e| (claims[e].0, claims[e].1, claims[e].2))
+        .collect();
+    let first: Vec<usize> = match_pairs(&own_pairs)
+        .into_iter()
+        .map(|p| own[p])
+        .collect();
+    let mut text_first = vec![false; namers.len()];
+    let mut comp_first = vec![false; comps.len()];
+    for &e in &first {
+        text_first[claims[e].1] = true;
+        comp_first[claims[e].2] = true;
+    }
+    // Then the lettering, over the components those bubbles left, as it has
+    // always paired. The bubbles still without a valve come after it and
+    // take what lettering did not: a bubble stands off from its valve, and
+    // being near a neighbouring valve does not outweigh that valve's own tag.
+    let lettered = |e: usize| !namers[claims[e].1].bubble && !comp_first[claims[e].2];
+    let mut text_used = vec![false; namers.len()];
+    let mut comp_used = comp_first.clone();
     // Nearest free pair first, to learn which classes have a symbol on this
     // sheet at all. One none of whose tags finds one (the flame arresters,
     // drawn in pipe-length strokes and filtered out) sits out the pairing
     // below: with no symbol of its own to be had, it could only take another
     // class's.
-    let mut found: HashSet<&str> = HashSet::new();
-    for &(_, k, ci, ri) in &claims {
-        if text_used[k] || comp_used[ci] {
+    let mut found: HashSet<&str> = first
+        .iter()
+        .map(|&e| rules.tag_classes[claims[e].3].class.as_str())
+        .collect();
+    for (e, &(_, k, ci, ri)) in claims.iter().enumerate() {
+        if !lettered(e) || text_used[k] || comp_used[ci] {
             continue;
         }
         text_used[k] = true;
@@ -1162,7 +1334,8 @@ pub(super) fn exploded_symbols(
         .filter(|&e| {
             let (_, _, ci, ri) = claims[e];
             let rule = &rules.tag_classes[ri];
-            found.contains(rule.class.as_str())
+            lettered(e)
+                && found.contains(rule.class.as_str())
                 && !comps[ci]
                     .named(shape_rules)
                     .is_some_and(|named| !named.any_tag && named.class != rule.class)
@@ -1181,24 +1354,44 @@ pub(super) fn exploded_symbols(
     // PSV0407A, lettered beside a valve drawn like the bleed valves) still
     // names it -- the tag is the stronger evidence.
     text_used.fill(false);
-    comp_used.fill(false);
+    comp_used.clone_from(&comp_first);
     for &e in &chosen {
         text_used[claims[e].1] = true;
         comp_used[claims[e].2] = true;
     }
     for (e, &(_, k, ci, _)) in claims.iter().enumerate() {
-        if text_used[k] || comp_used[ci] {
+        if !lettered(e) || text_used[k] || comp_used[ci] {
             continue;
         }
         text_used[k] = true;
         comp_used[ci] = true;
         chosen.push(e);
     }
+    // Last the bubbles still without a valve: the components nothing has
+    // taken and the dictionary does not name as something else, one to one,
+    // least clear space first.
+    let left: Vec<usize> = (0..claims.len())
+        .filter(|&e| {
+            let (_, k, ci, ri) = claims[e];
+            namers[k].bubble
+                && !text_first[k]
+                && !comp_used[ci]
+                && !comps[ci].named(shape_rules).is_some_and(|named| {
+                    !named.any_tag && named.class != rules.tag_classes[ri].class
+                })
+        })
+        .collect();
+    let left_pairs: Vec<(f64, usize, usize)> = left
+        .iter()
+        .map(|&e| (claims[e].0, claims[e].1, claims[e].2))
+        .collect();
+    chosen.extend(match_pairs(&left_pairs).into_iter().map(|p| left[p]));
+    chosen.extend(first.iter().copied());
     // comp -> (rule, text, mm) of its claim, then any further tags.
     let mut claimed: HashMap<usize, (usize, usize, f64, Vec<usize>)> = HashMap::new();
     for e in chosen {
         let (d, k, ci, ri) = claims[e];
-        taken_text[k] = true;
+        taken[k] = true;
         claimed.insert(ci, (ri, k, d, Vec::new()));
     }
     // Tags still free may join an assembly: a long component already claimed
@@ -1208,7 +1401,8 @@ pub(super) fn exploded_symbols(
     if shape_rules.assembly_mm > 0.0 {
         let mut joins: Vec<(f64, usize, usize)> = Vec::new();
         for &(_, k, ci, _) in &claims {
-            if taken_text[k] || !claimed.contains_key(&ci) {
+            // A valve its bubble named carries that one tag.
+            if taken[k] || namers[k].bubble || comp_first[ci] || !claimed.contains_key(&ci) {
                 continue;
             }
             let c = &comps[ci];
@@ -1216,7 +1410,7 @@ pub(super) fn exploded_symbols(
             if longest < shape_rules.assembly_mm {
                 continue;
             }
-            let at = (lettering[k].at.0 / upm, lettering[k].at.1 / upm);
+            let at = namers[k].at;
             let dx = (c.bbox.0 - at.0).max(0.0).max(at.0 - c.bbox.2);
             let dy = (c.bbox.1 - at.1).max(0.0).max(at.1 - c.bbox.3);
             let gap = dx.hypot(dy);
@@ -1226,11 +1420,11 @@ pub(super) fn exploded_symbols(
         }
         joins.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, k, ci) in joins {
-            if taken_text[k] {
+            if taken[k] {
                 continue;
             }
             if let Some(entry) = claimed.get_mut(&ci) {
-                taken_text[k] = true;
+                taken[k] = true;
                 entry.3.push(k);
             }
         }
@@ -1268,12 +1462,12 @@ pub(super) fn exploded_symbols(
         }
         if let Some((ri, k, d, more)) = claimed.get(&ci) {
             let rule = &rules.tag_classes[*ri];
-            let mut tag = lettering[*k].value.clone();
-            let mut tag_handles = vec![lettering[*k].handle];
+            let mut tag = namers[*k].value.to_string();
+            let mut tag_handles: Vec<Handle> = namers[*k].handle.into_iter().collect();
             for &m in more {
                 tag.push_str(" + ");
-                tag.push_str(&lettering[m].value);
-                tag_handles.push(lettering[m].handle);
+                tag.push_str(namers[m].value);
+                tag_handles.extend(namers[m].handle);
             }
             symbols.push((
                 Recognized {
@@ -1407,15 +1601,7 @@ pub(super) fn exploded_symbols(
             handles,
             claim,
             ports: component_ports,
-        } in recovered_symbols(
-            &loose,
-            &in_symbol,
-            rules,
-            shape_rules,
-            lettering,
-            upm,
-            taken_text,
-        ) {
+        } in recovered_symbols(&loose, &in_symbol, rules, shape_rules, &namers, &mut taken) {
             if claim.is_some() || comp.named(shape_rules).is_some() {
                 recovered_symbol_handles.extend(handles.iter().copied());
             }
@@ -1439,13 +1625,13 @@ pub(super) fn exploded_symbols(
                         group: None,
                         known: true,
                         inner_text: Vec::new(),
-                        tag: Some(lettering[k].value.clone()),
+                        tag: Some(namers[k].value.to_string()),
                         tag_distance_mm: Some(d),
                         wants_tag: true,
                         report_untagged: rule.report_orphans,
                         lines: Vec::new(),
                         handles,
-                        tag_handles: vec![lettering[k].handle],
+                        tag_handles: namers[k].handle.into_iter().collect(),
                     },
                     TagRule::default(),
                 ));
@@ -1602,12 +1788,17 @@ pub(super) fn exploded_symbols(
             },
         );
     }
+    taken_text.copy_from_slice(&taken[..lettering.len()]);
+    let named_by_bubble = (0..bubbles.len())
+        .filter(|bubble| taken[lettering.len() + bubble])
+        .collect();
     Exploded {
         symbols,
         unknown,
         unknown_locations,
         ports,
         pipe_strokes,
+        named_by_bubble,
     }
 }
 
@@ -1866,9 +2057,8 @@ fn recovered_symbols(
     in_symbol: &[bool],
     rules: &Rules,
     shape_rules: &ShapeRules,
-    lettering: &[Lettering],
-    upm: f64,
-    taken_text: &mut [bool],
+    namers: &[Namer<'_>],
+    taken: &mut [bool],
 ) -> Vec<RecoveredSymbol> {
     let eps = shape_rules.touch_mm;
     let free: Vec<usize> = (0..loose.prims.len()).filter(|&i| !in_symbol[i]).collect();
@@ -1979,20 +2169,20 @@ fn recovered_symbols(
         if reach <= 0.0 {
             continue;
         }
-        for (k, l) in lettering.iter().enumerate() {
-            if taken_text[k]
-                || !rules.accepts_tag(&l.value)
-                || !shape_matches(&rule.shape, &l.value)
+        for (k, namer) in namers.iter().enumerate() {
+            if taken[k]
+                || namer.bubble != (rule.written == TagWritten::Bubble)
+                || !rules.accepts_tag(namer.value)
+                || !shape_matches(&rule.shape, namer.value)
             {
                 continue;
             }
-            let at = (l.at.0 / upm, l.at.1 / upm);
             for (ci, c) in comps.iter().enumerate() {
                 let (w, h) = c.size();
                 if w < rule.min_side_mm || h < rule.min_side_mm {
                     continue;
                 }
-                let d = (c.centre.0 - at.0).hypot(c.centre.1 - at.1);
+                let d = namer.distance_to(c);
                 if d <= reach {
                     claims.push((d, k, ci, ri));
                 }
@@ -2016,14 +2206,14 @@ fn recovered_symbols(
         .into_iter()
         .map(|p| eligible[p])
         .collect();
-    let mut text_used = vec![false; lettering.len()];
+    let mut text_used = vec![false; namers.len()];
     let mut comp_used = vec![false; comps.len()];
     for &e in &chosen {
         text_used[claims[e].1] = true;
         comp_used[claims[e].2] = true;
     }
     for (e, &(_, k, ci, _)) in claims.iter().enumerate() {
-        if text_used[k] || comp_used[ci] {
+        if namers[k].bubble || text_used[k] || comp_used[ci] {
             continue;
         }
         text_used[k] = true;
@@ -2033,7 +2223,7 @@ fn recovered_symbols(
     let mut taken_comp: Vec<Option<Claim>> = vec![None; comps.len()];
     for e in chosen {
         let (d, k, ci, ri) = claims[e];
-        taken_text[k] = true;
+        taken[k] = true;
         taken_comp[ci] = Some((ri, k, d));
     }
     comps

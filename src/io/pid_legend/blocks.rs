@@ -2,6 +2,8 @@
 //! units it is drawn in, where a block's stem ends, how a bubble's inner
 //! text composes into a tag.
 
+use std::collections::BTreeMap;
+
 use document::entities::Insert;
 use document::{Document, EntityType};
 
@@ -299,6 +301,68 @@ pub fn guess_units_per_mm(doc: &Document) -> f64 {
     }
 }
 
+/// The height most lettering has on a sheet drawn to the usual drafting
+/// sizes, paper mm. The symbol rules were measured on such sheets.
+const USUAL_LETTERING_MM: f64 = 2.0;
+
+/// Lettering whose most common height falls outside this range -- paper mm,
+/// at the units the sheet's extent suggests -- says the sheet is not drawn at
+/// those units: no sheet letters its tags 9 mm high.
+const LETTERING_RANGE_MM: (f64, f64) = (0.7, 6.0);
+
+/// Fewer pieces of lettering than this say nothing about a sheet's scale.
+const LETTERING_SAMPLE: usize = 10;
+
+/// The height most of the sheet's single-line lettering has, drawing units.
+/// Heights are compared to three significant figures, so that 2.0 and
+/// 2.0000001 are one height whatever units the sheet is drawn in; of two
+/// heights equally common, the smaller.
+fn common_lettering_height(doc: &Document) -> Option<f64> {
+    let mut counts: BTreeMap<(i32, i64), usize> = BTreeMap::new();
+    let mut total = 0;
+    for entity in doc.model_space_entities() {
+        let EntityType::Text(text) = entity else {
+            continue;
+        };
+        let height = text.height;
+        if !(sane(height) && height > 0.0) || text.value.trim().is_empty() {
+            continue;
+        }
+        let exponent = height.log10().floor() as i32;
+        let mantissa = (height / 10f64.powi(exponent - 2)).round() as i64;
+        *counts.entry((exponent, mantissa)).or_default() += 1;
+        total += 1;
+    }
+    if total < LETTERING_SAMPLE {
+        return None;
+    }
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|((exponent, mantissa), _)| mantissa as f64 * 10f64.powi(exponent - 2))
+}
+
+/// Drawing units per millimetre of the sheet's *symbols*: what
+/// [`guess_units_per_mm`] says, unless the sheet's lettering shows it is
+/// drawn at another scale altogether. The rules measure symbols in paper
+/// millimetres on the understanding that a sheet letters its tags about 2 mm
+/// high and draws a bubble under a centimetre across. A sheet laid out in
+/// model space to no scale -- lettering 900 units high on an extent of
+/// 80 000, bubbles 39 "mm" across -- keeps those proportions but not those
+/// sizes. There the lettering gives the scale: its most common height is
+/// taken for the usual 2 mm.
+pub fn symbol_units_per_mm(doc: &Document) -> f64 {
+    let page = guess_units_per_mm(doc);
+    match common_lettering_height(doc) {
+        Some(height)
+            if !(LETTERING_RANGE_MM.0..=LETTERING_RANGE_MM.1).contains(&(height / page)) =>
+        {
+            height / USUAL_LETTERING_MM
+        }
+        _ => page,
+    }
+}
+
 /// A circle's inner lettering as a tag, when it has the two parts of one: a
 /// line of capitals and a line of digits (optionally suffixed, `0320A`)
 /// become `HS-0320A`. The number runs from three digits to eight: a loop
@@ -474,5 +538,59 @@ mod tests {
         text.alignment_point = Some(Vector3::new(30.0, 40.0, 0.0));
         assert_eq!(read(&text).at, (30.0, 40.0));
         assert!(near(read(&text).mid, (9.0, 23.2)), "{:?}", read(&text).mid);
+    }
+
+    /// A sheet `extent` units across with `pieces` pieces of lettering, all
+    /// `height` high but three that are twice that (a title, a note).
+    fn lettered_sheet(extent: f64, height: f64, pieces: usize) -> Document {
+        use document::entities::{Line, Text};
+        use document::types::Vector3;
+        let mut doc = Document::new();
+        doc.add_entity(EntityType::Line(Line::from_points(
+            Vector3::ZERO,
+            Vector3::new(extent, 0.0, 0.0),
+        )))
+        .unwrap();
+        for k in 0..pieces {
+            let at = Vector3::new(k as f64 * 4.0 * height, 5.0 * height, 0.0);
+            let tall = if k < 3 { 2.0 * height } else { height };
+            doc.add_entity(EntityType::Text(
+                Text::with_value("PG", at).with_height(tall),
+            ))
+            .unwrap();
+        }
+        doc
+    }
+
+    /// The symbols of a sheet are measured in the units its extent suggests
+    /// as long as its lettering is a believable height in them. Where it is
+    /// not -- a sheet laid out in model space to no scale, lettered 900 units
+    /// high on 80 000 across, which at a hundred units a millimetre would be
+    /// 9 mm lettering and bubbles 39 mm across -- the lettering gives the
+    /// scale: the height most of it has is taken for 2 mm. The page keeps
+    /// the units of its extent either way.
+    #[test]
+    fn the_lettering_gives_the_scale_of_a_sheet_drawn_to_none() {
+        // An A3 in paper millimetres, lettered 2.5 mm.
+        let paper = lettered_sheet(420.0, 2.5, 40);
+        assert_eq!(guess_units_per_mm(&paper), 1.0);
+        assert_eq!(symbol_units_per_mm(&paper), 1.0);
+        // The same sheet at 1:100, lettered 264 units: 2.64 mm.
+        let hundredths = lettered_sheet(42_000.0, 264.35, 40);
+        assert_eq!(symbol_units_per_mm(&hundredths), 100.0);
+        // The small lettering of an A2 reduced, and the large of a skid
+        // maker's sheet: both believable, both left alone.
+        assert_eq!(symbol_units_per_mm(&lettered_sheet(594.0, 1.41, 40)), 1.0);
+        assert_eq!(symbol_units_per_mm(&lettered_sheet(1426.0, 3.6, 40)), 1.0);
+        // Laid out to no scale.
+        let unscaled = lettered_sheet(80_000.0, 900.0, 40);
+        assert_eq!(guess_units_per_mm(&unscaled), 100.0);
+        assert_eq!(symbol_units_per_mm(&unscaled), 450.0);
+        // The few taller pieces do not change what most of it is.
+        assert_eq!(common_lettering_height(&unscaled), Some(900.0));
+        // A handful of pieces says nothing about the sheet.
+        let sparse = lettered_sheet(80_000.0, 900.0, 9);
+        assert_eq!(common_lettering_height(&sparse), None);
+        assert_eq!(symbol_units_per_mm(&sparse), 100.0);
     }
 }

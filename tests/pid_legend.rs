@@ -217,12 +217,22 @@ fn synthetic_sheet_is_recognised_and_tagged_one_to_one() {
     assert!((lower.bbox.0 - 8.75).abs() < 0.01 && (lower.bbox.2 - 11.25).abs() < 0.01);
     assert!((lower.bbox.1 - 9.28).abs() < 0.01 && (lower.bbox.3 - 10.72).abs() < 0.01);
 
-    assert_eq!(count(&recognition, "bubble"), 1);
-    assert_eq!(tags_of(&recognition, "bubble"), ["XV-3101"]);
+    // The XV bubble gave its tag to the motorised valve: it is that valve's
+    // label now, not an instrument with the valve's number.
+    assert_eq!(count(&recognition, "bubble"), 0);
+    assert_eq!(tags_of(&recognition, "valve-label"), ["XV-3101"]);
     assert_eq!(count(&recognition, "evalve"), 1);
     assert_eq!(tags_of(&recognition, "evalve"), ["XV-3101"]);
     assert_eq!(count(&recognition, "bubble-panel"), 1);
     assert_eq!(tags_of(&recognition, "bubble-panel"), ["HS-3101"]);
+    // The panel bubble is its circle, its two lines of lettering and the
+    // four sides of the square it sits in.
+    let panel = recognition
+        .symbols
+        .iter()
+        .find(|s| s.class == "bubble-panel")
+        .unwrap();
+    assert_eq!(panel.handles.len(), 7, "{:?}", panel.handles);
     assert_eq!(count(&recognition, "tank"), 1);
     assert_eq!(tags_of(&recognition, "tank"), ["TD-0201"]);
 
@@ -1768,6 +1778,307 @@ fn a_gauge_leader_does_not_take_the_header_it_taps() {
     );
 }
 
+/// A panel-mounted bubble is a circle in a square with a line across it. The
+/// square and the line are strokes of the bubble: they are among its
+/// entities, each bubble's its own though two squares share a side, and they
+/// are no shape of their own. A stroke that ends on the square is a signal
+/// line, as one that ends on a bubble's rim is, with whatever hangs off it;
+/// the header below is the only pipe on the sheet. A square drawn as a block
+/// reference -- a block the rules do not count a symbol -- frames its bubble
+/// just the same and is among the bubble's entities.
+#[test]
+fn a_panel_bubbles_square_is_its_own_and_a_stroke_off_it_is_a_leader() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    ball_valve(&mut doc, 20.0, 20.0, |point| point);
+    ball_valve(&mut doc, 80.0, 20.0, |point| point);
+    doc.add_entity(layered(text("BV0301", 18.0, 22.5), "DEVICE"))
+        .unwrap();
+    doc.add_entity(layered(text("BV0302", 78.0, 22.5), "DEVICE"))
+        .unwrap();
+    doc.add_entity(layered(line(21.4, 20.0, 78.6, 20.0), "0"))
+        .unwrap();
+    // Two panel bubbles side by side, their squares sharing a side.
+    let mut drawn = Vec::new();
+    for (letters, cx) in [("HS", 50.0), ("ZI", 57.7)] {
+        doc.add_entity(circle(cx, 60.0, 3.85)).unwrap();
+        doc.add_entity(text(letters, cx, 60.8)).unwrap();
+        doc.add_entity(text("0301", cx, 59.0)).unwrap();
+        let square = doc
+            .add_entity(layered(
+                polyline(
+                    &[
+                        (cx - 3.85, 56.15),
+                        (cx + 3.85, 56.15),
+                        (cx + 3.85, 63.85),
+                        (cx - 3.85, 63.85),
+                    ],
+                    true,
+                ),
+                "0",
+            ))
+            .unwrap();
+        let across = doc
+            .add_entity(layered(line(cx - 3.85, 60.0, cx + 3.85, 60.0), "0"))
+            .unwrap();
+        drawn.push((format!("{letters}-0301"), square, across));
+    }
+    // A signal line off the first square's lower side, 2 mm along from where
+    // the circle touches it, and another hanging off that one.
+    doc.add_entity(layered(line(52.0, 56.15, 52.0, 40.0), "0"))
+        .unwrap();
+    doc.add_entity(layered(line(52.0, 45.0, 70.0, 45.0), "0"))
+        .unwrap();
+    // A third bubble whose square is a block reference.
+    define_block(
+        &mut doc,
+        "SQUARE",
+        vec![
+            line(-3.85, -3.85, 3.85, -3.85),
+            line(3.85, -3.85, 3.85, 3.85),
+            line(3.85, 3.85, -3.85, 3.85),
+            line(-3.85, 3.85, -3.85, -3.85),
+        ],
+    );
+    doc.add_entity(circle(90.0, 60.0, 3.85)).unwrap();
+    doc.add_entity(text("PIC", 90.0, 60.8)).unwrap();
+    doc.add_entity(text("0301", 90.0, 59.0)).unwrap();
+    let boxed = doc.add_entity(insert("SQUARE", 90.0, 60.0, "0")).unwrap();
+
+    let mut rules = Rules::builtin();
+    rules.ignore_blocks.push("SQUARE".to_string());
+    let recognition = pid_legend::recognise(&doc, &rules);
+    assert_eq!(
+        tags_of(&recognition, "bubble-panel"),
+        ["HS-0301", "PIC-0301", "ZI-0301"]
+    );
+    let in_a_block = recognition
+        .symbols
+        .iter()
+        .find(|s| s.tag.as_deref() == Some("PIC-0301"))
+        .unwrap();
+    assert!(
+        in_a_block.handles.contains(&boxed) && in_a_block.handles.len() == 4,
+        "{:?}",
+        in_a_block.handles
+    );
+    for (tag, square, across) in &drawn {
+        let bubble = recognition
+            .symbols
+            .iter()
+            .find(|s| s.tag.as_deref() == Some(tag.as_str()))
+            .unwrap_or_else(|| panic!("no bubble {tag}"));
+        assert!(
+            bubble.handles.contains(square) && bubble.handles.contains(across),
+            "{tag}: {:?}",
+            bubble.handles
+        );
+        // The circle, two pieces of lettering, the square, the line across.
+        assert_eq!(bubble.handles.len(), 5, "{tag}: {:?}", bubble.handles);
+    }
+    assert!(
+        recognition
+            .symbols
+            .iter()
+            .all(|s| !pid_legend::is_shape_class(&s.class)),
+        "{:?}",
+        recognition.symbols
+    );
+    assert!(recognition.unknown_shapes.is_empty());
+    assert_eq!(
+        recognition.pipes.runs.len(),
+        1,
+        "the lines off the square are not pipe: {:?}",
+        recognition.pipes.runs
+    );
+    assert!((recognition.pipes.runs[0].length_mm - 57.2).abs() < 0.01);
+}
+
+/// A valve body the size the gas storage sheets draw one in a line a bubble
+/// names: the bowtie at twice the size, four touching lines 4.8 x 2.4 mm
+/// about (x, y).
+fn valve_body(doc: &mut Document, x: f64, y: f64) -> Vec<Handle> {
+    [
+        ((-2.4, -1.2), (-2.4, 1.2)),
+        ((-2.4, 1.2), (2.4, -1.2)),
+        ((2.4, -1.2), (2.4, 1.2)),
+        ((2.4, 1.2), (-2.4, -1.2)),
+    ]
+    .into_iter()
+    .map(|(a, b): ((f64, f64), (f64, f64))| {
+        doc.add_entity(layered(line(x + a.0, y + a.1, x + b.0, y + b.1), "DEVICE"))
+            .unwrap()
+    })
+    .collect()
+}
+
+/// A bubble lettered `letters` over `number`, `r` in radius, with a leader
+/// from its rim to `lead` when one is given. The leader is drawn on the
+/// annotation layer, which the symbol pass does not read.
+fn valve_bubble(
+    doc: &mut Document,
+    at: (f64, f64),
+    r: f64,
+    letters: &str,
+    number: &str,
+    lead: Option<(f64, f64)>,
+) {
+    doc.add_entity(circle(at.0, at.1, r)).unwrap();
+    doc.add_entity(text(letters, at.0, at.1 + 0.8)).unwrap();
+    doc.add_entity(text(number, at.0, at.1 - 1.0)).unwrap();
+    if let Some(lead) = lead {
+        let away = ((lead.0 - at.0).hypot(lead.1 - at.1)).max(1e-9);
+        let rim = (
+            at.0 + r * (lead.0 - at.0) / away,
+            at.1 + r * (lead.1 - at.1) / away,
+        );
+        doc.add_entity(layered(line(rim.0, rim.1, lead.0, lead.1), "BZC"))
+            .unwrap();
+    }
+}
+
+/// A motorised valve as the gas storage sheets draw it: a plain valve body in
+/// the line, a stem up to the motor's circle, and beside the motor a bubble
+/// lettered `MOV` over the loop number, a thin leader from it to the body.
+/// The bubble names the valve: the body becomes a motorised valve carrying
+/// the bubble's tag, the bubble that valve's label and no instrument. That
+/// holds though a relief valve's tag is lettered nearer the body than
+/// anything else is -- the leader is the better evidence -- and that tag,
+/// with no valve of its own drawn, is reported as lost rather than given the
+/// valve.
+#[test]
+fn a_bubble_drawn_to_a_valve_names_it_and_becomes_its_label() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    let body = valve_body(&mut doc, 20.0, 20.0);
+    doc.add_entity(layered(line(5.0, 20.0, 17.6, 20.0), "0"))
+        .unwrap();
+    doc.add_entity(layered(line(22.4, 20.0, 40.0, 20.0), "0"))
+        .unwrap();
+    // Stem and motor.
+    doc.add_entity(layered(line(20.0, 20.0, 20.0, 25.0), "0"))
+        .unwrap();
+    doc.add_entity(circle(20.0, 27.0, 2.0)).unwrap();
+    doc.add_entity(text("M", 20.0, 27.0)).unwrap();
+    // The bubble beside the motor, its leader to the body's near corner.
+    valve_bubble(
+        &mut doc,
+        (26.5, 27.5),
+        3.85,
+        "MOV",
+        "0201101A",
+        Some((22.4, 21.2)),
+    );
+    // A relief valve's tag lettered right beside the body.
+    doc.add_entity(layered(text("PSV0301", 17.0, 22.5), "DEVICE"))
+        .unwrap();
+
+    let recognition = pid_legend::recognise(&doc, &Rules::builtin());
+    assert_eq!(tags_of(&recognition, "evalve"), ["MOV-0201101A"]);
+    let valve = recognition
+        .symbols
+        .iter()
+        .find(|s| s.class == "evalve")
+        .unwrap();
+    assert!(
+        valve.handles.len() == body.len() && body.iter().all(|h| valve.handles.contains(h)),
+        "the valve is the body's four strokes: {:?}",
+        valve.handles
+    );
+    assert!(
+        valve.tag_handles.is_empty(),
+        "the tag's lettering is the bubble's, a symbol of its own"
+    );
+    assert_eq!(tags_of(&recognition, "valve-label"), ["MOV-0201101A"]);
+    assert_eq!(count(&recognition, "bubble"), 0);
+    assert_eq!(count(&recognition, "motor"), 1);
+    assert_eq!(count(&recognition, "relief-valve"), 0);
+    assert_eq!(
+        recognition.orphan_tags.get("安全阀").map(Vec::as_slice),
+        Some(&["PSV0301".to_string()][..]),
+        "{:?}",
+        recognition.orphan_tags
+    );
+
+    // Without the rule that says what such a bubble becomes it stays a
+    // bubble; the valve has its tag all the same.
+    let mut plain = Rules::builtin();
+    plain.valve_label = None;
+    let kept = pid_legend::recognise(&doc, &plain);
+    assert_eq!(tags_of(&kept, "evalve"), ["MOV-0201101A"]);
+    assert_eq!(tags_of(&kept, "bubble"), ["MOV-0201101A"]);
+    assert_eq!(count(&kept, "valve-label"), 0);
+}
+
+/// A bubble with no leader names the valve it stands at by standing there:
+/// within 6 mm of clear space between its rim and the valve's box. It comes
+/// after the lettering -- the ball valve beside it keeps the tag lettered
+/// against it though the bubble stands nearer that valve than its own -- and
+/// takes what the lettering left. A bubble further off than that names
+/// nothing and stays the instrument it looks like; so does an instrument's
+/// bubble however near a valve it stands.
+#[test]
+fn a_bubble_with_no_leader_takes_the_valve_lettering_left() {
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    // A lettered ball valve and, 16 mm along the line, a control valve's body.
+    valve_body(&mut doc, 20.0, 20.0);
+    doc.add_entity(layered(text("BV0301", 18.0, 22.5), "DEVICE"))
+        .unwrap();
+    let body = valve_body(&mut doc, 36.0, 20.0);
+    doc.add_entity(layered(line(22.4, 20.0, 33.6, 20.0), "0"))
+        .unwrap();
+    // The level valve's bubble between them, a little nearer the ball valve:
+    // 2.8 mm clear of its box, 3.6 mm clear of the control valve's.
+    valve_bubble(&mut doc, (27.5, 25.5), 3.85, "LV", "0301", None);
+    // A pressure valve's bubble 30 mm from any valve.
+    valve_bubble(&mut doc, (80.0, 60.0), 3.85, "PV", "0302", None);
+    // A gauge's bubble hard by a third valve, which is lettered nothing.
+    valve_body(&mut doc, 120.0, 20.0);
+    valve_bubble(&mut doc, (120.0, 26.0), 3.85, "PG", "0303", None);
+
+    // No dictionary: the three bodies are shapes nothing names.
+    let mut rules = Rules::builtin();
+    rules.shapes.as_mut().unwrap().dictionary.clear();
+    let recognition = pid_legend::recognise(&doc, &rules);
+    assert_eq!(tags_of(&recognition, "ball-valve"), ["BV0301"]);
+    let lettered = recognition
+        .symbols
+        .iter()
+        .find(|s| s.tag.as_deref() == Some("BV0301"))
+        .unwrap();
+    assert!((lettered.at.0 - 20.0).abs() < 0.01, "{lettered:?}");
+    assert_eq!(tags_of(&recognition, "control-valve"), ["LV-0301"]);
+    let valve = recognition
+        .symbols
+        .iter()
+        .find(|s| s.class == "control-valve")
+        .unwrap();
+    assert!(valve.handles.iter().all(|h| body.contains(h)), "{valve:?}");
+    let gap = valve.tag_distance_mm.unwrap();
+    assert!((gap - 3.61).abs() < 0.05, "clear space, rim to box: {gap}");
+    assert_eq!(tags_of(&recognition, "valve-label"), ["LV-0301"]);
+    assert_eq!(tags_of(&recognition, "bubble"), ["PG-0303", "PV-0302"]);
+    // The third body took no tag: a gauge's bubble names no valve.
+    assert!(
+        recognition
+            .symbols
+            .iter()
+            .all(|s| (s.at.0 - 120.0).abs() > 0.01 || s.class == "bubble"),
+        "{:?}",
+        recognition.symbols
+    );
+}
+
 /// A pipe drawn as one polyline round its corners: from a valve along, up
 /// and along again to the next valve. Each straight piece of it is pipe and
 /// the three are one run, lettered. A closed polyline is a box -- a skid's
@@ -3005,8 +3316,15 @@ fn cpecc_sheets_every_symbol_is_known_and_every_valve_has_its_own_tag() {
             expected.tanks,
             "{name}: every tank numbered"
         );
+        // The XV bubble at a motorised valve is that valve's label once the
+        // valve has its tag; the other field bubbles are instruments.
         assert_eq!(
-            count(&recognition, "bubble"),
+            count(&recognition, "valve-label"),
+            expected.evalve,
+            "{name}: every motorised valve's bubble is its label"
+        );
+        assert_eq!(
+            count(&recognition, "bubble") + count(&recognition, "valve-label"),
             expected.field_bubbles,
             "{name}"
         );
@@ -3016,7 +3334,9 @@ fn cpecc_sheets_every_symbol_is_known_and_every_valve_has_its_own_tag() {
             "{name}"
         );
         assert_eq!(
-            tags_of(&recognition, "bubble").len() + tags_of(&recognition, "bubble-panel").len(),
+            tags_of(&recognition, "bubble").len()
+                + tags_of(&recognition, "valve-label").len()
+                + tags_of(&recognition, "bubble-panel").len(),
             expected.field_bubbles + expected.panel_bubbles,
             "{name}: every bubble reads its own lettering"
         );
@@ -3365,10 +3685,22 @@ fn cpecc_exploded_sheets_read_every_bubble_and_name_the_tagged_valves() {
             "{file}: {:?}",
             recognition.unknown_blocks
         );
-        let all_bubbles = count(&recognition, "bubble") + count(&recognition, "bubble-panel");
+        // The bubble at an actuated valve -- XV at a motorised valve, FV at a
+        // control valve -- is that valve's label once the valve has its tag;
+        // the rest are instruments.
+        let labels = count(&recognition, "valve-label");
+        assert_eq!(
+            labels,
+            evalves + count(&recognition, "control-valve"),
+            "{file}: every actuated valve's bubble is its label"
+        );
+        let all_bubbles =
+            count(&recognition, "bubble") + count(&recognition, "bubble-panel") + labels;
         assert_eq!(all_bubbles, bubbles, "{file}: bubbles");
         assert_eq!(
-            tags_of(&recognition, "bubble").len() + tags_of(&recognition, "bubble-panel").len(),
+            tags_of(&recognition, "bubble").len()
+                + tags_of(&recognition, "bubble-panel").len()
+                + tags_of(&recognition, "valve-label").len(),
             bubbles,
             "{file}: every bubble reads its lettering"
         );

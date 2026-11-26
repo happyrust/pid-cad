@@ -1,5 +1,5 @@
 {
-  "_comment": "P&ID legend recognition rules (io::pid_legend). Compiled in as the default; OCS_PID_LEGEND_RULES=<path> overrides at run time. Colours are RGB. Tag shapes: 9 = digit, ? = capital letter, * = anything from here on (leading * = anything before), other characters literal; tag.shapes adds alternative accepted shapes to tag.shape, and tag.min_chars overrides the global minimum for that class. Distances are paper millimetres; the sheet's units-per-mm is detected from its drawn extent. A sheet's symbols are looked for among its loose strokes when it draws on one of shapes.layers_any, and, with shapes.sheets_without_block_layers, also when it draws on none of the layer_prefixes layers. shapes.dictionary names a shape by its id or by its family (~ and eight digits: the shape whatever its size, as the UNKNOWN SHAPE report gives both); the id is looked up first. A dictionary entry with any_tag is a shape several classes are drawn with: a tag of any class may claim it, and its class is what it is without one. On exploded sheets, shapes.pipe_layers adds process-pipe source layers to shapes.layers_any and shapes.pipe_number_mm overrides pipes.number_mm. Circle rules are tried in order; 'inner' is what must be lettered inside ('tag' = capitals + number, 'empty' = nothing), 'inner_is' lists exact values. Unclaimed tag-shaped lettering is sorted into range annotations (XV-0407A～0409A, checked member by member), duplicates (a symbol already carries the value; 'orphans.claimed_elsewhere' keeps them among the orphans instead) and orphans; a tag rule's 'report_orphans' turns the whole listing off for its class, 'report_untagged' says whether the untagged symbols' positions are listed (default: same as report_orphans).",
+  "_comment": "P&ID legend recognition rules (io::pid_legend). Compiled in as the default; OCS_PID_LEGEND_RULES=<path> overrides at run time. Colours are RGB. Tag shapes: 9 = digit, ? = capital letter, * = anything from here on (leading * = anything before), other characters literal; tag.shapes adds alternative accepted shapes to tag.shape, and tag.min_chars overrides the global minimum for that class. Distances are paper millimetres; the sheet's units-per-mm is detected from its drawn extent, or from the height of its lettering when that shows the sheet is drawn to no usual scale. A sheet's symbols are looked for among its loose strokes when it draws on one of shapes.layers_any, and, with shapes.sheets_without_block_layers, also when it draws on none of the layer_prefixes layers. shapes.dictionary names a shape by its id or by its family (~ and eight digits: the shape whatever its size, as the UNKNOWN SHAPE report gives both); the id is looked up first. A dictionary entry with any_tag is a shape several classes are drawn with: a tag of any class may claim it, and its class is what it is without one. On exploded sheets, shapes.pipe_layers adds process-pipe source layers to shapes.layers_any and shapes.pipe_number_mm overrides pipes.number_mm. Circle rules are tried in order; 'inner' is what must be lettered inside ('tag' = capitals + number, 'empty' = nothing), 'inner_is' lists exact values. Unclaimed tag-shaped lettering is sorted into range annotations (XV-0407A～0409A, checked member by member), duplicates (a symbol already carries the value; 'orphans.claimed_elsewhere' keeps them among the orphans instead) and orphans; a tag rule's 'report_orphans' turns the whole listing off for its class, 'report_untagged' says whether the untagged symbols' positions are listed (default: same as report_orphans). A tag_classes entry with 'written': 'bubble' takes its tags from inside recognised bubbles instead of from lettering: the bubble drawn at a valve's actuator names the valve, and radius_mm is then the clear space between the bubble's rim and the symbol's box. valve_label is what such a bubble becomes once a symbol has taken its tag, when its function letters end in letters_end: the valve's label, not an instrument of its own.",
   "radius_mm": 15.0,
   "label_mm": 1.3,
   "pad_mm": 0.5,
@@ -31,12 +31,13 @@
   "circles": [
     { "class": "tank", "label": "储罐", "color": [0, 120, 255], "radius_mm": [8.0, 60.0], "tag": { "shape": "T?-9999", "inner": true } },
     { "class": "pump", "label": "泵", "color": [0, 90, 200], "radius_mm": [4.5, 7.5], "inner": "empty", "tag": { "shape": "P-9999*", "radius_mm": 20.0 } },
-    { "class": "bubble", "label": "仪表圈", "color": [0, 200, 0], "radius_mm": [1.6, 4.4], "inner": "tag", "tag": { "inner": true } },
+    { "class": "bubble", "label": "仪表圈", "color": [0, 200, 0], "radius_mm": [1.6, 7.5], "inner": "tag", "tag": { "inner": true } },
     { "class": "s-point", "label": "S点", "color": [120, 200, 255], "radius_mm": [1.8, 2.4], "inner_is": ["S", "K"], "tag": { "inner": true } },
-    { "class": "motor", "label": "电动执行器", "color": [255, 90, 90], "radius_mm": [0.9, 1.9], "inner_is": ["M"] },
+    { "class": "motor", "label": "电动执行器", "color": [255, 90, 90], "radius_mm": [0.9, 3.2], "inner_is": ["M"] },
     { "class": "drain-point", "label": "D点", "color": [150, 150, 255], "radius_mm": [0.8, 1.0], "inner_is": ["D"] }
   ],
   "panel_bubble": { "from": "bubble", "class": "bubble-panel", "label": "盘装仪表", "color": [0, 120, 60], "min_lines": 3 },
+  "valve_label": { "class": "valve-label", "label": "阀门位号圈", "color": [0, 150, 110], "letters_end": "V" },
   "tag_classes": [
     { "shape": "BV9999*", "class": "ball-valve", "label": "球阀", "color": [255, 170, 0], "radius_mm": 10.0 },
     { "shape": "GV9999*", "class": "gate", "label": "闸阀", "color": [255, 220, 0], "radius_mm": 10.0 },
@@ -51,7 +52,19 @@
     { "shape": "FM9999*", "class": "flow-meter", "label": "流量计", "color": [140, 0, 220], "radius_mm": 10.0 },
     { "shape": "QK-9999*", "class": "skid", "label": "橇块（设备位号）", "color": [0, 180, 180], "radius_mm": 0.0, "report_orphans": false },
     { "shape": "PLV9999*", "class": "plug-valve", "label": "旋塞阀", "color": [230, 190, 60], "radius_mm": 10.0 },
-    { "shape": "IS9999*", "class": "insulating-joint", "label": "绝缘接头", "color": [120, 160, 220], "radius_mm": 10.0 }
+    { "shape": "IS9999*", "class": "insulating-joint", "label": "绝缘接头", "color": [120, 160, 220], "radius_mm": 10.0 },
+    { "shape": "XV-9999*", "class": "evalve", "label": "电动阀", "color": [255, 0, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "MOV-9999*", "class": "evalve", "label": "电动阀", "color": [255, 0, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "ROV-9999*", "class": "evalve", "label": "电动阀", "color": [255, 0, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "GOV-9999*", "class": "evalve", "label": "电动阀", "color": [255, 0, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "ESDV-9999*", "class": "shutdown-valve", "label": "紧急切断阀", "color": [220, 0, 90], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "SDV-9999*", "class": "shutdown-valve", "label": "紧急切断阀", "color": [220, 0, 90], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "BDV-9999*", "class": "shutdown-valve", "label": "紧急切断阀", "color": [220, 0, 90], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "PV-9999*", "class": "control-valve", "label": "调节阀", "color": [255, 60, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "LV-9999*", "class": "control-valve", "label": "调节阀", "color": [255, 60, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "FV-9999*", "class": "control-valve", "label": "调节阀", "color": [255, 60, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "TV-9999*", "class": "control-valve", "label": "调节阀", "color": [255, 60, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" },
+    { "shape": "PCV-9999*", "class": "control-valve", "label": "调节阀", "color": [255, 60, 0], "radius_mm": 6.0, "min_side_mm": 1.5, "written": "bubble" }
   ],
   "pipes": {
     "layer_prefixes": ["PIPE"],
@@ -161,7 +174,11 @@
       "~c18ced60": { "class": "ignore", "label": "流向箭头（实心）", "color": [0, 0, 0] },
       "~a2515270": { "class": "ignore", "label": "采气树上的阀", "color": [0, 0, 0] },
       "~0df3701d": { "class": "ignore", "label": "采气树上的阀", "color": [0, 0, 0] },
-      "~5993f305": { "class": "ignore", "label": "采气树上的阀（内圈）", "color": [0, 0, 0] }
+      "~5993f305": { "class": "ignore", "label": "采气树上的阀（内圈）", "color": [0, 0, 0] },
+      "~be329ecb": { "class": "evalve", "label": "电动阀", "color": [255, 0, 0], "tag": { "bubble": "XV" } },
+      "~9127b36f": { "class": "ball-valve", "label": "球阀", "color": [255, 170, 0], "any_tag": true, "tag": { "shape": "BV9999*", "radius_mm": 10.0 } },
+      "~e56a494b": { "class": "ignore", "label": "联锁菱形（小）", "color": [0, 0, 0] },
+      "~587a4634": { "class": "ignore", "label": "联锁菱形（小）", "color": [0, 0, 0] }
     }
   }
 }
