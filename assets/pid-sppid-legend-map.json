@@ -34,7 +34,11 @@
   "legacy_ignore_classes": [
     "ignore",
     "motor",
-    "eh-switch"
+    "eh-switch",
+    "valve-label"
+  ],
+  "legacy_dashed_tag_classes": [
+    "relief-valve"
   ],
   "legacy_class_map": {
     "ball-valve": {
@@ -131,6 +135,11 @@
       "class": "PIDInlineInstrument",
       "variant_id": "PIDInlineInstrument#07",
       "symbol_path": "Instrumentation\\In-Line\\Control Valves\\LV-Level Control Valve.sym"
+    },
+    "shutdown-valve": {
+      "class": "PIDInlineInstrument",
+      "variant_id": "PIDInlineInstrument#03",
+      "symbol_path": "Instrumentation\\In-Line\\Control Valves\\ESDV-Emergency Stop Valve.sym"
     },
     "relief-valve": {
       "class": "PIDInlineInstrument",

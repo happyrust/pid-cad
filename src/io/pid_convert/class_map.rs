@@ -49,6 +49,11 @@ pub struct LegendMapRules {
     pub layer_class_hints: BTreeMap<String, String>,
     #[serde(default)]
     pub legacy_ignore_classes: Vec<String>,
+    /// Legacy legend classes whose tags SPPID writes with a dash between the
+    /// function letters and the number: a relief valve lettered `PSV0801401`
+    /// on the sheet is `PSV-0801401` there.
+    #[serde(default)]
+    pub legacy_dashed_tag_classes: Vec<String>,
     #[serde(default)]
     pub legacy_class_map: BTreeMap<String, BlockOverrideRule>,
 }
@@ -284,6 +289,31 @@ impl LegendClassMap {
             .legacy_ignore_classes
             .iter()
             .any(|c| c.eq_ignore_ascii_case(key))
+    }
+
+    /// The tag of an `io::pid_legend` symbol as SPPID writes it. For the
+    /// classes in `legacy_dashed_tag_classes`, a tag that is capitals
+    /// followed directly by a digit gets a dash between the two
+    /// (`PSV0801401` -> `PSV-0801401`). Every other tag is as lettered, and
+    /// so is the ` + ` list an assembly of several symbols carries: its
+    /// other tags are other classes'.
+    pub fn legacy_tag(&self, legacy_cls: &str, tag: &str) -> String {
+        let key = legacy_cls.trim();
+        let dashed = self
+            .rules
+            .legacy_dashed_tag_classes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(key));
+        let letters = tag.chars().take_while(|c| c.is_ascii_uppercase()).count();
+        if dashed
+            && letters > 0
+            && !tag.contains(" + ")
+            && tag[letters..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            format!("{}-{}", &tag[..letters], &tag[letters..])
+        } else {
+            tag.to_string()
+        }
     }
 
     /// Map an `io::pid_legend` recognized class (`ball-valve`, `bubble`, `tank`, ...) to SPPID `(class, variant_id, symbol_path)`.
@@ -578,6 +608,50 @@ mod tests {
             }
             other => panic!("expected Unmapped, got {other:?}"),
         }
+    }
+
+    /// What the legend recogniser calls a thing, and what SPPID does. A
+    /// valve named by the bubble at its actuator is an in-line instrument;
+    /// the bubble, once the valve has its tag, is that valve's label and is
+    /// not written as an instrument of its own. An instrument's tag is
+    /// `<letters>-<number>` in SPPID however the sheet letters it: the relief
+    /// valves are lettered without the dash.
+    #[test]
+    fn legacy_legend_classes_map_to_sppid_and_instrument_tags_get_their_dash() {
+        let map = default_legend_class_map();
+        for (legend, sppid) in [
+            ("evalve", "PIDInlineInstrument"),
+            ("control-valve", "PIDInlineInstrument"),
+            ("shutdown-valve", "PIDInlineInstrument"),
+            ("relief-valve", "PIDInlineInstrument"),
+            ("bubble", "PIDInstrument"),
+            ("bubble-panel", "PIDControlSystemFunction"),
+            ("ball-valve", "PIDPipingComponent"),
+        ] {
+            let rule = map
+                .resolve_legacy_class(legend)
+                .unwrap_or_else(|| panic!("{legend} is not mapped"));
+            assert_eq!(rule.class, sppid, "{legend}");
+        }
+        assert!(map
+            .resolve_legacy_class("shutdown-valve")
+            .and_then(|rule| rule.symbol_path.as_deref())
+            .is_some_and(|path| path.ends_with("ESDV-Emergency Stop Valve.sym")));
+        for ignored in ["valve-label", "motor", "ignore"] {
+            assert!(map.is_legacy_ignored(ignored), "{ignored}");
+        }
+        assert!(!map.is_legacy_ignored("bubble"));
+
+        assert_eq!(map.legacy_tag("relief-valve", "PSV0801401"), "PSV-0801401");
+        assert_eq!(map.legacy_tag("relief-valve", "PSV-0801401"), "PSV-0801401");
+        assert_eq!(
+            map.legacy_tag("relief-valve", "PSV0103B + GV0103D～GV0103G"),
+            "PSV0103B + GV0103D～GV0103G"
+        );
+        // A piping component's tag is as lettered: SPPID writes BV0201101A so.
+        assert_eq!(map.legacy_tag("ball-valve", "BV0201101A"), "BV0201101A");
+        assert_eq!(map.legacy_tag("evalve", "MOV-0201101A"), "MOV-0201101A");
+        assert_eq!(map.legacy_tag("relief-valve", "安全阀"), "安全阀");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
