@@ -1,5 +1,6 @@
 //! SmartPlant `.pid` seed-plus-increment CFB writer (`L5` / `#128`..`#130`).
 
+mod border;
 pub mod index;
 pub mod oid;
 pub mod records;
@@ -9,6 +10,7 @@ pub mod styles;
 pub mod surface;
 pub mod verify;
 
+pub use border::drop_template_frame;
 pub use index::{
     apply_increments_to_seed, verify_package_index_consistency, AddedAttributeSpec, AddedLineSpec,
     AddedPolylineSpec, AddedSymbolSpec, AddedTextSpec, IndexCheckReport, PidWriteIncrements,
@@ -23,6 +25,7 @@ pub use seed::{
     list_seeds_in_refdata_zip, load_seed_from_bytes, load_seed_from_path,
     load_seed_from_refdata_zip, set_doc_summary_user_properties, stamp_seed_drawing_identity,
 };
+pub use sheet_table::stated_paper_mm;
 pub use styles::{TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM};
 pub use surface::{inspect_write_surface, WriteDisposition, WriteSurfaceEntry, WriteSurfaceReport};
 pub use verify::{

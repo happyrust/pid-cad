@@ -113,6 +113,10 @@ pub struct PidWriteIncrements {
     pub texts: Vec<AddedTextSpec>,
     pub symbols: Vec<AddedSymbolSpec>,
     pub attributes: Vec<AddedAttributeSpec>,
+    /// 图纸的纸张改成这么大（宽、高，毫米）；不给就留着种子里的纸张。页面跟着原图的图纸走、不用模板的
+    /// 图幅时给（模板自带的图框要先拿掉，见 [`super::drop_template_frame`]）。读图的一方读出来的页面见
+    /// [`super::stated_paper_mm`]。
+    pub paper_mm: Option<(f64, f64)>,
 }
 
 /// Summary of OIDs allocated and records appended during `apply_increments_to_seed`.
@@ -703,6 +707,17 @@ pub fn apply_increments_to_seed(
         .zip(seed.get_stream("/PSMcluster0"))
         .and_then(|(sheet_oid, cluster)| SheetTable::read(&cluster.data, sheet_oid));
     let owner = sheet_table.as_ref().map_or(0, SheetTable::sheet_oid);
+    // 纸张要改就记在图纸记录里；记不上（没有图纸记录、或者记录里读不出纸张）就不写：调用方是按新纸张摆的图
+    if let Some((width_mm, height_mm)) = increments.paper_mm {
+        let stated = sheet_table
+            .as_mut()
+            .is_some_and(|table| table.set_paper(width_mm, height_mm));
+        if !stated {
+            return Err(format!(
+                "the sheet's record cannot state a paper of {width_mm} x {height_mm} mm"
+            ));
+        }
+    }
     // 各线样式的笔宽，算条目里的半笔宽用
     let line_styles = seed
         .get_stream("/StyleCluster")
@@ -1280,6 +1295,7 @@ mod tests {
                 drawing_no: "SYNTH-01".to_string(),
                 item_tag: Some("BV0201501B".to_string()),
             }],
+            paper_mm: None,
         };
 
         let stats = apply_increments_to_seed(&mut pkg, &inc, None).expect("apply increments");
@@ -1744,6 +1760,71 @@ mod tests {
             .any(|member| member.value == 150 && member.tag == 181));
     }
 
+    /// 给了纸张就改图纸记录里的纸张，连一个对象都不写也改；图纸记录记不上纸张的种子不写，返回错误。
+    #[test]
+    fn the_paper_asked_for_is_stated_on_the_sheet_or_nothing_is_written() {
+        use pid_parse::parsers::sheet_display_order::find_sheet_child_table;
+
+        let mut pkg = seed_with_styles();
+        pkg.replace_stream(
+            "/PSMcluster0",
+            super::super::sheet_table::sample_cluster(&[]),
+        );
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let mut pkg = PidPackage::from_bytes(&bytes).unwrap();
+        let stated = |pkg: &PidPackage| {
+            let cluster = &pkg.get_stream("/PSMcluster0").unwrap().data;
+            let paper = find_sheet_child_table(cluster, 6, |_| true)
+                .and_then(|table| table.paper)
+                .expect("图纸记录里读得出纸张");
+            (paper.width_m, paper.height_m, paper.size_code)
+        };
+        // 加长的 A2：原样写，代号是“自定义”。一个对象都没写，纸张也改了
+        let only_paper = PidWriteIncrements {
+            paper_mm: Some((742.5, 420.0)),
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &only_paper, None).unwrap();
+        assert_eq!(stated(&pkg), (0.7425, 0.42, 0xFFFF_FFFE));
+
+        // 连着写一根线，纸张改成比 A1 大出不到一毫米的：写整数的 A1。读图的一方读出来的纸张就是它
+        let with_a_line = PidWriteIncrements {
+            lines: vec![AddedLineSpec {
+                preferred_oid: Some(150),
+                start_mm: (100.0, 200.0),
+                end_mm: (300.0, 200.0),
+                style_index: 1,
+            }],
+            paper_mm: Some((841.4, 594.3)),
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &with_a_line, None).unwrap();
+        assert_eq!(stated(&pkg), (0.841, 0.594, 35));
+        let read: Vec<(f64, f64, u32)> = pkg
+            .parsed
+            .sheet_display_order
+            .values()
+            .filter_map(|order| order.paper)
+            .map(|paper| (paper.width_m, paper.height_m, paper.size_code))
+            .collect();
+        assert_eq!(read, [(0.841, 0.594, 35)]);
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "{chk:?}");
+
+        // 根对象表里没有图纸记录的种子：纸张记不上，不写
+        let mut bare = minimal_seed();
+        let streams_of = |pkg: &PidPackage| -> Vec<(String, Vec<u8>)> {
+            pkg.streams
+                .iter()
+                .map(|(path, stream)| (path.clone(), stream.data.clone()))
+                .collect()
+        };
+        let before = streams_of(&bare);
+        let refused = apply_increments_to_seed(&mut bare, &with_a_line, None);
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(before, streams_of(&bare));
+    }
+
     /// 编号索引的空闲表里留着前面空出来的编号。调用方指定用其中一个时，它就不再是空着的，要从空闲表里去掉；
     /// 没指定的对象排在发过的编号后面，空闲表里其余的编号原样留着。
     #[test]
@@ -1896,6 +1977,7 @@ mod tests {
                 style_ref: 1,
             }],
             attributes: Vec::new(),
+            paper_mm: None,
         };
 
         let stats = apply_increments_to_seed(&mut pkg, &inc, sym_dir.as_deref()).unwrap();
