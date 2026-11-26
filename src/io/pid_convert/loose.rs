@@ -896,8 +896,9 @@ impl<'a> LooseStrokes<'a> {
     }
 }
 
-/// 新图形从 `first` 起往后编号，编号 8192 个一段。已经有 `named` 个要编，这一段里还能再放多少个，
-/// 留 64 个余量。带进来的普通线条和文字不跨段：模板的分段表只到这一段。
+/// 图纸上的新对象从 `first` 起往后编号，编号 8192 个一段。已经有 `named` 个要编，这一段里还能再放多少个，
+/// 留 64 个余量。带进来的普通线条和文字不跨段：图纸的编号段（模板的簇表里根对象表名下的）只有这一段，
+/// 再往后是样式表的段。
 pub(super) fn oid_room(first: u32, named: usize) -> usize {
     let last = first | 0x1FFF;
     ((last - first) as usize).saturating_sub(named + 64)

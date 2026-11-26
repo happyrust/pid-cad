@@ -14,7 +14,7 @@ pub use index::{
     AddedPolylineSpec, AddedSymbolSpec, AddedTextSpec, IndexCheckReport, PidWriteIncrements,
     PidWriteStats,
 };
-pub use oid::{SeedOidPool, SheetLayerTargets};
+pub use oid::{attribute_oid_segments, sheet_oid_segments, SeedOidPool, SheetLayerTargets};
 pub use records::{
     encode_freeform_attr_row_record, encode_igline2d_record, encode_iglinestring2d_record,
     encode_igsymbol2d_record, encode_igtextbox_record, mm_to_sheet_m, TextAnchor, TextPlacement,

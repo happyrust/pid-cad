@@ -1984,9 +1984,9 @@ pub fn save_author_document_to_dual(
 
     let mut alloc = UidAllocator::new(&opts.plant, doc_name);
     if let Some((ref seed_pkg, _)) = seed_opt {
+        // 新图形的编号排在图纸的编号段里已用编号的后面，和 SPPID 自己存的图一样
         let pool = SeedOidPool::from_seed(seed_pkg);
-        let max_oid = pool.used_oids().iter().copied().max().unwrap_or(99);
-        alloc.reserve_graphic_oids(max_oid.saturating_add(1).max(100), pool.used_oids());
+        alloc.reserve_graphic_oids(pool.next_graphic_oid(), pool.used_oids());
     }
 
     let doc_uid = alloc.alloc_primary_uid(None, &format!("author_doc:{doc_name}"));
@@ -2364,16 +2364,16 @@ pub fn save_author_document_to_dual(
             .map(|handle| handle.value())
             .collect();
         let run_lines: Vec<Stroke> = seg_draws.iter().map(|&(_, a, b)| vec![a, b]).collect();
-        let first_new = SeedOidPool::from_seed(seed_pkg)
-            .used_oids()
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(99)
-            .saturating_add(1)
-            .max(100);
-        let named =
-            2 * inc.symbols.len() + inc.lines.len() + inc.attributes.len() + labels.written();
+        let pool = SeedOidPool::from_seed(seed_pkg);
+        let first_new = pool.next_graphic_oid();
+        let named = 2 * inc.symbols.len()
+            + inc.lines.len()
+            + labels.written()
+            + if pool.attributes_have_own_segment() {
+                0
+            } else {
+                inc.attributes.len()
+            };
         loose = carry_loose(
             &LooseStrokes::new(doc, &paper, &frame, &used, &run_lines),
             &Frame::of_template(seed_pkg, page_mm),

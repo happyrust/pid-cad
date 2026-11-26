@@ -1334,8 +1334,8 @@ pub fn convert_document_to_dual(
 
     let (mut seed_pkg, inferred_tpl) = load_configured_seed(doc, opts)?;
     let pool = SeedOidPool::from_seed(&seed_pkg);
-    let max_seed_oid = pool.used_oids().iter().copied().max().unwrap_or(99);
-    let min_next_oid = max_seed_oid.saturating_add(1).max(100);
+    // 新图形的编号排在图纸的编号段里已用编号的后面，和 SPPID 自己存的图一样；属性行另有自己的段
+    let min_next_oid = pool.next_graphic_oid();
 
     let mut state =
         build_core_conversion(doc, doc_name, opts, Some((min_next_oid, pool.used_oids())))?;
@@ -1478,8 +1478,12 @@ pub fn convert_document_to_dual(
     let named = 2 * inc.symbols.len()
         + inc.lines.len()
         + inc.polylines.len()
-        + inc.attributes.len()
-        + labels.written();
+        + labels.written()
+        + if pool.attributes_have_own_segment() {
+            0
+        } else {
+            inc.attributes.len()
+        };
     let loose = carry_loose(
         &LooseStrokes::new(doc, &paper, &frame, &used, &run_lines),
         &Frame::of_template(&seed_pkg, page_mm),

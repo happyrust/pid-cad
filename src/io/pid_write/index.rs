@@ -23,7 +23,7 @@ use pid_parse::style_link::DocumentStyleTable;
 use pid_parse::{PidPackage, PidWriter, WritePlan};
 use serde::{Deserialize, Serialize};
 
-use super::oid::SeedOidPool;
+use super::oid::{attribute_oid_segments, sheet_oid_segments, SeedOidPool};
 use super::records::{
     build_fallback_jsite_streams, encode_freeform_attr_row_record, encode_igline2d_record,
     encode_iglinestring2d_record, encode_igsymbol2d_record, encode_igtextbox_record,
@@ -137,6 +137,10 @@ pub struct IndexCheckReport {
     /// 图纸流里的活记录，在图纸对象表里没有位置的。根对象表里没有这张图纸的表时不查。
     #[serde(default)]
     pub unlisted_sheet_records: usize,
+    /// 编号不在自己那张表的编号段里的记录：图纸流里的记录不在根对象表的段里，属性行不在属性表的段里。
+    /// 包里没有簇表（读不出哪张表用哪几段）时不查。
+    #[serde(default)]
+    pub misplaced_oids: usize,
     pub decoded_lines: usize,
     pub decoded_polylines: usize,
     pub decoded_texts: usize,
@@ -152,6 +156,7 @@ impl IndexCheckReport {
             && self.layer_count_mismatches.is_empty()
             && self.missing_jsites.is_empty()
             && self.unlisted_sheet_records == 0
+            && self.misplaced_oids == 0
     }
 }
 
@@ -374,7 +379,7 @@ fn resolve_or_clone_symbol_jsite(
         }
     }
 
-    let site_id = pool.alloc_oid(None);
+    let site_id = pool.alloc_oid(None)?;
     let mut loaded_from_sym = None;
 
     if let Some(lib_dir) = sym_library_dir {
@@ -431,10 +436,12 @@ fn resolve_or_clone_symbol_jsite(
     Ok((site_id, def_sheet_oid))
 }
 
+/// `taken` 是这次在这一段里发出去的编号：发出去的编号不能还留在空闲表里。
 fn update_spacemap_segment(
     existing: Option<&[u8]>,
     max_index_used: u16,
     incoming_by_index: &BTreeMap<u16, Vec<(u32, u16)>>,
+    taken: &BTreeSet<u16>,
 ) -> Result<Vec<u8>, String> {
     let required_next = max_index_used
         .checked_add(1)
@@ -468,7 +475,9 @@ fn update_spacemap_segment(
         next_free = required_next;
     }
     // Ensure newly used indices are not left in free_list
-    free_list.retain(|&idx| !incoming_by_index.contains_key(&idx) && idx < next_free);
+    free_list.retain(|&idx| {
+        !incoming_by_index.contains_key(&idx) && !taken.contains(&idx) && idx < next_free
+    });
 
     for (&target_idx, new_edges) in incoming_by_index {
         let slot = entry_map
@@ -665,6 +674,7 @@ pub fn apply_increments_to_seed(
     }
 
     let mut pool = SeedOidPool::from_seed(seed);
+    let seed_oids: BTreeSet<u32> = pool.used_oids().clone();
     let max_pref = increments
         .lines
         .iter()
@@ -717,7 +727,7 @@ pub fn apply_increments_to_seed(
     let mut sym_site_cache: BTreeMap<String, (u32, u32)> = BTreeMap::new();
 
     for ln in &increments.lines {
-        let oid = pool.alloc_oid(ln.preferred_oid);
+        let oid = pool.alloc_oid(ln.preferred_oid)?;
         let rec = encode_igline2d_record(
             oid,
             default_layer,
@@ -739,7 +749,7 @@ pub fn apply_increments_to_seed(
     }
 
     for pl in &increments.polylines {
-        let oid = pool.alloc_oid(pl.preferred_oid);
+        let oid = pool.alloc_oid(pl.preferred_oid)?;
         let verts_m: Vec<(f64, f64)> = pl
             .vertices_mm
             .iter()
@@ -756,7 +766,7 @@ pub fn apply_increments_to_seed(
     }
 
     for tx in &increments.texts {
-        let oid = pool.alloc_oid(tx.preferred_oid);
+        let oid = pool.alloc_oid(tx.preferred_oid)?;
         // 样式表读得出来，文字就引用段落样式；读不出来或者样式那一段满了，用调用方给的编号
         let style_index = match (text_styles.as_mut(), style_segment) {
             (Some(styles), Some(segment)) => styles
@@ -790,7 +800,7 @@ pub fn apply_increments_to_seed(
     }
 
     for sym in &increments.symbols {
-        let oid = pool.alloc_oid(sym.preferred_oid);
+        let oid = pool.alloc_oid(sym.preferred_oid)?;
         let (site_id, def_sheet_oid) = resolve_or_clone_symbol_jsite(
             seed,
             &mut pool,
@@ -857,7 +867,8 @@ pub fn apply_increments_to_seed(
                 attr.described_graphic_oid
             ));
         }
-        let row_oid = pool.alloc_oid(None);
+        // 属性行编在属性表自己的编号段里，不占图纸上对象的编号
+        let row_oid = pool.alloc_attribute_oid()?;
         let mut fields = vec![
             ("ModelID", attr.model_uid.as_str()),
             ("DrawingID", attr.representation_uid.as_str()),
@@ -943,10 +954,17 @@ pub fn apply_increments_to_seed(
             .map(|(&target_oid, edges)| ((target_oid & 0x1FFF) as u16, edges.clone()))
             .collect();
         if !seg_edges.is_empty() || seed.get_stream(&sm_path).is_some() || seg == 0 {
+            let taken: BTreeSet<u16> = pool
+                .used_oids()
+                .difference(&seed_oids)
+                .filter(|oid| (**oid >> 13) == seg)
+                .map(|oid| (oid & 0x1FFF) as u16)
+                .collect();
             let mut new_sm = update_spacemap_segment(
                 seed.get_stream(&sm_path).map(|s| s.data.as_slice()),
                 max_idx,
                 &seg_edges,
+                &taken,
             )?;
             // 样式那一段的简单槽容量跟着新样式对象的个数加：模板里它就是样式表的记录数
             if Some(seg) == style_segment && added_styles > 0 {
@@ -982,6 +1000,15 @@ pub fn verify_package_index_consistency(pkg: &PidPackage) -> Result<IndexCheckRe
     let mut dup_oids: BTreeSet<u32> = BTreeSet::new();
     let mut actual_layer_counts: BTreeMap<u32, u32> = BTreeMap::new();
     let mut referenced_jsites: BTreeSet<u32> = BTreeSet::new();
+    // 各张表用哪几段编号：图纸流里的记录要在根对象表的段里，属性行要在属性表的段里
+    let sheet_segments = sheet_oid_segments(&reparsed);
+    let attribute_segments = attribute_oid_segments(&reparsed);
+    let misplaced = |oid: u32, segments: &Option<Vec<u32>>| {
+        oid > 0
+            && segments
+                .as_ref()
+                .is_some_and(|segments| !segments.contains(&(oid >> 13)))
+    };
 
     for (path, raw) in &reparsed.streams {
         let trimmed = path.trim_start_matches('/');
@@ -1001,6 +1028,7 @@ pub fn verify_package_index_consistency(pkg: &PidPackage) -> Result<IndexCheckRe
                         if oid > 0 && !seen_oids.insert(oid) {
                             dup_oids.insert(oid);
                         }
+                        report.misplaced_oids += usize::from(misplaced(oid, &sheet_segments));
                         if GRAPHIC_LAYER_WRITING_TYPES.contains(&hdr.type_code) && layer_ref > 0 {
                             *actual_layer_counts.entry(layer_ref).or_default() += 1;
                         }
@@ -1033,6 +1061,8 @@ pub fn verify_package_index_consistency(pkg: &PidPackage) -> Result<IndexCheckRe
                             if oid > 0 && !seen_oids.insert(oid) {
                                 dup_oids.insert(oid);
                             }
+                            report.misplaced_oids +=
+                                usize::from(misplaced(oid, &attribute_segments));
                         }
                         if hdr.type_code == 0x0089 && decode_attribute_row(payload).is_some() {
                             report.decoded_attr_rows += 1;
@@ -1603,6 +1633,160 @@ mod tests {
         assert!(reach[0] <= reach[2] && reach[1] <= reach[3], "{reach:?}");
     }
 
+    /// 种子有簇表时，写进图纸的图形和符号的站点编在根对象表的那一段里，属性行编在属性表自己的那一段里，
+    /// 和 SPPID 自己存的图一样；两段的编号索引都对得上。
+    #[test]
+    fn what_is_written_is_numbered_in_the_segment_of_the_table_it_belongs_to() {
+        let mut pkg = seed_with_styles();
+        pkg.replace_stream(
+            "/PSMclustertable",
+            super::super::oid::template_cluster_table(),
+        );
+        // 属性表那一段：没有带引用的条目，用到 12
+        let mut rows = 0x6765_7374u32.to_le_bytes().to_vec();
+        for word in [0u16, 5, 13, 0] {
+            rows.extend_from_slice(&word.to_le_bytes());
+        }
+        pkg.replace_stream("/PSMspacemap/0x00006000", rows);
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let mut pkg = PidPackage::from_bytes(&bytes).unwrap();
+
+        let inc = PidWriteIncrements {
+            lines: vec![AddedLineSpec {
+                preferred_oid: None,
+                start_mm: (10.0, 10.0),
+                end_mm: (80.0, 10.0),
+                style_index: 1,
+            }],
+            texts: vec![AddedTextSpec {
+                preferred_oid: None,
+                text: "PG-0101".to_string(),
+                insertion_mm: (40.0, 14.0),
+                rotation_rad: 0.0,
+                anchor: TextAnchor::Centre,
+                style_index: 4,
+                look: None,
+            }],
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: r"Piping\Valves\Ball Valve.sym".to_string(),
+                insertion_mm: (80.0, 10.0),
+                rotation_rad: 0.0,
+                mirrored: false,
+                scale: 1.0,
+                style_ref: 1,
+            }],
+            attributes: vec![AddedAttributeSpec {
+                described_graphic_oid: 150,
+                model_uid: "AABBCCDDEEFF00112233445566778899".to_string(),
+                representation_uid: "99887766554433221100FFEEDDCCBBAA".to_string(),
+                sppid_class: "PIDPipingComponent".to_string(),
+                drawing_no: "SYNTH-02".to_string(),
+                item_tag: None,
+            }],
+            ..Default::default()
+        };
+        let stats = apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+        // 图纸上的对象和符号的站点都在第 0 段；属性行在第 3 段，接在 12 后面
+        assert_eq!(stats.symbol_oids, vec![150]);
+        assert_eq!(stats.cloned_jsite_ids.len(), 1);
+        for oid in stats
+            .line_oids
+            .iter()
+            .chain(&stats.text_oids)
+            .chain(&stats.symbol_oids)
+            .chain(&stats.cloned_jsite_ids)
+        {
+            assert_eq!(oid >> 13, 0, "图纸上的对象 {oid} 编到了别的段里");
+        }
+        assert_eq!(stats.attribute_row_oids, vec![0x600D]);
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "{chk:?}");
+        assert_eq!(chk.misplaced_oids, 0);
+
+        // 反过来：一条图纸记录编在属性表的段里，检查要指出来
+        let mut wrong = pkg.clone();
+        let stray = owned_by(
+            encode_igline2d_record(0x6100, 8, 1, (0.0, 0.0), (0.01, 0.0)).unwrap(),
+            0,
+        );
+        let sheet = append_to_chain_stream(
+            wrong.get_stream("/Sheet6").map(|s| s.data.as_slice()),
+            &stray,
+        )
+        .unwrap();
+        wrong.replace_stream("/Sheet6", sheet);
+        let chk = verify_package_index_consistency(&wrong).unwrap();
+        assert_eq!(chk.misplaced_oids, 1);
+        assert!(!chk.is_consistent());
+
+        // 属性表那一段只多用了一个编号，里面没有图纸上的对象
+        let row_map =
+            parse_psm_space_map(&pkg.get_stream("/PSMspacemap/0x00006000").unwrap().data).unwrap();
+        assert_eq!(row_map.next_free_index, 14);
+        assert!(row_map.entries.is_empty());
+        // 第 0 段：符号上记着描述它的属性行，站点上记着用它的符号
+        let sheet_map =
+            parse_psm_space_map(&pkg.get_stream("/PSMspacemap/0x00000000").unwrap().data).unwrap();
+        let members_of = |oid: u32| {
+            sheet_map
+                .entries
+                .iter()
+                .find(|entry| u32::from(entry.index) == oid)
+                .map(|entry| entry.members.clone())
+                .unwrap_or_default()
+        };
+        assert!(members_of(150)
+            .iter()
+            .any(|member| member.value == 0x600D && member.tag == 190));
+        assert!(members_of(stats.cloned_jsite_ids[0])
+            .iter()
+            .any(|member| member.value == 150 && member.tag == 181));
+    }
+
+    /// 编号索引的空闲表里留着前面空出来的编号。调用方指定用其中一个时，它就不再是空着的，要从空闲表里去掉；
+    /// 没指定的对象排在发过的编号后面，空闲表里其余的编号原样留着。
+    #[test]
+    fn a_number_handed_out_again_leaves_the_free_list() {
+        let mut pkg = minimal_seed();
+        // 第 0 段发到 186，其中 150–186 又空出来了
+        let mut tseg = 0x6765_7374u32.to_le_bytes().to_vec();
+        for word in [0u16, 4, 187, 37] {
+            tseg.extend_from_slice(&word.to_le_bytes());
+        }
+        for index in 150u16..=186 {
+            tseg.extend_from_slice(&index.to_le_bytes());
+        }
+        pkg.replace_stream("/PSMspacemap/0x00000000", tseg);
+        pkg.replace_stream(
+            "/PSMclustertable",
+            super::super::oid::template_cluster_table(),
+        );
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let mut pkg = PidPackage::from_bytes(&bytes).unwrap();
+
+        let line = |preferred_oid: Option<u32>| AddedLineSpec {
+            preferred_oid,
+            start_mm: (10.0, 10.0),
+            end_mm: (80.0, 10.0),
+            style_index: 1,
+        };
+        let inc = PidWriteIncrements {
+            lines: vec![line(Some(160)), line(None)],
+            ..Default::default()
+        };
+        let stats = apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+        assert_eq!(stats.line_oids, vec![160, 187]);
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "{chk:?}");
+        let map =
+            parse_psm_space_map(&pkg.get_stream("/PSMspacemap/0x00000000").unwrap().data).unwrap();
+        assert_eq!(map.next_free_index, 188);
+        assert_eq!(map.free_list.len(), 36);
+        assert!(!map.free_list.contains(&160));
+        assert!(map.free_list.contains(&150) && map.free_list.contains(&186));
+    }
+
     /// 符号文件有两页，第一页笔画少：本体取笔画多的那一页，和读图的一方画的是同一页；
     /// 那一页的图形接在 `PSMcluster0` 的记录后面，另一页的不带。
     #[test]
@@ -1727,7 +1911,24 @@ mod tests {
             }],
             ..Default::default()
         };
-        apply_increments_to_seed(&mut pkg, &attr_inc, sym_dir.as_deref()).unwrap();
+        let attr_stats = apply_increments_to_seed(&mut pkg, &attr_inc, sym_dir.as_deref()).unwrap();
+        // 新对象各在各的编号段里：图纸上的在根对象表的第 0 段，属性行在属性表的第 3 段
+        for oid in stats
+            .line_oids
+            .iter()
+            .chain(&stats.polyline_oids)
+            .chain(&stats.text_oids)
+            .chain(&stats.symbol_oids)
+            .chain(&stats.cloned_jsite_ids)
+        {
+            assert_eq!(
+                oid >> 13,
+                0,
+                "sheet object {oid} is numbered outside segment 0"
+            );
+        }
+        assert_eq!(attr_stats.attribute_row_oids.len(), 1);
+        assert_eq!(attr_stats.attribute_row_oids[0] >> 13, 3);
 
         let chk = verify_package_index_consistency(&pkg).expect("verify real A1 seed");
         assert!(

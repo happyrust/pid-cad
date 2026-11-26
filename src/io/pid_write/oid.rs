@@ -1,5 +1,9 @@
 //! Persistent-ID (`GraphicOID`) allocator and sheet-layer target resolver
 //! initialized from a seed `PidPackage` (`L5-5` / `#129`).
+//!
+//! 编号 8192 个一段，每一段归一张表用，簇表（`/PSMclustertable`）里记着哪张表用哪几段。SPPID 自己存的图里，
+//! 图纸上的对象和根对象表（`PSMcluster0`）共用根对象表名下的段（第 0 段，满了再开新的），属性行用属性表
+//! （`Unclustered Dynamic Attributes`）自己的段，样式用样式表的段，互不混用。新对象照这个规矩编号。
 
 use std::collections::BTreeSet;
 
@@ -22,6 +26,64 @@ pub struct SeedOidPool {
     next_oid: u32,
     used_oids: BTreeSet<u32>,
     targets: SheetLayerTargets,
+    /// 图纸上的对象用的编号段：簇表里根对象表名下登记的那几段。种子里没有簇表（读不出来）时为空，
+    /// 新对象就排在所有用过的编号后面。
+    graphic_segments: Option<Vec<u32>>,
+    /// 属性行用的编号段：簇表里属性表名下登记的第一段。没有时属性行和图纸上的对象一起排。
+    attribute_segment: Option<u32>,
+}
+
+/// 根对象表和属性表在簇表里的名字。
+const ROOT_CLUSTER_NAME: &str = "PSMcluster0";
+const ATTRIBUTE_CLUSTER_NAME: &str = "Unclustered Dynamic Attributes";
+
+/// 簇表（`/PSMclustertable`）里名字是 `name` 的那张表名下登记的编号段。
+///
+/// 表头 12 字节：`clst`、表的个数、一个字。每张表一条：名字的字节数（UTF-16，连结尾的零）、三个字节、
+/// 段的个数、各段的编号，然后是名字。模板里根对象表名下是第 0 段，SPPID 存的大图里是 0、4、5、6 段；
+/// 属性表名下是第 3 段；图纸流（`Sheet6`）名下没有段，它的对象用根对象表的。
+/// 表不是这个样子、或者里面没有这个名字时返回空。
+pub(super) fn cluster_segments(table: &[u8], name: &str) -> Option<Vec<u32>> {
+    let word = |at: usize| -> Option<u32> {
+        let bytes = table.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    if table.get(..4)? != b"clst" {
+        return None;
+    }
+    let count = word(4)?;
+    let mut at = 12usize;
+    for _ in 0..count {
+        let name_len = usize::try_from(word(at)?).ok()?;
+        let segments = usize::try_from(word(at.checked_add(7)?)?).ok()?;
+        let segments_at = at.checked_add(11)?;
+        let name_at = segments_at.checked_add(segments.checked_mul(4)?)?;
+        let raw = table.get(name_at..name_at.checked_add(name_len)?)?;
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        if String::from_utf16(&units).is_ok_and(|found| found == name) {
+            return (0..segments)
+                .map(|index| word(segments_at + 4 * index))
+                .collect();
+        }
+        at = name_at + name_len;
+    }
+    None
+}
+
+/// 图纸上的对象用的编号段：簇表里根对象表名下登记的那几段。没有簇表、读不出来、或者名下没有段时返回空。
+pub fn sheet_oid_segments(pkg: &PidPackage) -> Option<Vec<u32>> {
+    let table = pkg.get_stream("/PSMclustertable")?;
+    cluster_segments(&table.data, ROOT_CLUSTER_NAME).filter(|segments| !segments.is_empty())
+}
+
+/// 属性行用的编号段：簇表里属性表名下登记的那几段。没有簇表、读不出来、或者名下没有段时返回空。
+pub fn attribute_oid_segments(pkg: &PidPackage) -> Option<Vec<u32>> {
+    let table = pkg.get_stream("/PSMclustertable")?;
+    cluster_segments(&table.data, ATTRIBUTE_CLUSTER_NAME).filter(|segments| !segments.is_empty())
 }
 
 fn collect_chain_oids(data: &[u8], out: &mut BTreeSet<u32>) {
@@ -61,8 +123,11 @@ impl SeedOidPool {
         }
 
         // 2. Top-level PSMspacemap segments (`/PSMspacemap/0x...`)
+        let mut next_free_in: std::collections::BTreeMap<u32, u32> =
+            std::collections::BTreeMap::new();
         for (sm_path, sm) in &seed.parsed.psm_space_maps {
             if let Some(seg) = parse_segment_num_from_spacemap_path(sm_path) {
+                next_free_in.insert(seg, u32::from(sm.next_free_index));
                 let free_set: BTreeSet<u16> = sm.free_list.iter().copied().collect();
                 for idx in 1..sm.next_free_index {
                     if !free_set.contains(&idx) {
@@ -126,6 +191,28 @@ impl SeedOidPool {
             watermark = watermark.max(max_used.saturating_add(1));
         }
 
+        // 4b. 编号段：图纸上的新对象排在根对象表的段里已用编号的后面，属性行排在属性表自己的段里
+        let graphic_segments = sheet_oid_segments(seed);
+        let attribute_segment = attribute_oid_segments(seed)
+            .and_then(|segments| segments.first().copied())
+            .filter(|segment| {
+                graphic_segments
+                    .as_ref()
+                    .is_some_and(|graphic| !graphic.contains(segment))
+            });
+        if let Some(segment) = graphic_segments.as_ref().and_then(|list| list.last()) {
+            // 接在这一段发过的编号后面：编号索引记的“下一个空编号”，和用过的最大编号加一，取大的。
+            // 前面空出来的编号（空闲表里的）不重用。这一段用到头了就落在下一段的开头，取编号时报满
+            let after_used = used_oids
+                .iter()
+                .filter(|oid| **oid >> 13 == *segment)
+                .map(|oid| oid & 0x1FFF)
+                .max()
+                .map_or(1, |max| max + 1);
+            let next_index = after_used.max(next_free_in.get(segment).copied().unwrap_or(1));
+            watermark = (segment << 13) + next_index;
+        }
+
         // 5. Resolve Default and Labels layer OIDs on root `/`
         let mut default_layer_oid = 8u32;
         let mut labels_layer_oid = 12u32;
@@ -153,7 +240,26 @@ impl SeedOidPool {
                 default_layer_oid,
                 labels_layer_oid,
             },
+            graphic_segments,
+            attribute_segment,
         }
+    }
+
+    /// 图纸上下一个新对象的编号：图纸的编号段里，排在已经用过的编号后面。
+    pub fn next_graphic_oid(&self) -> u32 {
+        self.next_oid
+    }
+
+    /// 属性行是不是另有自己的编号段，不占图纸上对象的编号。
+    pub fn attributes_have_own_segment(&self) -> bool {
+        self.attribute_segment.is_some()
+    }
+
+    /// 这个编号在不在图纸的编号段里。种子里没有簇表时不分段，都算在。
+    fn is_graphic_oid(&self, oid: u32) -> bool {
+        self.graphic_segments
+            .as_ref()
+            .is_none_or(|segments| segments.contains(&(oid >> 13)))
     }
 
     pub fn targets(&self) -> &SheetLayerTargets {
@@ -178,27 +284,53 @@ impl SeedOidPool {
         }
     }
 
-    /// Reserve a preferred OID if free, or allocate the next monotonically
-    /// increasing unused OID (`>= 1`, skipping segment-0 index 0 boundaries `(seg << 13)`).
-    pub fn alloc_oid(&mut self, preferred: Option<u32>) -> u32 {
+    /// 图纸上的对象取一个编号：给了想要的编号、它又没被用过就用它，否则接着往后排（跳过每段的第 0 个）。
+    ///
+    /// 种子有簇表时编号只落在图纸的编号段里：想要的编号不在这几段里、或者这一段排满了，返回错误，
+    /// 不往别的表的段里排。
+    pub fn alloc_oid(&mut self, preferred: Option<u32>) -> Result<u32, String> {
         if let Some(p) = preferred {
-            if p > 0 && (p & 0x1FFF) != 0 && self.used_oids.insert(p) {
+            if p > 0 && (p & 0x1FFF) != 0 && !self.used_oids.contains(&p) {
+                if !self.is_graphic_oid(p) {
+                    return Err(format!(
+                        "preferred oid {p} (segment {}) is outside the sheet's oid segments {:?}",
+                        p >> 13,
+                        self.graphic_segments.as_deref().unwrap_or(&[])
+                    ));
+                }
+                self.used_oids.insert(p);
                 if p >= self.next_oid {
                     self.next_oid = p.saturating_add(1);
                 }
-                return p;
+                return Ok(p);
             }
         }
         loop {
+            if !self.is_graphic_oid(self.next_oid) {
+                return Err(format!(
+                    "the sheet's oid segment is full: no oid left before {} for another object",
+                    self.next_oid
+                ));
+            }
             if self.next_oid > 0
                 && (self.next_oid & 0x1FFF) != 0
                 && self.used_oids.insert(self.next_oid)
             {
                 let out = self.next_oid;
                 self.next_oid = self.next_oid.saturating_add(1);
-                return out;
+                return Ok(out);
             }
             self.next_oid = self.next_oid.saturating_add(1);
+        }
+    }
+
+    /// 属性行取一个编号：属性表有自己的编号段时在那一段里接着排，段满了返回错误；没有就和图纸上的对象一起排。
+    pub fn alloc_attribute_oid(&mut self) -> Result<u32, String> {
+        match self.attribute_segment {
+            Some(segment) => self.alloc_in_segment(segment).ok_or_else(|| {
+                format!("the attribute rows' oid segment {segment} is full: no oid left for another row")
+            }),
+            None => self.alloc_oid(None),
         }
     }
 
@@ -220,5 +352,163 @@ impl SeedOidPool {
             .filter(|&id| (id >> 13) == segment)
             .map(|id| (id & 0x1FFF) as u16)
             .max()
+    }
+}
+
+/// 一张簇表，测试用：每张表的名字和它名下的编号段。
+#[cfg(test)]
+pub(super) fn sample_cluster_table(clusters: &[(&str, &[u32])]) -> Vec<u8> {
+    let mut table = b"clst".to_vec();
+    table.extend_from_slice(&(clusters.len() as u32).to_le_bytes());
+    table.extend_from_slice(&0x10u32.to_le_bytes());
+    for (index, (name, segments)) in clusters.iter().enumerate() {
+        let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        table.extend_from_slice(&((units.len() * 2) as u32).to_le_bytes());
+        table.extend_from_slice(&[1, index as u8, 0]);
+        table.extend_from_slice(&(segments.len() as u32).to_le_bytes());
+        for segment in *segments {
+            table.extend_from_slice(&segment.to_le_bytes());
+        }
+        for unit in units {
+            table.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    table
+}
+
+/// 模板那样的簇表：根对象表用第 0 段，样式表第 1 段，属性定义第 2 段，图纸流没有自己的段，属性表第 3 段。
+#[cfg(test)]
+pub(super) fn template_cluster_table() -> Vec<u8> {
+    sample_cluster_table(&[
+        ("PSMcluster0", &[0]),
+        ("StyleCluster", &[1]),
+        ("Dynamic Attributes Metadata", &[2]),
+        ("Sheet6", &[]),
+        ("Unclustered Dynamic Attributes", &[3]),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pid_parse::{PidDocument, PidWriter, RawStream, WritePlan};
+    use std::collections::BTreeMap;
+
+    /// 一段编号索引：没有条目，下一个空编号是 `next`，`free` 是前面空着的编号。
+    fn segment_map(next: u16, free: &[u16]) -> Vec<u8> {
+        let mut map = 0x6765_7374u32.to_le_bytes().to_vec();
+        map.extend_from_slice(&0u16.to_le_bytes());
+        map.extend_from_slice(&4u16.to_le_bytes());
+        map.extend_from_slice(&next.to_le_bytes());
+        map.extend_from_slice(&(free.len() as u16).to_le_bytes());
+        for index in free {
+            map.extend_from_slice(&index.to_le_bytes());
+        }
+        map
+    }
+
+    /// 一个种子：第 0 段发到 186（其中 150–186 又空出来了），第 3 段用到 12。`table` 是它的簇表，没有就不带。
+    fn seed(table: Option<Vec<u8>>) -> PidPackage {
+        let mut streams = BTreeMap::new();
+        let mut put = |path: &str, data: Vec<u8>| {
+            streams.insert(
+                path.to_string(),
+                RawStream {
+                    path: path.to_string(),
+                    data,
+                    modified: false,
+                },
+            );
+        };
+        let mut empty_chain = 0x6C90_F544u32.to_le_bytes().to_vec();
+        empty_chain.extend_from_slice(&0u32.to_le_bytes());
+        put("/Sheet6", empty_chain.clone());
+        put("/Unclustered Dynamic Attributes", empty_chain);
+        let free: Vec<u16> = (150..=186).collect();
+        put("/PSMspacemap/0x00000000", segment_map(187, &free));
+        put("/PSMspacemap/0x00006000", segment_map(13, &[]));
+        if let Some(table) = table {
+            put("/PSMclustertable", table);
+        }
+        let raw = PidPackage::new(None, streams, PidDocument::default());
+        let bytes = PidWriter::write_to_bytes(&raw, &WritePlan::default()).unwrap();
+        PidPackage::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn the_cluster_table_names_the_segments_each_table_numbers_its_objects_in() {
+        let template = template_cluster_table();
+        assert_eq!(cluster_segments(&template, "PSMcluster0"), Some(vec![0]));
+        assert_eq!(cluster_segments(&template, "StyleCluster"), Some(vec![1]));
+        assert_eq!(cluster_segments(&template, "Sheet6"), Some(vec![]));
+        assert_eq!(
+            cluster_segments(&template, "Unclustered Dynamic Attributes"),
+            Some(vec![3])
+        );
+        assert_eq!(cluster_segments(&template, "Sheet7"), None);
+
+        // SPPID 存的大图：根对象表的第 0 段满了以后又开了 4、5、6 三段
+        let grown = sample_cluster_table(&[
+            ("PSMcluster0", &[0, 4, 5, 6]),
+            ("StyleCluster", &[1]),
+            ("Unclustered Dynamic Attributes", &[3]),
+        ]);
+        assert_eq!(
+            cluster_segments(&grown, "PSMcluster0"),
+            Some(vec![0, 4, 5, 6])
+        );
+        assert_eq!(
+            cluster_segments(&grown, "Unclustered Dynamic Attributes"),
+            Some(vec![3])
+        );
+
+        // 不是簇表、或者截断了的，读不出来
+        assert_eq!(cluster_segments(b"not a table", "PSMcluster0"), None);
+        assert_eq!(
+            cluster_segments(&template[..40], "Unclustered Dynamic Attributes"),
+            None
+        );
+    }
+
+    #[test]
+    fn what_goes_on_the_sheet_is_numbered_in_the_sheets_segment_and_a_row_in_the_rows() {
+        let mut pool = SeedOidPool::from_seed(&seed(Some(template_cluster_table())));
+        // 图纸上的新对象接在第 0 段发过的编号后面：不跟在第 3 段的属性行后面，也不重用前面空出来的 150–186
+        assert_eq!(pool.next_graphic_oid(), 187);
+        assert!(pool.attributes_have_own_segment());
+        assert_eq!(pool.alloc_oid(None), Ok(187));
+        assert_eq!(pool.alloc_oid(Some(200)), Ok(200));
+        assert_eq!(pool.alloc_oid(None), Ok(201));
+        // 属性行接在第 3 段用过的编号后面
+        assert_eq!(pool.alloc_attribute_oid(), Ok(0x600D));
+        assert_eq!(pool.alloc_attribute_oid(), Ok(0x600E));
+        assert_eq!(pool.alloc_oid(None), Ok(202));
+        // 想要的编号不在图纸的编号段里，不给
+        assert!(pool.alloc_oid(Some(0x6100)).is_err());
+        assert!(pool.alloc_oid(Some(0x2005)).is_err());
+        // 用过的编号不重用，改排到后面
+        assert_eq!(pool.alloc_oid(Some(187)), Ok(203));
+    }
+
+    #[test]
+    fn a_full_segment_is_an_error_and_not_a_number_from_another_tables_segment() {
+        let mut pool = SeedOidPool::from_seed(&seed(Some(template_cluster_table())));
+        assert_eq!(pool.alloc_oid(Some(0x1FFE)), Ok(0x1FFE));
+        assert_eq!(pool.alloc_oid(None), Ok(0x1FFF));
+        let full = pool.alloc_oid(None);
+        assert!(full.is_err(), "{full:?}");
+        // 属性行有自己的段，不受影响
+        assert_eq!(pool.alloc_attribute_oid(), Ok(0x600D));
+    }
+
+    #[test]
+    fn a_seed_without_a_cluster_table_numbers_everything_after_what_it_holds() {
+        let mut pool = SeedOidPool::from_seed(&seed(None));
+        // 没有簇表可依：新对象和属性行都排在所有用过的编号后面
+        assert_eq!(pool.next_graphic_oid(), 0x600D);
+        assert!(!pool.attributes_have_own_segment());
+        assert_eq!(pool.alloc_oid(None), Ok(0x600D));
+        assert_eq!(pool.alloc_attribute_oid(), Ok(0x600E));
+        assert_eq!(pool.alloc_oid(Some(150)), Ok(150));
     }
 }

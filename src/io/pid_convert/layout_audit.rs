@@ -14,7 +14,7 @@ use document::{Document, EntityType, Handle};
 use pid_parse::parsers::sheet_display_order::sheet_display_order_or_why;
 use pid_parse::parsers::sheet_records::{
     decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
-    decode_igtextboxes, SheetChain,
+    decode_igtextboxes, parse_live_psm_header, SheetChain,
 };
 use pid_parse::style_link::text_styles_for_document;
 use pid_parse::symbol_library::{read_symbol_geometry, SymbolPrimitive};
@@ -25,7 +25,7 @@ use super::loose::{
     arc_stroke, entity_strokes, is_shown, lies_on_runs, Frame, LooseCensus, Stroke,
 };
 use super::sheet_layout::{as_written, symbol_graphic, PlacedLabel, Rect, SourcePaper, LEGIBLE_MM};
-use crate::io::pid_write::load_seed_from_bytes;
+use crate::io::pid_write::{load_seed_from_bytes, sheet_oid_segments};
 
 /// 原图的线每隔这么远取一个点，页面毫米。
 const SOURCE_STEP_MM: f64 = 2.0;
@@ -314,6 +314,10 @@ pub struct ListedAudit {
     pub records: usize,
     /// 其中在图纸的对象表里有位置的：自己列在表里，或者挂在表里列着的对象下面。
     pub listed: usize,
+    /// 其中编号在图纸的编号段里的：簇表里根对象表名下的那几段，SPPID 自己存的图都是这样。
+    /// 图里没有簇表（读不出哪张表用哪几段）时都算在。
+    #[serde(default)]
+    pub in_segment: usize,
 }
 
 /// 一张图导出后的图面和原图比的结果。
@@ -697,13 +701,27 @@ fn read_page(pid_bytes: &[u8], sym_library_dir: Option<&Path>) -> Result<Page, S
         listed: ListedAudit::default(),
     };
     let cluster = pkg.get_stream("/PSMcluster0");
+    let sheet_segments = sheet_oid_segments(&pkg);
     for (path, raw) in &pkg.streams {
         let name = path.trim_start_matches('/');
         if name.contains('/') || !name.starts_with("Sheet") {
             continue;
         }
-        // 这张图纸的记录在它的对象表里有没有位置
-        page.listed.records += SheetChain::walk(&raw.data).live_records;
+        // 这张图纸的记录在它的对象表里有没有位置，编号是不是在图纸的编号段里
+        let walk = SheetChain::walk(&raw.data);
+        page.listed.records += walk.live_records;
+        page.listed.in_segment += walk
+            .starts
+            .iter()
+            .filter_map(|at| parse_live_psm_header(&raw.data, *at))
+            .filter_map(|header| raw.data.get(header.body_start..header.body_start + 4))
+            .map(|oid| u32::from_le_bytes([oid[0], oid[1], oid[2], oid[3]]))
+            .filter(|oid| {
+                sheet_segments
+                    .as_ref()
+                    .is_none_or(|segments| segments.contains(&(oid >> 13)))
+            })
+            .count();
         let sheet_oid = name
             .strip_prefix("Sheet")
             .and_then(|number| number.parse::<u32>().ok());
@@ -2042,9 +2060,10 @@ mod tests {
         texts_turned_kept: usize,
         texts_sized: usize,
         texts_sized_kept: usize,
-        /// 图纸流里的活记录，和其中在图纸对象表里有位置的。
+        /// 图纸流里的活记录，其中在图纸对象表里有位置的，和编号在图纸的编号段里的。
         sheet_records: usize,
         sheet_records_listed: usize,
+        sheet_records_in_segment: usize,
         drawn_symbols: Share,
         drawn_pipes: Share,
         drawn_frame: Share,
@@ -2124,6 +2143,7 @@ mod tests {
                 t.texts_sized_kept += a.texts.sized_kept;
                 t.sheet_records += a.sheet_table.records;
                 t.sheet_records_listed += a.sheet_table.listed;
+                t.sheet_records_in_segment += a.sheet_table.in_segment;
                 add(&mut t.drawn_symbols, &a.coverage.symbols);
                 add(&mut t.drawn_pipes, &a.coverage.pipes);
                 add(&mut t.drawn_frame, &a.coverage.frame);
@@ -2261,11 +2281,11 @@ mod tests {
 
     fn table(rows: &[(String, SheetLayoutAudit)]) -> String {
         let mut out = String::from(
-            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\n",
+            "图纸\t原图图纸mm\t页面mm\t图幅一致\t参照\t符号数\t符号到位\t符号偏差中位mm\t符号大小比中位\t图内比例协调\t图内大小比中位\t相对排布偏差中位mm\t横竖一致/可比\t转角一致/有旋转\t镜像一致/有镜像\t管线折点偏差中位mm\t文字到位/文字数\t文字偏差中位mm\t字高一致/有字高\t符号图形出现率\t管线出现率\t其余图形出现率\t原图文字出现率\t图框标题栏出现率\t带入线条\t带入文字\t放不下没带\t整体偏移mm\t整体大小比\t对象表里有/图纸记录\t编号在图纸段里\n",
         );
         for (sheet, a) in rows {
             out.push_str(&format!(
-                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\n",
+                "{sheet}\t{}x{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}/{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\n",
                 a.paper_mm.0,
                 a.paper_mm.1,
                 a.page_mm.0,
@@ -2303,6 +2323,7 @@ mod tests {
                 a.content_size_ratio.map_or(String::new(), |v| v.to_string()),
                 a.sheet_table.listed,
                 a.sheet_table.records,
+                a.sheet_table.in_segment,
             ));
         }
         out
