@@ -26,7 +26,7 @@ pub use seed::{
     load_seed_from_refdata_zip, set_doc_summary_user_properties, stamp_seed_drawing_identity,
 };
 pub use sheet_table::stated_paper_mm;
-pub use styles::{TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM};
+pub use styles::{LineLook, TextLook, TEXT_HEIGHT_MAX_MM, TEXT_HEIGHT_MIN_MM};
 pub use surface::{inspect_write_surface, WriteDisposition, WriteSurfaceEntry, WriteSurfaceReport};
 pub use verify::{
     repack_pid_bytes_lossless, stamp_pid_summary_probe, verify_passthrough_roundtrip,

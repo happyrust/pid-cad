@@ -1274,12 +1274,14 @@ pub(super) fn carry_loose(
                     start_mm,
                     end_mm,
                     style_index: line_style,
+                    look: None,
                 });
             } else {
                 inc.polylines.push(AddedPolylineSpec {
                     preferred_oid: None,
                     vertices_mm: piece,
                     style_index: line_style,
+                    look: None,
                 });
             }
         }

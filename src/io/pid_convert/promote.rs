@@ -2345,6 +2345,7 @@ pub fn save_author_document_to_dual(
                 start_mm: layout.map(a),
                 end_mm: layout.map(b),
                 style_index: line_style_id,
+                look: None,
             });
             if let Some(item) = item_by_goid.get(&goid) {
                 let rep_uid = rep_uid_map

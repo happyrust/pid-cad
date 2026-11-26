@@ -31,7 +31,7 @@ use super::records::{
 };
 use super::seed::stamp_seed_drawing_identity;
 use super::sheet_table::{EntryPen, Extent, SheetTable, SYMBOL_ENTRY_WORD};
-use super::styles::{TextLook, TextStyles};
+use super::styles::{LineLook, TextLook, TextStyles};
 
 const CHAIN_MAGIC: u32 = 0x6C90_F544;
 const SPACE_MAP_ENTRY_LIVE: u32 = 0x0002_0000;
@@ -51,7 +51,10 @@ pub struct AddedLineSpec {
     pub preferred_oid: Option<u32>,
     pub start_mm: (f64, f64),
     pub end_mm: (f64, f64),
+    /// 图纸的样式表读不出来、或者没给样子时，线记录引用的样式编号。
     pub style_index: u32,
+    /// 这条线的样子：线宽、虚线、颜色。样式表里没有这种样子的线样式就添一个；不给就用 `style_index`。
+    pub look: Option<LineLook>,
 }
 
 /// Polyline primitive (`>= 2` vertices in `mm`) to add onto the sheet.
@@ -59,7 +62,10 @@ pub struct AddedLineSpec {
 pub struct AddedPolylineSpec {
     pub preferred_oid: Option<u32>,
     pub vertices_mm: Vec<(f64, f64)>,
+    /// 图纸的样式表读不出来、或者没给样子时，折线记录引用的样式编号。
     pub style_index: u32,
+    /// 这条折线的样子，和 [`AddedLineSpec::look`] 一样。
+    pub look: Option<LineLook>,
 }
 
 /// Text annotation (`mm` insertion + radians rotation) to add onto the sheet.
@@ -664,6 +670,30 @@ fn placed_extent(body: Extent, matrix: [f64; 4], insertion_m: (f64, f64), scale:
     extent
 }
 
+/// 一条线引用哪个样式、笔有多宽：给了样子、样式表又读得出来，就在样式表里找或添这种样子的线样式；
+/// 没给样子、样式表读不出来、或者样式那一段满了，用调用方给的编号，笔宽返回空（按那个样式的笔宽算）。
+fn styled(
+    styles: &mut Option<TextStyles>,
+    pool: &mut SeedOidPool,
+    look: Option<&LineLook>,
+    stated: u32,
+) -> (u32, Option<EntryPen>) {
+    let (Some(styles), Some(look)) = (styles.as_mut(), look) else {
+        return (stated, None);
+    };
+    let segment = styles.segment();
+    match styles.line_for(look, &mut || pool.alloc_in_segment(segment)) {
+        Some(style) => {
+            let width_m = look
+                .pen_width_mm()
+                .map(|width_mm| width_mm / 1000.0)
+                .or_else(|| styles.normal_line_width_m());
+            (style, width_m.map(EntryPen::Width))
+        }
+        None => (stated, None),
+    }
+}
+
 /// Apply `increments` onto `seed`, synchronizing `/Sheet*`, `/Unclustered Dynamic Attributes`,
 /// `/PSMcluster0` (`JSheetLayer` object counts), `/PSMspacemap/*`, `/JSite*/*`, `/JSitesList`,
 /// and `/\x05DocumentSummaryInformation` Section 2.
@@ -743,10 +773,16 @@ pub fn apply_increments_to_seed(
 
     for ln in &increments.lines {
         let oid = pool.alloc_oid(ln.preferred_oid)?;
+        let (style_index, pen) = styled(
+            &mut text_styles,
+            &mut pool,
+            ln.look.as_ref(),
+            ln.style_index,
+        );
         let rec = encode_igline2d_record(
             oid,
             default_layer,
-            ln.style_index,
+            style_index,
             (mm_to_sheet_m(ln.start_mm.0), mm_to_sheet_m(ln.start_mm.1)),
             (mm_to_sheet_m(ln.end_mm.0), mm_to_sheet_m(ln.end_mm.1)),
         )?;
@@ -755,7 +791,7 @@ pub fn apply_increments_to_seed(
             table.add(
                 oid,
                 extent_of_mm(&[ln.start_mm, ln.end_mm]),
-                pen_of(ln.style_index),
+                pen.unwrap_or_else(|| pen_of(ln.style_index)),
             );
         }
         sheet_appended.extend_from_slice(&rec);
@@ -770,10 +806,20 @@ pub fn apply_increments_to_seed(
             .iter()
             .map(|&(x, y)| (mm_to_sheet_m(x), mm_to_sheet_m(y)))
             .collect();
-        let rec = encode_iglinestring2d_record(oid, default_layer, pl.style_index, &verts_m)?;
+        let (style_index, pen) = styled(
+            &mut text_styles,
+            &mut pool,
+            pl.look.as_ref(),
+            pl.style_index,
+        );
+        let rec = encode_iglinestring2d_record(oid, default_layer, style_index, &verts_m)?;
         let rec = owned_by(rec, owner);
         if let Some(table) = sheet_table.as_mut() {
-            table.add(oid, extent_of_mm(&pl.vertices_mm), pen_of(pl.style_index));
+            table.add(
+                oid,
+                extent_of_mm(&pl.vertices_mm),
+                pen.unwrap_or_else(|| pen_of(pl.style_index)),
+            );
         }
         sheet_appended.extend_from_slice(&rec);
         *layer_deltas.entry(default_layer).or_default() += 1;
@@ -1263,11 +1309,13 @@ mod tests {
                 start_mm: (100.0, 200.0),
                 end_mm: (300.0, 200.0),
                 style_index: 1,
+                look: None,
             }],
             polylines: vec![AddedPolylineSpec {
                 preferred_oid: Some(151),
                 vertices_mm: vec![(300.0, 200.0), (450.0, 200.0), (450.0, 320.0)],
                 style_index: 1,
+                look: None,
             }],
             texts: vec![AddedTextSpec {
                 preferred_oid: Some(152),
@@ -1342,6 +1390,7 @@ mod tests {
                 start_mm: (10.0, 10.0),
                 end_mm: (80.0, 10.0),
                 style_index: 1,
+                look: None,
             }],
             ..Default::default()
         };
@@ -1573,6 +1622,72 @@ mod tests {
         assert_eq!(map.simple_slot_capacity, 13);
     }
 
+    /// 带样子的线引用新添的覆盖样式，读图的一方按它读出线宽和虚线；没给样子的线还是 Normal。
+    /// 新样式对象在样式表那一段里接着编号。
+    #[test]
+    fn a_line_with_a_look_names_an_override_added_to_the_style_table() {
+        use pid_parse::style_link::line_styles_for_document;
+
+        let mut pkg = seed_with_styles();
+        let thick = LineLook {
+            width_mm: Some(0.7),
+            ..LineLook::default()
+        };
+        let dashed = LineLook {
+            width_mm: Some(0.25),
+            dash_mm: vec![4.5, 2.25],
+            colour: None,
+        };
+        let line = |oid: u32, look: Option<LineLook>| AddedLineSpec {
+            preferred_oid: Some(oid),
+            start_mm: (10.0, 10.0),
+            end_mm: (60.0, 10.0),
+            style_index: 1,
+            look,
+        };
+        let inc = PidWriteIncrements {
+            lines: vec![
+                line(150, Some(thick.clone())),
+                line(151, Some(thick)),
+                line(152, None),
+            ],
+            polylines: vec![AddedPolylineSpec {
+                preferred_oid: Some(153),
+                vertices_mm: vec![(10.0, 20.0), (60.0, 20.0), (60.0, 40.0)],
+                style_index: 1,
+                look: Some(dashed),
+            }],
+            ..Default::default()
+        };
+        apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "{chk:?}");
+
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let reread = load_seed_from_bytes(&bytes).unwrap();
+        let styles = line_styles_for_document(&reread.parsed);
+        let read = |oid: u32| {
+            styles
+                .iter()
+                .find(|((_, graphic), _)| *graphic == oid)
+                .map(|(_, style)| *style)
+                .unwrap_or_else(|| panic!("line {oid} has no style"))
+        };
+        assert!((read(150).symbology.width_mm() - 0.7).abs() < 1e-9);
+        assert_eq!(read(150).hop, read(151).hop);
+        assert!(read(150).dash.is_none());
+        assert!((read(152).symbology.width_mm() - 0.35).abs() < 1e-9);
+        let pattern = read(153).dash.expect("画虚线").segments_mm();
+        assert!((pattern[0].abs() - 4.5).abs() < 1e-9 && (pattern[1].abs() - 2.25).abs() < 1e-9);
+        assert!((read(153).symbology.width_mm() - 0.25).abs() < 1e-9);
+
+        // 添了三个样式对象（两个覆盖样式、一个虚线样式），编号接在 0x2005 后面
+        let map = parse_psm_space_map(&reread.get_stream("/PSMspacemap/0x00002000").unwrap().data)
+            .unwrap();
+        assert_eq!(map.next_free_index, 9);
+        assert_eq!(map.simple_slot_capacity, 13);
+    }
+
     /// 写进图纸流的线、折线、字、符号都记着图纸是父对象，按写的先后列在图纸的对象表里，带着各自的
     /// 范围盒；读图的一方拿这张表给每条记录都排得出显示次序。
     #[test]
@@ -1593,11 +1708,13 @@ mod tests {
                 start_mm: (100.0, 200.0),
                 end_mm: (300.0, 200.0),
                 style_index: 1,
+                look: None,
             }],
             polylines: vec![AddedPolylineSpec {
                 preferred_oid: Some(151),
                 vertices_mm: vec![(300.0, 200.0), (350.0, 200.0), (350.0, 250.0)],
                 style_index: 1,
+                look: None,
             }],
             texts: vec![AddedTextSpec {
                 preferred_oid: Some(152),
@@ -1673,6 +1790,7 @@ mod tests {
                 start_mm: (10.0, 10.0),
                 end_mm: (80.0, 10.0),
                 style_index: 1,
+                look: None,
             }],
             texts: vec![AddedTextSpec {
                 preferred_oid: None,
@@ -1794,6 +1912,7 @@ mod tests {
                 start_mm: (100.0, 200.0),
                 end_mm: (300.0, 200.0),
                 style_index: 1,
+                look: None,
             }],
             paper_mm: Some((841.4, 594.3)),
             ..Default::default()
@@ -1851,6 +1970,7 @@ mod tests {
             start_mm: (10.0, 10.0),
             end_mm: (80.0, 10.0),
             style_index: 1,
+            look: None,
         };
         let inc = PidWriteIncrements {
             lines: vec![line(Some(160)), line(None)],
@@ -1948,11 +2068,13 @@ mod tests {
                 start_mm: (120.0, 300.0),
                 end_mm: (280.0, 300.0),
                 style_index: 1,
+                look: None,
             }],
             polylines: vec![AddedPolylineSpec {
                 preferred_oid: None,
                 vertices_mm: vec![(280.0, 300.0), (420.0, 300.0), (420.0, 380.0)],
                 style_index: 1,
+                look: None,
             }],
             texts: vec![AddedTextSpec {
                 preferred_oid: None,

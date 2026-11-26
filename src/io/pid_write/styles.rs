@@ -5,16 +5,28 @@
 //! 段落样式（`JStyleTextPara`）记对齐并指向一个字符样式，文字记录引用的是段落样式；每个
 //! 样式在样式名字表（`JStyleLibrarian`）里有一条，图纸自己建的样式名字是空的，记着它从
 //! 哪个样式改来、被引用了几次。
+//!
+//! 线也一样：模板只带 Normal 一种线样式（0.35 毫米的黑实线）。原图的线有粗有细、有虚有实，照 SPPID
+//! 自己存的图纸的做法，给每种样子添一个盖在 Normal 上的覆盖样式（`JStyleOverride`）：记着它改了线宽、
+//! 颜色、虚线里的哪几项、改成什么。虚线的图案另记在虚线样式（`JStyleSimpleDashType`）里，覆盖样式指向它。
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use pid_parse::parsers::sheet_records::{parse_live_psm_header, SheetChain};
+use pid_parse::parsers::sheet_records::{
+    parse_live_psm_header, SheetChain, PSM_TYPE_CODE_JSTYLE_OVERRIDE,
+};
 use pid_parse::style_link::{
-    DocumentStyleTable, PSM_TYPE_CODE_JSTYLE_LIBRARIAN, PSM_TYPE_CODE_JSTYLE_TEXT_CHAR,
-    PSM_TYPE_CODE_JSTYLE_TEXT_PARA, STYLE_ID_OFFSET, TEXT_CHAR_FONT_NAME_COUNT_OFFSET,
-    TEXT_CHAR_FONT_NAME_OFFSET, TEXT_CHAR_HEIGHT_OFFSET, TEXT_CHAR_WIDTH_OFFSET,
-    TEXT_PARA_CHAR_REFERENCE_OFFSET, TEXT_PARA_HORIZONTAL_ALIGNMENT_OFFSET,
+    DocumentStyleTable, BASE_OBJECT_REFERENCE_OFFSET, DASH_FIT_RATIO_OFFSET,
+    DASH_SEGMENT_COUNT_OFFSET, MAX_DASH_SEGMENTS, OVERRIDE_COLOUR_OFFSET,
+    OVERRIDE_DASH_REFERENCE_OFFSET, OVERRIDE_MASK_OFFSET, OVERRIDE_STATES_COLOUR,
+    OVERRIDE_STATES_DASH, OVERRIDE_STATES_WIDTH, OVERRIDE_WIDTH_OFFSET,
+    PSM_TYPE_CODE_JSTYLE_LIBRARIAN, PSM_TYPE_CODE_JSTYLE_SIMPLE_DASH_TYPE,
+    PSM_TYPE_CODE_JSTYLE_SIMPLE_LINE, PSM_TYPE_CODE_JSTYLE_TEXT_CHAR,
+    PSM_TYPE_CODE_JSTYLE_TEXT_PARA, SIMPLE_LINE_COLOUR_OFFSET, SIMPLE_LINE_WIDTH_OFFSET,
+    STYLE_ID_OFFSET, TEXT_CHAR_FONT_NAME_COUNT_OFFSET, TEXT_CHAR_FONT_NAME_OFFSET,
+    TEXT_CHAR_HEIGHT_OFFSET, TEXT_CHAR_WIDTH_OFFSET, TEXT_PARA_CHAR_REFERENCE_OFFSET,
+    TEXT_PARA_HORIZONTAL_ALIGNMENT_OFFSET,
 };
 
 use super::records::TextAnchor;
@@ -53,6 +65,27 @@ const FONT_NAME_MAX: usize = 31;
 /// 字高的范围，毫米。读图的一方不认这个范围以外的字高。
 pub const TEXT_HEIGHT_MIN_MM: f64 = 0.5;
 pub const TEXT_HEIGHT_MAX_MM: f64 = 20.0;
+/// 线样式、虚线样式两个族在调色板里的标识。覆盖样式登记在它盖的那个样式的族下。
+const LINE_PALETTE: [u8; 16] = [
+    0x20, 0xE4, 0x6F, 0x60, 0x25, 0x00, 0xD0, 0x11, 0xA1, 0xE1, 0x08, 0x00, 0x36, 0xA1, 0xCF, 0x02,
+];
+const DASH_PALETTE: [u8; 16] = [
+    0x30, 0xC0, 0xAD, 0x93, 0xB6, 0x0C, 0xD0, 0x11, 0xB2, 0x9B, 0x08, 0x00, 0x36, 0x22, 0xD7, 0x02,
+];
+/// 覆盖样式的载荷长度，和里面一个记“盖的是线”的字：SPPID 自己存的图里，盖线样式的都是 4。
+const OVERRIDE_LEN: usize = 90;
+const OVERRIDE_KIND_AT: usize = 26;
+const OVERRIDE_KIND_LINE: u32 = 4;
+/// 样式记录里编号前面那个字，模板和 SPPID 自己存的图里都是 1。
+const STYLE_WORD_AT: usize = 12;
+/// 虚线样式里一个总是 1 的字节。
+const DASH_ONE_AT: usize = 29;
+/// 线宽的范围，毫米。
+pub const LINE_WIDTH_MIN_MM: f64 = 0.05;
+pub const LINE_WIDTH_MAX_MM: f64 = 5.0;
+/// 虚线一个周期至少这么长、一段最长这么长，毫米。再密的画出来和实线分不出，再长的不是虚线。
+pub const DASH_PERIOD_MIN_MM: f64 = 0.5;
+pub const DASH_SEGMENT_MAX_MM: f64 = 1000.0;
 
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     data.get(at..at + 2)
@@ -117,6 +150,61 @@ pub struct TextLook {
     pub width_permille: u16,
 }
 
+/// 一条线的样子。三项都不给就是模板里 Normal 的线：0.35 毫米的黑实线。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LineLook {
+    /// 线宽，毫米。
+    pub width_mm: Option<f64>,
+    /// 虚线：一划一空交替的长度，毫米，从划起，段数是双数；零长的划是一个点。空的是实线。
+    pub dash_mm: Vec<f64>,
+    /// 颜色，红绿蓝。
+    pub colour: Option<[u8; 3]>,
+}
+
+/// 取到百分之一毫米，换成微米。
+fn microns(mm: f64) -> i64 {
+    (mm * 100.0).round() as i64 * 10
+}
+
+impl LineLook {
+    /// 写进样式表的线宽，毫米：夹在 [`LINE_WIDTH_MIN_MM`] 和 [`LINE_WIDTH_MAX_MM`] 之间，取到百分之一毫米。
+    /// 没给线宽返回空。
+    pub fn pen_width_mm(&self) -> Option<f64> {
+        self.width_mm
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .map(|width| microns(width.clamp(LINE_WIDTH_MIN_MM, LINE_WIDTH_MAX_MM)) as f64 / 1000.0)
+    }
+
+    /// 写进样式表的虚线图案，各段的长度，微米。画不成虚线的都当实线，返回空：段数是单数或者太多的、
+    /// 有一段是负的或者太长的、空的那段是零长的、一个周期不到 [`DASH_PERIOD_MIN_MM`] 的。
+    fn dash_um(&self) -> Vec<i64> {
+        let dash = &self.dash_mm;
+        let drawable = dash.len() >= 2
+            && dash.len() % 2 == 0
+            && dash.len() <= MAX_DASH_SEGMENTS
+            && dash
+                .iter()
+                .all(|part| part.is_finite() && (0.0..=DASH_SEGMENT_MAX_MM).contains(part));
+        if !drawable {
+            return Vec::new();
+        }
+        let parts: Vec<i64> = dash.iter().map(|part| microns(*part)).collect();
+        let gapless = parts.iter().skip(1).step_by(2).any(|gap| *gap == 0);
+        if gapless || parts.iter().sum::<i64>() < microns(DASH_PERIOD_MIN_MM) {
+            return Vec::new();
+        }
+        parts
+    }
+}
+
+/// 认线的样子用：线宽（微米）、颜色、虚线图案（微米）。和 Normal 一样的那一项是空。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct Pen {
+    width_um: Option<i64>,
+    colour: Option<u32>,
+    dash_um: Vec<i64>,
+}
+
 /// 认字符样式用：字体名（不分大小写）、字高（取到千分之一毫米）、字宽。
 type Face = (String, i64, u16);
 
@@ -144,6 +232,15 @@ pub(super) struct TextStyles {
     refs_at: BTreeMap<u32, usize>,
     char_palette: u16,
     para_palette: u16,
+    /// 线样式、虚线样式两个族在调色板里的序号。名字表里没有这个族就是空，添不了这种样式。
+    line_palette: Option<u16>,
+    dash_palette: Option<u16>,
+    /// Normal 的线样式：样式编号、线宽（微米）、颜色。线的样子都是盖在它上面的。
+    normal_line: Option<(u32, i64, u32)>,
+    /// 线的样子 → 盖在 Normal 上的覆盖样式的编号。
+    pens: BTreeMap<Pen, u32>,
+    /// 虚线图案（各段长度，微米）→ 虚线样式的编号。
+    dashes: BTreeMap<Vec<i64>, u32>,
     /// Normal 的字符样式和段落样式：样式编号、记录载荷。新样式照它们改。
     normal_char: (u32, Vec<u8>),
     normal_para: (u32, Vec<u8>),
@@ -182,6 +279,9 @@ impl TextStyles {
         // 字符样式、段落样式：对象编号、样式编号、载荷的范围
         let mut chars: Vec<(u32, u32, Range<usize>)> = Vec::new();
         let mut paras: Vec<(u32, u32, Range<usize>)> = Vec::new();
+        let mut lines: Vec<(u32, u32, Range<usize>)> = Vec::new();
+        let mut dashed: Vec<(u32, u32, Range<usize>)> = Vec::new();
+        let mut overrides: Vec<(u32, u32, Range<usize>)> = Vec::new();
         for at in walk.starts {
             let Some(header) = parse_live_psm_header(stream, at) else {
                 continue;
@@ -204,6 +304,20 @@ impl TextStyles {
                         paras.push((oid, id, body));
                     }
                 }
+                PSM_TYPE_CODE_JSTYLE_SIMPLE_LINE
+                | PSM_TYPE_CODE_JSTYLE_SIMPLE_DASH_TYPE
+                | PSM_TYPE_CODE_JSTYLE_OVERRIDE => {
+                    let (Some(oid), Some(id)) =
+                        (u32_at(payload, 0), u32_at(payload, STYLE_ID_OFFSET))
+                    else {
+                        continue;
+                    };
+                    match header.type_code {
+                        PSM_TYPE_CODE_JSTYLE_SIMPLE_LINE => lines.push((oid, id, body)),
+                        PSM_TYPE_CODE_JSTYLE_SIMPLE_DASH_TYPE => dashed.push((oid, id, body)),
+                        _ => overrides.push((oid, id, body)),
+                    }
+                }
                 _ => {}
             }
         }
@@ -222,6 +336,8 @@ impl TextStyles {
         };
         let char_palette = palette_of(&CHAR_PALETTE)?;
         let para_palette = palette_of(&PARA_PALETTE)?;
+        let line_palette = palette_of(&LINE_PALETTE);
+        let dash_palette = palette_of(&DASH_PALETTE);
         let entry_count_at = palette_at(palettes);
         let entries = u32_at(names, entry_count_at)?;
         let mut at = entry_count_at + 4;
@@ -269,8 +385,85 @@ impl TextStyles {
         let (normal_font, normal_height_mm, _) = lettered(&normal_char.1)?;
         let normal_alignment = *normal_para.1.get(TEXT_PARA_HORIZONTAL_ALIGNMENT_OFFSET)?;
 
+        // Normal 的线样式，和已经盖在它上面的覆盖样式、已有的虚线样式：同样的样子不再添一遍
+        let normal_line = line_palette.and_then(|palette| {
+            let (id, body) = pick(&lines, palette, SIMPLE_LINE_COLOUR_OFFSET + 4)?;
+            let width_m = f64_at(&body, SIMPLE_LINE_WIDTH_OFFSET)?;
+            let colour = u32_at(&body, SIMPLE_LINE_COLOUR_OFFSET)? & 0x00FF_FFFF;
+            (width_m.is_finite() && width_m > 0.0 && width_m < 1.0)
+                .then(|| (id, microns(width_m * 1000.0), colour))
+        });
+        let mut dashes: BTreeMap<Vec<i64>, u32> = BTreeMap::new();
+        let mut patterns: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
+        for (_, id, body) in &dashed {
+            let payload = &stream[body.clone()];
+            let Some(count) = u16_at(payload, DASH_SEGMENT_COUNT_OFFSET).map(usize::from) else {
+                continue;
+            };
+            let parts: Option<Vec<i64>> = (0..count)
+                .map(|k| {
+                    f64_at(payload, DASH_SEGMENT_COUNT_OFFSET + 2 + 8 * k)
+                        .filter(|part| {
+                            part.is_finite() && part.abs() <= DASH_SEGMENT_MAX_MM / 1000.0
+                        })
+                        .map(|part| microns(part.abs() * 1000.0))
+                })
+                .collect();
+            if let Some(parts) = parts.filter(|parts| !parts.is_empty()) {
+                dashes.entry(parts.clone()).or_insert(*id);
+                patterns.insert(*id, parts);
+            }
+        }
+        let mut pens: BTreeMap<Pen, u32> = BTreeMap::new();
+        for (_, id, body) in &overrides {
+            let payload = &stream[body.clone()];
+            let (Some((normal_id, _, _)), true) = (normal_line, payload.len() >= OVERRIDE_LEN)
+            else {
+                continue;
+            };
+            let mask = u32_at(payload, OVERRIDE_MASK_OFFSET).unwrap_or(u32::MAX);
+            let known = OVERRIDE_STATES_COLOUR | OVERRIDE_STATES_WIDTH | OVERRIDE_STATES_DASH;
+            if u32_at(payload, BASE_OBJECT_REFERENCE_OFFSET) != Some(normal_id)
+                || mask & !known != 0
+            {
+                continue;
+            }
+            let mut pen = Pen::default();
+            if mask & OVERRIDE_STATES_WIDTH != 0 {
+                let Some(width_m) = f64_at(payload, OVERRIDE_WIDTH_OFFSET)
+                    .filter(|width| width.is_finite() && *width > 0.0 && *width < 1.0)
+                else {
+                    continue;
+                };
+                pen.width_um = Some(microns(width_m * 1000.0));
+            }
+            if mask & OVERRIDE_STATES_COLOUR != 0 {
+                let Some(colour) =
+                    u32_at(payload, OVERRIDE_COLOUR_OFFSET).filter(|colour| *colour <= 0x00FF_FFFF)
+                else {
+                    continue;
+                };
+                pen.colour = Some(colour);
+            }
+            if mask & OVERRIDE_STATES_DASH != 0 {
+                match u32_at(payload, OVERRIDE_DASH_REFERENCE_OFFSET) {
+                    // Normal 本来就是实线，“关掉虚线”等于没改
+                    Some(0) => {}
+                    Some(dash) => match patterns.get(&dash) {
+                        Some(parts) => pen.dash_um = parts.clone(),
+                        None => continue,
+                    },
+                    None => continue,
+                }
+            }
+            pens.entry(pen).or_insert(*id);
+        }
+
         let mut oids = BTreeMap::new();
         let mut faces = BTreeMap::new();
+        for (oid, id, _) in lines.iter().chain(&dashed).chain(&overrides) {
+            oids.entry(*id).or_insert(*oid);
+        }
         for (oid, id, body) in &chars {
             oids.entry(*id).or_insert(*oid);
             if let Some((font, height_mm, width)) = lettered(&stream[body.clone()]) {
@@ -304,6 +497,11 @@ impl TextStyles {
             refs_at,
             char_palette,
             para_palette,
+            line_palette,
+            dash_palette,
+            normal_line,
+            pens,
+            dashes,
             normal_char,
             normal_para,
             normal_font,
@@ -334,6 +532,12 @@ impl TextStyles {
     /// Normal 的字高，毫米：没给样子的字就是这么高。
     pub(super) fn normal_height_mm(&self) -> f64 {
         self.normal_height_mm
+    }
+
+    /// Normal 的线样式的线宽，米。样式表里没有 Normal 的线样式返回空。
+    pub(super) fn normal_line_width_m(&self) -> Option<f64> {
+        self.normal_line
+            .map(|(_, width_um, _)| width_um as f64 / 1_000_000.0)
     }
 
     /// 这种样子、从这一头写起的字用哪个段落样式，样式表里没有就添。`look` 为空是模板里 Normal 的字。
@@ -464,11 +668,168 @@ impl TextStyles {
         Some(id)
     }
 
+    /// 这种样子的线用哪个样式，样式表里没有就添：一个盖在 Normal 上的覆盖样式，记着改了线宽、颜色、虚线里的
+    /// 哪几项。和 Normal 一样的线就用 Normal。`alloc` 给新样式对象取编号。样式表里没有 Normal 的线样式、
+    /// 或者样式那一段满了，返回空。
+    pub(super) fn line_for(
+        &mut self,
+        look: &LineLook,
+        alloc: &mut dyn FnMut() -> Option<u32>,
+    ) -> Option<u32> {
+        let (normal_id, normal_um, normal_colour) = self.normal_line?;
+        let pen = Pen {
+            width_um: look
+                .pen_width_mm()
+                .map(microns)
+                .filter(|width| *width != normal_um),
+            colour: look
+                .colour
+                .map(|[r, g, b]| u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
+                .filter(|colour| *colour != normal_colour),
+            dash_um: look.dash_um(),
+        };
+        let id = if pen == Pen::default() {
+            normal_id
+        } else if let Some(id) = self.pens.get(&pen) {
+            *id
+        } else {
+            self.add_override(normal_id, pen, alloc)?
+        };
+        if let Some(oid) = self.oids.get(&id) {
+            *self.uses.entry(*oid).or_default() += 1;
+        }
+        Some(id)
+    }
+
+    /// 添一个盖在 Normal 线样式上的覆盖样式。
+    fn add_override(
+        &mut self,
+        normal_id: u32,
+        pen: Pen,
+        alloc: &mut dyn FnMut() -> Option<u32>,
+    ) -> Option<u32> {
+        let palette = self.line_palette?;
+        let dash_id = if pen.dash_um.is_empty() {
+            None
+        } else {
+            Some(self.dash_type(&pen.dash_um, alloc)?)
+        };
+        let oid = alloc()?;
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1)?;
+
+        let mut body = vec![0u8; OVERRIDE_LEN];
+        put(&mut body, 0, &oid.to_le_bytes());
+        put(&mut body, STYLE_WORD_AT, &1u16.to_le_bytes());
+        put(&mut body, STYLE_ID_OFFSET, &id.to_le_bytes());
+        put(
+            &mut body,
+            BASE_OBJECT_REFERENCE_OFFSET,
+            &normal_id.to_le_bytes(),
+        );
+        put(
+            &mut body,
+            OVERRIDE_KIND_AT,
+            &OVERRIDE_KIND_LINE.to_le_bytes(),
+        );
+        let mut mask = 0u32;
+        if let Some(width_um) = pen.width_um {
+            mask |= OVERRIDE_STATES_WIDTH;
+            let width_m = width_um as f64 / 1_000_000.0;
+            put(&mut body, OVERRIDE_WIDTH_OFFSET, &width_m.to_le_bytes());
+        }
+        if let Some(colour) = pen.colour {
+            mask |= OVERRIDE_STATES_COLOUR;
+            put(&mut body, OVERRIDE_COLOUR_OFFSET, &colour.to_le_bytes());
+        }
+        if let Some(dash_id) = dash_id {
+            mask |= OVERRIDE_STATES_DASH;
+            put(
+                &mut body,
+                OVERRIDE_DASH_REFERENCE_OFFSET,
+                &dash_id.to_le_bytes(),
+            );
+        }
+        put(&mut body, OVERRIDE_MASK_OFFSET, &mask.to_le_bytes());
+
+        self.new_records
+            .extend_from_slice(&record(PSM_TYPE_CODE_JSTYLE_OVERRIDE, &body));
+        self.name_entry(palette, oid, normal_id);
+        self.pens.insert(pen, id);
+        self.oids.insert(id, oid);
+        // Normal 和虚线样式各多了一个引用它的覆盖样式
+        for used in [Some(normal_id), dash_id].into_iter().flatten() {
+            if let Some(used_oid) = self.oids.get(&used) {
+                *self.uses.entry(*used_oid).or_default() += 1;
+            }
+        }
+        Some(id)
+    }
+
+    /// 这种图案的虚线样式，没有就添一个。第一段记成负的；只有一划一空两段的图案，空的那段也记成负的：
+    /// SPPID 自己存的虚线（3.5 / 1.75）和点划线（7 / 1.75 / 0.35 / 1.75）是这样记的。
+    fn dash_type(&mut self, parts: &[i64], alloc: &mut dyn FnMut() -> Option<u32>) -> Option<u32> {
+        if let Some(id) = self.dashes.get(parts) {
+            return Some(*id);
+        }
+        let palette = self.dash_palette?;
+        let oid = alloc()?;
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1)?;
+
+        let mut body = vec![0u8; DASH_SEGMENT_COUNT_OFFSET + 2 + 8 * parts.len()];
+        put(&mut body, 0, &oid.to_le_bytes());
+        put(&mut body, STYLE_WORD_AT, &1u16.to_le_bytes());
+        put(&mut body, STYLE_ID_OFFSET, &id.to_le_bytes());
+        body[DASH_ONE_AT] = 1;
+        put(&mut body, DASH_FIT_RATIO_OFFSET, &0.5f64.to_le_bytes());
+        put(
+            &mut body,
+            DASH_SEGMENT_COUNT_OFFSET,
+            &(parts.len() as u16).to_le_bytes(),
+        );
+        let mut name = String::from("Dash");
+        for (k, part) in parts.iter().enumerate() {
+            let length_m = *part as f64 / 1_000_000.0;
+            let stored = if *part != 0 && (k == 0 || parts.len() == 2) {
+                -length_m
+            } else {
+                length_m
+            };
+            put(
+                &mut body,
+                DASH_SEGMENT_COUNT_OFFSET + 2 + 8 * k,
+                &stored.to_le_bytes(),
+            );
+            name.push_str(&format!(" {}", *part as f64 / 1000.0));
+        }
+
+        self.new_records
+            .extend_from_slice(&record(PSM_TYPE_CODE_JSTYLE_SIMPLE_DASH_TYPE, &body));
+        // 虚线样式在名字表里都有名字：用图案各段的毫米数起名
+        self.named_entry(palette, &name, oid, 0);
+        self.dashes.insert(parts.to_vec(), id);
+        self.oids.insert(id, oid);
+        Some(id)
+    }
+
     /// 名字表里添一条：图纸自己建的样式没有名字，记它的对象编号和它从哪个样式改来。
     fn name_entry(&mut self, palette: u16, oid: u32, made_from: u32) {
+        self.named_entry(palette, "", oid, made_from);
+    }
+
+    /// 名字表里添一条，带名字。
+    fn named_entry(&mut self, palette: u16, name: &str, oid: u32, made_from: u32) {
         self.new_entries.extend_from_slice(&palette.to_le_bytes());
-        // 一个总是 0 的字，然后是名字和路径，都是空的
-        self.new_entries.extend_from_slice(&[0u8; 12]);
+        // 一个总是 0 的字，然后是名字和路径（路径是空的）
+        self.new_entries.extend_from_slice(&0u32.to_le_bytes());
+        let units: Vec<u16> = name.encode_utf16().collect();
+        self.new_entries
+            .extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for unit in units {
+            self.new_entries.extend_from_slice(&unit.to_le_bytes());
+        }
+        self.new_entries.extend_from_slice(&0u32.to_le_bytes());
         // 引用次数写回时再填
         self.new_refs_at.insert(oid, self.new_entries.len());
         self.new_entries.extend_from_slice(&0u32.to_le_bytes());
@@ -520,6 +881,7 @@ impl TextStyles {
 }
 
 /// 模板那样的样式表，测试用：名字表、Normal 的字符样式（Arial 3.175 毫米，编号 4）和段落样式（编号 5）。
+/// 还有 Normal 的线样式（0.35 毫米的黑实线，编号 1）。
 #[cfg(test)]
 pub(super) fn sample_stylecluster() -> Vec<u8> {
     use pid_parse::style_link::{
@@ -531,8 +893,8 @@ pub(super) fn sample_stylecluster() -> Vec<u8> {
     put(&mut names, 0, &0x2000u32.to_le_bytes());
     names.extend_from_slice(&5u16.to_le_bytes());
     for family in [
-        [0x11u8; 16],
-        [0x12; 16],
+        DASH_PALETTE,
+        LINE_PALETTE,
         [0x13; 16],
         CHAR_PALETTE,
         PARA_PALETTE,
@@ -540,8 +902,8 @@ pub(super) fn sample_stylecluster() -> Vec<u8> {
         names.extend_from_slice(&family);
         names.extend_from_slice(&[0u8; LIBRARIAN_PALETTE_LEN - 16]);
     }
-    names.extend_from_slice(&2u32.to_le_bytes());
-    for (palette, oid) in [(3u16, 0x2004u32), (4, 0x2005)] {
+    names.extend_from_slice(&3u32.to_le_bytes());
+    for (palette, oid) in [(1u16, 0x2001u32), (3, 0x2004), (4, 0x2005)] {
         names.extend_from_slice(&palette.to_le_bytes());
         names.extend_from_slice(&0u32.to_le_bytes());
         names.extend_from_slice(&6u32.to_le_bytes());
@@ -596,9 +958,20 @@ pub(super) fn sample_stylecluster() -> Vec<u8> {
         &1.0f64.to_le_bytes(),
     );
 
+    let mut line = vec![0u8; SIMPLE_LINE_COLOUR_OFFSET + 4];
+    put(&mut line, 0, &0x2001u32.to_le_bytes());
+    put(&mut line, STYLE_WORD_AT, &1u16.to_le_bytes());
+    put(&mut line, STYLE_ID_OFFSET, &1u32.to_le_bytes());
+    put(
+        &mut line,
+        SIMPLE_LINE_WIDTH_OFFSET,
+        &0.00035f64.to_le_bytes(),
+    );
+
     let mut stream = CHAIN_MAGIC.to_le_bytes().to_vec();
-    stream.extend_from_slice(&3u32.to_le_bytes());
+    stream.extend_from_slice(&4u32.to_le_bytes());
     stream.extend_from_slice(&record(PSM_TYPE_CODE_JSTYLE_LIBRARIAN, &names));
+    stream.extend_from_slice(&record(PSM_TYPE_CODE_JSTYLE_SIMPLE_LINE, &line));
     stream.extend_from_slice(&record(PSM_TYPE_CODE_JSTYLE_TEXT_CHAR, &letters));
     stream.extend_from_slice(&record(PSM_TYPE_CODE_JSTYLE_TEXT_PARA, &paragraph));
     stream
@@ -665,8 +1038,8 @@ mod tests {
         // 记录链完整，头里的记录数跟着加了
         let walk = SheetChain::walk(&written);
         assert!(walk.stop.is_none());
-        assert_eq!(walk.live_records, 6);
-        assert_eq!(walk.stated_records, Some(6));
+        assert_eq!(walk.live_records, 7);
+        assert_eq!(walk.stated_records, Some(7));
     }
 
     #[test]
@@ -694,7 +1067,7 @@ mod tests {
         // 字符样式：一个段落样式引用它；段落样式：三处字引用它
         assert_eq!(closing(0x200E), vec![1, 0x200E, NORMAL_CHAR, 0]);
         assert_eq!(closing(0x200F), vec![3, 0x200F, NORMAL_PARA, 0]);
-        assert_eq!(u32_at(names, again.entry_count_at), Some(4));
+        assert_eq!(u32_at(names, again.entry_count_at), Some(5));
         // 字符样式只改了字高；段落样式只改了字符样式
         let table = DocumentStyleTable::from_stylecluster_bytes(&written);
         let made = |oid: u32| {
@@ -719,6 +1092,89 @@ mod tests {
             id
         );
         assert_eq!(again.added(), 0);
+    }
+
+    /// 线的样子：和 Normal 一样的就用 Normal；粗细不同的添一个盖在 Normal 上的覆盖样式；虚线再添一个虚线样式。
+    /// 读图的一方照样解析得出线宽、颜色和图案；同样的样子不添第二遍，写回的样式表再读也认得。
+    #[test]
+    fn a_line_look_adds_an_override_of_normal_a_reader_resolves() {
+        const NORMAL_LINE: u32 = 1;
+        let mut styles = TextStyles::read(&sample_stylecluster()).unwrap();
+        let mut alloc = numbers();
+        let plain = LineLook {
+            width_mm: Some(0.35),
+            ..LineLook::default()
+        };
+        assert_eq!(
+            styles.line_for(&LineLook::default(), &mut alloc),
+            Some(NORMAL_LINE)
+        );
+        assert_eq!(styles.line_for(&plain, &mut alloc), Some(NORMAL_LINE));
+        assert_eq!(styles.added(), 0);
+
+        let thick = LineLook {
+            width_mm: Some(0.7),
+            ..LineLook::default()
+        };
+        let thick_id = styles.line_for(&thick, &mut alloc).unwrap();
+        assert_eq!(styles.line_for(&thick, &mut alloc), Some(thick_id));
+        let dashed = LineLook {
+            width_mm: Some(0.251),
+            dash_mm: vec![4.5, 2.25],
+            colour: Some([0x80, 0x80, 0x00]),
+        };
+        let dashed_id = styles.line_for(&dashed, &mut alloc).unwrap();
+        // 太密的虚线当实线：和那条粗线是同一种样子
+        let fine = LineLook {
+            width_mm: Some(0.7),
+            dash_mm: vec![0.05, 0.025],
+            colour: None,
+        };
+        assert_eq!(styles.line_for(&fine, &mut alloc), Some(thick_id));
+        // 一个覆盖样式，再加一个虚线样式和引用它的覆盖样式
+        assert_eq!(styles.added(), 3);
+        let written = styles.write().unwrap().expect("添了样式");
+
+        let table = DocumentStyleTable::from_stylecluster_bytes(&written);
+        let read = table.resolve_line_style(thick_id).expect("解析得出线宽");
+        assert!((read.symbology.width_mm() - 0.7).abs() < 1e-9, "{read:?}");
+        assert_eq!(read.symbology.rgb(), [0, 0, 0]);
+        assert!(read.dash.is_none());
+        let read = table.resolve_line_style(dashed_id).unwrap();
+        assert!((read.symbology.width_mm() - 0.25).abs() < 1e-9, "{read:?}");
+        assert_eq!(read.symbology.rgb(), [0x80, 0x80, 0x00]);
+        let pattern = read.dash.expect("画虚线").segments_mm();
+        assert_eq!(pattern.len(), 2);
+        assert!((pattern[0].abs() - 4.5).abs() < 1e-9 && (pattern[1].abs() - 2.25).abs() < 1e-9);
+        // Normal 还是原来的样子
+        let normal = table.resolve_line_style(NORMAL_LINE).unwrap();
+        assert!((normal.symbology.width_mm() - 0.35).abs() < 1e-9 && normal.dash.is_none());
+
+        // 写回的样式表再读，认得这几种样子，不再添
+        let mut again = TextStyles::read(&written).expect("写回的样式表还读得出来");
+        assert_eq!(again.line_for(&thick, &mut alloc), Some(thick_id));
+        assert_eq!(again.line_for(&dashed, &mut alloc), Some(dashed_id));
+        assert_eq!(again.added(), 0);
+        // 名字表里各条收尾的四个字：引用次数、对象编号、从哪个样式改来、0
+        let names = &written[again.librarian.start + ENVELOPE..again.librarian.end];
+        let closing = |oid: u32| -> Vec<u32> {
+            let at = again.refs_at[&oid];
+            (0..4).map(|i| u32_at(names, at + 4 * i).unwrap()).collect()
+        };
+        // 粗线的覆盖样式：三条线用它；虚线样式：一个覆盖样式用它；虚线的覆盖样式：一条线用它
+        assert_eq!(closing(0x200E), vec![3, 0x200E, NORMAL_LINE, 0]);
+        assert_eq!(closing(0x200F), vec![1, 0x200F, 0, 0]);
+        assert_eq!(closing(0x2010), vec![1, 0x2010, NORMAL_LINE, 0]);
+        // Normal：原来记着 1 次，又有两条线、两个覆盖样式用它
+        assert_eq!(closing(0x2001), vec![5, 0x2001, 0, 0]);
+        assert_eq!(u32_at(names, again.entry_count_at), Some(6));
+        // 样式那一段满了：新样子添不进去，和 Normal 一样的照常
+        let wide = LineLook {
+            width_mm: Some(1.0),
+            ..LineLook::default()
+        };
+        assert_eq!(again.line_for(&wide, &mut || None), None);
+        assert_eq!(again.line_for(&plain, &mut || None), Some(NORMAL_LINE));
     }
 
     #[test]

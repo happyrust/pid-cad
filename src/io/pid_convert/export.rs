@@ -1433,12 +1433,14 @@ pub fn convert_document_to_dual(
                 start_mm: mapped_pts[0],
                 end_mm: mapped_pts[1],
                 style_index: line_style_id,
+                look: None,
             });
         } else if mapped_pts.len() >= 3 {
             inc.polylines.push(AddedPolylineSpec {
                 preferred_oid: Some(pr.graphic_oid),
                 vertices_mm: mapped_pts,
                 style_index: line_style_id,
+                look: None,
             });
         }
 
