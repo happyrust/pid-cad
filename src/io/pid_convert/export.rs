@@ -17,7 +17,7 @@ use super::recognize::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::sheet_layout::{
-    symbol_graphic, LabelWriter, Lettering, PlacedLabel, SheetLayout, SourcePaper, SymbolPlacer,
+    LabelWriter, Lettering, PlacedLabel, SheetLayout, SourcePaper, SymbolPlacer,
 };
 use crate::io::pid_publish::{
     default_class_map, export_drawing_bundle_with_map, is_valid_hex32, load_class_map_from_json,
@@ -1471,15 +1471,6 @@ pub fn convert_document_to_dual(
             sym.member_handles.iter().copied().chain(sym.entity_handle)
         })
         .collect();
-    // 这些符号在原图上各自占的地方：是块引用的，以块引用自己画出来的范围为准
-    let symbol_boxes: Vec<_> = state
-        .placed_symbols
-        .iter()
-        .map(|ps| {
-            let sym = &state.rec.symbols[ps.sym_idx];
-            symbol_graphic(doc, sym.entity_handle.map(document::Handle::new), sym.bbox)
-        })
-        .collect();
     let run_lines: Vec<Stroke> = state
         .placed_runs
         .iter()
@@ -1495,7 +1486,7 @@ pub fn convert_document_to_dual(
             inc.attributes.len()
         };
     let loose = carry_loose(
-        &LooseStrokes::new(doc, &paper, &border.frame, &used, &symbol_boxes, &run_lines),
+        &LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines),
         &Frame::of_template(&seed_pkg, page_mm),
         &layout,
         &mut labels,
