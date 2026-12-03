@@ -18,10 +18,10 @@
 | `04-external-platform-protocol.md` | `L0-7`（[#121](https://github.com/happyrust/pid-cad/issues/121)）外部数字化交付平台验收口径、三轮减法送测变体矩阵与回执标准 | **已完成** |
 | `05-phase1-acceptance-report.md` | `L6-3`（[#135](https://github.com/happyrust/pid-cad/issues/135)）阶段一总验收报告（对照第 3 节五条总口径与四套实物包清单） | **已完成（2026-11-23 对账更新，待外部回执回填）** |
 | `06-lx-compliance-and-codelist-audit.md` | `LX-6 / LX-7 / #117`（[#137](https://github.com/happyrust/pid-cad/issues/137)）备份包分级来源全包实查、`.pid` 保留流够用性台账与书面合规边界确认 | **已完成** |
-| `07-phase1-status-summary-2026-11-23.md` | 阶段一 2026-11-23 进度与各项现状全景梳理（已做/未做/功能成熟度/手动验收指引） | **已完成** |
+| `07-phase1-status-summary-2026-11-23.md` | 阶段一 2026-11-23 进度与各项现状全景梳理（已做/未做/功能成熟度/手动验收指引） | **已于 2026-12-01 追加后续专项断点对账** |
 | `智能PID平台-内部模型合一分析.md` | `PID_SEMANTICS` 与 `PID_AUTHOR` 升格合一方案及与并行分支 `pid-symbol-identity` 的衔接边界 | **已完成引擎与属性面板双分组落地（见 `promote.rs`、`pidprops.rs`）** |
 | `智能PID平台-资料清单.md` | `RES-01`–`RES-17` 资料清点、环境变量约定与缺口降级策略（`L0-1`） | **已完成清点登记** |
-| `readings.md` | 阶段一门禁基线与各单先红后绿、真实样本实测读数账本 | **持续更新（已记 §1–§65）** |
+| `readings.md` | 阶段一门禁基线与各单先红后绿、真实样本实测读数账本 | **持续更新（已记 §1–§67）** |
 
 ---
 
@@ -99,3 +99,4 @@
 | `L3-3 / L3-6 / L6-2` 应用内 P&ID 绝热与伴热管线分级统计清册（Insulation & Heat-Tracing Schedule `SH/T 3022 / GB/T 8175`）、保温/保冷/电伴热/防烫厚度拆解与材料汇总及巡检命令 `PIDINSUL` 与 CLI `--export-insulation` 闭环 | [#176](https://github.com/happyrust/pid-cad/issues/176) | **已完成 · 绝热与伴热厚度拆解及材料统计闭环**（2026-11-22） | 提交 **`71d0d24d6`**：新增 `src/io/pid_convert/insulation.rs` 并扩展 `src/io/pid_convert/mod.rs`、`src/app/commands/pidprops.rs`（`PIDINSUL`）与 `examples/pid_convert.rs`（`--export-insulation`）；拆解六类绝热/伴热代号与厚度并聚合阀门保温盒 MTO，4 张真实成对图纸提取 `29` 条绝热/伴热管线（伴热 `2` 条、常温水图零误报）全过，见 `readings.md` §65 |
 | `.sym` 参考数据预览（关联） | [#116](https://github.com/happyrust/pid-cad/issues/116) | **已完成并合入 `main`**（2026-11-23） | 合并提交 **`32ac241dd`**（`pid-symbol-on-main` 合入 `main` 并推送至 `pid-cad/main`，已关单）：备份面板单击预览 `.sym` 缩略图、双击只读标签页、搜索框查参考数据 |
 | 备份包导出侧码表缺口可观测性（关联） | [#117](https://github.com/happyrust/pid-cad/issues/117) | **已完成并关单**（2026-11-23） | 提交 **`7a43bf4bf`**（联动 `pid-parse @ 7cb03e48a`）：在 `BackupPublishReport`、`_Index.json` 与 `PIDBACKUPEXPORT` 恒定输出三项码表缺口计数（全零亦展示）；第 2 步调查结论已归档于 `06-lx-compliance-and-codelist-audit.md` |
+| 阶段一后续专项：`.pid` 图面保真导出（第 1–14 步）与散线存量图识别深化（第 15–17 步） | [#106](https://github.com/happyrust/pid-cad/issues/106)（总单） | **进行中（本地分支 `fix/pid-export-geometry @ e9aeffcad`，未推送）** | 导出线已完成第 1–12 步保真提交（`008d1309b..919bbb2e2`）并合入识别线第 16 步第 1–3 批与第 17 步第 1 批（`9ae409883..e9aeffcad`），`m16c` 四组量化已跑完（880 XML 对 `audit6` 0 差异、线宽一致率 `>= 99.97%`、实线误画虚线 `0`、`runs_in_frame` 降至 `10/17`）；并行识别工作树停在 `458da6684` + 第 16 步第 4 批 7 个未提交文件（`790/817`）；待补 `e9aeffcad` 测试门禁、第 12 步颜色定案、第 13 步填充、第 4 批测试提交、第 16/17 步剩余与第 18 步收尾，见 `readings.md` §67 |

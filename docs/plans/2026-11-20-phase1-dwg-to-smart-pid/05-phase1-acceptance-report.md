@@ -1,6 +1,6 @@
 # `L6-3`（[#135](https://github.com/happyrust/pid-cad/issues/135)）：智能 PID 平台 · 阶段一总验收报告（本地离线闭环与首轮送测就绪版）
 
-> 日期：`2026-11-21`（**`2026-11-24` 对账更新**：`#107`–`#176`、关联单 `#115`–`#117` 及协同总单 `#17` 全线收官，全量十项验证门禁 0 失败通过）
+> 日期：`2026-11-21`（**`2026-11-24` 对账更新**：`#107`–`#176`、关联单 `#115`–`#117` 及协同总单 `#17` 全线收官，全量十项验证门禁 0 失败通过；**`2026-12-01` 对账更新**：同步记录本地分支 `fix/pid-export-geometry @ e9aeffcad` 上 `.pid` 图面保真导出与散线识别深化阶段成果，见第 5 节第 4 条与 `readings.md` §67）
 > 所属目录：`docs/plans/2026-11-20-phase1-dwg-to-smart-pid/`（跟踪总单：[happyrust/pid-cad#106](https://github.com/happyrust/pid-cad/issues/106)）
 > 编译器版本：`rustc 1.102.0-nightly (65ce8611f 2026-11-18)`；`pid-parse` 当前钉定提交：`7cb03e48a564311d6b83cbde5bc1af9dc79e8e51`（含 `#117` 备份包缺口计数，兼容 `a85fa10` 基线规格）
 > 绑定语料清单摘要：`manifest_sha256 = 487b320319a9dfad20b1f9b70c8647ad2885ece4d2f8d3a217f71c88b9112038`（`1,115` 文件只读 SHA-256 绑定）
@@ -101,3 +101,4 @@
 1. **阶段一与协同主线本地代码已全部闭环**：`L0–L6` 本机功能、EPC 清册命令群（`#149–#176`）、关联单 `#116`（`.sym` 图形预览，`32ac241dd`）、`#117`（备份包导出侧码表缺口可观测性，`7a43bf4bf` + `pid-parse @ 7cb03e48a`）以及协同总单 `#17`（`#18`–`#105`）均已合入 `main` 并通过全量十项门禁验证，无任何未合并代码依赖。
 2. **待受控 SPPID 环境（`RES-06`）配置 `$OCS_PID_SPPID_RUNNER` 后**：先执行 `submissions/lx4-sppid-probes-20261121/`（`E1..E3` 探针）验证 `c1` 接受度，再对自主导出 `.pid` 执行 `LX-5 / L5-7 / LX-8` 原生打开（`c1`）与发布一致（`d`）真机预检，更新 `_Coverage.json` 与本报告口径 3 状态。
 3. **待外部数字化交付平台渠道（`RES-15`）开放后**：投递 `submissions/round-01-20261121/`（6 槽减法包）及配套 `submissions/round-01b-converted-20261121/`（8 槽全原型转换试点包），将返回结果填入 `receipt.json`，运行 `precheck_and_receipt.py evaluate-receipt` 收敛结果；如遇被拒则按 `04-external-platform-protocol.md` 投递预构建好的 `submissions/round-02-bisect-20261121/` 二分定位。
+4. **本地分支 `fix/pid-export-geometry @ e9aeffcad` 后续专项核对要求**：该分支新增的 `.pid` 图面保真导出（原图图框、分段编号、覆盖样式线宽虚线与分段管线写出）及合入的散线存量图识别深化改动目前均处于本地 `a/b` 级量化通过、`c1/d` 级真机未验证状态（详见 `readings.md` §67），待第 12 步颜色定案、第 13 步填充完成与第 18 步全量门禁收尾后，一并纳入 `RES-06` 真机验证清单。
