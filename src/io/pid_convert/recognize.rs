@@ -1570,7 +1570,11 @@ fn fuse_legacy_autocad_recognition(
         ];
         let (tag, to_from_text, description) = if ov.class == "PIDBranchPoint" {
             match ls.tag.as_deref() {
-                Some(t) if t.contains("DWG-") => (None, Some(t.to_string()), None),
+                // What is lettered inside a connector's box says where the
+                // line goes on to, be it a sheet's number or a name.
+                Some(t) if t.contains("DWG-") || ls.source.starts_with("outline") => {
+                    (None, Some(t.to_string()), None)
+                }
                 Some(t) => (None, None, Some(t.to_string())),
                 None => (None, None, None),
             }
@@ -1584,10 +1588,11 @@ fn fuse_legacy_autocad_recognition(
 
         let tag_handles: Vec<u64> = if !ls.tag_handles.is_empty() {
             ls.tag_handles.iter().map(|h| h.value()).collect()
-        } else if ls.source.starts_with("circle") {
+        } else if ls.source.starts_with("circle") || ls.source.starts_with("outline") {
             // A circle's entities are the circle, the lettering inside it
-            // and, for a panel-mounted bubble, the square it sits in. The
-            // tag is the lettering.
+            // and, for a panel-mounted bubble, the square it sits in; a
+            // sheet connector's are its outline and the lettering inside.
+            // The tag is the lettering.
             ls.handles
                 .iter()
                 .filter(|h| {

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use document::entities::mtext_format::parse_mtext;
 use document::entities::Insert;
 use document::{Document, EntityType};
 
@@ -214,11 +215,24 @@ pub(super) fn placed_block(
 /// is without reading its font.
 const TEXT_ADVANCE: f64 = 0.8;
 
+/// What an MTEXT says: its paragraphs one after another with a space
+/// between, without the codes that set a font, a height or a colour inside
+/// it -- `{\fSimSun|b0|i0|c0|p34;DWG-0002TP02-12}` says `DWG-0002TP02-12`.
+fn mtext_words(value: &str) -> String {
+    parse_mtext(value, true)
+        .paragraphs
+        .iter()
+        .map(|paragraph| paragraph.to_plain_text().trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The lettering an entity is, when it is one: a TEXT's value at its
-/// alignment point (else its insertion point), an MTEXT's value with its
-/// paragraph breaks as spaces at its insertion point. Blank lettering, and
-/// anything that is not text, is none. The one reading of text shared by
-/// the sheet pass and a group's own lettering.
+/// alignment point (else its insertion point), what an MTEXT says
+/// ([`mtext_words`]) at its insertion point. Blank lettering, and anything
+/// that is not text, is none. The one reading of text shared by the sheet
+/// pass and a group's own lettering.
 pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
     match entity {
         EntityType::Text(text) => {
@@ -249,8 +263,7 @@ pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
             })
         }
         EntityType::MText(mtext) => {
-            let value = mtext.value.replace("\\P", " ");
-            let value = value.trim();
+            let value = mtext_words(&mtext.value);
             if value.is_empty() {
                 return None;
             }
@@ -259,7 +272,7 @@ pub(super) fn lettering_value(entity: &EntityType) -> Option<Lettering> {
                 at: (mtext.insertion_point.x, mtext.insertion_point.y),
                 mid: (mtext.insertion_point.x, mtext.insertion_point.y),
                 reads: None,
-                value: value.to_string(),
+                value,
             })
         }
         _ => None,
@@ -480,8 +493,8 @@ mod tests {
     }
 
     /// Text reads at its alignment point when it has one, MTEXT with its
-    /// paragraph breaks as spaces; blank text and other entities are not
-    /// lettering.
+    /// paragraph breaks as spaces and without the format codes inside it;
+    /// blank text and other entities are not lettering.
     #[test]
     fn an_entity_reads_as_lettering_or_not() {
         use document::entities::{Line, MText, Text};
@@ -503,6 +516,18 @@ mod tests {
             (read.value.as_str(), read.at),
             ("XV-0301 防爆电动平板闸阀", (3.0, 4.0))
         );
+        // A font set inside the text is not part of what it says.
+        let mut styled = MText::new();
+        styled.value = "{\\fSimSun|b0|i0|c0|p34;DWG-0002TP02-12}".to_string();
+        assert_eq!(
+            lettering_value(&EntityType::MText(Box::new(styled)))
+                .unwrap()
+                .value,
+            "DWG-0002TP02-12"
+        );
+        let mut codes_only = MText::new();
+        codes_only.value = "{\\fSimSun|b0|i0|c0|p34;}".to_string();
+        assert!(lettering_value(&EntityType::MText(Box::new(codes_only))).is_none());
         assert!(
             lettering_value(&EntityType::Text(Text::with_value("  ", Vector3::ZERO))).is_none()
         );

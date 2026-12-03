@@ -66,6 +66,7 @@ mod export;
 mod groups;
 mod legend;
 mod manual_groups;
+mod outlines;
 mod pairing;
 mod report;
 mod rules;
@@ -88,7 +89,8 @@ pub use legend::{
 pub use manual_groups::{group_details, GroupDetails};
 pub use report::report;
 pub use rules::{
-    shape_matches, BlockRule, CircleRule, LabelBubbleRule, LayerPrefixRule, ManualGroupRule,
+    shape_matches, ArrowBoxRule, BlockRule, CircleRule, LabelBubbleRule, LayerPrefixRule,
+    ManualGroupRule,
     OrphanRules, PanelBubbleRule, PortRule, Rules, ShapeRules, TagClassRule, TagRule, TagWritten,
     IGNORE_CLASS,
 };
@@ -155,6 +157,9 @@ const BUBBLE_RADIUS_FACTOR: f64 = 1.5;
 /// the bubble: a leader starts there.
 const BUBBLE_TOUCH_MM: f64 = 0.3;
 
+/// The strokes of an outline meet when their ends are this close, paper mm.
+const OUTLINE_JOIN_MM: f64 = 0.2;
+
 /// Grid cell, paper mm, for finding touching strokes.
 const COMPONENT_CELL_MM: f64 = 5.0;
 
@@ -182,14 +187,15 @@ pub struct Recognized {
     /// World-space box of what the symbol draws, drawing units.
     pub bbox: (f64, f64, f64, f64),
     /// Block name, `circle r=<mm>` for a loose circle, `shape <id>` for an
-    /// exploded symbol, or `group <name>` for a manual override.
+    /// exploded symbol, `outline (<n> entities)` for an arrow-ended box, or
+    /// `group <name>` for a manual override.
     pub source: String,
     /// The marked DXF GROUP that owns this symbol, if any.
     pub group: Option<GroupOrigin>,
     /// `false` for a block the dictionary does not know (classified by
     /// layer) and for a shape nothing names.
     pub known: bool,
-    /// Lettering found inside a circle, top line first.
+    /// Lettering found inside a circle or an outline, top line first.
     pub inner_text: Vec<String>,
     pub tag: Option<String>,
     /// Distance from the symbol to its tag, paper mm (0 for an inner tag).
@@ -498,6 +504,80 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     // is an instrument leader as one ending on a bubble's rim is.
     let mut frame_handles: HashSet<Handle> = HashSet::new();
     let mut frames: Vec<(f64, f64, f64, f64)> = Vec::new();
+
+    // ── arrow-ended boxes: sheet connectors
+    let mut outline_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for rule in &rules.arrow_boxes {
+        let join = OUTLINE_JOIN_MM * upm;
+        let found = outlines::arrow_boxes(
+            &lines,
+            join,
+            (rule.length_mm[0] * upm, rule.length_mm[1] * upm),
+            (rule.height_mm[0] * upm, rule.height_mm[1] * upm),
+        );
+        for outline in found {
+            // One box, one symbol, whichever rule met it first. Two boxes
+            // may share a stroke -- one drawn against the next -- and are
+            // two symbols.
+            let bbox = outline.bbox;
+            let near = |a: f64, b: f64| (a - b).abs() <= join;
+            if outline_boxes.iter().any(|b| {
+                near(b.0, bbox.0) && near(b.1, bbox.1) && near(b.2, bbox.2) && near(b.3, bbox.3)
+            }) {
+                continue;
+            }
+            outline_boxes.push(bbox);
+            frame_handles.extend(outline.handles.iter().copied());
+            // What is lettered inside it, top line first, is its tag: the
+            // sheet the line goes on to, or what the line carries.
+            let within =
+                |p: (f64, f64)| p.0 >= bbox.0 && p.0 <= bbox.2 && p.1 >= bbox.1 && p.1 <= bbox.3;
+            let mut inside: Vec<usize> = (0..lettering.len())
+                .filter(|&k| {
+                    !taken_text[k] && (within(lettering[k].mid) || within(lettering[k].at))
+                })
+                .collect();
+            inside.sort_by(|&p, &q| {
+                let (p, q) = (lettering[p].mid, lettering[q].mid);
+                q.1.total_cmp(&p.1).then(p.0.total_cmp(&q.0))
+            });
+            let source = format!("outline ({} entities)", outline.handles.len());
+            let mut handles = outline.handles;
+            let mut inner_text: Vec<String> = Vec::new();
+            for k in inside {
+                taken_text[k] = true;
+                handles.push(lettering[k].handle);
+                // Lettered twice over, it says it once.
+                if !inner_text.contains(&lettering[k].value) {
+                    inner_text.push(lettering[k].value.clone());
+                }
+            }
+            let tag = (!inner_text.is_empty()).then(|| inner_text.join(" "));
+            // Pipe meets it at either end: the point, or the middle of the back.
+            ports.push((symbols.len(), Port::At(outline.tip)));
+            ports.push((symbols.len(), Port::At(outline.back)));
+            symbols.push(Recognized {
+                class: rule.class.clone(),
+                label: rule.label.clone(),
+                color: rule.color,
+                at: ((bbox.0 + bbox.2) / 2.0, (bbox.1 + bbox.3) / 2.0),
+                bbox,
+                source,
+                group: None,
+                known: true,
+                inner_text,
+                tag_distance_mm: tag.as_ref().map(|_| 0.0),
+                tag,
+                // An empty box is a connector all the same.
+                wants_tag: false,
+                report_untagged: false,
+                lines: Vec::new(),
+                handles,
+                tag_handles: Vec::new(),
+            });
+            tag_rules.push(TagRule::default());
+        }
+    }
     for entity in doc.model_space_entities() {
         let EntityType::Circle(circle) = entity else {
             continue;

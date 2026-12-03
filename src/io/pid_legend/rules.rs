@@ -250,6 +250,24 @@ pub struct LabelBubbleRule {
     pub letters_end: String,
 }
 
+/// A long box whose one end comes to a point -- what a sheet connector is
+/// drawn as -- is a symbol of `class` wherever a sheet draws one, tagged
+/// with what is lettered inside it: the number of the sheet the line goes on
+/// to, or what the line carries, or nothing. The box is looked for on every
+/// layer: these are drawn on the annotation layer, which the symbol passes
+/// leave alone. A box with square ends is a cell of a table and no symbol.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArrowBoxRule {
+    pub class: String,
+    pub label: String,
+    pub color: [u8; 3],
+    /// How long the box is from its back to its point, least and most,
+    /// paper mm.
+    pub length_mm: [f64; 2],
+    /// How tall it is, least and most, paper mm.
+    pub height_mm: [f64; 2],
+}
+
 fn default_min_side_mm() -> f64 {
     0.8
 }
@@ -436,6 +454,8 @@ pub struct Rules {
     /// What a bubble becomes once a valve has taken its tag; absent = it
     /// stays a bubble.
     pub valve_label: Option<LabelBubbleRule>,
+    /// Symbols drawn as an arrow-ended box, whatever is lettered inside.
+    pub arrow_boxes: Vec<ArrowBoxRule>,
     /// Lettering shapes that name the exploded symbol beside them.
     pub tag_classes: Vec<TagClassRule>,
     pub shapes: Option<ShapeRules>,
@@ -460,6 +480,7 @@ impl Default for Rules {
             circles: Vec::new(),
             panel_bubble: None,
             valve_label: None,
+            arrow_boxes: Vec::new(),
             tag_classes: Vec::new(),
             shapes: None,
             pipes: PipeRules::default(),

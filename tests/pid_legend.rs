@@ -2079,6 +2079,168 @@ fn a_bubble_with_no_leader_takes_the_valve_lettering_left() {
     );
 }
 
+/// Sheet connectors as the gas storage sheets draw them: an arrow-ended box
+/// on the annotation layer, what the line is lettered above it and, inside,
+/// the number of the sheet the line goes on to -- or nothing at all. Each
+/// box is a sheet reference tagged with what is lettered inside it, though
+/// the symbol passes read nothing else on that layer, and the pipe that ends
+/// at the middle of the box's back is traced to it. A supplier's sheet draws
+/// the box with lines, rules it off where the point begins and letters the
+/// number as MTEXT with a font set inside it: the same symbol, its tag the
+/// number without the font. The sheet's own number in a cell of the title
+/// block is no connector, nor is a number in a box with square ends.
+#[test]
+fn an_arrow_ended_box_is_a_sheet_connector_tagged_with_what_is_lettered_inside() {
+    use document::entities::MText;
+    let mut doc = Document::new();
+    doc.add_entity(layered(line(0.0, 0.0, 420.0, 0.0), "A"))
+        .unwrap();
+    doc.add_entity(layered(line(0.0, 0.0, 0.0, 297.0), "A"))
+        .unwrap();
+    ball_valve(&mut doc, 20.0, 20.0, |point| point);
+    doc.add_entity(layered(text("BV0301", 18.0, 22.5), "DEVICE"))
+        .unwrap();
+    doc.add_entity(layered(line(21.4, 20.0, 60.0, 20.0), "0"))
+        .unwrap();
+    // The connector: 22 mm long, 4.2 mm tall, pointing right.
+    let outline = doc
+        .add_entity(layered(
+            polyline(
+                &[
+                    (60.0, 17.9),
+                    (80.0, 17.9),
+                    (82.0, 20.0),
+                    (80.0, 22.1),
+                    (60.0, 22.1),
+                ],
+                true,
+            ),
+            "BZC",
+        ))
+        .unwrap();
+    let number = doc
+        .add_entity(layered(text("DWG-0100SP02-03", 61.5, 19.0), "BZC"))
+        .unwrap();
+    doc.add_entity(layered(text("去发油泵棚", 61.0, 23.5), "BZC"))
+        .unwrap();
+    // The sheet's own number in the title block: rulings that run on.
+    for y in [5.0, 10.0] {
+        doc.add_entity(layered(line(300.0, y, 420.0, y), "A"))
+            .unwrap();
+    }
+    for x in [340.0, 380.0] {
+        doc.add_entity(layered(line(x, 0.0, x, 15.0), "A"))
+            .unwrap();
+    }
+    doc.add_entity(layered(text("DWG-0100SP02-02", 345.0, 6.5), "A"))
+        .unwrap();
+    // A number in a box with square ends.
+    doc.add_entity(layered(
+        polyline(
+            &[(100.0, 40.0), (126.0, 40.0), (126.0, 44.2), (100.0, 44.2)],
+            true,
+        ),
+        "BZC",
+    ))
+    .unwrap();
+    doc.add_entity(layered(text("DWG-0100SP02-04", 101.5, 41.1), "BZC"))
+        .unwrap();
+
+    // An empty box, where the line goes lettered above it.
+    let empty = doc
+        .add_entity(layered(
+            polyline(
+                &[
+                    (60.0, 37.9),
+                    (80.0, 37.9),
+                    (82.0, 40.0),
+                    (80.0, 42.1),
+                    (60.0, 42.1),
+                ],
+                true,
+            ),
+            "BZC",
+        ))
+        .unwrap();
+    doc.add_entity(layered(text("去A、B井场", 61.0, 43.5), "BZC"))
+        .unwrap();
+    // A supplier's sheet: six lines, pointing left, the point ruled off.
+    let mut ruled = Vec::new();
+    for (a, b) in [
+        ((103.8, 62.4), (100.0, 60.0)),
+        ((100.0, 60.0), (103.8, 57.6)),
+        ((103.8, 62.4), (130.9, 62.4)),
+        ((103.8, 57.6), (130.9, 57.6)),
+        ((130.9, 62.4), (130.9, 57.6)),
+        ((103.8, 62.4), (103.8, 57.6)),
+    ] {
+        ruled.push(
+            doc.add_entity(layered(line(a.0, a.1, b.0, b.1), "CAXA4"))
+                .unwrap(),
+        );
+    }
+    let mut styled = MText::new();
+    styled.value = "{\\fSimSun|b0|i0|c0|p34;DWG-0002TP02-12}".to_string();
+    styled.insertion_point = Vector3::new(106.4, 61.7, 0.0);
+    styled.height = 3.0;
+    let styled = doc
+        .add_entity(layered(EntityType::MText(Box::new(styled)), "CAXA4"))
+        .unwrap();
+
+    let recognition = pid_legend::recognise(&doc, &Rules::builtin());
+    assert_eq!(count(&recognition, "sheet-ref"), 3);
+    assert_eq!(
+        tags_of(&recognition, "sheet-ref"),
+        ["DWG-0002TP02-12", "DWG-0100SP02-03"]
+    );
+    let connector = |handle: Handle| {
+        recognition
+            .symbols
+            .iter()
+            .position(|s| s.class == "sheet-ref" && s.handles.contains(&handle))
+            .unwrap_or_else(|| panic!("no connector holds {handle:?}"))
+    };
+    let numbered = &recognition.symbols[connector(outline)];
+    assert_eq!(numbered.tag.as_deref(), Some("DWG-0100SP02-03"));
+    assert!(
+        numbered.handles.len() == 2 && numbered.handles.contains(&number),
+        "{:?}",
+        numbered.handles
+    );
+    let b = numbered.bbox;
+    assert!(
+        (b.0 - 60.0).abs() < 1e-9
+            && (b.1 - 17.9).abs() < 1e-9
+            && (b.2 - 82.0).abs() < 1e-9
+            && (b.3 - 22.1).abs() < 1e-9,
+        "{b:?}"
+    );
+    assert!(numbered.source.starts_with("outline"), "{}", numbered.source);
+    let bare = &recognition.symbols[connector(empty)];
+    assert!(bare.tag.is_none() && bare.handles == [empty], "{bare:?}");
+    let supplied = &recognition.symbols[connector(styled)];
+    assert_eq!(supplied.tag.as_deref(), Some("DWG-0002TP02-12"));
+    assert!(
+        supplied.handles.len() == 7 && ruled.iter().all(|h| supplied.handles.contains(h)),
+        "{:?}",
+        supplied.handles
+    );
+    use pid_pipes::End::Symbol;
+    let valve = recognition
+        .symbols
+        .iter()
+        .position(|s| s.class == "ball-valve")
+        .expect("the valve");
+    let end = connector(outline);
+    assert!(
+        recognition.pipes.runs.iter().any(|r| {
+            r.ends == [Symbol(valve), Symbol(end)] || r.ends == [Symbol(end), Symbol(valve)]
+        }),
+        "the pipe is traced from the valve to the connector: {:?}",
+        recognition.pipes.runs
+    );
+}
+
 /// A pipe drawn as one polyline round its corners: from a valve along, up
 /// and along again to the next valve. Each straight piece of it is pipe and
 /// the three are one run, lettered. A closed polyline is a box -- a skid's
