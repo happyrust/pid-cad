@@ -871,9 +871,15 @@ fn package_header<'a>(
         text(header_meta_line(index))
             .size(11.5)
             .font(pid_fonts::ui(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.color(theme))
+            // Package paths often have no spaces; let them break anywhere
+            // instead of pushing the action buttons out of the header.
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
-    .spacing(4);
+    .spacing(4)
+    // Take only the width the action buttons leave over: a row lays out
+    // its shrinking children first, so the buttons always keep theirs.
+    .width(Fill);
 
     let busy = export_busy(app);
     let actions = row![
@@ -911,7 +917,7 @@ fn package_header<'a>(
     .align_y(alignment::Vertical::Center);
 
     let bar = container(
-        row![titles, Space::new().width(Fill), actions]
+        row![titles, actions]
             .spacing(12)
             .align_y(alignment::Vertical::Center),
     )
