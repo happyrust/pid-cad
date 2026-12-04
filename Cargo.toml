@@ -7,6 +7,7 @@ default-run = "OpenCADStudio"
 autotests = false
 
 [workspace]
+exclude = ["vendor"]
 members = [
     "crates/ocs_acis",
     "crates/ocs_plugin_api",
@@ -52,9 +53,9 @@ env_logger = "0.11"
 log = "0.4"
 svgtypes = "0.15.3"
 document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "ae40a59", features = ["serde"] }
-kernel = { package = "opencadkernel", git = "https://github.com/HakanSeven12/opencadkernel.git", rev = "353ffb2", features = ["brep", "offset"] }
+kernel = { package = "opencadkernel", path = "vendor/opencadkernel", features = ["brep", "offset"] }
 ocs_acis = { path = "crates/ocs_acis" }
-kernel-constraints = { package = "opencadkernel-constraints", git = "https://github.com/HakanSeven12/opencadkernel.git", rev = "353ffb2" }
+kernel-constraints = { package = "opencadkernel-constraints", path = "vendor/opencadkernel/crates/opencadkernel-constraints" }
 graph = { package = "opencadgraph", git = "https://github.com/HakanSeven12/opencadgraph.git", rev = "5e4dc20" }
 # Line-number patterns of the P&ID rules (io::pid_pipes); already in the tree
 # via env_logger's env_filter.
