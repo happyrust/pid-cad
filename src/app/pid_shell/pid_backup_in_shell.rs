@@ -52,7 +52,7 @@ fn launched(classic: bool) -> OpenCADStudio {
     app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
     let cfg = GuiConfig {
         classic,
-        new: classic,
+        new: true,
         ..GuiConfig::default()
     };
     let first = app.open_first_screen(&cfg);

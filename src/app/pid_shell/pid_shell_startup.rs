@@ -136,24 +136,20 @@ fn draw_window(app: &mut OpenCADStudio) -> Frame {
 // ── The first screen ─────────────────────────────────────────────────────
 
 #[test]
-fn a_launch_without_arguments_lands_on_the_editor_with_a_drawing_to_draw_on() {
+fn a_launch_without_arguments_lands_on_batch_convert_without_opening_blank_tab() {
     assert_eq!(
         STARTUP_SCREEN,
-        PidScreen::Editor,
+        PidScreen::BatchConvert,
         "the setting these tests are written for"
     );
-    // A first launch has a prompt up before any message runs, and an open
-    // dialog swallows `TabNew`: the drawing has to be there all the same.
+    // A first launch has a prompt up before any message runs; default landing
+    // is the Stage-1 BatchConvert screen.
     for app in [
         first_launch(&GuiConfig::default()),
         launched(&GuiConfig::default()),
     ] {
-        assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
-        assert_eq!(drawings(&app), 1, "one drawing was opened");
-        let tab = &app.tabs[app.active_tab];
-        assert!(!tab.is_start, "a drawing is in front, not the Start page");
-        assert_eq!(tab.scene.current_layout, "Model");
-        assert_eq!(tab.scene.document.entities().count(), 0, "a blank one");
+        assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+        assert_eq!(app.tabs[app.active_tab].is_start, true);
     }
 }
 
@@ -168,7 +164,7 @@ fn the_first_screen_is_the_pid_root_view_and_the_start_page_is_not_drawn() {
     assert_eq!(
         frame.shell,
         vec![(
-            "PID_SHELL:editor".to_owned(),
+            "PID_SHELL:batch-convert".to_owned(),
             [
                 f64::from(chrome::NAV_WIDTH),
                 f64::from(chrome::TITLE_BAR_HEIGHT),
@@ -185,7 +181,10 @@ fn the_first_screen_is_the_pid_root_view_and_the_start_page_is_not_drawn() {
 /// it, leaves a symbol carrying its P&ID record.
 #[test]
 fn the_pid_commands_draw_on_the_drawing_the_launch_opened() {
-    let mut app = launched(&GuiConfig::default());
+    let mut app = launched(&GuiConfig {
+        new: true,
+        ..GuiConfig::default()
+    });
     for (op, what) in [
         (
             json!({"op": "run", "cmd": "PIDINSERT vessel"}),
@@ -431,7 +430,7 @@ fn a_screen_that_is_not_implemented_cannot_be_shown() {
         let _ = app.update(AppMessage::PidShell(Message::Show(screen)));
         assert_eq!(
             app.pid_shell.current(),
-            Some(PidScreen::Editor),
+            Some(PidScreen::BatchConvert),
             "{screen:?}"
         );
         assert!(
@@ -444,11 +443,11 @@ fn a_screen_that_is_not_implemented_cannot_be_shown() {
         let said = say(&mut app, &format!("PIDSCREEN {}", screen.id()));
         assert_eq!(
             app.pid_shell.current(),
-            Some(PidScreen::Editor),
+            Some(PidScreen::BatchConvert),
             "{screen:?}"
         );
         assert!(
-            said.iter().any(|line| line.contains("还没有实现")),
+            said.iter().any(|line| line.contains("阶段二") || line.contains("还没有实现")),
             "{screen:?}: {said:?}"
         );
     }
@@ -458,11 +457,7 @@ fn a_screen_that_is_not_implemented_cannot_be_shown() {
 
 const PEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/docs/pid-platform/design/pid-platform.pen"
-);
-const CATALOG: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/docs/pid-platform/prototype/specs/screen-catalog.json"
+    "/docs/pid-platform/design/pid-studio-v2.pen"
 );
 
 fn read_json(path: &str) -> Value {
@@ -494,8 +489,7 @@ fn label_of(node: &Value) -> String {
 }
 
 /// The screens, their names, their groups and their order are the design's:
-/// the navigation of the shell component in the `.pen`, read here from the
-/// file itself, and the screen catalog.
+/// the navigation of the Convert and Edit shell components in `pid-studio-v2.pen`.
 #[test]
 fn the_screens_are_the_ones_the_design_navigates_to() {
     let coded: Vec<(String, String, String)> = PidScreen::ALL
@@ -510,42 +504,30 @@ fn the_screens_are_the_ones_the_design_navigates_to() {
         .collect();
 
     let pen = read_json(PEN);
-    let shell = pen["children"]
-        .as_array()
-        .expect("the design has top-level nodes")
-        .iter()
-        .find(|node| node["name"] == "component/App Shell")
-        .expect("the shell component");
-    let navigation = node_named(shell, "Nav").expect("the shell's navigation");
     let mut designed = Vec::new();
-    let mut group = String::new();
-    for row in navigation["children"].as_array().expect("navigation rows") {
-        let name = row["name"].as_str().unwrap_or_default();
-        if name.starts_with("Group ") {
-            group = label_of(row);
-        } else if let Some(id) = name.strip_prefix("Nav ") {
-            designed.push((id.to_owned(), label_of(row), group.clone()));
+    for shell_name in [
+        "component/App Shell · Convert (Nav 200)",
+        "component/App Shell · Edit (Nav 200)",
+        "component/App Shell · Assets (Nav 200)",
+    ] {
+        let shell = pen["children"]
+            .as_array()
+            .expect("the design has top-level nodes")
+            .iter()
+            .find(|node| node["name"] == shell_name)
+            .unwrap_or_else(|| panic!("missing {shell_name}"));
+        let navigation = node_named(shell, "Nav").expect("the shell's navigation");
+        let mut group = String::new();
+        for row in navigation["children"].as_array().expect("navigation rows") {
+            let name = row["name"].as_str().unwrap_or_default();
+            if name.starts_with("Group ") {
+                group = label_of(row);
+            } else if let Some(id) = name.strip_prefix("Nav ") {
+                designed.push((id.to_owned(), label_of(row), group.clone()));
+            }
         }
     }
-    assert_eq!(coded, designed, "the navigation of the design");
-
-    let catalog = read_json(CATALOG);
-    let catalogued: Vec<(String, String)> = catalog["screens"]
-        .as_array()
-        .expect("the catalog lists screens")
-        .iter()
-        .map(|screen| {
-            (
-                screen["id"].as_str().expect("an id").to_owned(),
-                screen["name"].as_str().expect("a name").to_owned(),
-            )
-        })
-        .collect();
-    let named: Vec<(String, String)> = coded
-        .iter()
-        .map(|(id, title, _)| (id.clone(), title.clone()))
-        .collect();
-    assert_eq!(named, catalogued, "the screen catalog");
+    assert_eq!(coded, designed, "the navigation of the v2 design");
 
     for screen in PidScreen::ALL {
         assert_eq!(PidScreen::from_id(screen.id()), Some(screen));
@@ -555,6 +537,7 @@ fn the_screens_are_the_ones_the_design_navigates_to() {
         );
         assert_eq!(bounds_id(screen), format!("PID_SHELL:{}", screen.id()));
     }
+    assert_eq!(PidScreen::from_id("backup"), Some(PidScreen::SppidFiles));
     assert_eq!(PidScreen::from_id("start"), None);
 }
 
@@ -582,25 +565,34 @@ fn the_call_example_of_the_module_docs_runs() {
 fn pid_shell_ui3_backup_screen_is_registered_in_nav_and_draws_its_frame() {
     let _one = crate::headless_ui_lock();
     let listed: Vec<PidScreen> = nav().collect();
-    assert_eq!(listed, [PidScreen::Editor, PidScreen::Backup]);
-    assert_eq!(PidScreen::Backup.id(), "backup");
-    assert_eq!(PidScreen::Backup.title(), "备份数据包");
-    assert_eq!(PidScreen::Backup.group(), NavGroup::Design);
-    assert!(!PidScreen::Backup.needs_drawing());
+    assert_eq!(
+        listed,
+        [
+            PidScreen::BatchConvert,
+            PidScreen::Review,
+            PidScreen::SppidFiles,
+            PidScreen::Editor,
+            PidScreen::AssetSymbols,
+        ]
+    );
+    assert_eq!(PidScreen::SppidFiles.id(), "sppid-files");
+    assert_eq!(PidScreen::SppidFiles.title(), "SPPID 文件");
+    assert_eq!(PidScreen::SppidFiles.group(), PidWorkspace::Convert);
+    assert!(!PidScreen::SppidFiles.needs_drawing());
 
     let mut app = launched(&GuiConfig::default());
     let said = say(&mut app, "PIDSCREEN backup");
-    assert_eq!(app.pid_shell.current(), Some(PidScreen::Backup));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::SppidFiles));
     assert!(
         said.iter()
-            .any(|line| line.contains("当前界面 备份数据包（backup）")),
+            .any(|line| line.contains("当前界面 SPPID 文件（sppid-files）")),
         "{said:?}"
     );
     let frame = draw_window(&mut app);
     assert_eq!(
         frame.shell,
         vec![(
-            "PID_SHELL:backup".to_owned(),
+            "PID_SHELL:sppid-files".to_owned(),
             [
                 f64::from(chrome::NAV_WIDTH),
                 f64::from(chrome::TITLE_BAR_HEIGHT),

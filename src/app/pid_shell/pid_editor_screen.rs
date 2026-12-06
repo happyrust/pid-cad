@@ -30,7 +30,7 @@ fn launched(classic: bool) -> OpenCADStudio {
     app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
     let cfg = GuiConfig {
         classic,
-        new: classic,
+        new: true,
         ..GuiConfig::default()
     };
     let first = app.open_first_screen(&cfg);
@@ -274,7 +274,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
 
 const PEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/docs/pid-platform/design/pid-platform.pen"
+    "/docs/pid-platform/design/pid-studio-v2.pen"
 );
 
 /// The first node called `name` under `node`.
@@ -298,27 +298,25 @@ fn the_parts_of_the_editor_have_the_sizes_the_design_gives_them() {
         .as_array()
         .expect("top-level nodes")
         .iter()
-        .find(|node| node["id"] == "t4QrJ")
-        .expect("the editor's frame")["descendants"]["tqvXC"];
+        .find(|node| node["id"] == "v2E01")
+        .expect("the editor's frame")["descendants"]["v2erCt"];
     let designed = |name: &str, side: &str| {
         node_named(content, name).unwrap_or_else(|| panic!("no {name}"))[side]
             .as_f64()
             .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
     };
-    assert_eq!(editor::TOOLBAR_HEIGHT, designed("Toolbar", "height"));
-    assert_eq!(editor::PALETTE_WIDTH, designed("Mini Palette", "width"));
-    assert_eq!(editor::INSPECTOR_WIDTH, designed("Inspector", "width"));
+    assert_eq!(editor::INSPECTOR_WIDTH, designed("Editor Inspector", "width"));
 
     let _one = crate::headless_ui_lock();
     let app = launched(false);
     let parts = drawn(&app);
-    assert_eq!(at(&parts, "toolbar"), rect(208.0, 44.0, 1392.0, 44.0));
-    assert_eq!(at(&parts, "palette"), rect(208.0, 88.0, 56.0, 886.0));
-    assert_eq!(at(&parts, "tabs"), rect(264.0, 88.0, 1036.0, 32.0));
-    assert_eq!(at(&parts, "drawing"), rect(264.0, 120.0, 1036.0, 854.0));
-    assert_eq!(at(&parts, "inspector"), rect(1300.0, 88.0, 300.0, 886.0));
+    assert_eq!(at(&parts, "toolbar"), rect(48.0, 44.0, 1552.0, 44.0));
+    assert_eq!(at(&parts, "palette"), rect(48.0, 88.0, 56.0, 886.0));
+    assert_eq!(at(&parts, "tabs"), rect(104.0, 88.0, 1204.0, 32.0));
+    assert_eq!(at(&parts, "drawing"), rect(104.0, 120.0, 1204.0, 854.0));
+    assert_eq!(at(&parts, "inspector"), rect(1308.0, 88.0, 292.0, 886.0));
     // What the drawing measures by is its frame.
-    assert_eq!(app.win_size, (1036.0, 854.0));
+    assert_eq!(app.win_size, (1204.0, 854.0));
     // And the frame is all drawing: nothing of the general interface takes
     // room above it, below it or beside it.
     let area = parts[crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID];
@@ -545,6 +543,15 @@ fn every_other_part_of_the_editor_that_can_be_pressed_does_what_it_says() {
             [format!("Command({line:?})")]
         );
     }
+    assert_eq!(
+        told(&press(&app, at(&parts, "export_dual").center())),
+        ["PidShell(OpenExport(SingleTab(1)))"]
+    );
+    assert_eq!(
+        told(&press(&app, at(&parts, "back_convert").center())),
+        ["PidShell(SwitchWorkspace(Convert))"]
+    );
+
     // 打开 asks for a file (not run here); 新建 opens a blank drawing.
     assert_eq!(
         told(&press(&app, at(&parts, "open").center())),

@@ -118,7 +118,7 @@ impl OpenCADStudio {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn plot_pid_pdf(
+    pub(in crate::app) fn plot_pid_pdf(
         &mut self,
         drawing: std::path::PathBuf,
         target: std::path::PathBuf,
@@ -267,7 +267,10 @@ mod tests {
             let mut app = OpenCADStudio::new_for_test();
             app.default_assoc_prompted = true;
             app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
-            let launch = crate::cli::GuiConfig::default();
+            let launch = crate::cli::GuiConfig {
+                new: true,
+                ..crate::cli::GuiConfig::default()
+            };
             assert!(
                 !launch.classic,
                 "a launch is in the module unless it says otherwise"

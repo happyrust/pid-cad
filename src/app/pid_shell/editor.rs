@@ -65,8 +65,8 @@ use crate::ui::wrap_bar::PosReport;
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
 /// Width of the palette strip (the design's `Mini Palette`).
 pub const PALETTE_WIDTH: f32 = 56.0;
-/// Width of the inspector (the design's `Uer44`).
-pub const INSPECTOR_WIDTH: f32 = 300.0;
+/// Width of the inspector (the design's `v2E01` Inspector).
+pub const INSPECTOR_WIDTH: f32 = 292.0;
 /// Height of the strip of open drawings above the drawing. Not in the
 /// design, which opens and switches drawings on a screen of its own.
 pub const TABS_HEIGHT: f32 = 32.0;
@@ -1006,7 +1006,71 @@ fn toolbar(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     if let Some(online_group) = super::collab_ui::toolbar_online_group(app) {
         bar = bar.push(online_group);
     }
+    let export_dual = PosReport::owned(
+        part("export_dual"),
+        button(
+            container(
+                row![
+                    icon(
+                        include_bytes!("../../../assets/icons/ui/file_export.svg"),
+                        14.0,
+                        theme,
+                        ColorToken::TextPrimary
+                    ),
+                    text("导出 .pid + XML")
+                        .size(12)
+                        .font(ui(theme, font::Weight::Medium))
+                        .color(ColorToken::TextPrimary.color(theme)),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([7, 11])
+            .style(move |_| {
+                filled(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::BorderStrong),
+                    NumberToken::RadiusSm.value(theme),
+                )
+            }),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press_maybe(has_drawing(app).then(|| {
+            AppMessage::PidShell(ShellMessage::OpenExport(
+                super::export_modal::ExportScope::SingleTab(app.active_tab),
+            ))
+        })),
+    );
+    let back_convert = PosReport::owned(
+        part("back_convert"),
+        button(
+            container(
+                text("← 智能转换")
+                    .size(12)
+                    .font(ui(theme, font::Weight::Medium))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            )
+            .padding([7, 10])
+            .style(move |_| {
+                filled(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    NumberToken::RadiusSm.value(theme),
+                )
+            }),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press(AppMessage::PidShell(ShellMessage::SwitchWorkspace(
+            super::PidWorkspace::Convert,
+        ))),
+    );
     bar = bar.push(save);
+    bar = bar.push(export_dual);
+    bar = bar.push(back_convert);
     container(bar)
         .width(Fill)
         .height(TOOLBAR_HEIGHT)

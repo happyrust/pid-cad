@@ -1,0 +1,360 @@
+//! Stage 1 (v2) integration & unit tests aligned with `docs/pid-platform/design/pid-studio-v2.pen`.
+
+use std::path::PathBuf;
+
+use iced::{Renderer, Size};
+use iced_test::core::{mouse, renderer};
+use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+use super::assets_studio;
+use super::batch_convert::{self, BatchFacet, BatchSheetRow};
+use super::command_palette;
+use super::export_modal::{self, ExportScope};
+use super::review::{self, ReviewFacet};
+use super::sppid_files::{self, SppidMode};
+use super::*;
+use crate::cli::GuiConfig;
+use crate::pid::persist::PidAuthor;
+use crate::ui::style::pid_tokens::PidTheme;
+
+const WINDOW: Size = Size::new(1600.0, 1000.0);
+
+fn launched_default() -> OpenCADStudio {
+    let mut app = OpenCADStudio::new_for_test();
+    app.default_assoc_prompted = true;
+    app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
+    let first = app.open_first_screen(&GuiConfig::default());
+    app.drive_headless_task(first)
+        .expect("default screen opens headlessly");
+    let _ = app.update(AppMessage::WindowResized(WINDOW.width, WINDOW.height));
+    app
+}
+
+fn render_once(app: &OpenCADStudio) {
+    let mut headless = iced_test::futures::futures::executor::block_on(
+        <Renderer as renderer::Headless>::new(
+            renderer::Settings::default(),
+            std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+        ),
+    )
+    .expect("headless renderer");
+    let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut headless);
+    ui.draw(
+        &mut headless,
+        &app.active_theme,
+        &renderer::Style {
+            text_color: iced::Color::BLACK,
+        },
+        mouse::Cursor::Unavailable,
+    );
+}
+
+#[test]
+fn s00_default_landing_workspace_switch_and_theme_sync() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+    assert_eq!(
+        app.pid_shell.current().map(|s| s.workspace()),
+        Some(PidWorkspace::Convert)
+    );
+    assert_eq!(app.pid_shell.theme, PidTheme::Light);
+    assert_eq!(app.active_theme, iced::Theme::Light);
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::SwitchWorkspace(
+        PidWorkspace::Edit,
+    )));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert_eq!(app.pid_shell.theme, PidTheme::Dark);
+    assert_eq!(app.active_theme, iced::Theme::Dark);
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::SwitchWorkspace(
+        PidWorkspace::Convert,
+    )));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+}
+
+#[test]
+fn s01_s02_batch_facets_and_s02b_external_props_preview_modal() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    app.pid_shell.batch_convert.results = vec![
+        BatchSheetRow {
+            path: PathBuf::from("D:/demo/A-101.dxf"),
+            file_name: "A-101.dxf".to_owned(),
+            format_tag: "DXF".to_owned(),
+            drawing_number: "DWG-101".to_owned(),
+            drawing_title: "脱硫塔工艺图".to_owned(),
+            symbol_count: 12,
+            high_count: 10,
+            medium_count: 2,
+            low_count: 0,
+            fallback_count: 0,
+            pipe_runs: 6,
+            nozzle_count: 2,
+            duplicate_count: 0,
+            recognized_tags: vec!["V-101".to_owned(), "P-101A".to_owned()],
+            recognized_lines: vec!["100-PL-1001".to_owned()],
+            strict_ok: true,
+            error: None,
+        },
+        BatchSheetRow {
+            path: PathBuf::from("D:/demo/B-202.pid"),
+            file_name: "B-202.pid".to_owned(),
+            format_tag: "裸 .pid".to_owned(),
+            drawing_number: "DWG-202".to_owned(),
+            drawing_title: "泵区流程图".to_owned(),
+            symbol_count: 8,
+            high_count: 5,
+            medium_count: 0,
+            low_count: 1,
+            fallback_count: 2,
+            pipe_runs: 4,
+            nozzle_count: 0,
+            duplicate_count: 1,
+            recognized_tags: vec!["P-201".to_owned()],
+            recognized_lines: vec!["50-PL-2001".to_owned()],
+            strict_ok: false,
+            error: None,
+        },
+    ];
+    app.pid_shell.batch_convert.batch_label = "测试批次".to_owned();
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
+        batch_convert::Message::SetFacet(BatchFacet::HasDuplicate),
+    )));
+    assert_eq!(
+        app.pid_shell.batch_convert.facet,
+        BatchFacet::HasDuplicate
+    );
+    render_once(&app);
+
+    // S02b: write a tiny JSON external property file and run dry-run preview.
+    let dir = std::env::temp_dir().join(format!("ocs-s02b-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let props_file = dir.join("props.json");
+    std::fs::write(
+        &props_file,
+        r#"[{"tag":"V-101","DesignPressure":"1.6MPa","DesignTemperature":"80C"}]"#,
+    )
+    .unwrap();
+    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
+        batch_convert::Message::PickedExternalPropsAndPreview(props_file),
+    )));
+    assert!(app.pid_shell.batch_convert.props_preview.open);
+    assert!(app.pid_shell.batch_convert.props_preview.error.is_none());
+    assert_eq!(app.pid_shell.batch_convert.props_preview.matched_entities, 1);
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
+        batch_convert::Message::ClosePropsPreview,
+    )));
+    assert!(!app.pid_shell.batch_convert.props_preview.open);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s03_s04_review_queue_manual_override_and_title_block_xrecord() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let _ = app.dispatch_command("NEW");
+    let _ = app.show_pid_screen(PidScreen::Editor);
+
+    // Place two vessels via PIDINSERT so we have real PidAuthor records.
+    for x in [80.0_f64, 240.0_f64] {
+        let _ = app.dispatch_command("PIDINSERT vessel");
+        let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
+            x, 150.0, 0.0,
+        )));
+        app.drive_headless_task(t).unwrap();
+        let t = app.feed_command(crate::command::StepInput::Enter);
+        app.drive_headless_task(t).unwrap();
+    }
+
+    let _ = app.show_pid_screen(PidScreen::Review);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Review));
+
+    // Collect handles cleanly.
+    let doc = &app.tabs[app.active_tab].scene.document;
+    let handles: Vec<document::Handle> = doc
+        .entities()
+        .filter_map(|e| PidAuthor::load(doc, e.common().handle).map(|_| e.common().handle))
+        .collect();
+    assert_eq!(handles.len(), 2);
+
+    // S04: with nothing selected, TitleBlockInput + Submit persists PID_TITLEBLOCK XRecord.
+    let _ = app.automation_op(r#"{"op":"select","clear":true}"#);
+    render_once(&app);
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::TitleBlockInput {
+            field: "drawing_number".to_owned(),
+            text: "PID-A001".to_owned(),
+        },
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::TitleBlockSubmit,
+    )));
+    let ov = review::read_title_block_override(&app.tabs[app.active_tab].scene.document);
+    assert_eq!(ov.drawing_number, "PID-A001");
+
+    // S03: select first object -> edit property -> saved as manual override.
+    let h0 = handles[0];
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::SelectQueueItem(h0),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::FieldInput {
+            handle: h0,
+            field: "pid_tag".to_owned(),
+            text: "V-9999".to_owned(),
+        },
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::FieldSubmit,
+    )));
+    let a0 = PidAuthor::load(&app.tabs[app.active_tab].scene.document, h0).unwrap();
+    assert_eq!(a0.tag, "V-9999");
+    assert_eq!(a0.tag_source, "manual");
+    render_once(&app);
+
+    // Accept and Reject queue actions + Facet filter.
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::AcceptSelected,
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::SetFacet(ReviewFacet::Duplicates),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::SetFacet(ReviewFacet::All),
+    )));
+    render_once(&app);
+}
+
+#[test]
+fn s05_export_modal_blocks_duplicate_tags_and_locates_review() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let _ = app.dispatch_command("NEW");
+    let _ = app.show_pid_screen(PidScreen::Editor);
+
+    for _ in 0..2 {
+        let _ = app.dispatch_command("PIDINSERT vessel");
+        let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
+            100.0, 120.0, 0.0,
+        )));
+        app.drive_headless_task(t).unwrap();
+        let t = app.feed_command(crate::command::StepInput::Enter);
+        app.drive_headless_task(t).unwrap();
+    }
+
+    // Force duplicate tag on both entities.
+    let ti = app.active_tab;
+    let handles: Vec<document::Handle> = app.tabs[ti]
+        .scene
+        .document
+        .entities()
+        .filter_map(|e| {
+            PidAuthor::load(&app.tabs[ti].scene.document, e.common().handle)
+                .map(|_| e.common().handle)
+        })
+        .collect();
+    assert_eq!(handles.len(), 2);
+    for h in &handles {
+        let mut a = PidAuthor::load(&app.tabs[ti].scene.document, *h).unwrap();
+        a.tag = "V-DUP-1".to_owned();
+        a.tag_status = "duplicated".to_owned();
+        a.store(&mut app.tabs[ti].scene.document, *h);
+    }
+
+    let _ = app.update(AppMessage::PidShell(Message::OpenExport(
+        ExportScope::SingleTab(ti),
+    )));
+    assert!(app.pid_shell.export_modal.open);
+    let pf = export_modal::compute_preflight(&app);
+    assert!(!pf.duplicate_tags.is_empty(), "{pf:?}");
+    assert!(!pf.can_export, "duplicate tag must block export");
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::ExportModal(
+        export_modal::Message::LocateDuplicate,
+    )));
+    assert!(!app.pid_shell.export_modal.open);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Review));
+}
+
+#[test]
+fn s06_s07_sppid_files_mode_transitions_and_s09_command_palette() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    assert!(app.show_pid_screen(PidScreen::SppidFiles));
+    assert_eq!(app.pid_shell.sppid_files.mode, SppidMode::Empty);
+    render_once(&app);
+
+    app.pid_shell.sppid_files.mode = SppidMode::SingleOrPair;
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::SppidFiles(
+        sppid_files::Message::BackToEmpty,
+    )));
+    assert_eq!(app.pid_shell.sppid_files.mode, SppidMode::Empty);
+
+    // S09: Command palette opens, switches to > command mode, and runs PIDSCREEN editor.
+    let _ = app.update(AppMessage::PidShell(Message::CommandPalette(
+        command_palette::Message::Open,
+    )));
+    assert!(app.pid_shell.command_palette.open);
+    let _ = app.update(AppMessage::PidShell(Message::CommandPalette(
+        command_palette::Message::QueryChanged("> editor".to_owned()),
+    )));
+    render_once(&app);
+    let _ = app.update(AppMessage::PidShell(Message::CommandPalette(
+        command_palette::Message::RunCommand("PIDSCREEN editor".to_owned()),
+    )));
+    assert!(!app.pid_shell.command_palette.open);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+}
+
+#[test]
+fn a01_assets_studio_review_collapse_and_nav_rail_toggle() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+
+    // Review inspector defaults evidence_expanded to false (progressive disclosure).
+    assert!(!app.pid_shell.review.evidence_expanded);
+    assert_eq!(review::QUEUE_WIDTH, 240.0);
+    assert_eq!(review::INSPECTOR_WIDTH, 292.0);
+
+    // Editor uses Rail 48 by default and toggles to Nav 200 on ToggleNavRail.
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    assert!(app.pid_shell.use_rail(PidScreen::Editor));
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
+    assert!(!app.pid_shell.use_rail(PidScreen::Editor));
+
+    // Switch to third workspace Assets Studio (A01), filter, select symbol, and switch back.
+    assert!(app.show_pid_screen(PidScreen::AssetSymbols));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::AssetSymbols));
+    render_once(&app);
+
+    let first_cat = app
+        .pid_symbols
+        .categories()
+        .first()
+        .map(|c| c.id.clone());
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::SelectCategory(first_cat),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::QueryChanged("pump".to_owned()),
+    )));
+    render_once(&app);
+
+    assert!(app.show_pid_screen(PidScreen::BatchConvert));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+}

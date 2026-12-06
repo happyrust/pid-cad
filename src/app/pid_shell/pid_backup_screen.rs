@@ -27,7 +27,8 @@ fn app_on_backup() -> OpenCADStudio {
     app.drive_headless_task(first)
         .expect("first screen opens headlessly");
     let _ = app.update(AppMessage::WindowResized(WINDOW.width, WINDOW.height));
-    assert!(app.show_pid_screen(PidScreen::Backup));
+    app.pid_shell.sppid_files.mode = super::sppid_files::SppidMode::BackupPackage;
+    assert!(app.show_pid_screen(PidScreen::SppidFiles));
     app
 }
 
@@ -706,8 +707,8 @@ fn pid_backup_screen_ui6_open_drawing_switches_to_editor_reuses_open_tab_and_pre
     let tabs_count = app.tabs.len();
     assert_ne!(app.active_tab, sheeta_tab);
 
-    // 2. Round-trip Backup -> Editor -> Backup preserves every filter & selection field.
-    assert!(app.show_pid_screen(PidScreen::Backup));
+    // 2. Round-trip SppidFiles(Backup) -> Editor -> SppidFiles preserves every filter & selection field.
+    assert!(app.show_pid_screen(PidScreen::SppidFiles));
     assert_eq!(
         app.pid_shell.backup.selected_group.as_deref(),
         Some("Area01")
@@ -768,8 +769,8 @@ fn pid_backup_screen_ui6_corrupt_drawing_stays_on_backup_without_recovery_modal(
     );
     assert_eq!(
         app.pid_shell.current(),
-        Some(PidScreen::Backup),
-        "failed open from backup stays on Backup screen"
+        Some(PidScreen::SppidFiles),
+        "failed open from backup stays on SppidFiles screen"
     );
     assert_eq!(
         app.active_modal, None,
@@ -828,12 +829,15 @@ fn pid_backup_screen_review_switch_to_backup_loads_items_tabs_and_quoted_paths()
         "items are not loaded while still on Editor"
     );
 
+    // Switch to Convert workspace first so `nav:sppid-files` is visible, then click it.
     let editor_bounds = drawn(&app);
+    click_at(&mut app, editor_bounds["PID_CHROME:ws:convert"].center());
+    let conv_bounds = drawn(&app);
     click_at(
         &mut app,
-        editor_bounds[&chrome::nav_bounds_id(PidScreen::Backup)].center(),
+        conv_bounds[&chrome::nav_bounds_id(PidScreen::SppidFiles)].center(),
     );
-    assert_eq!(app.pid_shell.current(), Some(PidScreen::Backup));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::SppidFiles));
     assert!(
         app.pid_backup_browser.items.contains_key(&0),
         "switching to Backup screen must trigger items loading for selected drawing 0"

@@ -1991,6 +1991,7 @@ fn a_real_backup_is_walked_node_by_node() {
         app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
         let first = app.open_first_screen(&crate::cli::GuiConfig {
             classic: false,
+            new: true,
             ..crate::cli::GuiConfig::default()
         });
         app.drive_headless_task(first)

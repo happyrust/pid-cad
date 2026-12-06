@@ -18,7 +18,7 @@ const WINDOW: Size = Size::new(1600.0, 1000.0);
 /// What the shell's bars and the editor's own parts leave of it for the
 /// drawing: the frame the general interface's drawing area is laid out in.
 const CONTENT: Size = Size::new(
-    WINDOW.width - chrome::NAV_WIDTH - editor::PALETTE_WIDTH - editor::INSPECTOR_WIDTH,
+    WINDOW.width - chrome::NAV_RAIL_WIDTH - editor::PALETTE_WIDTH - editor::INSPECTOR_WIDTH,
     WINDOW.height
         - chrome::TITLE_BAR_HEIGHT
         - chrome::STATUS_BAR_HEIGHT
@@ -27,7 +27,7 @@ const CONTENT: Size = Size::new(
 );
 /// Where that frame starts in the window.
 const ORIGIN: iced::Vector = iced::Vector::new(
-    chrome::NAV_WIDTH + editor::PALETTE_WIDTH,
+    chrome::NAV_RAIL_WIDTH + editor::PALETTE_WIDTH,
     chrome::TITLE_BAR_HEIGHT + editor::TOOLBAR_HEIGHT + editor::TABS_HEIGHT,
 );
 
@@ -41,7 +41,7 @@ fn launched(classic: bool, window: Size) -> OpenCADStudio {
     app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
     let cfg = GuiConfig {
         classic,
-        new: classic,
+        new: true,
         ..GuiConfig::default()
     };
     let first = app.open_first_screen(&cfg);
@@ -181,7 +181,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
 
 const PEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/docs/pid-platform/design/pid-platform.pen"
+    "/docs/pid-platform/design/pid-studio-v2.pen"
 );
 
 /// The first node called `name` under `node`.
@@ -201,36 +201,45 @@ fn node_named<'a>(node: &'a Value, name: &str) -> Option<&'a Value> {
 fn the_three_bars_have_the_sizes_the_design_gives_them() {
     let text = std::fs::read_to_string(PEN).unwrap_or_else(|e| panic!("{PEN}: {e}"));
     let pen: Value = serde_json::from_str(&text).expect("the design is JSON");
-    let shell_node = pen["children"]
-        .as_array()
-        .expect("top-level nodes")
-        .iter()
-        .find(|node| node["name"] == "component/App Shell")
-        .expect("the shell component");
-    let designed = |name: &str, side: &str| {
-        node_named(shell_node, name).unwrap_or_else(|| panic!("no {name}"))[side]
-            .as_f64()
-            .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
-    };
-    assert_eq!(chrome::TITLE_BAR_HEIGHT, designed("Title Bar", "height"));
-    assert_eq!(chrome::NAV_WIDTH, designed("Nav", "width"));
-    assert_eq!(chrome::STATUS_BAR_HEIGHT, designed("Status Bar", "height"));
-    assert_eq!(
-        (WINDOW.width, WINDOW.height),
-        (
-            shell_node["width"].as_f64().expect("a width") as f32,
-            shell_node["height"].as_f64().expect("a height") as f32
-        ),
-        "the frame these tests lay the window out in is the design's"
-    );
+    for (shell_name, nav_name, expected_nav_w) in [
+        ("component/App Shell · Convert (Nav 200)", "Nav", chrome::NAV_WIDTH),
+        ("component/App Shell · Edit (Nav 200)", "Nav", chrome::NAV_WIDTH),
+        ("component/App Shell · Assets (Nav 200)", "Nav", chrome::NAV_WIDTH),
+        ("component/App Shell · Convert (Rail 48)", "Nav Rail", chrome::NAV_RAIL_WIDTH),
+        ("component/App Shell · Edit (Rail 48)", "Nav Rail", chrome::NAV_RAIL_WIDTH),
+        ("component/App Shell · Assets (Rail 48)", "Nav Rail", chrome::NAV_RAIL_WIDTH),
+    ] {
+        let shell_node = pen["children"]
+            .as_array()
+            .expect("top-level nodes")
+            .iter()
+            .find(|node| node["name"] == shell_name)
+            .unwrap_or_else(|| panic!("missing {shell_name}"));
+        let designed = |name: &str, side: &str| {
+            node_named(shell_node, name).unwrap_or_else(|| panic!("no {name}"))[side]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
+        };
+        assert_eq!(chrome::TITLE_BAR_HEIGHT, designed("Title Bar", "height"));
+        assert_eq!(expected_nav_w, designed(nav_name, "width"));
+        assert_eq!(chrome::STATUS_BAR_HEIGHT, designed("Status Bar", "height"));
+        assert_eq!(
+            (WINDOW.width, WINDOW.height),
+            (
+                shell_node["width"].as_f64().expect("a width") as f32,
+                shell_node["height"].as_f64().expect("a height") as f32
+            ),
+            "the frame these tests lay the window out in is the design's"
+        );
+    }
 
     let _one = crate::headless_ui_lock();
     let app = shell();
     let at = drawn(&app, WINDOW);
     assert_eq!(at["PID_CHROME:title"], rect(0.0, 0.0, 1600.0, 44.0));
-    assert_eq!(at["PID_CHROME:nav"], rect(0.0, 44.0, 208.0, 930.0));
+    assert_eq!(at["PID_CHROME:nav"], rect(0.0, 44.0, 48.0, 930.0));
     assert_eq!(at["PID_CHROME:status"], rect(0.0, 974.0, 1600.0, 26.0));
-    assert_eq!(at["PID_SHELL:editor"], rect(208.0, 44.0, 1392.0, 930.0));
+    assert_eq!(at["PID_SHELL:editor"], rect(48.0, 44.0, 1552.0, 930.0));
     // What the drawing measures by is its own frame inside that area.
     assert_eq!(app.win_size, (CONTENT.width, CONTENT.height));
 }
@@ -239,7 +248,6 @@ fn the_three_bars_have_the_sizes_the_design_gives_them() {
 
 #[test]
 fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
-    // The groups hold exactly what `nav()` lists, in its order.
     let groups = chrome::nav_groups();
     let listed: Vec<PidScreen> = nav().collect();
     let grouped: Vec<PidScreen> = groups
@@ -253,15 +261,37 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
     }
 
     let _one = crate::headless_ui_lock();
-    let app = shell();
-    let at = drawn(&app, WINDOW);
-    let nav_area = at["PID_CHROME:nav"];
+    // 1. Edit workspace starts collapsed as Rail 48, then expands to Nav 200 on ToggleNavRail.
+    let mut app = shell();
+    let at_rail = drawn(&app, WINDOW);
+    let rail_area = at_rail["PID_CHROME:nav"];
+    assert_eq!(rail_area.width, chrome::NAV_RAIL_WIDTH);
+    assert!(at_rail.contains_key("PID_CHROME:nav_toggle"));
     for screen in PidScreen::ALL {
-        let entry = at.get(&chrome::nav_bounds_id(screen));
+        let entry = at_rail.get(&chrome::nav_bounds_id(screen));
         assert_eq!(
             entry.is_some(),
-            screen.is_implemented(),
-            "{screen:?} has an entry exactly when it is implemented"
+            screen.workspace() == PidWorkspace::Edit,
+            "{screen:?} in Edit workspace rail"
+        );
+        if let Some(entry) = entry {
+            assert!(
+                entry.x >= rail_area.x && entry.x + entry.width <= rail_area.x + rail_area.width,
+                "{screen:?} is in the rail navigation: {entry:?}"
+            );
+        }
+    }
+
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
+    let at_edit = drawn(&app, WINDOW);
+    let nav_area = at_edit["PID_CHROME:nav"];
+    assert_eq!(nav_area.width, chrome::NAV_WIDTH);
+    for screen in PidScreen::ALL {
+        let entry = at_edit.get(&chrome::nav_bounds_id(screen));
+        assert_eq!(
+            entry.is_some(),
+            screen.workspace() == PidWorkspace::Edit,
+            "{screen:?} in Edit workspace nav"
         );
         if let Some(entry) = entry {
             assert!(
@@ -271,27 +301,63 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
             assert!(says(&app, WINDOW, screen.title()), "{screen:?} is labelled");
         }
     }
-    // A group is drawn exactly when one of its screens is.
-    for group in [
-        NavGroup::Design,
-        NavGroup::Config,
-        NavGroup::Delivery,
-        NavGroup::Platform,
-    ] {
-        let has_screen = groups.iter().any(|(drawn, _)| *drawn == group);
-        assert_eq!(says(&app, WINDOW, group.title()), has_screen, "{group:?}");
+    assert!(says(&app, WINDOW, "绘图编辑"));
+    assert!(says(&app, WINDOW, "阶段二"));
+
+    // 2. Convert workspace lists the 3 Phase-1 screens.
+    assert!(app.show_pid_screen(PidScreen::BatchConvert));
+    app.pid_shell.nav_expanded_override = None;
+    let at_conv = drawn(&app, WINDOW);
+    for screen in PidScreen::ALL {
+        let entry = at_conv.get(&chrome::nav_bounds_id(screen));
+        assert_eq!(
+            entry.is_some(),
+            screen.workspace() == PidWorkspace::Convert,
+            "{screen:?} in Convert workspace nav"
+        );
     }
+    assert!(says(&app, WINDOW, "智能转换"));
+
+    // 3. Assets workspace lists the 3 shared library/template screens.
+    assert!(app.show_pid_screen(PidScreen::AssetSymbols));
+    let at_assets = drawn(&app, WINDOW);
+    for screen in PidScreen::ALL {
+        let entry = at_assets.get(&chrome::nav_bounds_id(screen));
+        assert_eq!(
+            entry.is_some(),
+            screen.workspace() == PidWorkspace::Assets,
+            "{screen:?} in Assets workspace nav"
+        );
+    }
+    assert!(says(&app, WINDOW, "标准与模板"));
 }
 
 // ── The collaboration session ────────────────────────────────────────────
 
-/// Six states, each brought about in the session itself, each said in the
-/// navigation's foot in its own words and its own colour.
+/// Six states: Off hides the footer card in local offline mode; the other 5 states
+/// render in the navigation footer with their own wording and dot colour.
 #[test]
 fn the_sync_status_says_what_the_session_is() {
     let _one = crate::headless_ui_lock();
     let mut app = shell();
+    app.pid_shell.nav_expanded_override = Some(true);
     let mut seen = Vec::new();
+
+    // No server named: Off does not render sync/server/avatar cards.
+    assert!(!app.collab.wanted());
+    assert_eq!(SyncStatus::of(&app), SyncStatus::Off);
+    assert_eq!(SyncStatus::Off.label(), "未连接协同服务器");
+    assert_eq!(SyncStatus::Off.dot(), ColorToken::TextMuted);
+    assert_eq!(chrome::server_address(&app), None);
+    let at = drawn(&app, WINDOW);
+    assert!(!at.contains_key("PID_CHROME:sync"));
+    assert!(!at.contains_key("PID_CHROME:server"));
+    assert!(
+        !at.contains_key("PID_CHROME:avatar"),
+        "nobody is named either"
+    );
+    seen.push(SyncStatus::Off.label());
+
     let mut check = |app: &OpenCADStudio, expected: SyncStatus, label: &str, dot: ColorToken| {
         let status = SyncStatus::of(app);
         assert_eq!(status, expected);
@@ -300,22 +366,6 @@ fn the_sync_status_says_what_the_session_is() {
         assert!(says(app, WINDOW, label), "the navigation says {label:?}");
         seen.push(label.to_owned());
     };
-
-    // No server named.
-    assert!(!app.collab.wanted());
-    check(
-        &app,
-        SyncStatus::Off,
-        "未连接协同服务器",
-        ColorToken::TextMuted,
-    );
-    assert_eq!(chrome::server_address(&app), None);
-    let at = drawn(&app, WINDOW);
-    assert!(!at.contains_key("PID_CHROME:server"));
-    assert!(
-        !at.contains_key("PID_CHROME:avatar"),
-        "nobody is named either"
-    );
 
     // A server and a user named; the first connection is being made.
     app.collab.server_url = "ws://127.0.0.1:3240/ws".to_owned();
@@ -400,22 +450,22 @@ fn the_bars_say_what_is_in_front() {
     app.ortho_mode = false;
     assert_eq!(
         chrome::status_text(&app, PidScreen::Editor),
-        "编辑中 · 捕捉 开 · 正交 关"
+        "编辑中 · 亮色主题 · 捕捉 开 · 正交 关"
     );
     let _ = app.update(AppMessage::ToggleOrtho);
     let _ = app.update(AppMessage::ToggleSnapEnabled);
     assert_eq!(
         chrome::status_text(&app, PidScreen::Editor),
-        "编辑中 · 捕捉 关 · 正交 开"
+        "编辑中 · 亮色主题 · 捕捉 关 · 正交 开"
     );
     // On the bar it is three parts, two of them switches.
-    for part in ["编辑中", "捕捉 关", "正交 开"] {
+    for part in ["编辑中 · 亮色主题", "捕捉 关", "正交 开"] {
         assert!(says(&app, WINDOW, part), "the status bar says {part:?}");
     }
     app.collab.readonly = true;
     assert_eq!(
         chrome::status_text(&app, PidScreen::Editor),
-        "只读 · 捕捉 关 · 正交 开"
+        "只读 · 亮色主题 · 捕捉 关 · 正交 开"
     );
 }
 
@@ -431,16 +481,58 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
     app.collab.user_id = "wang".to_owned();
     let at = drawn(&app, WINDOW);
 
-    // A navigation entry shows its screen.
-    let entry = at[&chrome::nav_bounds_id(PidScreen::Backup)].center();
-    let published = pointer(&mut app, WINDOW, &click(entry));
-    assert_eq!(published, ["PidShell(Show(Backup))"]);
-    assert_eq!(app.pid_shell.current(), Some(PidScreen::Backup));
+    // Clicking a Phase-2 placeholder nav item does not navigate away from Editor.
+    let props_entry = at[&chrome::nav_bounds_id(PidScreen::Properties)].center();
+    let published = pointer(&mut app, WINDOW, &click(props_entry));
+    assert!(published.is_empty(), "disabled nav item does not fire");
 
-    let entry = at[&chrome::nav_bounds_id(PidScreen::Editor)].center();
+    // Workspace pill switches to Convert workspace and back to Edit.
+    let ws_convert = at["PID_CHROME:ws:convert"].center();
+    let published = pointer(&mut app, WINDOW, &click(ws_convert));
+    assert_eq!(published, ["PidShell(SwitchWorkspace(Convert))"]);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+
+    let at_conv = drawn(&app, WINDOW);
+    let entry = at_conv[&chrome::nav_bounds_id(PidScreen::SppidFiles)].center();
     let published = pointer(&mut app, WINDOW, &click(entry));
-    assert_eq!(published, ["PidShell(Show(Editor))"]);
+    assert_eq!(published, ["PidShell(Show(SppidFiles))"]);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::SppidFiles));
+
+    let ws_assets = at_conv["PID_CHROME:ws:assets"].center();
+    let published = pointer(&mut app, WINDOW, &click(ws_assets));
+    assert_eq!(published, ["PidShell(SwitchWorkspace(Assets))"]);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::AssetSymbols));
+
+    let ws_edit = at_conv["PID_CHROME:ws:edit"].center();
+    let published = pointer(&mut app, WINDOW, &click(ws_edit));
+    assert_eq!(published, ["PidShell(SwitchWorkspace(Edit))"]);
     assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+
+    // Nav rail toggle expands and collapses without disrupting the editor.
+    let published = pointer(&mut app, WINDOW, &click(at["PID_CHROME:nav_toggle"].center()));
+    assert_eq!(published, ["PidShell(ToggleNavRail)"]);
+    assert!(!app.pid_shell.use_rail(PidScreen::Editor));
+    let at_expanded = drawn(&app, WINDOW);
+    let published = pointer(&mut app, WINDOW, &click(at_expanded["PID_CHROME:nav_toggle"].center()));
+    assert_eq!(published, ["PidShell(ToggleNavRail)"]);
+    assert!(app.pid_shell.use_rail(PidScreen::Editor));
+
+    // Theme toggle flips Light <-> Dark and syncs active_theme.
+    let theme_before = app.pid_shell.theme;
+    let published = pointer(&mut app, WINDOW, &click(at["PID_CHROME:theme"].center()));
+    assert_eq!(published, ["PidShell(ToggleTheme)"]);
+    assert_ne!(app.pid_shell.theme, theme_before);
+    let _ = pointer(&mut app, WINDOW, &click(at["PID_CHROME:theme"].center()));
+    assert_eq!(app.pid_shell.theme, theme_before);
+
+    // Search trigger opens S09 command palette; Escape closes it.
+    let published = pointer(&mut app, WINDOW, &click(at["PID_CHROME:search"].center()));
+    assert_eq!(published, ["PidShell(CommandPalette(Open))"]);
+    assert!(app.pid_shell.command_palette.open);
+    let _ = app.update(AppMessage::PidShell(Message::CommandPalette(
+        command_palette::Message::Close,
+    )));
+    assert!(!app.pid_shell.command_palette.open);
 
     // Help opens the wiki (kept, in a test build, instead of opened).
     let _ = crate::sys::launches::taken();
@@ -464,13 +556,12 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
     assert_eq!(app.ortho_mode, !ortho);
 
     // The rest shows and takes no press.
-    for part in ["server", "crumb", "avatar", "sync"] {
+    for part in ["server", "crumb", "avatar", "sync", "preflight", "scope"] {
         let place = at[&format!("PID_CHROME:{part}")].center();
         let published = pointer(&mut app, WINDOW, &click(place));
         assert!(published.is_empty(), "{part}: {published:?}");
     }
-    // And nothing in the shell is left out of this test: these are all its
-    // parts.
+    // And nothing in the shell is left out of this test: these are all its parts.
     let parts: Vec<&str> = at
         .keys()
         .filter_map(|id| id.strip_prefix(chrome::CHROME_BOUNDS_PREFIX))
@@ -482,14 +573,24 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
             "crumb",
             "help",
             "nav",
-            "nav:backup",
+            "nav:deliverables",
             "nav:editor",
+            "nav:properties",
+            "nav:validation",
+            "nav_toggle",
+            "preflight",
+            "scope",
+            "search",
             "server",
             "status",
             "status:ortho",
             "status:snap",
             "sync",
-            "title"
+            "theme",
+            "title",
+            "ws:assets",
+            "ws:convert",
+            "ws:edit",
         ]
     );
 }

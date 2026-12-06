@@ -65,7 +65,7 @@ pub fn encode_igline2d_record(
     payload.extend_from_slice(&oid.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes()); // parent_ref
     payload.extend_from_slice(&sheet_layer_oid.to_le_bytes());
-    payload.extend_from_slice(&1u16.to_le_bytes()); // sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // direct-on-sheet graphic flags (0x0000; 0x0010 only in 0x00FA groups, never 0x0001)
     payload.extend_from_slice(&style_index.to_le_bytes());
     payload.extend_from_slice(&start_m.0.to_le_bytes());
     payload.extend_from_slice(&start_m.1.to_le_bytes());
@@ -97,11 +97,11 @@ pub fn encode_iglinestring2d_record(
     payload.extend_from_slice(&oid.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes()); // parent_ref
     payload.extend_from_slice(&sheet_layer_oid.to_le_bytes());
-    payload.extend_from_slice(&1u16.to_le_bytes()); // sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // direct-on-sheet graphic flags
     payload.extend_from_slice(&style_index.to_le_bytes());
     payload.extend_from_slice(&(vc as u32).to_le_bytes());
-    payload.push(0u8); // form = 0
-    payload.push(0u8); // scope = 0
+    payload.push(1u8); // form = 1
+    payload.push(1u8); // scope = 1
     for &(x, y) in vertices_m {
         payload.extend_from_slice(&x.to_le_bytes());
         payload.extend_from_slice(&y.to_le_bytes());
@@ -168,10 +168,10 @@ pub fn encode_igtextbox_record(
     payload.extend_from_slice(&oid.to_le_bytes());
     payload.extend_from_slice(&parent_ref.to_le_bytes());
     payload.extend_from_slice(&sheet_layer_oid.to_le_bytes());
-    payload.extend_from_slice(&1u16.to_le_bytes()); // sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // direct-on-sheet graphic flags
     payload.extend_from_slice(&style_index.to_le_bytes());
     payload.extend_from_slice(&1u16.to_le_bytes()); // text_sub_type = 1
-    payload.extend_from_slice(&0u16.to_le_bytes()); // pad at +20..22
+    payload.extend_from_slice(&1u16.to_le_bytes()); // tail_kind = 1 (36-byte standard placement tail)
     payload.extend_from_slice(&(utf16.len() as u16).to_le_bytes()); // count at +22..24
     for u in utf16 {
         payload.extend_from_slice(&u.to_le_bytes());
@@ -206,7 +206,7 @@ pub fn encode_igsymbol2d_record(params: &SymbolRecordParams) -> Result<Vec<u8>, 
     payload.extend_from_slice(&params.oid.to_le_bytes()); // 0..4
     payload.extend_from_slice(&0u32.to_le_bytes()); // 4..8 parent_ref
     payload.extend_from_slice(&params.sheet_layer_oid.to_le_bytes()); // 8..12
-    payload.extend_from_slice(&1u16.to_le_bytes()); // 12..14 sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // 12..14 direct-on-sheet graphic flags
     payload.extend_from_slice(&[0u8; 11]); // 14..25
     payload.extend_from_slice(&params.style_ref.to_le_bytes()); // 25..29 style_ref
     payload.extend_from_slice(&params.jsite_ref.to_le_bytes()); // 29..33 jsite_ref
@@ -360,4 +360,93 @@ pub(crate) fn build_fallback_jsite_streams(
         (format!("/JSite{site_id}/PSMcluster0"), cluster),
     ];
     (def_sheet_oid, streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pid_parse::parsers::sheet_records::{
+        decode_iglines, decode_iglinestrings, decode_igsymbols, decode_igtextboxes,
+    };
+
+    fn wrap_chain(rec: &[u8]) -> Vec<u8> {
+        let mut chain = Vec::with_capacity(8 + rec.len());
+        chain.extend_from_slice(&0x6C90_F544u32.to_le_bytes());
+        chain.extend_from_slice(&1u32.to_le_bytes());
+        chain.extend_from_slice(rec);
+        chain
+    }
+
+    #[test]
+    fn encoded_line_has_zero_sub_type_and_decodes() {
+        let rec = encode_igline2d_record(101, 12, 1, (0.01, 0.02), (0.05, 0.02)).unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        let decoded = decode_iglines(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 101);
+        assert_eq!(decoded[0].sub_type_word, 0);
+    }
+
+    #[test]
+    fn encoded_linestring_has_zero_sub_type_form1_scope1_and_decodes() {
+        let rec = encode_iglinestring2d_record(
+            102,
+            12,
+            1,
+            &[(0.01, 0.01), (0.03, 0.01), (0.03, 0.04)],
+        )
+        .unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        assert_eq!(payload[22], 1);
+        assert_eq!(payload[23], 1);
+        let decoded = decode_iglinestrings(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 102);
+        assert_eq!(decoded[0].sub_type_word, 0);
+        assert_eq!(decoded[0].form, 1);
+        assert_eq!(decoded[0].scope, 1);
+    }
+
+    #[test]
+    fn encoded_textbox_has_zero_sub_type_tail_kind1_and_decodes() {
+        let placement = TextPlacement {
+            insertion_m: (0.12, 0.08),
+            rotation_rad: std::f64::consts::FRAC_PI_4,
+            anchor: TextAnchor::Centre,
+        };
+        let rec = encode_igtextbox_record(103, 6, 12, 5, "收发球筒 V-101", &placement).unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        assert_eq!(&payload[18..20], &1u16.to_le_bytes());
+        assert_eq!(&payload[20..22], &1u16.to_le_bytes());
+        let decoded = decode_igtextboxes(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 103);
+        assert_eq!(decoded[0].sub_type_word, 0);
+        assert_eq!(decoded[0].text_sub_type, 1);
+        assert_eq!(decoded[0].text, "收发球筒 V-101");
+    }
+
+    #[test]
+    fn encoded_symbol_has_zero_sub_type_and_decodes() {
+        let rec = encode_igsymbol2d_record(&SymbolRecordParams {
+            oid: 104,
+            sheet_layer_oid: 8,
+            style_ref: 1,
+            jsite_ref: 200,
+            transform: [1.0, 0.0, 0.0, 1.0],
+            insertion_m: (0.2, 0.15),
+            uniform_scale: 1.0,
+            definition_sheet_ref: 6,
+            definition_site_ref: 200,
+        })
+        .unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        let decoded = decode_igsymbols(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 104);
+    }
 }

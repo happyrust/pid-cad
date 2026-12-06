@@ -874,6 +874,105 @@ impl OpenCADStudio {
             let tab = &self.tabs[self.active_tab];
             (started, tab.id, tab.scene.geometry_epoch)
         });
+        // v2 P&ID 壳层：全局 Ctrl+K 面板、模态 Esc 关闭、图纸核对页单键操作。
+        if self.pid_shell.current().is_some() {
+            if matches!(
+                &msg,
+                Message::ShortcutPressed(k) if k == "CTRL+K" || k == "CMD+K"
+            ) {
+                let next_msg = if self.pid_shell.command_palette.open {
+                    crate::app::pid_shell::command_palette::Message::Close
+                } else {
+                    crate::app::pid_shell::command_palette::Message::Open
+                };
+                return self.on_pid_shell(crate::app::pid_shell::Message::CommandPalette(next_msg));
+            }
+            if self.pid_shell.command_palette.open {
+                match &msg {
+                    Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE") => {
+                        return self.on_pid_shell(crate::app::pid_shell::Message::CommandPalette(
+                            crate::app::pid_shell::command_palette::Message::Close,
+                        ));
+                    }
+                    Message::ShortcutPressed(k) if k == "TAB" => {
+                        return self.on_pid_shell(crate::app::pid_shell::Message::CommandPalette(
+                            crate::app::pid_shell::command_palette::Message::ToggleCommandPrefix,
+                        ));
+                    }
+                    Message::ArrowKeyPressed {
+                        direction: ArrowKey::Up,
+                        ..
+                    }
+                    | Message::CommandLineArrowProbe {
+                        direction: ArrowKey::Up,
+                        ..
+                    } => {
+                        return self.on_pid_shell(crate::app::pid_shell::Message::CommandPalette(
+                            crate::app::pid_shell::command_palette::Message::MoveCursor(-1),
+                        ));
+                    }
+                    Message::ArrowKeyPressed {
+                        direction: ArrowKey::Down,
+                        ..
+                    }
+                    | Message::CommandLineArrowProbe {
+                        direction: ArrowKey::Down,
+                        ..
+                    } => {
+                        return self.on_pid_shell(crate::app::pid_shell::Message::CommandPalette(
+                            crate::app::pid_shell::command_palette::Message::MoveCursor(1),
+                        ));
+                    }
+                    _ => {}
+                }
+            } else if self.pid_shell.export_modal.open {
+                if matches!(&msg, Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE")) {
+                    return self.on_pid_shell(crate::app::pid_shell::Message::ExportModal(
+                        crate::app::pid_shell::export_modal::Message::Close,
+                    ));
+                }
+                if is_modal_blocked_key_msg(&msg) {
+                    return Task::none();
+                }
+            } else if self.pid_shell.batch_convert.props_preview.open {
+                if matches!(&msg, Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE")) {
+                    return self.on_pid_shell(crate::app::pid_shell::Message::BatchConvert(
+                        crate::app::pid_shell::batch_convert::Message::ClosePropsPreview,
+                    ));
+                }
+                if is_modal_blocked_key_msg(&msg) {
+                    return Task::none();
+                }
+            } else if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Review)
+                && self.active_modal.is_none()
+            {
+                if let Message::ShortcutPressed(k) = &msg {
+                    match k.as_str() {
+                        "A" => {
+                            return self.on_pid_shell(crate::app::pid_shell::Message::Review(
+                                crate::app::pid_shell::review::Message::AcceptSelected,
+                            ));
+                        }
+                        "R" => {
+                            return self.on_pid_shell(crate::app::pid_shell::Message::Review(
+                                crate::app::pid_shell::review::Message::RejectSelected,
+                            ));
+                        }
+                        "D" => {
+                            return self.on_pid_shell(crate::app::pid_shell::Message::Review(
+                                crate::app::pid_shell::review::Message::DedupAll,
+                            ));
+                        }
+                        "N" => {
+                            return self.on_pid_shell(crate::app::pid_shell::Message::Review(
+                                crate::app::pid_shell::review::Message::NextAnomaly,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // The Select Color panel can open on top of another dialog, so it
         // takes the keyboard first: Esc cancels, Enter confirms, the arrows
         // walk the index palette, and every other keystroke is swallowed.
@@ -2093,6 +2192,13 @@ impl OpenCADStudio {
             }
 
             Message::FileDropped(path) => {
+                if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::BatchConvert) {
+                    crate::app::pid_shell::batch_convert::enqueue_dropped_path(self, path);
+                    return Task::none();
+                }
+                if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::SppidFiles) {
+                    return crate::app::pid_shell::sppid_files::open_dropped_or_path(self, path);
+                }
                 // Desktop drag & drop (#344): accept the formats the Open
                 // dialog accepts — a drop has no picker filter, so anything
                 // else reports instead of failing silently in the parser.
@@ -2376,13 +2482,54 @@ impl OpenCADStudio {
                     return Task::none();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.pid_shell.backup.complete_opening_path(&path) {
-                    let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::Editor);
+                let from_backup = self.pid_shell.backup.complete_opening_path(&path);
+                #[cfg(target_arch = "wasm32")]
+                let from_backup = false;
+                let from_batch_review = self
+                    .pid_shell
+                    .batch_convert
+                    .pending_open_for_review
+                    .as_ref()
+                    .is_some_and(|p| p == &path);
+                if from_batch_review {
+                    self.pid_shell.batch_convert.pending_open_for_review = None;
+                }
+                let from_sppid_single = self
+                    .pid_shell
+                    .sppid_files
+                    .pending_open_pid
+                    .as_ref()
+                    .is_some_and(|p| p == &path);
+                if from_sppid_single {
+                    self.pid_shell.sppid_files.pending_open_pid = None;
                 }
                 #[cfg(target_arch = "wasm32")]
                 let loaded_name = name.clone();
                 let opened = path.clone();
                 let task = self.on_file_opened(name, path, doc, caches, ifccad_session);
+                if from_batch_review
+                    || (from_backup && self.pid_shell.backup.pending_open_in_review)
+                {
+                    self.pid_shell.backup.pending_open_in_review = false;
+                    let ti = self.active_tab;
+                    if ti < self.tabs.len()
+                        && !self.tabs[ti].is_start
+                        && crate::io::pid_convert::summarize_author_review(
+                            &self.tabs[ti].scene.document,
+                        )
+                        .total_authored_symbols
+                            == 0
+                    {
+                        let _ = self.dispatch_command("PIDPROMOTE");
+                    }
+                    let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::Review);
+                } else if from_backup {
+                    let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::Editor);
+                } else if from_sppid_single {
+                    self.pid_shell.sppid_files.mode =
+                        crate::app::pid_shell::sppid_files::SppidMode::SingleOrPair;
+                    let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::SppidFiles);
+                }
                 // PIDLOCATE opened this drawing to select a tag on it.
                 self.on_pid_locate_opened(open_id, &opened);
                 #[cfg(target_arch = "wasm32")]

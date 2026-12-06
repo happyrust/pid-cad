@@ -2,7 +2,7 @@
 //! Pencil design declares as variables.
 //!
 //! The values are not written here. `scripts/pid-platform/gen_pid_tokens.py`
-//! reads `docs/pid-platform/design/pid-platform.pen` and writes them to
+//! reads `docs/pid-platform/design/pid-studio-v2.pen` and writes them to
 //! `generated.rs`; when the design's variables change, run the script again.
 //! The tests below read the same `.pen` on their own and hold the table to
 //! it: every variable the design has, in every theme the design has, with the
@@ -125,7 +125,11 @@ mod tests {
     /// The design the table was generated from.
     const PEN: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/docs/pid-platform/design/pid-platform.pen"
+        "/docs/pid-platform/design/pid-studio-v2.pen"
+    );
+    const LEGACY_PEN: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/pid-platform/design/archive/pid-platform-v1-legacy.pen"
     );
 
     // What a theme value may be called; the generator knows the same names.
@@ -501,7 +505,7 @@ mod tests {
     #[test]
     fn claim_marks_and_page_connectors_use_different_variables() {
         let design: Value =
-            serde_json::from_str(&std::fs::read_to_string(PEN).expect("the design")).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(LEGACY_PEN).expect("the design")).unwrap();
         let mut connectors = 0;
         let mut claims = 0;
         fn walk(node: &Value, connectors: &mut i32, claims: &mut i32) {

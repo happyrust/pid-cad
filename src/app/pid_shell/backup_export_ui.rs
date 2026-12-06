@@ -484,18 +484,18 @@ pub(crate) fn status_bar_parts(
         if let Some((_, elapsed)) = app.pid_backup_export.running_status(now) {
             out.push(super::chrome::StatusPart {
                 label: format!("正在导出 publish · {}s", elapsed.as_secs()),
-                switch: (screen != PidScreen::Backup).then_some((
+                switch: (screen != PidScreen::SppidFiles).then_some((
                     "backup_export",
-                    AppMessage::PidShell(ShellMessage::Show(PidScreen::Backup)),
+                    AppMessage::PidShell(ShellMessage::Show(PidScreen::SppidFiles)),
                 )),
             });
         }
         if let Some((_, done, total, _)) = app.pid_backup_pdf.running_status(now) {
             out.push(super::chrome::StatusPart {
                 label: format!("正在导出 PDF {done}/{total}"),
-                switch: (screen != PidScreen::Backup).then_some((
+                switch: (screen != PidScreen::SppidFiles).then_some((
                     "backup_pdf",
-                    AppMessage::PidShell(ShellMessage::Show(PidScreen::Backup)),
+                    AppMessage::PidShell(ShellMessage::Show(PidScreen::SppidFiles)),
                 )),
             });
         }

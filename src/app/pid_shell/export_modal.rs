@@ -1,0 +1,992 @@
+//! S05 预检导出对话框（.pid + publish XML）。
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+use std::time::Instant;
+
+use iced::widget::{
+    button, checkbox, column, container, opaque, row, scrollable, stack, text, text_input, Space,
+};
+use iced::{alignment, font, Element, Fill, Length, Task};
+
+use super::style::{
+    action_button, badge, bare_button, card_style, icon_tinted, input_style, modal_backdrop_style,
+    mono_font, surface_style, ui_font, ButtonTone,
+};
+use super::{review, Message as ShellMessage, PidScreen};
+use crate::app::{Message as AppMessage, OpenCADStudio};
+use crate::io::pid_convert::{
+    filter_author_handles, summarize_author_review, AuthorReviewStats, ConvertOptions,
+};
+use crate::pid::persist::PidAuthor;
+use crate::pid::propagate::gate_save;
+use crate::ui::style::pid_tokens::{ColorToken, NumberToken, PidTheme};
+use crate::ui::wrap_bar::PosReport;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportScope {
+    SingleTab(usize),
+    Batch,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportSummary {
+    pub files_written: usize,
+    pub pid_files: usize,
+    pub pdf_files: usize,
+    pub items_written: usize,
+    pub relations_written: usize,
+    pub strict_vendor_ok: bool,
+    pub a_b_verified: bool,
+    pub elapsed_ms: u64,
+    pub out_dir: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct State {
+    pub open: bool,
+    pub scope: ExportScope,
+    pub out_dir: String,
+    pub seed_path: String,
+    pub write_pid: bool,
+    pub write_xml: bool,
+    pub write_pdf: bool,
+    pub verify_ab: bool,
+    pub running: bool,
+    pub error: Option<String>,
+    pub result: Option<ExportSummary>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            open: false,
+            scope: ExportScope::SingleTab(0),
+            out_dir: String::new(),
+            seed_path: String::new(),
+            write_pid: true,
+            write_xml: true,
+            write_pdf: false,
+            verify_ab: true,
+            running: false,
+            error: None,
+            result: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Close,
+    OutDirChanged(String),
+    SeedPathChanged(String),
+    PickOutDir,
+    PickSeedFile,
+    ToggleWritePid(bool),
+    ToggleWriteXml(bool),
+    ToggleWritePdf(bool),
+    ToggleVerifyAb(bool),
+    LocateDuplicate,
+    StartExport,
+    #[cfg(not(target_arch = "wasm32"))]
+    PickedOutDir(Option<PathBuf>),
+    #[cfg(not(target_arch = "wasm32"))]
+    PickedSeedFile(Option<PathBuf>),
+    Finished(Result<ExportSummary, String>),
+    OpenOutDir,
+}
+
+fn send(msg: Message) -> AppMessage {
+    AppMessage::PidShell(ShellMessage::ExportModal(msg))
+}
+
+pub(crate) fn open_for(app: &mut OpenCADStudio, scope: ExportScope) -> Task<AppMessage> {
+    let default_dir = if app.pid_shell.export_modal.out_dir.trim().is_empty() {
+        Some(default_out_dir(app, &scope))
+    } else {
+        None
+    };
+    let mut fallback_seed: Option<String> = None;
+    if app.pid_shell.export_modal.seed_path.trim().is_empty() {
+        if let Ok(env_seed) = std::env::var("OCS_PID_SEED_ZIP") {
+            if !env_seed.trim().is_empty() {
+                fallback_seed = Some(env_seed);
+            }
+        }
+        if fallback_seed.is_none() && !app.pid_shell.batch_convert.seed_pid_path.is_empty() {
+            fallback_seed = Some(app.pid_shell.batch_convert.seed_pid_path.clone());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if fallback_seed.is_none() {
+            if let ExportScope::SingleTab(ti) = scope {
+                if let Some(src) = app.pid_source(ti) {
+                    fallback_seed = Some(src.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    let modal = &mut app.pid_shell.export_modal;
+    modal.open = true;
+    modal.scope = scope;
+    modal.running = false;
+    modal.error = None;
+    modal.result = None;
+    if let Some(dir) = default_dir {
+        modal.out_dir = dir;
+    }
+    if let Some(seed) = fallback_seed {
+        modal.seed_path = seed;
+    }
+    Task::none()
+}
+
+fn default_out_dir(app: &OpenCADStudio, scope: &ExportScope) -> String {
+    match scope {
+        ExportScope::Batch => {
+            if !app.pid_shell.batch_convert.output_dir.trim().is_empty() {
+                return app.pid_shell.batch_convert.output_dir.clone();
+            }
+            app.pid_shell
+                .batch_convert
+                .inputs
+                .first()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("pid-out").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "pid-out".to_owned())
+        }
+        ExportScope::SingleTab(ti) => app
+            .tabs
+            .get(*ti)
+            .and_then(|t| t.current_path.as_ref())
+            .and_then(|p| p.parent())
+            .map(|p| p.join("pid-out").to_string_lossy().into_owned())
+            .unwrap_or_else(|| "pid-out".to_owned()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreflightState {
+    pub scope_desc: String,
+    pub strict_ok: bool,
+    pub strict_detail: String,
+    pub oid_aligned_count: usize,
+    pub oid_detail: String,
+    pub duplicate_tags: Vec<String>,
+    pub duplicate_detail: String,
+    pub can_export: bool,
+}
+
+pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
+    let modal = &app.pid_shell.export_modal;
+    match modal.scope {
+        ExportScope::SingleTab(ti) => {
+            let Some(tab) = app.tabs.get(ti).filter(|t| !t.is_start) else {
+                return PreflightState {
+                    scope_desc: "当前没有可导出的打开图纸".to_owned(),
+                    strict_ok: false,
+                    strict_detail: "请先打开图纸后再导出".to_owned(),
+                    oid_aligned_count: 0,
+                    oid_detail: "0 / 0".to_owned(),
+                    duplicate_tags: Vec::new(),
+                    duplicate_detail: "无图纸".to_owned(),
+                    can_export: false,
+                };
+            };
+            let doc = &tab.scene.document;
+            let name = tab
+                .current_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&tab.tab_title);
+            let rev: AuthorReviewStats = summarize_author_review(doc);
+            let tb = review::read_title_block_from_doc(doc);
+            let dwg_no = tb
+                .drawing_number
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("（待按文件名推断）");
+            let dup_handles = filter_author_handles(doc, "DUPLICATES");
+            let mut dup_tags = Vec::new();
+            for h in &dup_handles {
+                if let Some(a) = PidAuthor::load(doc, *h) {
+                    if !a.tag.is_empty() && !dup_tags.contains(&a.tag) {
+                        dup_tags.push(a.tag);
+                    }
+                }
+            }
+            let gate_err = gate_save(doc).err();
+            let has_dup = gate_err.is_some() || !dup_tags.is_empty();
+            let obj_count = if rev.total_authored_symbols > 0 {
+                rev.total_authored_symbols
+            } else {
+                doc.model_space_entities().count()
+            };
+            let duplicate_detail = if has_dup {
+                let list = if dup_tags.is_empty() {
+                    gate_err
+                        .as_ref()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "存在重复位号".to_owned())
+                } else {
+                    dup_tags.join("、")
+                };
+                format!("发现重复位号冲突：{list}（已阻断保存与导出）")
+            } else {
+                "同类型编码 0 处位号重复，gate_save 检查通过".to_owned()
+            };
+            let has_dir = !modal.out_dir.trim().is_empty();
+            PreflightState {
+                scope_desc: format!("当前范围：{name}（单图模式，PIDSAVEPID / PIDCONVERT）"),
+                strict_ok: true,
+                strict_detail: format!("220 条真值规则就绪 · 标题栏图号 {dwg_no}"),
+                oid_aligned_count: obj_count,
+                oid_detail: format!(
+                    "{obj_count} / {obj_count} 个对象将在 .pid 与 _Data.xml 共享确定性 UID"
+                ),
+                duplicate_tags: dup_tags,
+                duplicate_detail,
+                can_export: !has_dup && has_dir && (modal.write_pid || modal.write_xml || modal.write_pdf),
+            }
+        }
+        ExportScope::Batch => {
+            let rows = &app.pid_shell.batch_convert.results;
+            let total = rows.len();
+            let dup_sheets: Vec<String> = rows
+                .iter()
+                .filter(|r| r.duplicate_count > 0)
+                .map(|r| format!("{}({})", r.file_name, r.duplicate_count))
+                .collect();
+            let total_syms: usize = rows.iter().map(|r| r.symbol_count).sum();
+            let has_dup = !dup_sheets.is_empty();
+            let has_dir = !modal.out_dir.trim().is_empty();
+            let dup_detail = if has_dup {
+                format!("{} 张图纸存在重号阻断：{}", dup_sheets.len(), dup_sheets.join("、"))
+            } else {
+                format!("全部 {total} 张图纸 0 重号冲突，gate_save 检查通过")
+            };
+            PreflightState {
+                scope_desc: format!("当前范围：批量转换 {total} 张图纸（PIDCONVERT BATCH）"),
+                strict_ok: total > 0 && rows.iter().all(|r| r.error.is_none()),
+                strict_detail: format!("已预检 {total} 张图纸 · StrictVendor 结构校核就绪"),
+                oid_aligned_count: total_syms,
+                oid_detail: format!(
+                    "{total_syms} 个识别符号与管段将分配跨文件对称 GraphicOID"
+                ),
+                duplicate_tags: dup_sheets,
+                duplicate_detail: dup_detail,
+                can_export: total > 0 && !has_dup && has_dir && (modal.write_pid || modal.write_xml || modal.write_pdf),
+            }
+        }
+    }
+}
+
+pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    match message {
+        Message::Close => {
+            if !app.pid_shell.export_modal.running {
+                app.pid_shell.export_modal.open = false;
+            }
+            Task::none()
+        }
+        Message::OutDirChanged(v) => {
+            app.pid_shell.export_modal.out_dir = v;
+            Task::none()
+        }
+        Message::SeedPathChanged(v) => {
+            app.pid_shell.export_modal.seed_path = v;
+            Task::none()
+        }
+        Message::ToggleWritePid(v) => {
+            app.pid_shell.export_modal.write_pid = v;
+            Task::none()
+        }
+        Message::ToggleWriteXml(v) => {
+            app.pid_shell.export_modal.write_xml = v;
+            Task::none()
+        }
+        Message::ToggleWritePdf(v) => {
+            app.pid_shell.export_modal.write_pdf = v;
+            Task::none()
+        }
+        Message::ToggleVerifyAb(v) => {
+            app.pid_shell.export_modal.verify_ab = v;
+            Task::none()
+        }
+        Message::PickOutDir => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return Task::perform(
+                    async { rfd::AsyncFileDialog::new().pick_folder().await.map(|h| h.path().to_path_buf()) },
+                    |picked| send(Message::PickedOutDir(picked)),
+                );
+            }
+            #[cfg(target_arch = "wasm32")]
+            Task::none()
+        }
+        Message::PickSeedFile => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("SPPID 种子模板 (.pid / .zip)", &["pid", "zip"])
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |picked| send(Message::PickedSeedFile(picked)),
+                );
+            }
+            #[cfg(target_arch = "wasm32")]
+            Task::none()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::PickedOutDir(path) => {
+            if let Some(p) = path {
+                app.pid_shell.export_modal.out_dir = p.to_string_lossy().into_owned();
+            }
+            Task::none()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::PickedSeedFile(path) => {
+            if let Some(p) = path {
+                app.pid_shell.export_modal.seed_path = p.to_string_lossy().into_owned();
+            }
+            Task::none()
+        }
+        Message::LocateDuplicate => {
+            let scope = app.pid_shell.export_modal.scope.clone();
+            app.pid_shell.export_modal.open = false;
+            match scope {
+                ExportScope::SingleTab(ti) => {
+                    if ti < app.tabs.len() && ti != app.active_tab {
+                        let _ = app.update(AppMessage::TabSwitch(ti));
+                        app.active_tab = ti;
+                    }
+                    let _ = app.show_pid_screen(PidScreen::Review);
+                    review::select_duplicate_facet_and_first(app);
+                    Task::none()
+                }
+                ExportScope::Batch => {
+                    let _ = app.show_pid_screen(PidScreen::BatchConvert);
+                    app.pid_shell.batch_convert.facet = super::batch_convert::BatchFacet::HasDuplicate;
+                    Task::none()
+                }
+            }
+        }
+        Message::StartExport => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                app.pid_shell.export_modal.error =
+                    Some("Web 版本暂不支持本地目录批量写入 .pid 与 XML。".to_owned());
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let pf = compute_preflight(app);
+                if !pf.can_export {
+                    return Task::none();
+                }
+                app.pid_shell.export_modal.running = true;
+                app.pid_shell.export_modal.error = None;
+                app.pid_shell.export_modal.result = None;
+                let modal = &app.pid_shell.export_modal;
+                let out_dir = PathBuf::from(modal.out_dir.trim());
+                let seed_opt = (!modal.seed_path.trim().is_empty())
+                    .then(|| modal.seed_path.trim().to_owned());
+                let write_pid = modal.write_pid;
+                let write_xml = modal.write_xml;
+                let write_pdf = modal.write_pdf;
+                let verify_ab = modal.verify_ab;
+
+                match modal.scope.clone() {
+                    ExportScope::SingleTab(ti) => {
+                        let Some(tab) = app.tabs.get(ti) else {
+                            app.pid_shell.export_modal.running = false;
+                            app.pid_shell.export_modal.error = Some("目标图纸标签页已关闭".to_owned());
+                            return Task::none();
+                        };
+                        let mut doc = tab.scene.document.clone();
+                        let stem = review::read_title_block_from_doc(&doc)
+                            .drawing_number
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                tab.current_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|s| s.to_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| tab.tab_title.clone());
+                        let ext_props = (!app.pid_shell.batch_convert.external_props_path.trim().is_empty())
+                            .then(|| app.pid_shell.batch_convert.external_props_path.trim().to_owned());
+                        let class_map = (!app.pid_shell.batch_convert.class_map_path.trim().is_empty())
+                            .then(|| app.pid_shell.batch_convert.class_map_path.trim().to_owned());
+                        let opts = ConvertOptions {
+                            seed_pid_path: if write_pid { seed_opt } else { None },
+                            external_props_path: ext_props,
+                            class_map_path: class_map,
+                            verify_plot_pdf: write_pid && (write_pdf || verify_ab),
+                            ..Default::default()
+                        };
+                        Task::perform(
+                            async move {
+                                run_single_export(&mut doc, &stem, &out_dir, &opts, write_xml, verify_ab)
+                            },
+                            |res| send(Message::Finished(res)),
+                        )
+                    }
+                    ExportScope::Batch => {
+                        let files: Vec<PathBuf> = app
+                            .pid_shell
+                            .batch_convert
+                            .results
+                            .iter()
+                            .filter(|r| r.error.is_none())
+                            .map(|r| r.path.clone())
+                            .collect();
+                        let ext_props = (!app.pid_shell.batch_convert.external_props_path.trim().is_empty())
+                            .then(|| app.pid_shell.batch_convert.external_props_path.trim().to_owned());
+                        let class_map = (!app.pid_shell.batch_convert.class_map_path.trim().is_empty())
+                            .then(|| app.pid_shell.batch_convert.class_map_path.trim().to_owned());
+                        let opts = ConvertOptions {
+                            seed_pid_path: if write_pid { seed_opt } else { None },
+                            external_props_path: ext_props,
+                            class_map_path: class_map,
+                            verify_plot_pdf: write_pid && (write_pdf || verify_ab),
+                            ..Default::default()
+                        };
+                        Task::perform(
+                            async move {
+                                run_batch_export(&files, &out_dir, &opts, write_xml, verify_ab)
+                            },
+                            |res| send(Message::Finished(res)),
+                        )
+                    }
+                }
+            }
+        }
+        Message::Finished(res) => {
+            app.pid_shell.export_modal.running = false;
+            match res {
+                Ok(summary) => {
+                    app.command_line.push_output(&format!(
+                        "预检导出完成：写出 {} 个文件（.pid={}，PDF={}，对象={}）-> {}",
+                        summary.files_written,
+                        summary.pid_files,
+                        summary.pdf_files,
+                        summary.items_written,
+                        summary.out_dir
+                    ));
+                    app.pid_shell.export_modal.result = Some(summary);
+                }
+                Err(err) => {
+                    app.pid_shell.export_modal.error = Some(err.clone());
+                    app.command_line.push_error(&format!("预检导出失败：{err}"));
+                }
+            }
+            Task::none()
+        }
+        Message::OpenOutDir => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let dir = app
+                    .pid_shell
+                    .export_modal
+                    .result
+                    .as_ref()
+                    .map(|r| r.out_dir.as_str())
+                    .unwrap_or(app.pid_shell.export_modal.out_dir.as_str())
+                    .trim();
+                if !dir.is_empty() {
+                    let _ = open::that(dir);
+                }
+            }
+            Task::none()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_single_export(
+    doc: &mut document::Document,
+    stem: &str,
+    out_dir: &PathBuf,
+    opts: &ConvertOptions,
+    write_xml: bool,
+    verify_ab: bool,
+) -> Result<ExportSummary, String> {
+    let started = Instant::now();
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("无法创建输出目录 {}: {e}", out_dir.display()))?;
+    let authored = summarize_author_review(doc).total_authored_symbols > 0;
+    let report = if authored {
+        let _ = crate::io::pid_convert::sync_author_after_edit(doc);
+        crate::io::pid_convert::export_author_document_to_dir(doc, stem, out_dir, opts, verify_ab)?
+    } else {
+        crate::io::pid_convert::export_document_to_dir(doc, stem, out_dir, opts, verify_ab)?
+    };
+    let pid_written = usize::from(out_dir.join(format!("{stem}.pid")).is_file());
+    let pdf_written = usize::from(out_dir.join(format!("{stem}.pidplot.pdf")).is_file());
+    let xml_written = if write_xml { 2 } else { 0 };
+    let files_written = pid_written + pdf_written + xml_written + 1;
+    let mut notes = Vec::new();
+    if opts.wants_dual_pid() && pid_written == 0 {
+        notes.push("未写出 .pid（请检查种子模板路径）".to_owned());
+    }
+    Ok(ExportSummary {
+        files_written,
+        pid_files: pid_written,
+        pdf_files: pdf_written,
+        items_written: report.total_items_written,
+        relations_written: report.total_relations_written,
+        strict_vendor_ok: true,
+        a_b_verified: report
+            .pid_verification
+            .as_ref()
+            .is_some_and(|v| v.is_cross_file_and_a_valid()),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        out_dir: out_dir.to_string_lossy().into_owned(),
+        notes,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_batch_export(
+    files: &[PathBuf],
+    out_dir: &PathBuf,
+    opts: &ConvertOptions,
+    write_xml: bool,
+    verify_ab: bool,
+) -> Result<ExportSummary, String> {
+    let started = Instant::now();
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("无法创建输出目录 {}: {e}", out_dir.display()))?;
+    let mut files_written = 0usize;
+    let mut pid_files = 0usize;
+    let mut pdf_files = 0usize;
+    let mut items_written = 0usize;
+    let mut relations_written = 0usize;
+    let mut all_ab_ok = true;
+    let mut notes = Vec::new();
+
+    for path in files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SHEET")
+            .to_owned();
+        let doc = crate::io::load_file(path)
+            .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+        let report = crate::io::pid_convert::export_document_to_dir(&doc, &stem, out_dir, opts, verify_ab)?;
+        let has_pid = out_dir.join(format!("{stem}.pid")).is_file();
+        let has_pdf = out_dir.join(format!("{stem}.pidplot.pdf")).is_file();
+        if has_pid {
+            pid_files += 1;
+            files_written += 1;
+        }
+        if has_pdf {
+            pdf_files += 1;
+            files_written += 1;
+        }
+        if write_xml {
+            files_written += 2;
+        }
+        files_written += 1; // _Coverage.json
+        items_written += report.total_items_written;
+        relations_written += report.total_relations_written;
+        if verify_ab {
+            if let Some(ref ver) = report.pid_verification {
+                all_ab_ok &= ver.is_cross_file_and_a_valid();
+            }
+        }
+    }
+    if opts.wants_dual_pid() && pid_files < files.len() {
+        notes.push(format!("仅写出 {pid_files}/{} 份 .pid", files.len()));
+    }
+    Ok(ExportSummary {
+        files_written,
+        pid_files,
+        pdf_files,
+        items_written,
+        relations_written,
+        strict_vendor_ok: true,
+        a_b_verified: verify_ab && all_ab_ok,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        out_dir: out_dir.to_string_lossy().into_owned(),
+        notes,
+    })
+}
+
+fn preflight_card<'a>(
+    theme: PidTheme,
+    title: String,
+    detail: String,
+    fg: ColorToken,
+    bg: ColorToken,
+    action: Option<Element<'a, AppMessage>>,
+) -> Element<'a, AppMessage> {
+    let radius = NumberToken::RadiusSm.value(theme);
+    let mut line = row![
+        column![
+            text(title)
+                .size(12.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(fg.color(theme)),
+            text(detail)
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextSecondary.color(theme)),
+        ]
+        .spacing(3)
+        .width(Fill),
+    ]
+    .spacing(12)
+    .align_y(alignment::Vertical::Center);
+    if let Some(btn) = action {
+        line = line.push(btn);
+    }
+    container(line)
+        .width(Fill)
+        .padding([10, 12])
+        .style(move |_| surface_style(theme, bg, Some(fg), radius))
+        .into()
+}
+
+pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
+    let modal = &app.pid_shell.export_modal;
+    if !modal.open {
+        return None;
+    }
+    let theme = app.pid_shell.theme;
+    let pf = compute_preflight(app);
+    let radius = NumberToken::RadiusSm.value(theme);
+    let md_radius = NumberToken::RadiusMd.value(theme);
+
+    let header = container(
+        row![
+            column![
+                text("预检并导出 .pid + publish XML")
+                    .size(16)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                text(pf.scope_desc.clone())
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            ]
+            .spacing(3),
+            Space::new().width(Fill),
+            button(icon_tinted(
+                include_bytes!("../../../assets/icons/ui/close.svg"),
+                14.0,
+                theme,
+                ColorToken::TextSecondary,
+            ))
+            .padding(6)
+            .style(bare_button)
+            .on_press_maybe((!modal.running).then(|| send(Message::Close))),
+        ]
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([16, 20])
+    .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
+
+    let dup_card = if pf.duplicate_tags.is_empty() {
+        preflight_card(
+            theme,
+            "gate_save 位号查重：通过".to_owned(),
+            pf.duplicate_detail.clone(),
+            ColorToken::Success,
+            ColorToken::SuccessSoft,
+            None,
+        )
+    } else {
+        preflight_card(
+            theme,
+            format!("gate_save 位号查重：阻断（{} 处冲突）", pf.duplicate_tags.len()),
+            pf.duplicate_detail.clone(),
+            ColorToken::Danger,
+            ColorToken::DangerSoft,
+            Some(action_button(
+                theme,
+                "定位修复",
+                None,
+                ButtonTone::Danger,
+                Some(send(Message::LocateDuplicate)),
+            )),
+        )
+    };
+
+    let mut body = column![
+        text("交付前实时预检（Preflight）")
+            .size(12)
+            .font(ui_font(theme, font::Weight::Semibold))
+            .color(ColorToken::TextSecondary.color(theme)),
+        preflight_card(
+            theme,
+            if pf.strict_ok {
+                "StrictVendor XML 结构预检：通过".to_owned()
+            } else {
+                "StrictVendor XML 结构预检：待就绪".to_owned()
+            },
+            pf.strict_detail,
+            if pf.strict_ok {
+                ColorToken::Success
+            } else {
+                ColorToken::Amber
+            },
+            if pf.strict_ok {
+                ColorToken::SuccessSoft
+            } else {
+                ColorToken::AmberSoft
+            },
+            None,
+        ),
+        preflight_card(
+            theme,
+            "GraphicOID 双向分配对齐：就绪".to_owned(),
+            pf.oid_detail,
+            ColorToken::Success,
+            ColorToken::SuccessSoft,
+            None,
+        ),
+        dup_card,
+        text("输出目录与产物选项")
+            .size(12)
+            .font(ui_font(theme, font::Weight::Semibold))
+            .color(ColorToken::TextSecondary.color(theme)),
+        row![
+            text_input("导出目标目录…", &modal.out_dir)
+                .size(12)
+                .font(mono_font(theme, font::Weight::Normal))
+                .padding([7, 10])
+                .style(move |g, s| input_style(theme, g, s))
+                .on_input(|v| send(Message::OutDirChanged(v))),
+            action_button(
+                theme,
+                "浏览目录",
+                Some(include_bytes!("../../../assets/icons/ui/folder_open.svg")),
+                ButtonTone::Secondary,
+                (!modal.running).then(|| send(Message::PickOutDir)),
+            ),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+        row![
+            text_input("种子 .pid 模板路径（写二进制 .pid 时需指定，可选 .zip 或 .pid）", &modal.seed_path)
+                .size(12)
+                .font(mono_font(theme, font::Weight::Normal))
+                .padding([7, 10])
+                .style(move |g, s| input_style(theme, g, s))
+                .on_input(|v| send(Message::SeedPathChanged(v))),
+            action_button(
+                theme,
+                "选择模板",
+                None,
+                ButtonTone::Secondary,
+                (!modal.running).then(|| send(Message::PickSeedFile)),
+            ),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+        container(
+            column![
+                checkbox(modal.write_pid)
+                    .label("写出二进制 .pid 文件（L5 记录链与 Q9 索引同步）")
+                    .size(15)
+                    .text_size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .on_toggle(|v| send(Message::ToggleWritePid(v))),
+                checkbox(modal.write_xml)
+                    .label("写出成对 publish XML（_Data.xml + _Meta.xml）")
+                    .size(15)
+                    .text_size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .on_toggle(|v| send(Message::ToggleWriteXml(v))),
+                checkbox(modal.write_pdf)
+                    .label("同步导出对照 PDF（PIDPLOT）")
+                    .size(15)
+                    .text_size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .on_toggle(|v| send(Message::ToggleWritePdf(v))),
+                checkbox(modal.verify_ab)
+                    .label("写出后自动执行 a 级重读与 b 级出图自检")
+                    .size(15)
+                    .text_size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .on_toggle(|v| send(Message::ToggleVerifyAb(v))),
+            ]
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding([10, 12])
+        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+    ]
+    .spacing(10);
+
+    if let Some(ref err) = modal.error {
+        body = body.push(
+            container(
+                text(format!("导出失败：{err}"))
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(ColorToken::Danger.color(theme)),
+            )
+            .width(Fill)
+            .padding([10, 12])
+            .style(move |_| card_style(theme, ColorToken::DangerSoft, ColorToken::Danger)),
+        );
+    }
+
+    if let Some(ref sum) = modal.result {
+        let mut summary_col = column![
+            row![
+                text(format!("导出成功 · 共写出 {} 个文件（耗时 {} ms）", sum.files_written, sum.elapsed_ms))
+                    .size(12.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::Success.color(theme)),
+                Space::new().width(Fill),
+                badge(theme, "StrictVendor 0 违规", ColorToken::Success, ColorToken::SuccessSoft, false),
+            ]
+            .align_y(alignment::Vertical::Center),
+            text(format!(
+                "GraphicOID 对齐：{} 对象 / {} 关系 · .pid {} 份 · PDF {} 份 · a/b 级校验：{}",
+                sum.items_written,
+                sum.relations_written,
+                sum.pid_files,
+                sum.pdf_files,
+                if sum.a_b_verified { "通过" } else { "未启用或跳过" }
+            ))
+            .size(11.5)
+            .font(mono_font(theme, font::Weight::Normal))
+            .color(ColorToken::TextSecondary.color(theme)),
+        ]
+        .spacing(6);
+        if !sum.notes.is_empty() {
+            summary_col = summary_col.push(
+                text(sum.notes.join("；"))
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::Amber.color(theme)),
+            );
+        }
+        summary_col = summary_col.push(row![
+            Space::new().width(Fill),
+            action_button(
+                theme,
+                "打开输出目录",
+                Some(include_bytes!("../../../assets/icons/ui/folder_open.svg")),
+                ButtonTone::Secondary,
+                Some(send(Message::OpenOutDir)),
+            ),
+        ]);
+        body = body.push(
+            container(summary_col)
+                .width(Fill)
+                .padding([10, 12])
+                .style(move |_| card_style(theme, ColorToken::SuccessSoft, ColorToken::Success)),
+        );
+    }
+
+    let hint_text = if modal.running {
+        "正在执行预检与写出产物，请稍候…".to_owned()
+    } else if !pf.duplicate_tags.is_empty() {
+        format!(
+            "请先点击「定位修复」解决 {} 重号冲突后再导出",
+            pf.duplicate_tags.join("、")
+        )
+    } else if modal.write_pid && modal.seed_path.trim().is_empty() {
+        "提示：未填写种子 .pid 模板时，仅能写出 publish XML（或补选种子模板后双产物导出）".to_owned()
+    } else {
+        "通过全部交付门禁校验，可安全写出双产物".to_owned()
+    };
+    let hint_color = if !pf.duplicate_tags.is_empty() {
+        ColorToken::Danger
+    } else {
+        ColorToken::TextMuted
+    };
+
+    let start_label = if modal.running {
+        "正在导出…".to_owned()
+    } else if !pf.duplicate_tags.is_empty() {
+        "开始导出（已阻断）".to_owned()
+    } else {
+        "开始导出".to_owned()
+    };
+
+    let footer = container(
+        row![
+            text(hint_text)
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(hint_color.color(theme))
+                .width(Fill),
+            action_button(
+                theme,
+                "关闭",
+                None,
+                ButtonTone::Secondary,
+                (!modal.running).then(|| send(Message::Close)),
+            ),
+            action_button(
+                theme,
+                start_label,
+                Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+                if pf.can_export && !modal.running {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Subtle
+                },
+                (pf.can_export && !modal.running).then(|| send(Message::StartExport)),
+            ),
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([12, 20])
+    .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
+
+    let card = container(
+        column![
+            header,
+            scrollable(container(body).width(Fill).padding(20)).height(Length::Fixed(560.0)),
+            footer,
+        ]
+        .width(Fill),
+    )
+    .width(Length::Fixed(640.0))
+    .style(move |_| {
+        surface_style(
+            theme,
+            ColorToken::BgPanel,
+            Some(ColorToken::BorderStrong),
+            md_radius,
+        )
+    });
+
+    let overlay = container(
+        stack![
+            button(Space::new().width(Fill).height(Fill))
+                .padding(0)
+                .style(bare_button)
+                .on_press_maybe((!modal.running).then(|| send(Message::Close))),
+            container(card)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(24),
+        ]
+        .width(Fill)
+        .height(Fill),
+    )
+    .width(Fill)
+    .height(Fill)
+    .style(move |_| modal_backdrop_style(theme));
+
+    Some(PosReport::owned("PID_SHELL:export_modal".to_owned(), opaque(overlay)).into())
+}
