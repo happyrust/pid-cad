@@ -2512,6 +2512,11 @@ bg={bg_ms:.1}ms n={view_count}"
                     ))
                     .position(iced::Point::new(16.0, 16.0)),
                 );
+                if self.pid_shell.current() == Some(super::pid_shell::PidScreen::Editor) {
+                    for layer in super::pid_shell::editor::canvas_overlays(self) {
+                        viewport_stack = viewport_stack.push(layer);
+                    }
+                }
                 // Collaboration canvas overlays: claim markers (#55), page
                 // connector pairing badges (#63), and stacked toasts (#50).
                 for layer in super::pid_shell::collab_ui::canvas_collab_overlays(self) {

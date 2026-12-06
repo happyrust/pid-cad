@@ -322,15 +322,22 @@ impl PidShell {
         };
         let nav_w = self.nav_width_for(screen);
         match screen {
-            PidScreen::Editor => (
-                (window.0 - nav_w - editor::PALETTE_WIDTH - editor::INSPECTOR_WIDTH).max(1.0),
-                (window.1
-                    - chrome::TITLE_BAR_HEIGHT
-                    - chrome::STATUS_BAR_HEIGHT
-                    - editor::TOOLBAR_HEIGHT
-                    - editor::TABS_HEIGHT)
-                    .max(1.0),
-            ),
+            PidScreen::Editor => {
+                let left_w = if self.editor.dock_collapsed {
+                    editor::PALETTE_COLLAPSED_WIDTH
+                } else {
+                    editor::PALETTE_WIDTH
+                };
+                (
+                    (window.0 - nav_w - left_w - editor::INSPECTOR_WIDTH).max(1.0),
+                    (window.1
+                        - chrome::TITLE_BAR_HEIGHT
+                        - chrome::STATUS_BAR_HEIGHT
+                        - editor::TOOLBAR_HEIGHT
+                        - editor::TABS_HEIGHT)
+                        .max(1.0),
+                )
+            }
             PidScreen::Review => {
                 let left_q = if self.review.queue_collapsed {
                     review::QUEUE_COLLAPSED_WIDTH
@@ -463,6 +470,7 @@ impl OpenCADStudio {
 
         let on = self.pid_shell.show(target);
         if on {
+            self.command_line_hidden = true;
             self.use_pid_canvas();
         }
         if !cfg.files.is_empty() {
@@ -567,6 +575,7 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn show_pid_screen(&mut self, screen: PidScreen) -> bool {
+        let entering = self.pid_shell.current().is_none();
         if !self.pid_shell.show(screen) {
             self.command_line.push_error(&format!(
                 "界面「{}」（{}）属于阶段二功能，当前第一阶段版本暂未启用。",
@@ -574,6 +583,9 @@ impl OpenCADStudio {
                 screen.id()
             ));
             return false;
+        }
+        if entering {
+            self.command_line_hidden = true;
         }
         crate::ui::wrap_bar::forget_bounds(BOUNDS_PREFIX);
         self.use_pid_canvas();

@@ -983,7 +983,7 @@ fn review_queue_pane<'a>(
     let q_header = container(
         column![
             row![
-                text("复核队列 (Review)")
+                text("复核队列")
                     .size(12.5)
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextPrimary.color(theme)),
@@ -1024,15 +1024,15 @@ fn review_queue_pane<'a>(
         list_col = list_col.push(
             container(
                 column![
-                    text("当前图纸尚未升格 P&ID 语义对象")
+                    text("当前图纸暂无待复核对象")
                         .size(12)
                         .font(ui_font(theme, font::Weight::Medium))
                         .color(ColorToken::TextSecondary.color(theme)),
                     action_button(
                         theme,
-                        "识别并升格 (PIDPROMOTE)",
+                        "智能识别生成对象",
                         None,
-                        ButtonTone::Primary,
+                        ButtonTone::Secondary,
                         Some(send(Message::PromoteCurrent)),
                     ),
                 ]
@@ -1146,7 +1146,7 @@ fn review_canvas_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a
     let canvas: Element<'a, AppMessage> = super::rebase::Rebase::new(app.view_classic()).into();
     let zoom_hud = container(
         button(
-            text("适应画布 (ZOOM E)")
+            text("适应画布")
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
                 .color(ColorToken::TextSecondary.color(theme)),
@@ -1515,12 +1515,12 @@ fn title_block_inspector<'a>(
 
     let header = container(
         column![
-            badge(theme, "未选中图元 · 标题栏属性", ColorToken::Accent, ColorToken::AccentSoft, false),
-            text("图纸元数据（TitleBlockInfo）")
+            badge(theme, "未选中对象 · 图签信息", ColorToken::Accent, ColorToken::AccentSoft, false),
+            text("图纸图签信息")
                 .size(14)
                 .font(ui_font(theme, font::Weight::Semibold))
                 .color(ColorToken::TextPrimary.color(theme)),
-            text("将写入 _Meta.xml / _Data.xml 与移交总目录（回车提交）")
+            text("保存后同步写入导出清册（回车提交）")
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
                 .color(ColorToken::TextSecondary.color(theme)),

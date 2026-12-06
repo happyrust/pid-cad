@@ -19,7 +19,7 @@ use crate::pid::persist::PidAuthor;
 use crate::ui::style::pid_tokens::{ColorToken, NumberToken};
 use crate::ui::wrap_bar::PosReport;
 
-pub const SOURCE_BAR_HEIGHT: f32 = 48.0;
+pub const SOURCE_BAR_HEIGHT: f32 = 44.0;
 pub const OUTLINE_WIDTH: f32 = 240.0;
 pub const READONLY_INSPECTOR_WIDTH: f32 = 292.0;
 
@@ -570,89 +570,72 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let md_radius = NumberToken::RadiusMd.value(theme);
 
     let header = container(
-        column![
+        row![
             text("SPPID 文件")
                 .size(18)
                 .font(ui_font(theme, font::Weight::Semibold))
                 .color(ColorToken::TextPrimary.color(theme)),
-            text("统一加载与查看 SPPID 全部产出：纯裸 .pid 图纸、.pid + XML 成对文件或完整备份包（自动嗅探形态）")
-                .size(12)
-                .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+            Space::new().width(Fill),
         ]
-        .spacing(4),
+        .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
     .padding([16, 24])
     .style(move |_| panel_style(theme));
 
-    let entry_card = |icon_bytes: &'static [u8],
-                      title: &'static str,
-                      desc: &'static str,
-                      btn_label: &'static str,
-                      primary: bool,
-                      msg: Message| {
-        container(
-            column![
-                container(icon_tinted(icon_bytes, 22.0, theme, ColorToken::Accent))
-                    .width(42)
-                    .height(42)
-                    .center_x(42)
-                    .center_y(42)
-                    .style(move |_| surface_style(theme, ColorToken::AccentSoft, None, md_radius)),
-                text(title)
-                    .size(15)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
-                text(desc)
-                    .size(12)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
-                Space::new().height(Fill),
+    let dropzone = container(
+        column![
+            container(icon_tinted(
+                include_bytes!("../../../assets/icons/ui/folder.svg"),
+                22.0,
+                theme,
+                ColorToken::Accent,
+            ))
+            .width(44)
+            .height(44)
+            .center_x(44)
+            .center_y(44)
+            .style(move |_| surface_style(theme, ColorToken::AccentSoft, None, md_radius)),
+            text("打开 SPPID 文件或备份包")
+                .size(15)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.color(theme)),
+            text("自动识别 .pid、.pid + XML 成对文件或完整备份包")
+                .size(12)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextSecondary.color(theme)),
+            row![
                 action_button(
                     theme,
-                    btn_label,
-                    None,
-                    if primary { ButtonTone::Primary } else { ButtonTone::Secondary },
-                    Some(send(msg)),
+                    "选择 .pid 文件",
+                    Some(include_bytes!("../../../assets/icons/ui/doc.svg")),
+                    ButtonTone::Primary,
+                    Some(send(Message::PickPidFile)),
+                ),
+                action_button(
+                    theme,
+                    "选择文件夹",
+                    Some(include_bytes!("../../../assets/icons/ui/folder_open.svg")),
+                    ButtonTone::Secondary,
+                    Some(send(Message::PickFolder)),
+                ),
+                action_button(
+                    theme,
+                    "选择 .zip 备份包",
+                    Some(include_bytes!("../../../assets/icons/ui/import.svg")),
+                    ButtonTone::Secondary,
+                    Some(send(Message::PickZip)),
                 ),
             ]
             .spacing(10),
-        )
-        .width(Fill)
-        .height(Length::Fixed(236.0))
-        .padding(20)
-        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border))
-    };
-
-    let three_cards = row![
-        entry_card(
-            include_bytes!("../../../assets/icons/ui/doc.svg"),
-            "打开 .pid 文件",
-            "自动探测同目录同名 _Data.xml / _Meta.xml 并配对加载；若无 XML 则按放置边界推算对象",
-            "选择 .pid 文件",
-            true,
-            Message::PickPidFile,
-        ),
-        entry_card(
-            include_bytes!("../../../assets/icons/ui/folder_open.svg"),
-            "打开备份文件夹",
-            "自动识别带 Manifest.txt 的完整 SPPID 备份包，或散放多张 .pid 的工程图纸目录",
-            "选择文件夹",
-            false,
-            Message::PickFolder,
-        ),
-        entry_card(
-            include_bytes!("../../../assets/icons/ui/import.svg"),
-            "打开备份 .zip 包",
-            "支持 Oracle / SQL Server SPPID 全厂备份压缩包，浏览装置组树、数据库字段与参考导出",
-            "选择 .zip 包",
-            false,
-            Message::PickZip,
-        ),
-    ]
-    .spacing(16)
-    .width(Fill);
+        ]
+        .spacing(10)
+        .align_x(alignment::Horizontal::Center),
+    )
+    .width(Fill)
+    .padding([24, 20])
+    .align_x(alignment::Horizontal::Center)
+    .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::BorderStrong), md_radius));
 
     let path_bar = row![
         text_input("或直接输入 / 粘贴 .pid、备份目录或 .zip 路径…", &sp.path_input)
@@ -674,9 +657,9 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
-    let mut body_col = column![three_cards, path_bar].spacing(18);
+    let mut drop_card_col = column![dropzone, path_bar].spacing(12);
     if let Some(ref err) = sp.error {
-        body_col = body_col.push(
+        drop_card_col = drop_card_col.push(
             container(
                 text(err)
                     .size(12)
@@ -689,26 +672,29 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         );
     }
 
+    let drop_card = container(drop_card_col)
+        .width(Length::Fixed(760.0))
+        .padding(20)
+        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
+
     let mut rec_col = column![
-        container(
-            text("最近打开的 SPPID 来源")
-                .size(12)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme)),
-        )
-        .width(Fill)
-        .padding([10, 16])
-        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 0.0)),
-    ];
+        text("最近打开")
+            .size(12.5)
+            .font(ui_font(theme, font::Weight::Semibold))
+            .color(ColorToken::TextPrimary.color(theme)),
+    ]
+    .spacing(10);
     if sp.recent.is_empty() {
         rec_col = rec_col.push(
             container(
-                text("暂无最近打开记录，可从上方三类入口直接加载或拖入文件")
+                text("暂无最近打开记录，可从上方入口加载或拖入文件")
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
                     .color(ColorToken::TextMuted.color(theme)),
             )
-            .padding([14, 16]),
+            .width(Fill)
+            .padding([10, 12])
+            .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
         );
     } else {
         for (idx, r) in sp.recent.iter().enumerate() {
@@ -734,8 +720,8 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         .align_y(alignment::Vertical::Center),
                     )
                     .width(Fill)
-                    .padding([11, 16])
-                    .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+                    .padding([10, 14])
+                    .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
                 )
                 .width(Fill)
                 .padding(0)
@@ -744,16 +730,21 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             );
         }
     }
-    body_col = body_col.push(
-        container(rec_col)
-            .width(Fill)
-            .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border)),
-    );
+
+    let recent_card = container(rec_col)
+        .width(Length::Fixed(760.0))
+        .padding([16, 20])
+        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
     let main_area = scrollable(
-        container(body_col)
-            .width(Fill)
-            .padding([28, 64]),
+        container(
+            column![drop_card, recent_card]
+                .spacing(16)
+                .align_x(alignment::Horizontal::Center),
+        )
+        .width(Fill)
+        .padding([28, 32])
+        .center_x(Fill),
     )
     .height(Fill);
 
@@ -961,7 +952,7 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let zoom_hud = container(
         container(
             button(
-                text("适应画布 (ZOOM E)")
+                text("适应画布")
                     .size(11)
                     .font(ui_font(theme, font::Weight::Normal))
                     .color(ColorToken::TextSecondary.color(theme)),

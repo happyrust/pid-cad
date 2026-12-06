@@ -993,7 +993,7 @@ fn an_overlay_of_what_is_in_a_frame_opens_where_it_would_in_a_window_of_its_own(
             .on_select(|picked| AppMessage::Command(picked.to_owned()))
             .width(160),
         )
-        .padding(40)
+        .padding(42)
         .width(Fill)
         .height(Fill)
         .into()
@@ -1065,9 +1065,9 @@ fn an_overlay_of_what_is_in_a_frame_opens_where_it_would_in_a_window_of_its_own(
     }
 
     let frame = rect(ORIGIN.x, ORIGIN.y, INNER.width, INNER.height);
-    let on_picker = Point::new(100.0, 55.0);
+    let on_picker = Point::new(100.0, 57.0);
     // The second row of the open list, a row below the picker.
-    let on_row = Point::new(100.0, 55.0 + 62.0);
+    let on_row = Point::new(100.0, 57.0 + 62.0);
     for (what, steps) in [
         ("closed", vec![]),
         ("open", click(on_picker).to_vec()),
@@ -1291,4 +1291,68 @@ fn pid_shell_snapshot_capture_when_requested() {
     app.collab.readonly_reason = Some("图纸处于「单人编辑」，当前会话只读".to_owned());
     app.collab.readonly_holder = Some("s-u2".to_owned());
     save_shot("app-editor-readonly-dark.png", &mut app);
+
+    // 4. Stage 1 & v2.2 Light Design Parity Snapshots
+    let mut light_app = launched(false, WINDOW);
+    let _ = light_app.dispatch_command("COLORTHEME 1");
+    let _ = light_app.show_pid_screen(PidScreen::Editor);
+    let _ = light_app.dispatch_command("PIDPIPE 100,200 320,200");
+    let _ = light_app.dispatch_command("PIDINSERT valve 210,200");
+    save_shot("e01-editor-light.png", &mut light_app);
+
+    let _ = light_app.show_pid_screen(PidScreen::BatchConvert);
+    save_shot("s01-batch-empty.png", &mut light_app);
+
+    light_app.pid_shell.batch_convert.batch_label = "示例装置 · 急冷油工段".to_owned();
+    light_app.pid_shell.batch_convert.results = vec![
+        super::batch_convert::BatchSheetRow {
+            path: std::path::PathBuf::from("PID-1001-01.dwg"),
+            file_name: "PID-1001-01.dwg".to_owned(),
+            format_tag: "DWG".to_owned(),
+            drawing_number: "PID-1001-01".to_owned(),
+            drawing_title: "急冷油循环系统".to_owned(),
+            symbol_count: 68,
+            high_count: 68,
+            medium_count: 0,
+            low_count: 0,
+            fallback_count: 0,
+            pipe_runs: 18,
+            nozzle_count: 8,
+            duplicate_count: 0,
+            recognized_tags: vec!["V-1001".to_owned(), "P-1001A".to_owned()],
+            recognized_lines: vec!["QO-1001-200-B1A".to_owned()],
+            strict_ok: true,
+            error: None,
+        },
+        super::batch_convert::BatchSheetRow {
+            path: std::path::PathBuf::from("PID-1001-02.dxf"),
+            file_name: "PID-1001-02.dxf".to_owned(),
+            format_tag: "DXF".to_owned(),
+            drawing_number: "PID-1001-02".to_owned(),
+            drawing_title: "急冷油分离塔".to_owned(),
+            symbol_count: 54,
+            high_count: 48,
+            medium_count: 4,
+            low_count: 2,
+            fallback_count: 0,
+            pipe_runs: 14,
+            nozzle_count: 6,
+            duplicate_count: 1,
+            recognized_tags: vec!["T-1002".to_owned(), "XV-1012".to_owned()],
+            recognized_lines: vec!["QO-1002-150-B1A".to_owned()],
+            strict_ok: false,
+            error: None,
+        },
+    ];
+    save_shot("s02-batch-results.png", &mut light_app);
+
+    let _ = light_app.show_pid_screen(PidScreen::Review);
+    save_shot("s03-review.png", &mut light_app);
+
+    let _ = light_app.show_pid_screen(PidScreen::SppidFiles);
+    light_app.pid_shell.sppid_files.mode = super::sppid_files::SppidMode::Empty;
+    save_shot("s06-sppid-empty.png", &mut light_app);
+
+    let _ = light_app.show_pid_screen(PidScreen::AssetSymbols);
+    save_shot("a01-assets.png", &mut light_app);
 }

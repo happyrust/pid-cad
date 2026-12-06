@@ -357,4 +357,56 @@ fn a01_assets_studio_review_collapse_and_nav_rail_toggle() {
 
     assert!(app.show_pid_screen(PidScreen::BatchConvert));
     assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+    assert_eq!(
+        chrome::workspace_scope_label(&app, PidScreen::BatchConvert),
+        "未加载批次"
+    );
+    assert!(!app.pid_shell.batch_convert.show_optional);
+    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
+        batch_convert::Message::ToggleOptional,
+    )));
+    assert!(app.pid_shell.batch_convert.show_optional);
+    render_once(&app);
+}
+
+#[test]
+fn e01_v22_editor_drawer_inspector_tabs_and_overlays() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    assert!(app.command_line_hidden);
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    assert_eq!(app.win_size, (1016.0, 892.0));
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::SetDockTab(editor::DockTab::Layers),
+    )));
+    render_once(&app);
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::SetDockTab(editor::DockTab::Outline),
+    )));
+    render_once(&app);
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::SetDockTab(editor::DockTab::Symbols),
+    )));
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::SetInspectorTab(editor::InspectorTab::Recent),
+    )));
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ToggleOverlay(editor::CanvasOverlay::Flow),
+    )));
+    assert_eq!(
+        app.pid_shell.editor.active_overlay,
+        Some(editor::CanvasOverlay::Flow)
+    );
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ToggleDock,
+    )));
+    assert!(app.pid_shell.editor.dock_collapsed);
+    assert_eq!(app.win_size, (1260.0, 892.0));
+    render_once(&app);
 }

@@ -305,18 +305,19 @@ fn the_parts_of_the_editor_have_the_sizes_the_design_gives_them() {
             .as_f64()
             .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
     };
+    assert_eq!(editor::TOOLBAR_HEIGHT, designed("Editor Top Strip", "height"));
+    assert_eq!(editor::PALETTE_WIDTH, designed("Left Dock Drawer", "width"));
     assert_eq!(editor::INSPECTOR_WIDTH, designed("Editor Inspector", "width"));
 
     let _one = crate::headless_ui_lock();
     let app = launched(false);
     let parts = drawn(&app);
-    assert_eq!(at(&parts, "toolbar"), rect(48.0, 44.0, 1552.0, 44.0));
-    assert_eq!(at(&parts, "palette"), rect(48.0, 88.0, 56.0, 886.0));
-    assert_eq!(at(&parts, "tabs"), rect(104.0, 88.0, 1204.0, 32.0));
-    assert_eq!(at(&parts, "drawing"), rect(104.0, 120.0, 1204.0, 854.0));
-    assert_eq!(at(&parts, "inspector"), rect(1308.0, 88.0, 292.0, 886.0));
+    assert_eq!(at(&parts, "toolbar"), rect(48.0, 44.0, 1552.0, 38.0));
+    assert_eq!(at(&parts, "palette"), rect(48.0, 82.0, 244.0, 892.0));
+    assert_eq!(at(&parts, "drawing"), rect(292.0, 82.0, 1016.0, 892.0));
+    assert_eq!(at(&parts, "inspector"), rect(1308.0, 82.0, 292.0, 892.0));
     // What the drawing measures by is its frame.
-    assert_eq!(app.win_size, (1204.0, 854.0));
+    assert_eq!(app.win_size, (1016.0, 892.0));
     // And the frame is all drawing: nothing of the general interface takes
     // room above it, below it or beside it.
     let area = parts[crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID];
@@ -589,16 +590,16 @@ fn every_other_part_of_the_editor_that_can_be_pressed_does_what_it_says() {
         .collect();
     assert_eq!(tabs.len(), 2, "{tabs:?}");
 
-    // The switch of the command line.
-    assert!(!app.command_line_hidden);
+    // The switch of the command line (hidden by default in P&ID shell).
+    assert!(app.command_line_hidden);
     assert_eq!(
         click(&mut app, at(&parts, "command-line").center()),
         ["Command(\"COMMANDLINETOGGLE\")"]
     );
-    assert!(app.command_line_hidden);
+    assert!(!app.command_line_hidden);
     let switch = at(&drawn(&app), "command-line").center();
     let _ = click(&mut app, switch);
-    assert!(!app.command_line_hidden);
+    assert!(app.command_line_hidden);
 
     // A square of the palette starts placing its symbol, as the docked
     // palette's cell does (what is placed is compared with the command
@@ -908,7 +909,13 @@ fn inspector_says(app: &OpenCADStudio) -> Vec<String> {
     let mut renderer = headless();
     let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut renderer);
     ui.operate(&renderer, &mut texts);
-    texts.found
+    assert_eq!(
+        texts.found.get(..2),
+        Some(["对象属性".to_owned(), "最近操作".to_owned()].as_slice()),
+        "inspector top tabs are rendered: {:?}",
+        texts.found
+    );
+    texts.found[2..].to_vec()
 }
 
 /// The rows of the inspector that can be typed in, by the ids they report
@@ -1680,32 +1687,47 @@ fn nothing_round_the_drawing_takes_a_press_while_a_dialog_is_up() {
     let _one = crate::headless_ui_lock();
     let mut app = launched(false);
     let parts = drawn(&app);
-    let places = [
+    let outer_places = [
         parts[&chrome::nav_bounds_id(PidScreen::Editor)].center(),
         parts["PID_CHROME:help"].center(),
         parts["PID_CHROME:status:ortho"].center(),
-        at(&parts, "tool:pipe").center(),
         at(&parts, "symbol:PID_SYM_equipment_vessel").center(),
         at(&parts, "new").center(),
         at(&parts, "save").center(),
     ];
-    for place in places {
+    let canvas_pipe = at(&parts, "tool:pipe").center();
+    for place in outer_places {
         assert_eq!(press(&app, place).len(), 1, "{place:?} takes a press");
     }
+    assert_eq!(
+        told(&press(&app, canvas_pipe)),
+        ["PidShell(Editor(Tool(Pipe)))"]
+    );
 
     let _ = app.dispatch_command("DWGPROPS");
     assert!(app.active_modal.is_some(), "the dialog is up");
     assert!(app.dialog_is_up());
-    for place in places {
+    for place in outer_places {
         let published = press(&app, place);
         assert!(published.is_empty(), "{place:?}: {:?}", told(&published));
     }
+    let pipe_during_modal = told(&press(&app, canvas_pipe));
+    assert!(
+        !pipe_during_modal
+            .iter()
+            .any(|m| m.starts_with("PidShell") || m.starts_with("Command")),
+        "modal captures pointer over canvas floating bar: {pipe_during_modal:?}"
+    );
 
     let _ = app.update(AppMessage::CloseModal);
     assert!(!app.dialog_is_up());
-    for place in places {
+    for place in outer_places {
         assert_eq!(press(&app, place).len(), 1, "{place:?} takes a press again");
     }
+    assert_eq!(
+        told(&press(&app, canvas_pipe)),
+        ["PidShell(Editor(Tool(Pipe)))"]
+    );
 }
 
 /// With no drawing open the editor says so where the drawing would be, the

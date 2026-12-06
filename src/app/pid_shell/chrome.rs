@@ -177,6 +177,12 @@ pub(crate) fn breadcrumb(app: &OpenCADStudio, screen: PidScreen) -> String {
 pub(crate) fn workspace_scope_label(app: &OpenCADStudio, screen: PidScreen) -> String {
     match screen.workspace() {
         PidWorkspace::Convert => {
+            if screen == PidScreen::SppidFiles
+                && app.pid_shell.sppid_files.mode == super::sppid_files::SppidMode::Empty
+                && app.pid_backup_browser.index().is_none()
+            {
+                return "未加载文件".to_owned();
+            }
             let batch_n = app.pid_shell.batch_convert.results.len();
             if batch_n > 0 {
                 format!("当前批次 · {batch_n} 图")
@@ -185,7 +191,7 @@ pub(crate) fn workspace_scope_label(app: &OpenCADStudio, screen: PidScreen) -> S
             } else if let Some(idx) = app.pid_backup_browser.index() {
                 format!("备份包 · {} 图", idx.drawings.len())
             } else {
-                "单机离线工作区".to_owned()
+                "未加载批次".to_owned()
             }
         }
         PidWorkspace::Edit => {
@@ -541,10 +547,19 @@ fn title_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppMe
     bar = bar.push(PosReport::owned(
         part("scope"),
         container(
-            text(workspace_scope_label(app, screen))
-                .size(10.5)
-                .font(mono_font(theme, font::Weight::Normal))
-                .color(colour(ColorToken::TextSecondary)),
+            row![
+                crate::ui::icons::tinted(
+                    include_bytes!("../../../assets/icons/ui/grid.svg"),
+                    12.0,
+                    move |_| ColorToken::TextSecondary.color(theme),
+                ),
+                text(workspace_scope_label(app, screen))
+                    .size(10.5)
+                    .font(mono_font(theme, font::Weight::Normal))
+                    .color(colour(ColorToken::TextSecondary)),
+            ]
+            .spacing(5)
+            .align_y(alignment::Vertical::Center),
         )
         .padding([3, 8])
         .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
@@ -669,10 +684,12 @@ fn nav_icon(screen: PidScreen) -> &'static [u8] {
         PidScreen::Review => include_bytes!("../../../assets/icons/ui/verify.svg"),
         PidScreen::SppidFiles => include_bytes!("../../../assets/icons/ui/folder.svg"),
         PidScreen::Editor => include_bytes!("../../../assets/icons/pid_palette.svg"),
+        PidScreen::Properties => include_bytes!("../../../assets/icons/ui/list.svg"),
+        PidScreen::Validation => include_bytes!("../../../assets/icons/ui/verify.svg"),
+        PidScreen::Deliverables => include_bytes!("../../../assets/icons/ui/file_export.svg"),
         PidScreen::AssetSymbols => include_bytes!("../../../assets/icons/ui/grid.svg"),
         PidScreen::AssetFrames => include_bytes!("../../../assets/icons/ui/doc.svg"),
         PidScreen::AssetRules => include_bytes!("../../../assets/icons/ui/gear.svg"),
-        _ => include_bytes!("../../../assets/icons/ui/dot.svg"),
     }
 }
 
@@ -707,10 +724,15 @@ fn nav_entry<'a>(theme: PidTheme, screen: PidScreen, showing: bool) -> Element<'
     .spacing(10)
     .align_y(alignment::Vertical::Center);
     if !implemented {
+        let tag_label = if screen.workspace() == PidWorkspace::Edit {
+            "阶段二"
+        } else {
+            "规划中"
+        };
         row_items = row_items.push(Space::new().width(Fill));
         row_items = row_items.push(
             container(
-                text("阶段二")
+                text(tag_label)
                     .size(10)
                     .font(ui_font(theme, font::Weight::Normal))
                     .color(ColorToken::TextMuted.color(theme)),

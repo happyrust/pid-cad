@@ -5,8 +5,8 @@ use iced::widget::{button, column, container, row, scrollable, text, text_input,
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
-    action_button, badge, bare_button, card_style, input_style, mono_font, panel_style,
-    surface_style, ui_font, ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, panel_style, surface_style,
+    ui_font, ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -214,7 +214,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .width(Fill),
                 badge(
                     theme,
-                    sym.id.clone(),
+                    if sym.ports.is_empty() {
+                        cat.label.clone()
+                    } else {
+                        format!("{} 端口", sym.ports.len())
+                    },
                     if is_active {
                         ColorToken::Accent
                     } else {
@@ -225,7 +229,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     } else {
                         ColorToken::BgRaised
                     },
-                    true,
+                    false,
                 ),
             ]
             .spacing(8)
@@ -289,12 +293,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .spacing(8)
                     .align_y(alignment::Vertical::Center),
                     text(format!(
-                        "分类：{} · 块名：{blk} · 端口数：{}",
-                        cat.id,
+                        "分类：{} · 连接端口 {} 处 · 标准工业符号",
+                        cat.label,
                         sym.ports.len()
                     ))
                     .size(11.5)
-                    .font(mono_font(theme, font::Weight::Normal))
+                    .font(ui_font(theme, font::Weight::Normal))
                     .color(ColorToken::TextSecondary.color(theme)),
                 ]
                 .spacing(6)
@@ -315,26 +319,33 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
         let port_list = if sym.ports.is_empty() {
-            "无连接端口（自由符号）".to_owned()
+            "自由符号（无固定连接端口）".to_owned()
         } else {
             sym.ports
                 .iter()
-                .map(|p| format!("{} ({:.1}, {:.1})", p.name, p.at[0], p.at[1]))
+                .map(|p| p.name.as_str())
                 .collect::<Vec<_>>()
                 .join(" · ")
+        };
+        let default_prefix = match cat.id.as_str() {
+            "equipment" => "E / P / V / T（设备位号）",
+            "valves" => "XV / FV / HV / PV（阀门位号）",
+            "instruments" => "FT / PT / TT / LT（仪表回路）",
+            "fittings" => "管件附件（免单独编位号）",
+            _ => "按项目标准自动编号",
         };
 
         let meta_row = |label: &'static str, value: String| {
             row![
                 text(label)
-                    .width(Length::Fixed(92.0))
+                    .width(Length::Fixed(108.0))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
                     .color(ColorToken::TextSecondary.color(theme)),
                 container(
                     text(value)
                         .size(12)
-                        .font(mono_font(theme, font::Weight::Normal))
+                        .font(ui_font(theme, font::Weight::Normal))
                         .color(ColorToken::TextPrimary.color(theme)),
                 )
                 .width(Fill)
@@ -347,13 +358,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
         let spec_card = container(
             column![
-                text("符号参数与端口定义")
+                text("端口与属性定义")
                     .size(13)
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextPrimary.color(theme)),
-                meta_row("所属分类", format!("{} ({})", cat.label, cat.id)),
-                meta_row("图元数量", format!("{} 条几何图元", sym.geometry.len())),
-                meta_row("缺省缩放", format!("{:.2}", sym.default_scale)),
+                meta_row("所属分类", cat.label.clone()),
+                meta_row("默认位号前缀", default_prefix.to_owned()),
                 meta_row("连接端口", port_list),
             ]
             .spacing(10),
@@ -362,8 +372,23 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .padding(18)
         .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
+        let mapping_card = container(
+            column![
+                text("关联 DWG 块名映射（默认规则）")
+                    .size(13)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                meta_row("图例类别", format!("{} · 自动匹配标准图形", cat.label)),
+                meta_row("交互放置", "点击「插入到画布」后可在主画布直接落点并自动吸附管线".to_owned()),
+            ]
+            .spacing(10),
+        )
+        .width(Fill)
+        .padding(18)
+        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
+
         scrollable(
-            column![header_card, spec_card]
+            column![header_card, spec_card, mapping_card]
                 .spacing(16)
                 .padding(24)
                 .width(Fill),

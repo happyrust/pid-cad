@@ -43,13 +43,14 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{button, column, container, opaque, row, scrollable, stack, text, text_input, Space};
 use iced::{alignment, font, Background, Border, Color, Element, Fill, Length, Task};
 
-use super::{chrome, Message as ShellMessage, ViewFn};
+use super::{chrome, Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::commands::pidverify::TAG_NAME;
 use crate::app::{Message as AppMessage, OpenCADStudio};
 use crate::io::pid_identity::{self, LabelOwner, SymbolIdentity, TagSource};
+use crate::io::pid_view_filter::{switch_sheet_layer, PidViewSummary};
 use crate::pid::persist::PidAuthor;
 use crate::pid::propagate::{split_props, LINE_FIELDS};
 use crate::pid::symbols::block_name;
@@ -61,15 +62,16 @@ use crate::ui::style::pid_tokens::{ColorToken, NumberToken, PidTheme};
 use crate::ui::window::pid_palette::{symbol_icon, PidPaletteMsg};
 use crate::ui::wrap_bar::PosReport;
 
-/// Height of the toolbar (the design's `KON2B`).
-pub const TOOLBAR_HEIGHT: f32 = 44.0;
-/// Width of the palette strip (the design's `Mini Palette`).
-pub const PALETTE_WIDTH: f32 = 56.0;
+/// Height of the single top strip (the design's `v2E01` Editor Top Strip).
+pub const TOOLBAR_HEIGHT: f32 = 38.0;
+/// Width of the left dock drawer (the design's `v2E01` Left Dock Drawer).
+pub const PALETTE_WIDTH: f32 = 244.0;
+/// Width of the left dock drawer when collapsed.
+pub const PALETTE_COLLAPSED_WIDTH: f32 = 0.0;
 /// Width of the inspector (the design's `v2E01` Inspector).
 pub const INSPECTOR_WIDTH: f32 = 292.0;
-/// Height of the strip of open drawings above the drawing. Not in the
-/// design, which opens and switches drawings on a screen of its own.
-pub const TABS_HEIGHT: f32 = 32.0;
+/// Document tabs are folded into the single 38px Editor Top Strip in v2.2.
+pub const TABS_HEIGHT: f32 = 0.0;
 
 /// What a part of the screen reports its rectangle under, followed by the
 /// part's name (`ui::wrap_bar::window_bounds`, the automation channel's
@@ -172,11 +174,42 @@ pub(crate) fn place_tools(app: &OpenCADStudio) -> Vec<(String, String)> {
 
 // ── State and messages ───────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockTab {
+    #[default]
+    Symbols,
+    Layers,
+    Outline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Properties,
+    Recent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasOverlay {
+    Flow,
+    Isolation,
+    Revision,
+}
+
 /// What the screen remembers between frames.
 #[derive(Debug, Default)]
 pub struct State {
     /// Whether the list of connector kinds is open under its tool.
     pub connector_menu: bool,
+    /// Left 244px dock drawer state.
+    pub dock_collapsed: bool,
+    pub dock_tab: DockTab,
+    pub symbol_query: String,
+    pub symbol_category: Option<String>,
+    /// Right inspector active tab.
+    pub inspector_tab: InspectorTab,
+    /// Active overlay badge on canvas top-right.
+    pub active_overlay: Option<CanvasOverlay>,
     /// The row of the inspector being typed in: the object, the row's id
     /// and the text so far. Enter commits it; it is dropped as soon as the
     /// object is no longer the one selected ([`selection_refreshed`]).
@@ -202,6 +235,15 @@ pub enum Message {
     Symbol(String),
     /// Open or close the list of connector kinds.
     ConnectorMenu(bool),
+    ToggleDock,
+    SetDockTab(DockTab),
+    SymbolQueryChanged(String),
+    SelectSymbolCategory(Option<String>),
+    ToggleLayerVisibility(String, bool),
+    SelectOutlineHandle(document::Handle),
+    SetInspectorTab(InspectorTab),
+    ToggleOverlay(CanvasOverlay),
+    OpenAssetSymbols,
     /// A row of the inspector was typed in.
     FieldInput {
         /// The object the row is of.
@@ -263,6 +305,63 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::ConnectorMenu(open) => {
             app.pid_shell.editor.connector_menu = open;
+            Task::none()
+        }
+        Message::ToggleDock => {
+            app.pid_shell.editor.dock_collapsed = !app.pid_shell.editor.dock_collapsed;
+            if let Some((w, h)) = app.pid_shell.window() {
+                return app.update(AppMessage::WindowResized(w, h));
+            }
+            Task::none()
+        }
+        Message::SetDockTab(tab) => {
+            app.pid_shell.editor.dock_tab = tab;
+            Task::none()
+        }
+        Message::SymbolQueryChanged(q) => {
+            app.pid_shell.editor.symbol_query = q;
+            Task::none()
+        }
+        Message::SelectSymbolCategory(cat) => {
+            app.pid_shell.editor.symbol_category = cat;
+            Task::none()
+        }
+        Message::ToggleLayerVisibility(name, on) => {
+            let i = app.active_tab;
+            if i < app.tabs.len() && !app.tabs[i].is_start {
+                let _ = switch_sheet_layer(&mut app.tabs[i].scene.document, &name, on);
+                app.tabs[i].scene.bump_geometry();
+                app.tabs[i]
+                    .scene
+                    .request_refresh(crate::scene::ViewportRefreshScope::All);
+            }
+            Task::none()
+        }
+        Message::SelectOutlineHandle(handle) => {
+            let i = app.active_tab;
+            if i < app.tabs.len() && !app.tabs[i].is_start {
+                app.tabs[i].scene.deselect_all();
+                app.tabs[i].scene.select_entities(&[handle]);
+                let _ = app.tabs[i].scene.zoom_to_entities(&[handle]);
+                app.refresh_properties();
+            }
+            Task::none()
+        }
+        Message::SetInspectorTab(tab) => {
+            app.pid_shell.editor.inspector_tab = tab;
+            Task::none()
+        }
+        Message::ToggleOverlay(ov) => {
+            app.pid_shell.editor.active_overlay = if app.pid_shell.editor.active_overlay == Some(ov)
+            {
+                None
+            } else {
+                Some(ov)
+            };
+            Task::none()
+        }
+        Message::OpenAssetSymbols => {
+            let _ = app.show_pid_screen(PidScreen::AssetSymbols);
             Task::none()
         }
         Message::FieldInput {
@@ -908,10 +1007,349 @@ fn tool_group<'a>(theme: PidTheme, tools: Vec<Element<'a, AppMessage>>) -> Eleme
         .into()
 }
 
-fn toolbar(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
-    // A tool needs a drawing to work on and leave to write to it.
     let usable = has_drawing(app) && writable(app);
+    let radius = NumberToken::RadiusSm.value(theme);
+
+    let mut strip = row![].spacing(6).align_y(alignment::Vertical::Center);
+    let mut open_tabs_count = 0usize;
+    for (index, tab) in app.tabs.iter().enumerate() {
+        if tab.is_start {
+            continue;
+        }
+        open_tabs_count += 1;
+        let showing = index == app.active_tab;
+        let ink = if showing {
+            ColorToken::Accent
+        } else {
+            ColorToken::TextSecondary
+        };
+        let mut label_str = tab.tab_display_name();
+        if tab.dirty {
+            label_str.push_str(" *");
+        }
+        let switch = PosReport::owned(
+            part(&format!("tab:{}", tab.id)),
+            button(
+                text(label_str)
+                    .size(11.5)
+                    .font(mono(
+                        theme,
+                        if showing {
+                            font::Weight::Semibold
+                        } else {
+                            font::Weight::Normal
+                        },
+                    ))
+                    .color(ink.color(theme)),
+            )
+            .padding([0, 2])
+            .style(bare)
+            .on_press(AppMessage::TabSwitch(index)),
+        );
+        let close = PosReport::owned(
+            part(&format!("tab-close:{}", tab.id)),
+            button(icon(
+                include_bytes!("../../../assets/icons/ui/close.svg"),
+                10.0,
+                theme,
+                if showing {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::TextMuted
+                },
+            ))
+            .padding(2)
+            .style(bare)
+            .on_press(AppMessage::TabClose(tab.id)),
+        );
+        strip = strip.push(
+            container(
+                row![switch, close]
+                    .spacing(4)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .padding([4, 9])
+            .style(move |_| {
+                filled(
+                    theme,
+                    if showing {
+                        ColorToken::AccentSoft
+                    } else {
+                        ColorToken::BgRaised
+                    },
+                    Some(if showing {
+                        ColorToken::Accent
+                    } else {
+                        ColorToken::Border
+                    }),
+                    radius,
+                )
+            }),
+        );
+    }
+
+    let chip_btn = |id: &str, label: &'static str, art: &'static [u8], msg: AppMessage| {
+        PosReport::owned(
+            part(id),
+            button(
+                container(
+                    row![
+                        icon(art, 12.0, theme, ColorToken::TextSecondary),
+                        text(label)
+                            .size(11)
+                            .font(ui(theme, font::Weight::Medium))
+                            .color(ColorToken::TextSecondary.color(theme)),
+                    ]
+                    .spacing(5)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding([3, 8])
+                .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+            )
+            .padding(0)
+            .style(bare)
+            .on_press(msg),
+        )
+    };
+
+    strip = strip.push(chip_btn(
+        "new",
+        "新建",
+        include_bytes!("../../../assets/icons/ui/plus.svg"),
+        AppMessage::TabNew,
+    ));
+    strip = strip.push(chip_btn(
+        "open",
+        "打开",
+        include_bytes!("../../../assets/icons/ui/folder_open.svg"),
+        AppMessage::OpenFile,
+    ));
+    if open_tabs_count > 0 {
+        strip = strip.push(
+            text(format!("已打开 {open_tabs_count} 图"))
+                .size(10.5)
+                .font(mono(theme, font::Weight::Normal))
+                .color(ColorToken::TextMuted.color(theme)),
+        );
+    }
+    strip = strip.push(Space::new().width(Fill));
+
+    if app.pid_shell.editor.dock_collapsed {
+        strip = strip.push(
+            button(
+                container(
+                    row![
+                        icon(
+                            include_bytes!("../../../assets/icons/ui/tri_right.svg"),
+                            10.0,
+                            theme,
+                            ColorToken::TextSecondary,
+                        ),
+                        text("元件面板")
+                            .size(11)
+                            .font(ui(theme, font::Weight::Medium))
+                            .color(ColorToken::TextSecondary.color(theme)),
+                    ]
+                    .spacing(4)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding([3, 8])
+                .style(move |_| filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+            )
+            .padding(0)
+            .style(bare)
+            .on_press(send(Message::ToggleDock)),
+        );
+    }
+
+    if let Some(online_group) = super::collab_ui::toolbar_online_group(app) {
+        strip = strip.push(online_group);
+    }
+
+    let can_undo = app
+        .tabs
+        .get(app.active_tab)
+        .is_some_and(|t| !t.is_start && !t.history.undo_stack.is_empty());
+    let can_redo = app
+        .tabs
+        .get(app.active_tab)
+        .is_some_and(|t| !t.is_start && !t.history.redo_stack.is_empty());
+
+    let icon_ctrl = |art: &'static [u8], msg: Option<AppMessage>| {
+        let tint = if msg.is_some() {
+            ColorToken::TextSecondary
+        } else {
+            ColorToken::TextMuted
+        };
+        let box_el = container(icon(art, 13.0, theme, tint))
+            .width(26)
+            .height(26)
+            .center_x(26)
+            .center_y(26)
+            .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius));
+        button(box_el).padding(0).style(bare).on_press_maybe(msg)
+    };
+
+    strip = strip.push(icon_ctrl(
+        include_bytes!("../../../assets/icons/ui/undo.svg"),
+        can_undo.then_some(AppMessage::Undo),
+    ));
+    strip = strip.push(icon_ctrl(
+        include_bytes!("../../../assets/icons/ui/redo.svg"),
+        can_redo.then_some(AppMessage::Redo),
+    ));
+
+    if has_drawing(app) {
+        let cmd_tint = if app.command_line_hidden {
+            ColorToken::TextSecondary
+        } else {
+            ColorToken::Accent
+        };
+        let cmd_bg = if app.command_line_hidden {
+            ColorToken::BgPanel
+        } else {
+            ColorToken::AccentSoft
+        };
+        let cmd_border = if app.command_line_hidden {
+            ColorToken::Border
+        } else {
+            ColorToken::Accent
+        };
+        strip = strip.push(PosReport::owned(
+            part("command-line"),
+            button(
+                container(
+                    text(if app.command_line_hidden {
+                        ">_"
+                    } else {
+                        "收起 >_"
+                    })
+                    .size(10.5)
+                    .font(mono(theme, font::Weight::Semibold))
+                    .color(cmd_tint.color(theme)),
+                )
+                .padding([4, 7])
+                .style(move |_| filled(theme, cmd_bg, Some(cmd_border), radius)),
+            )
+            .padding(0)
+            .style(bare)
+            .on_press(AppMessage::Command("COMMANDLINETOGGLE".to_owned())),
+        ));
+    }
+
+    strip = strip.push(
+        container(Space::new())
+            .width(1)
+            .height(16)
+            .style(move |_| filled(theme, ColorToken::Border, None, 0.0)),
+    );
+
+    let save = PosReport::owned(
+        part("save"),
+        button(
+            container(
+                row![
+                    icon(
+                        include_bytes!("../../../assets/icons/ui/save.svg"),
+                        13.0,
+                        theme,
+                        if usable {
+                            ColorToken::TextSecondary
+                        } else {
+                            ColorToken::TextMuted
+                        },
+                    ),
+                    text("保存")
+                        .size(11.5)
+                        .font(ui(theme, font::Weight::Medium))
+                        .color(
+                            if usable {
+                                ColorToken::TextSecondary
+                            } else {
+                                ColorToken::TextMuted
+                            }
+                            .color(theme),
+                        ),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([4, 10])
+            .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press_maybe(usable.then(|| AppMessage::Command("QSAVE".to_owned()))),
+    );
+
+    let export_dual = PosReport::owned(
+        part("export_dual"),
+        button(
+            container(
+                row![
+                    icon(
+                        include_bytes!("../../../assets/icons/ui/file_export.svg"),
+                        13.0,
+                        theme,
+                        ColorToken::TextOnAccent,
+                    ),
+                    text("导出")
+                        .size(11.5)
+                        .font(ui(theme, font::Weight::Medium))
+                        .color(ColorToken::TextOnAccent.color(theme)),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([4, 10])
+            .style(move |_| filled(theme, ColorToken::Accent, None, radius)),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press_maybe(has_drawing(app).then(|| {
+            AppMessage::PidShell(ShellMessage::OpenExport(
+                super::export_modal::ExportScope::SingleTab(app.active_tab),
+            ))
+        })),
+    );
+
+    let back_convert = PosReport::owned(
+        part("back_convert"),
+        button(
+            container(
+                text("← 智能转换")
+                    .size(11.5)
+                    .font(ui(theme, font::Weight::Medium))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            )
+            .padding([4, 10])
+            .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press(AppMessage::PidShell(ShellMessage::SwitchWorkspace(
+            super::PidWorkspace::Convert,
+        ))),
+    );
+
+    strip = strip.push(save).push(export_dual).push(back_convert);
+    container(strip)
+        .width(Fill)
+        .height(TOOLBAR_HEIGHT)
+        .padding([0, 12])
+        .align_y(alignment::Vertical::Center)
+        .style(move |_| panel(theme))
+        .into()
+}
+
+fn floating_toolbar<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let radius = NumberToken::RadiusMd.value(theme);
+    let sm_radius = NumberToken::RadiusSm.value(theme);
+    let interactive = !app.dialog_is_up();
+    let usable = has_drawing(app) && writable(app) && interactive;
     let press = |tool: &Tool| usable.then(|| send(Message::Tool(tool.clone())));
     let tool = |tool: Tool, label: &str, art: &'static [u8]| {
         let lit = has_drawing(app) && tool_is_lit(app, &tool);
@@ -921,8 +1359,7 @@ fn toolbar(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     let select = {
         let lit = has_drawing(app) && tool_is_lit(app, &Tool::Select);
-        // 选择 only ends a command: it works in a read-only session too.
-        let on_press = has_drawing(app).then(|| send(Message::Tool(Tool::Select)));
+        let on_press = (has_drawing(app) && interactive).then(|| send(Message::Tool(Tool::Select)));
         tool_button(
             app,
             Tool::Select,
@@ -932,12 +1369,70 @@ fn toolbar(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             lit,
         )
     };
-    let lines = vec![
-        tool(
-            Tool::Pipe,
-            "管线",
-            include_bytes!("../../../assets/icons/line.svg"),
-        ),
+
+    let sep = || {
+        container(Space::new())
+            .width(1)
+            .height(16)
+            .style(move |_| filled(theme, ColorToken::Border, None, 0.0))
+    };
+
+    let open = app.pid_shell.editor.connector_menu && usable;
+    let conn_lit = has_drawing(app)
+        && (open
+            || CONNECTOR_KINDS
+                .iter()
+                .any(|kind| tool_is_lit(app, &Tool::Connector(*kind))));
+    let conn_ink = if conn_lit {
+        ColorToken::Accent
+    } else if usable {
+        ColorToken::TextSecondary
+    } else {
+        ColorToken::TextMuted
+    };
+    let conn_btn = PosReport::owned(
+        part("tool:connector"),
+        button(
+            container(
+                row![
+                    icon(
+                        include_bytes!("../../../assets/icons/ui/arrow_long_right.svg"),
+                        14.0,
+                        theme,
+                        conn_ink,
+                    ),
+                    text("连接符")
+                        .size(11.5)
+                        .font(ui(theme, font::Weight::Normal))
+                        .color(conn_ink.color(theme)),
+                    icon(
+                        include_bytes!("../../../assets/icons/ui/tri_up.svg"),
+                        8.0,
+                        theme,
+                        conn_ink,
+                    ),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([6, 8])
+            .style(move |_| {
+                if conn_lit {
+                    filled(theme, ColorToken::AccentSoft, None, sm_radius)
+                } else {
+                    container::Style::default()
+                }
+            }),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press_maybe(usable.then(|| send(Message::ConnectorMenu(!open)))),
+    );
+
+    let mut capsule_items: Vec<Element<'a, AppMessage>> = vec![
+        select,
+        sep().into(),
+        tool(Tool::Pipe, "管线", include_bytes!("../../../assets/icons/line.svg")),
         tool(
             Tool::Branch,
             "分支",
@@ -948,208 +1443,38 @@ fn toolbar(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             "信号线",
             include_bytes!("../../../assets/icons/ui/bolt.svg"),
         ),
+        sep().into(),
     ];
-    let mut objects: Vec<Element<'_, AppMessage>> = place_tools(app)
-        .into_iter()
-        .map(|(id, label)| {
-            tool(
-                Tool::Place(id),
-                &label,
-                include_bytes!("../../../assets/icons/pid_palette.svg"),
-            )
-        })
-        .collect();
-    objects.push(connector_tool(app, usable));
-
-    let save = PosReport::owned(
-        part("save"),
-        button(
-            container(
-                row![
-                    icon(
-                        include_bytes!("../../../assets/icons/ui/save.svg"),
-                        14.0,
-                        theme,
-                        ColorToken::TextOnAccent
-                    ),
-                    text("保存")
-                        .size(12)
-                        .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::TextOnAccent.color(theme)),
-                ]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center),
-            )
-            .padding([7, 12])
-            .style(move |_| {
-                filled(
-                    theme,
-                    ColorToken::Accent,
-                    None,
-                    NumberToken::RadiusSm.value(theme),
-                )
-            }),
-        )
-        .padding(0)
-        .style(bare)
-        .on_press_maybe(usable.then(|| AppMessage::Command("QSAVE".to_owned()))),
-    );
-
-    let mut bar = row![
-        tool_group(theme, vec![select]),
-        tool_group(theme, lines),
-        tool_group(theme, objects),
-        Space::new().width(Fill),
-    ]
-    .spacing(6)
-    .align_y(alignment::Vertical::Center);
-    if let Some(online_group) = super::collab_ui::toolbar_online_group(app) {
-        bar = bar.push(online_group);
+    for (id, label) in place_tools(app) {
+        capsule_items.push(tool(
+            Tool::Place(id),
+            &label,
+            include_bytes!("../../../assets/icons/pid_palette.svg"),
+        ));
     }
-    let export_dual = PosReport::owned(
-        part("export_dual"),
-        button(
-            container(
-                row![
-                    icon(
-                        include_bytes!("../../../assets/icons/ui/file_export.svg"),
-                        14.0,
-                        theme,
-                        ColorToken::TextPrimary
-                    ),
-                    text("导出 .pid + XML")
-                        .size(12)
-                        .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::TextPrimary.color(theme)),
-                ]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center),
-            )
-            .padding([7, 11])
-            .style(move |_| {
-                filled(
-                    theme,
-                    ColorToken::BgRaised,
-                    Some(ColorToken::BorderStrong),
-                    NumberToken::RadiusSm.value(theme),
-                )
-            }),
-        )
-        .padding(0)
-        .style(bare)
-        .on_press_maybe(has_drawing(app).then(|| {
-            AppMessage::PidShell(ShellMessage::OpenExport(
-                super::export_modal::ExportScope::SingleTab(app.active_tab),
-            ))
-        })),
-    );
-    let back_convert = PosReport::owned(
-        part("back_convert"),
-        button(
-            container(
-                text("← 智能转换")
-                    .size(12)
-                    .font(ui(theme, font::Weight::Medium))
-                    .color(ColorToken::TextSecondary.color(theme)),
-            )
-            .padding([7, 10])
-            .style(move |_| {
-                filled(
-                    theme,
-                    ColorToken::BgRaised,
-                    Some(ColorToken::Border),
-                    NumberToken::RadiusSm.value(theme),
-                )
-            }),
-        )
-        .padding(0)
-        .style(bare)
-        .on_press(AppMessage::PidShell(ShellMessage::SwitchWorkspace(
-            super::PidWorkspace::Convert,
-        ))),
-    );
-    bar = bar.push(save);
-    bar = bar.push(export_dual);
-    bar = bar.push(back_convert);
-    container(bar)
-        .width(Fill)
-        .height(TOOLBAR_HEIGHT)
-        .padding([0, 12])
-        .align_y(alignment::Vertical::Center)
-        .style(move |_| panel(theme))
-        .into()
-}
+    capsule_items.push(conn_btn.into());
 
-/// 页间连接: the tool, and under it while it is open the four kinds a
-/// connector comes in.
-fn connector_tool(app: &OpenCADStudio, usable: bool) -> Element<'_, AppMessage> {
-    let theme = app.pid_shell.theme;
-    let open = app.pid_shell.editor.connector_menu && usable;
-    let lit = has_drawing(app)
-        && (open
-            || CONNECTOR_KINDS
-                .iter()
-                .any(|kind| tool_is_lit(app, &Tool::Connector(*kind))));
-    let ink = if lit {
-        ColorToken::Accent
-    } else if usable {
-        ColorToken::TextSecondary
-    } else {
-        ColorToken::TextMuted
-    };
-    let face = container(
-        row![
-            icon(
-                include_bytes!("../../../assets/icons/ui/arrow_long_right.svg"),
-                14.0,
-                theme,
-                ink
-            ),
-            text("页间连接")
-                .size(11.5)
-                .font(ui(theme, font::Weight::Normal))
-                .color(ink.color(theme)),
-            icon(
-                include_bytes!("../../../assets/icons/ui/tri_down.svg"),
-                8.0,
-                theme,
-                ink
-            ),
-        ]
-        .spacing(6)
-        .align_y(alignment::Vertical::Center),
-    )
-    .padding([6, 8])
-    .style(move |_| {
-        if lit {
-            filled(theme, ColorToken::AccentSoft, None, 3.0)
-        } else {
-            container::Style::default()
-        }
-    });
-    let head = PosReport::owned(
-        part("tool:connector"),
-        button(face)
-            .padding(0)
-            .style(bare)
-            .on_press_maybe(usable.then(|| send(Message::ConnectorMenu(!open)))),
-    );
+    let capsule = container(row(capsule_items).spacing(4).align_y(alignment::Vertical::Center))
+        .padding([4, 8])
+        .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::BorderStrong), radius));
 
-    let mut kinds = column![].spacing(2);
-    for kind in CONNECTOR_KINDS {
-        let tool = Tool::Connector(kind);
-        let row_of = container(
-            text(connector_label(kind))
-                .size(12)
-                .font(ui(theme, font::Weight::Normal))
-                .color(ColorToken::TextPrimary.color(theme)),
-        )
-        .width(Fill)
-        .padding([6, 10]);
-        kinds = kinds.push(PosReport::owned(
-            part(&format!("tool:{}", tool.key())),
-            button(row_of)
-                .width(Fill)
+    if open {
+        let mut kinds = column![].spacing(2);
+        for kind in CONNECTOR_KINDS {
+            let t = Tool::Connector(kind);
+            kinds = kinds.push(PosReport::owned(
+                part(&format!("tool:{}", t.key())),
+                button(
+                    container(
+                        text(connector_label(kind))
+                            .size(11.5)
+                            .font(ui(theme, font::Weight::Normal))
+                            .color(ColorToken::TextPrimary.color(theme)),
+                    )
+                    .width(Fill)
+                    .padding([5, 10]),
+                )
+                .width(Length::Fixed(132.0))
                 .padding(0)
                 .style(move |_, status| button::Style {
                     background: matches!(status, button::Status::Hovered | button::Status::Pressed)
@@ -1161,241 +1486,541 @@ fn connector_tool(app: &OpenCADStudio, usable: bool) -> Element<'_, AppMessage> 
                     snap: false,
                     ..button::Style::default()
                 })
-                .on_press(send(Message::Tool(tool))),
-        ));
-    }
-    let list = container(kinds).padding(4).style(move |_| {
-        filled(
-            theme,
-            ColorToken::BgRaised,
-            Some(ColorToken::BorderStrong),
-            NumberToken::RadiusSm.value(theme),
-        )
-    });
-    iced_aw::DropDown::new(head, list, open)
-        .width(Length::Fixed(132.0))
-        .alignment(iced_aw::drop_down::Alignment::Bottom)
-        .offset(4.0)
-        .on_dismiss(send(Message::ConnectorMenu(false)))
-        .into()
-}
-
-/// The palette strip: one square per symbol of the library, drawn from the
-/// symbol's own geometry.
-fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
-    let theme = app.pid_shell.theme;
-    let usable = has_drawing(app) && writable(app);
-    let mut squares = column![].spacing(6).align_x(alignment::Horizontal::Center);
-    for category in app.pid_symbols.categories() {
-        for symbol in &category.symbols {
-            let block = block_name(&category.id, &symbol.id);
-            let lit = has_drawing(app) && symbol_is_lit(app, &block);
-            let ink = if lit {
-                ColorToken::Accent
-            } else if usable {
-                ColorToken::TextSecondary
-            } else {
-                ColorToken::TextMuted
-            };
-            let square = container(symbol_icon(&symbol.geometry, 26.0, ink.color(theme)))
-                .width(40)
-                .height(40)
-                .center_x(40)
-                .center_y(40)
-                .style(move |_| {
-                    if lit {
-                        filled(
-                            theme,
-                            ColorToken::AccentSoft,
-                            Some(ColorToken::Accent),
-                            NumberToken::RadiusSm.value(theme),
-                        )
-                    } else {
-                        filled(
-                            theme,
-                            ColorToken::BgRaised,
-                            None,
-                            NumberToken::RadiusSm.value(theme),
-                        )
-                    }
-                });
-            let pressed = button(square)
-                .padding(0)
-                .style(bare)
-                .on_press_maybe(usable.then(|| send(Message::Symbol(block.clone()))));
-            squares = squares.push(PosReport::owned(
-                part(&format!("symbol:{block}")),
-                iced::widget::tooltip(
-                    pressed,
-                    container(
-                        text(format!("{} · {}", category.label, symbol.label))
-                            .size(11)
-                            .font(ui(theme, font::Weight::Normal))
-                            .color(ColorToken::TextPrimary.color(theme)),
-                    )
-                    .padding([4, 8])
-                    .style(move |_| {
-                        filled(
-                            theme,
-                            ColorToken::BgRaised,
-                            Some(ColorToken::BorderStrong),
-                            NumberToken::RadiusSm.value(theme),
-                        )
-                    }),
-                    iced::widget::tooltip::Position::Right,
-                )
-                .gap(6),
+                .on_press(send(Message::Tool(t))),
             ));
         }
+        let popover = container(kinds).padding(4).style(move |_| {
+            filled(
+                theme,
+                ColorToken::BgRaised,
+                Some(ColorToken::BorderStrong),
+                sm_radius,
+            )
+        });
+        column![popover, capsule]
+            .spacing(6)
+            .align_x(alignment::Horizontal::Right)
+            .into()
+    } else {
+        capsule.into()
     }
-    container(scrollable(squares).height(Fill))
-        .width(PALETTE_WIDTH)
-        .height(Fill)
-        .padding([10, 8])
-        .align_x(alignment::Horizontal::Center)
-        .style(move |_| panel(theme))
-        .into()
 }
 
-/// The open drawings, with 新建 and 打开, and the switch of the command
-/// line at the far end.
-fn tabs(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element<'a, AppMessage>> {
     let theme = app.pid_shell.theme;
-    let mut strip = row![].spacing(2).align_y(alignment::Vertical::Center);
-    for (index, tab) in app.tabs.iter().enumerate() {
-        if tab.is_start {
-            continue;
-        }
-        let showing = index == app.active_tab;
-        let ink = if showing {
-            ColorToken::TextPrimary
-        } else {
-            ColorToken::TextSecondary
-        };
-        let mut name = row![].spacing(6).align_y(alignment::Vertical::Center);
-        if tab.dirty {
-            name = name.push(
-                container(Space::new())
-                    .width(6)
-                    .height(6)
-                    .style(move |_| filled(theme, ColorToken::Amber, None, 3.0)),
-            );
-        }
-        name = name.push(
-            text(tab.tab_display_name())
-                .size(12)
-                .font(ui(
-                    theme,
-                    if showing {
-                        font::Weight::Medium
-                    } else {
-                        font::Weight::Normal
-                    },
-                ))
-                .color(ink.color(theme)),
-        );
-        let switch = PosReport::owned(
-            part(&format!("tab:{}", tab.id)),
-            button(container(name).padding([0, 4]))
-                .padding(0)
-                .style(bare)
-                .on_press(AppMessage::TabSwitch(index)),
-        );
-        let close = PosReport::owned(
-            part(&format!("tab-close:{}", tab.id)),
-            button(icon(
-                include_bytes!("../../../assets/icons/ui/close.svg"),
-                10.0,
-                theme,
-                ColorToken::TextMuted,
-            ))
-            .padding(3)
-            .style(bare)
-            .on_press(AppMessage::TabClose(tab.id)),
-        );
-        strip = strip.push(
+    let radius = NumberToken::RadiusSm.value(theme);
+    let interactive = !app.dialog_is_up();
+    let active_ov = app.pid_shell.editor.active_overlay;
+
+    let ov_pill = |ov: CanvasOverlay, label: &'static str| {
+        let active = active_ov == Some(ov);
+        button(
             container(
-                row![switch, close]
-                    .spacing(4)
-                    .align_y(alignment::Vertical::Center),
-            )
-            .padding([5, 8])
-            .style(move |_| {
-                if showing {
-                    filled(
+                text(label)
+                    .size(11)
+                    .font(ui(
                         theme,
-                        ColorToken::BgRaised,
-                        Some(ColorToken::Border),
-                        NumberToken::RadiusSm.value(theme),
-                    )
+                        if active {
+                            font::Weight::Semibold
+                        } else {
+                            font::Weight::Normal
+                        },
+                    ))
+                    .color(
+                        if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::TextSecondary
+                        }
+                        .color(theme),
+                    ),
+            )
+            .padding([3, 7])
+            .style(move |_| {
+                if active {
+                    filled(theme, ColorToken::AccentSoft, Some(ColorToken::Accent), radius)
                 } else {
                     container::Style::default()
                 }
             }),
-        );
-    }
-    let small = |name: &str, label: &'static str, art: &'static [u8], message: AppMessage| {
-        PosReport::owned(
-            part(name),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press_maybe(interactive.then(|| send(Message::ToggleOverlay(ov))))
+    };
+
+    let overlay_strip = container(
+        row![
+            text("叠加层")
+                .size(11)
+                .font(ui(theme, font::Weight::Medium))
+                .color(ColorToken::TextMuted.color(theme)),
+            ov_pill(CanvasOverlay::Flow, "工艺流路"),
+            ov_pill(CanvasOverlay::Isolation, "隔离标注"),
+            ov_pill(CanvasOverlay::Revision, "版次比对"),
+        ]
+        .spacing(4)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding([4, 8])
+    .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius));
+
+    let top_right = container(opaque(overlay_strip))
+        .width(Fill)
+        .height(Fill)
+        .padding(14)
+        .align_x(alignment::Horizontal::Right)
+        .align_y(alignment::Vertical::Top);
+
+    let bottom_center = container(opaque(floating_toolbar(app)))
+        .width(Fill)
+        .height(Fill)
+        .padding(14)
+        .align_x(alignment::Horizontal::Center)
+        .align_y(alignment::Vertical::Bottom);
+
+    vec![top_right.into(), bottom_center.into()]
+}
+
+/// Left 244px dock drawer: 元件库 / 图纸图层 / 大纲 + 底部图层快捷条。
+fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let ed = &app.pid_shell.editor;
+    let radius = NumberToken::RadiusSm.value(theme);
+    let usable = has_drawing(app) && writable(app);
+
+    let dock_tab_btn = |t: DockTab, label: &'static str| {
+        let active = ed.dock_tab == t;
+        button(
+            container(
+                text(label)
+                    .size(11.5)
+                    .font(ui(
+                        theme,
+                        if active {
+                            font::Weight::Semibold
+                        } else {
+                            font::Weight::Normal
+                        },
+                    ))
+                    .color(
+                        if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::TextSecondary
+                        }
+                        .color(theme),
+                    ),
+            )
+            .padding([4, 8])
+            .style(move |_| {
+                if active {
+                    filled(theme, ColorToken::AccentSoft, None, radius)
+                } else {
+                    container::Style::default()
+                }
+            }),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press(send(Message::SetDockTab(t)))
+    };
+
+    let dock_header = container(
+        row![
+            dock_tab_btn(DockTab::Symbols, "元件库"),
+            dock_tab_btn(DockTab::Layers, "图层"),
+            dock_tab_btn(DockTab::Outline, "大纲"),
+            Space::new().width(Fill),
             button(
-                container(
-                    row![
-                        icon(art, 12.0, theme, ColorToken::TextSecondary),
-                        text(label)
-                            .size(11.5)
-                            .font(ui(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme)),
-                    ]
-                    .spacing(5)
-                    .align_y(alignment::Vertical::Center),
-                )
-                .padding([5, 8]),
+                container(icon(
+                    include_bytes!("../../../assets/icons/ui/tri_left.svg"),
+                    11.0,
+                    theme,
+                    ColorToken::TextSecondary,
+                ))
+                .width(22)
+                .height(22)
+                .center_x(22)
+                .center_y(22),
             )
             .padding(0)
             .style(bare)
-            .on_press(message),
-        )
+            .on_press(send(Message::ToggleDock)),
+        ]
+        .spacing(4)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([8, 10])
+    .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
+
+    let body: Element<'_, AppMessage> = match ed.dock_tab {
+        DockTab::Symbols => {
+            let search = text_input("搜索元件…", &ed.symbol_query)
+                .size(11.5)
+                .font(ui(theme, font::Weight::Normal))
+                .padding([5, 8])
+                .on_input(|v| send(Message::SymbolQueryChanged(v)));
+
+            let cat_pill = |id: Option<String>, label: String| {
+                let active = ed.symbol_category == id;
+                button(
+                    container(
+                        text(label)
+                            .size(10.5)
+                            .font(ui(
+                                theme,
+                                if active {
+                                    font::Weight::Semibold
+                                } else {
+                                    font::Weight::Normal
+                                },
+                            ))
+                            .color(
+                                if active {
+                                    ColorToken::Accent
+                                } else {
+                                    ColorToken::TextSecondary
+                                }
+                                .color(theme),
+                            ),
+                    )
+                    .padding([3, 7])
+                    .style(move |_| {
+                        filled(
+                            theme,
+                            if active {
+                                ColorToken::AccentSoft
+                            } else {
+                                ColorToken::BgRaised
+                            },
+                            Some(if active {
+                                ColorToken::Accent
+                            } else {
+                                ColorToken::Border
+                            }),
+                            radius,
+                        )
+                    }),
+                )
+                .padding(0)
+                .style(bare)
+                .on_press(send(Message::SelectSymbolCategory(id)))
+            };
+
+            let mut cat_row = row![cat_pill(None, "全部".to_owned())].spacing(4);
+            for cat in app.pid_symbols.categories() {
+                cat_row = cat_row.push(cat_pill(Some(cat.id.clone()), cat.label.clone()));
+            }
+
+            let q = ed.symbol_query.trim().to_ascii_lowercase();
+            let mut matched = Vec::new();
+            for cat in app.pid_symbols.categories() {
+                if let Some(ref sel_cat) = ed.symbol_category {
+                    if &cat.id != sel_cat {
+                        continue;
+                    }
+                }
+                for sym in &cat.symbols {
+                    let block = block_name(&cat.id, &sym.id);
+                    if q.is_empty()
+                        || sym.label.to_ascii_lowercase().contains(&q)
+                        || sym.id.to_ascii_lowercase().contains(&q)
+                        || block.to_ascii_lowercase().contains(&q)
+                        || cat.label.to_ascii_lowercase().contains(&q)
+                    {
+                        matched.push((cat, sym, block));
+                    }
+                }
+            }
+
+            let mut grid_col = column![].spacing(8);
+            for pair in matched.chunks(2) {
+                let mut pair_row = row![].spacing(8);
+                for (cat, sym, block) in pair {
+                    let lit = has_drawing(app) && symbol_is_lit(app, block);
+                    let ink = if lit {
+                        ColorToken::Accent
+                    } else if usable {
+                        ColorToken::TextPrimary
+                    } else {
+                        ColorToken::TextMuted
+                    };
+                    let icon_ink = if lit {
+                        ColorToken::Accent
+                    } else if usable {
+                        ColorToken::LineProcess
+                    } else {
+                        ColorToken::TextMuted
+                    };
+                    let card_sub = if sym.ports.is_empty() {
+                        cat.label.clone()
+                    } else {
+                        format!("{} · {} 口", cat.label, sym.ports.len())
+                    };
+                    let card = container(
+                        column![
+                            symbol_icon(&sym.geometry, 28.0, icon_ink.color(theme)),
+                            text(sym.label.clone())
+                                .size(11)
+                                .font(ui(theme, font::Weight::Medium))
+                                .color(ink.color(theme)),
+                            text(card_sub)
+                                .size(9.5)
+                                .font(ui(theme, font::Weight::Normal))
+                                .color(ColorToken::TextMuted.color(theme)),
+                        ]
+                        .spacing(3)
+                        .align_x(alignment::Horizontal::Center),
+                    )
+                    .width(Fill)
+                    .padding([8, 4])
+                    .align_x(alignment::Horizontal::Center)
+                    .style(move |_| {
+                        if lit {
+                            filled(theme, ColorToken::AccentSoft, Some(ColorToken::Accent), radius)
+                        } else {
+                            filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
+                        }
+                    });
+                    let pressed = button(card)
+                        .width(Fill)
+                        .padding(0)
+                        .style(bare)
+                        .on_press_maybe(usable.then(|| send(Message::Symbol(block.clone()))));
+                    pair_row = pair_row.push(PosReport::owned(
+                        part(&format!("symbol:{block}")),
+                        iced::widget::tooltip(
+                            pressed,
+                            container(
+                                text(format!("{} · {}", cat.label, sym.label))
+                                    .size(11)
+                                    .font(ui(theme, font::Weight::Normal))
+                                    .color(ColorToken::TextPrimary.color(theme)),
+                            )
+                            .padding([4, 8])
+                            .style(move |_| {
+                                filled(theme, ColorToken::BgRaised, Some(ColorToken::BorderStrong), radius)
+                            }),
+                            iced::widget::tooltip::Position::Right,
+                        )
+                        .gap(6),
+                    ));
+                }
+                if pair.len() == 1 {
+                    pair_row = pair_row.push(Space::new().width(Fill));
+                }
+                grid_col = grid_col.push(pair_row);
+            }
+
+            let new_custom_btn = button(
+                container(
+                    text("+ 新建自定义符号 →")
+                        .size(11)
+                        .font(ui(theme, font::Weight::Medium))
+                        .color(ColorToken::Accent.color(theme)),
+                )
+                .width(Fill)
+                .padding([6, 10])
+                .align_x(alignment::Horizontal::Center)
+                .style(move |_| filled(theme, ColorToken::AccentSoft, Some(ColorToken::Border), radius)),
+            )
+            .width(Fill)
+            .padding(0)
+            .style(bare)
+            .on_press(send(Message::OpenAssetSymbols));
+
+            let mut bottom_layers = column![].spacing(4);
+            let mut has_layers = false;
+            if has_drawing(app) {
+                let summary = PidViewSummary::of(&app.tabs[app.active_tab].scene.document);
+                if !summary.layers.is_empty() {
+                    has_layers = true;
+                    bottom_layers = bottom_layers.push(
+                        text(format!("图层 ({})", summary.layers.len()))
+                            .size(11)
+                            .font(ui(theme, font::Weight::Semibold))
+                            .color(ColorToken::TextSecondary.color(theme)),
+                    );
+                    for layer in summary.layers.iter().take(4) {
+                        let lname = layer.name.clone();
+                        let next = !layer.on;
+                        let tint = if layer.on {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::TextMuted
+                        };
+                        bottom_layers = bottom_layers.push(
+                            button(
+                                row![
+                                    icon(
+                                        if layer.on {
+                                            include_bytes!("../../../assets/icons/ui/eye.svg")
+                                        } else {
+                                            include_bytes!("../../../assets/icons/ui/eye_off.svg")
+                                        },
+                                        12.0,
+                                        theme,
+                                        tint,
+                                    ),
+                                    text(format!("{} ({})", layer.name, layer.entities))
+                                        .size(11)
+                                        .font(ui(theme, font::Weight::Normal))
+                                        .color(if layer.on {
+                                            ColorToken::TextPrimary
+                                        } else {
+                                            ColorToken::TextMuted
+                                        }.color(theme)),
+                                ]
+                                .spacing(6)
+                                .align_y(alignment::Vertical::Center),
+                            )
+                            .width(Fill)
+                            .padding([3, 4])
+                            .style(bare)
+                            .on_press(send(Message::ToggleLayerVisibility(lname, next))),
+                        );
+                    }
+                }
+            }
+
+            let mut content_col = column![
+                container(column![search, scrollable(cat_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::default())).width(Fill)].spacing(8)).padding(10),
+                scrollable(container(grid_col).padding([4, 10])).height(Fill),
+                container(new_custom_btn).padding([8, 10]),
+            ]
+            .height(Fill);
+
+            if has_layers {
+                content_col = content_col
+                    .push(hairline(theme))
+                    .push(container(bottom_layers).padding([8, 10]));
+            }
+            content_col.into()
+        }
+        DockTab::Layers => {
+            if !has_drawing(app) {
+                note(theme, "打开或新建图纸后可管理图层".to_owned())
+            } else {
+                let summary = PidViewSummary::of(&app.tabs[app.active_tab].scene.document);
+                let mut rows = column![].spacing(4).padding(10);
+                for layer in &summary.layers {
+                    let lname = layer.name.clone();
+                    let next = !layer.on;
+                    let tint = if layer.on {
+                        ColorToken::Accent
+                    } else {
+                        ColorToken::TextMuted
+                    };
+                    rows = rows.push(
+                        button(
+                            container(
+                                row![
+                                    icon(
+                                        if layer.on {
+                                            include_bytes!("../../../assets/icons/ui/eye.svg")
+                                        } else {
+                                            include_bytes!("../../../assets/icons/ui/eye_off.svg")
+                                        },
+                                        13.0,
+                                        theme,
+                                        tint,
+                                    ),
+                                    text(layer.name.clone())
+                                        .size(11.5)
+                                        .font(ui(theme, font::Weight::Medium))
+                                        .color(ColorToken::TextPrimary.color(theme)),
+                                    Space::new().width(Fill),
+                                    text(format!("{}", layer.entities))
+                                        .size(11)
+                                        .font(mono(theme, font::Weight::Normal))
+                                        .color(ColorToken::TextMuted.color(theme)),
+                                ]
+                                .spacing(8)
+                                .align_y(alignment::Vertical::Center),
+                            )
+                            .width(Fill)
+                            .padding([6, 8])
+                            .style(move |_| filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                        )
+                        .width(Fill)
+                        .padding(0)
+                        .style(bare)
+                        .on_press(send(Message::ToggleLayerVisibility(lname, next))),
+                    );
+                }
+                scrollable(rows).height(Fill).into()
+            }
+        }
+        DockTab::Outline => {
+            if !has_drawing(app) {
+                note(theme, "打开或新建图纸后显示对象大纲".to_owned())
+            } else {
+                let doc = &app.tabs[app.active_tab].scene.document;
+                let mut rows = column![].spacing(4).padding(10);
+                let mut count = 0usize;
+                for ent in doc.model_space_entities() {
+                    let h = ent.common().handle;
+                    let Some(author) = PidAuthor::load(doc, h) else {
+                        continue;
+                    };
+                    count += 1;
+                    let tag = if author.tag.trim().is_empty() {
+                        format!("0x{:X}", h.value())
+                    } else {
+                        author.tag.clone()
+                    };
+                    let kind = class_name(&author.type_code)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| author.type_code.clone());
+                    rows = rows.push(
+                        button(
+                            container(
+                                row![
+                                    text(tag)
+                                        .size(11.5)
+                                        .font(mono(theme, font::Weight::Semibold))
+                                        .color(ColorToken::TextPrimary.color(theme)),
+                                    Space::new().width(Fill),
+                                    text(kind)
+                                        .size(10.5)
+                                        .font(ui(theme, font::Weight::Normal))
+                                        .color(ColorToken::TextSecondary.color(theme)),
+                                ]
+                                .spacing(6)
+                                .align_y(alignment::Vertical::Center),
+                            )
+                            .width(Fill)
+                            .padding([6, 8])
+                            .style(move |_| filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                        )
+                        .width(Fill)
+                        .padding(0)
+                        .style(bare)
+                        .on_press(send(Message::SelectOutlineHandle(h))),
+                    );
+                    if count >= 120 {
+                        break;
+                    }
+                }
+                if count == 0 {
+                    note(theme, "当前图纸暂无 P&ID 对象".to_owned())
+                } else {
+                    scrollable(rows).height(Fill).into()
+                }
+            }
+        }
     };
-    strip = strip.push(small(
-        "new",
-        "新建",
-        include_bytes!("../../../assets/icons/ui/plus.svg"),
-        AppMessage::TabNew,
-    ));
-    strip = strip.push(small(
-        "open",
-        "打开",
-        include_bytes!("../../../assets/icons/ui/folder_open.svg"),
-        AppMessage::OpenFile,
-    ));
-    strip = strip.push(Space::new().width(Fill));
-    if has_drawing(app) {
-        let (label, art): (&'static str, &'static [u8]) = if app.command_line_hidden {
-            (
-                "显示命令行",
-                include_bytes!("../../../assets/icons/ui/tri_up.svg").as_slice(),
-            )
-        } else {
-            (
-                "收起命令行",
-                include_bytes!("../../../assets/icons/ui/tri_down.svg").as_slice(),
-            )
-        };
-        strip = strip.push(small(
-            "command-line",
-            label,
-            art,
-            AppMessage::Command("COMMANDLINETOGGLE".to_owned()),
-        ));
-    }
-    container(strip)
-        .width(Fill)
-        .height(TABS_HEIGHT)
-        .padding([0, 8])
-        .align_y(alignment::Vertical::Center)
+
+    container(column![dock_header, body].height(Fill))
+        .width(PALETTE_WIDTH)
+        .height(Fill)
         .style(move |_| panel(theme))
         .into()
 }
+
+/// Document tabs live in `top_strip`; keep `tabs` omitted as an extra bar.
 
 /// What stands where the drawing would while no drawing is open — in the
 /// place of the general interface's Start page, which this screen does not
@@ -1425,7 +2050,7 @@ pub(in crate::app) fn no_drawing(app: &OpenCADStudio) -> Element<'_, AppMessage>
             .on_press(message),
         )
     };
-    container(
+    let empty_center = container(
         column![
             text("没有打开的图纸")
                 .size(14)
@@ -1465,8 +2090,19 @@ pub(in crate::app) fn no_drawing(app: &OpenCADStudio) -> Element<'_, AppMessage>
     .style(move |_| container::Style {
         background: Some(Background::Color(ColorToken::BgCanvas.color(theme))),
         ..container::Style::default()
-    })
-    .into()
+    });
+
+    let disabled_pill = container(opaque(floating_toolbar(app)))
+        .width(Fill)
+        .height(Fill)
+        .padding(14)
+        .align_x(alignment::Horizontal::Center)
+        .align_y(alignment::Vertical::Bottom);
+
+    stack![empty_center, disabled_pill]
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 /// The design's zoom control, at the drawing's top left: out, in, fit. The
@@ -1771,6 +2407,7 @@ fn imported_label<'a>(theme: PidTheme, label: ImportedLabel) -> Element<'a, AppM
 
 fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
+    let radius = NumberToken::RadiusSm.value(theme);
     if app.pid_shell.editor.history_open {
         return container(super::collab_ui::history_panel(app))
             .width(INSPECTOR_WIDTH)
@@ -1778,13 +2415,134 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .style(move |_| panel(theme))
             .into();
     }
+
+    let cur_tab = app.pid_shell.editor.inspector_tab;
+    let insp_tab_btn = |t: InspectorTab, label: &'static str| {
+        let active = cur_tab == t;
+        button(
+            container(
+                text(label)
+                    .size(11.5)
+                    .font(ui(
+                        theme,
+                        if active {
+                            font::Weight::Semibold
+                        } else {
+                            font::Weight::Normal
+                        },
+                    ))
+                    .color(
+                        if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::TextSecondary
+                        }
+                        .color(theme),
+                    ),
+            )
+            .padding([4, 9])
+            .style(move |_| {
+                if active {
+                    filled(theme, ColorToken::AccentSoft, None, radius)
+                } else {
+                    container::Style::default()
+                }
+            }),
+        )
+        .padding(0)
+        .style(bare)
+        .on_press(send(Message::SetInspectorTab(t)))
+    };
+
+    let tab_bar = container(
+        row![
+            insp_tab_btn(InspectorTab::Properties, "对象属性"),
+            insp_tab_btn(InspectorTab::Recent, "最近操作"),
+        ]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([8, 12])
+    .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
+
+    if cur_tab == InspectorTab::Recent {
+        let mut hist_col = column![
+            text("当前图纸撤销队列")
+                .size(11.5)
+                .font(ui(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme)),
+        ]
+        .spacing(8)
+        .padding(14);
+        if !has_drawing(app) {
+            hist_col = hist_col.push(
+                text("暂无打开图纸")
+                    .size(12)
+                    .font(ui(theme, font::Weight::Normal))
+                    .color(ColorToken::TextMuted.color(theme)),
+            );
+        } else {
+            let undo_stack = &app.tabs[app.active_tab].history.undo_stack;
+            if undo_stack.is_empty() {
+                hist_col = hist_col.push(
+                    text("暂无历史操作记录")
+                        .size(12)
+                        .font(ui(theme, font::Weight::Normal))
+                        .color(ColorToken::TextMuted.color(theme)),
+                );
+            } else {
+                for (step_idx, entry) in undo_stack.iter().rev().take(15).enumerate() {
+                    hist_col = hist_col.push(
+                        container(
+                            row![
+                                text(format!("#{}", undo_stack.len() - step_idx))
+                                    .size(11)
+                                    .font(mono(theme, font::Weight::Semibold))
+                                    .color(ColorToken::Accent.color(theme)),
+                                text(entry.label())
+                                    .size(11.5)
+                                    .font(ui(theme, font::Weight::Normal))
+                                    .color(ColorToken::TextPrimary.color(theme)),
+                            ]
+                            .spacing(8)
+                            .align_y(alignment::Vertical::Center),
+                        )
+                        .width(Fill)
+                        .padding([6, 10])
+                        .style(move |_| filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                    );
+                }
+            }
+        }
+        return container(column![tab_bar, scrollable(hist_col).height(Fill)].height(Fill))
+            .width(INSPECTOR_WIDTH)
+            .height(Fill)
+            .style(move |_| panel(theme))
+            .into();
+    }
+
     let inspected_now = inspected(app);
     let selected_tag: Option<String> = match &inspected_now {
         Inspected::Object(obj) => Some(obj.tag.clone()),
         _ => None,
     };
     let body: Element<'_, AppMessage> = match inspected_now {
-        Inspected::Nothing => note(theme, "没有选中对象".to_owned()),
+        Inspected::Nothing => container(
+            column![
+                text("没有选中对象")
+                    .size(12.5)
+                    .font(ui(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                text("点击画布中的设备、阀门或管线，即可编辑位号、工艺参数与查看拓扑连接。")
+                    .size(11.5)
+                    .font(ui(theme, font::Weight::Normal))
+                    .color(ColorToken::TextMuted.color(theme)),
+            ]
+            .spacing(6),
+        )
+        .padding(16)
+        .into(),
         Inspected::Several(count) => note(theme, format!("选中了 {count} 个对象")),
         Inspected::Plain(kind) => note(theme, format!("{kind} · 不是 P&ID 对象")),
         Inspected::Symbol(symbol) => imported_symbol(app, symbol),
@@ -1988,7 +2746,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .into(),
         None => body,
     };
-    container(panel_body)
+    container(column![tab_bar, panel_body].height(Fill))
         .width(INSPECTOR_WIDTH)
         .height(Fill)
         .style(move |_| panel(theme))
@@ -2001,20 +2759,29 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         part("drawing"),
         super::rebase::Rebase::new(app.view_classic()),
     );
-    let mut center = column![PosReport::owned(part("tabs"), chrome::shielded(app, tabs(app)))];
+    let mut center = column![];
     if let Some(banner) = super::collab_ui::readonly_banner(app) {
         center = center.push(chrome::shielded(app, banner));
     }
     center = center.push(drawing);
+
+    let mut body_row = row![];
+    if !app.pid_shell.editor.dock_collapsed {
+        body_row = body_row.push(PosReport::owned(
+            part("palette"),
+            chrome::shielded(app, palette(app)),
+        ));
+    }
+    body_row = body_row
+        .push(center.width(Fill).height(Fill))
+        .push(PosReport::owned(
+            part("inspector"),
+            chrome::shielded(app, inspector(app)),
+        ));
+
     column![
-        PosReport::owned(part("toolbar"), chrome::shielded(app, toolbar(app))),
-        row![
-            PosReport::owned(part("palette"), chrome::shielded(app, palette(app))),
-            center.width(Fill).height(Fill),
-            PosReport::owned(part("inspector"), chrome::shielded(app, inspector(app))),
-        ]
-        .width(Fill)
-        .height(Fill),
+        PosReport::owned(part("toolbar"), chrome::shielded(app, top_strip(app))),
+        body_row.width(Fill).height(Fill),
     ]
     .width(Fill)
     .height(Fill)
