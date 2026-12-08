@@ -48,7 +48,11 @@ DOCS_PREFIX = "docs/pid-platform/"
 # (``prototype/specs/test-surface.md``, and any later screen notes) are checked by
 # the prototype assertions instead. Without this exemption the orphan walk below
 # reports the first prototype note as an unregistered deliverable.
-UNREGISTERED_DOCS_SUBTREES = ("prototype/",)
+# The prototype/ and design/ subtrees are deliberately outside the deliverable set:
+# VAL-DOC-008 promises exactly 20 markdown deliverables, while prototype notes
+# and Pencil UI design specs live under prototype/ and design/ (checked by
+# link and terminology contracts, not the 20-deliverable manifest).
+UNREGISTERED_DOCS_SUBTREES = ("prototype/", "design/")
 
 PRD_REQUIRED_SECTIONS = [
     "产品定位与价值主张",

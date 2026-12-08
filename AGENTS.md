@@ -21,3 +21,11 @@
 - 跟踪总单：`happyrust/pid-cad#106`
 - 门禁六项：`cargo test --offline --locked --lib`、双 `clippy`、`scripts\fmt-newhunks.ps1`、`python scripts/arch_check.py report`、`python -m pytest scripts/sppid`
 - 读数账本：`readings.md`（逐单一节，含先红后绿、真实图实测与门禁读数）
+
+## 界面设计（Pencil 与阶段一二规范）
+
+- 设计目录总入口：`docs/pid-platform/design/README.md`（任何设计师或 Agent 进行界面设计、扩展 `pid-studio-v2.pen` 或修改 `src/app/pid_shell/` 前必读）。
+- 顶层产品原则与路线：`docs/pid-platform/design/01-界面顶层路线与设计原则.md`
+- v2.2 视觉与令牌契约：`docs/pid-platform/design/02-v2.2视觉与画板规格契约.md`（唯一视觉源文件 `docs/pid-platform/design/pid-studio-v2.pen`）
+- 一二阶段交互与 400ms 悬浮文案表：`docs/pid-platform/design/03-一二阶段交互与悬浮文案规格表.md`
+- 核心工作流深度样板：`docs/pid-platform/design/04-核心工作流样板-E01绘图编辑器.md`
