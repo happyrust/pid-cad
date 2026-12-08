@@ -603,45 +603,58 @@ fn title_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppMe
 
     let theme_btn = PosReport::owned(
         part("theme"),
-        button(
-            container(
-                text(match theme {
-                    PidTheme::Light => "☾",
-                    PidTheme::Dark => "☀",
-                })
-                .size(13)
-                .font(ui_font(theme, font::Weight::Medium))
-                .color(colour(ColorToken::TextSecondary)),
+        super::style::pid_tooltip(
+            theme,
+            button(
+                container(
+                    text(match theme {
+                        PidTheme::Light => "☾",
+                        PidTheme::Dark => "☀",
+                    })
+                    .size(13)
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(colour(ColorToken::TextSecondary)),
+                )
+                .width(28)
+                .height(28)
+                .center_x(28)
+                .center_y(28)
+                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
             )
-            .width(28)
-            .height(28)
-            .center_x(28)
-            .center_y(28)
-            .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-        )
-        .padding(0)
-        .style(bare)
-        .on_press(AppMessage::PidShell(Message::ToggleTheme)),
+            .padding(0)
+            .style(bare)
+            .on_press(AppMessage::PidShell(Message::ToggleTheme)),
+            match theme {
+                PidTheme::Light => "切换界面明暗主题 · 当前亮色",
+                PidTheme::Dark => "切换界面明暗主题 · 当前暗色",
+            },
+            iced::widget::tooltip::Position::Bottom,
+        ),
     );
     bar = bar.push(theme_btn);
 
     bar = bar.push(PosReport::owned(
         part("help"),
-        button(
-            container(crate::ui::icons::tinted(
-                include_bytes!("../../../assets/icons/ui/help.svg"),
-                15.0,
-                move |_| ColorToken::TextSecondary.color(theme),
-            ))
-            .width(28)
-            .height(28)
-            .center_x(28)
-            .center_y(28)
-            .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-        )
-        .padding(0)
-        .style(bare)
-        .on_press(AppMessage::Command("HELP".to_owned())),
+        super::style::pid_tooltip(
+            theme,
+            button(
+                container(crate::ui::icons::tinted(
+                    include_bytes!("../../../assets/icons/ui/help.svg"),
+                    15.0,
+                    move |_| ColorToken::TextSecondary.color(theme),
+                ))
+                .width(28)
+                .height(28)
+                .center_x(28)
+                .center_y(28)
+                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
+            )
+            .padding(0)
+            .style(bare)
+            .on_press(AppMessage::Command("HELP".to_owned())),
+            "打开帮助与快捷键指南（F1）",
+            iced::widget::tooltip::Position::Bottom,
+        ),
     ));
 
     if let Some(initial) = user_initial(app) {
@@ -831,21 +844,26 @@ fn navigation<'a>(app: &'a OpenCADStudio, showing: PidScreen) -> Element<'a, App
 
         let toggle = PosReport::owned(
             part("nav_toggle"),
-            button(
-                container(crate::ui::icons::tinted(
-                    include_bytes!("../../../assets/icons/ui/tri_right.svg"),
-                    12.0,
-                    move |_| ColorToken::TextMuted.color(theme),
-                ))
-                .width(32)
-                .height(32)
-                .center_x(32)
-                .center_y(32)
-                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-            )
-            .padding(0)
-            .style(bare)
-            .on_press(AppMessage::PidShell(Message::ToggleNavRail)),
+            super::style::pid_tooltip(
+                theme,
+                button(
+                    container(crate::ui::icons::tinted(
+                        include_bytes!("../../../assets/icons/ui/tri_right.svg"),
+                        12.0,
+                        move |_| ColorToken::TextMuted.color(theme),
+                    ))
+                    .width(32)
+                    .height(32)
+                    .center_x(32)
+                    .center_y(32)
+                    .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
+                )
+                .padding(0)
+                .style(bare)
+                .on_press(AppMessage::PidShell(Message::ToggleNavRail)),
+                "展开左侧导航栏 · 查看完整菜单（Ctrl+B）",
+                iced::widget::tooltip::Position::Right,
+            ),
         );
         col = col.push(toggle);
 
@@ -915,30 +933,35 @@ fn navigation<'a>(app: &'a OpenCADStudio, showing: PidScreen) -> Element<'a, App
 
     let collapse = PosReport::owned(
         part("nav_toggle"),
-        button(
-            container(
-                row![
-                    crate::ui::icons::tinted(
-                        include_bytes!("../../../assets/icons/ui/tri_left.svg"),
-                        12.0,
-                        move |_| ColorToken::TextMuted.color(theme),
-                    ),
-                    text("收起导航")
-                        .size(11.5)
-                        .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme)),
-                ]
-                .spacing(8)
-                .align_y(alignment::Vertical::Center),
+        super::style::pid_tooltip(
+            theme,
+            button(
+                container(
+                    row![
+                        crate::ui::icons::tinted(
+                            include_bytes!("../../../assets/icons/ui/tri_left.svg"),
+                            12.0,
+                            move |_| ColorToken::TextMuted.color(theme),
+                        ),
+                        text("收起导航")
+                            .size(11.5)
+                            .font(ui_font(theme, font::Weight::Normal))
+                            .color(ColorToken::TextMuted.color(theme)),
+                    ]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .padding([6, 10])
+                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
             )
             .width(Fill)
-            .padding([6, 10])
-            .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-        )
-        .width(Fill)
-        .padding(0)
-        .style(bare)
-        .on_press(AppMessage::PidShell(Message::ToggleNavRail)),
+            .padding(0)
+            .style(bare)
+            .on_press(AppMessage::PidShell(Message::ToggleNavRail)),
+            "收起左侧导航栏 · 释放更大画布（Ctrl+B）",
+            iced::widget::tooltip::Position::Right,
+        ),
     );
     col = col.push(collapse);
 
@@ -1009,6 +1032,16 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
             )),
             None => line.push(said(status.label)),
         };
+    }
+    if matches!(screen, PidScreen::Editor | PidScreen::Review)
+        && app
+            .tabs
+            .get(app.active_tab)
+            .is_some_and(|tab| !tab.is_start)
+    {
+        line = line
+            .push(said("·".to_owned()))
+            .push(super::editor::zoom_control(app));
     }
 
     container(line)

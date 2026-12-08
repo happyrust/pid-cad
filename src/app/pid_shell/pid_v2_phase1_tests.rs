@@ -49,6 +49,38 @@ fn render_once(app: &OpenCADStudio) {
     );
 }
 
+fn collect_all_texts(app: &OpenCADStudio) -> Vec<String> {
+    use iced_test::core::widget::{self, Id, Operation};
+    use iced_test::core::Rectangle;
+
+    struct TextCollector(Vec<String>);
+    impl Operation<()> for TextCollector {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    let mut headless = iced_test::futures::futures::executor::block_on(
+        <Renderer as renderer::Headless>::new(
+            renderer::Settings::default(),
+            std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+        ),
+    )
+    .expect("headless renderer");
+    let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut headless);
+    let mut collector = TextCollector(Vec::new());
+    ui.operate(&headless, &mut widget::operation::black_box(&mut collector));
+    collector.0
+}
+
+fn says(app: &OpenCADStudio, needle: &str) -> bool {
+    collect_all_texts(app).iter().any(|s| s.contains(needle))
+}
+
 #[test]
 fn s00_default_landing_workspace_switch_and_theme_sync() {
     let _one = crate::headless_ui_lock();
@@ -408,5 +440,250 @@ fn e01_v22_editor_drawer_inspector_tabs_and_overlays() {
     )));
     assert!(app.pid_shell.editor.dock_collapsed);
     assert_eq!(app.win_size, (1260.0, 892.0));
+    render_once(&app);
+}
+
+#[test]
+fn wave0_ui_copy_has_no_banned_internal_jargon() {
+    let _one = crate::headless_ui_lock();
+    let banned = [
+        "PIDPROMOTE",
+        "PIDSAVEPID",
+        "PIDCONVERT",
+        "PIDPLOT",
+        "ZOOM E",
+        "TitleBlockInfo",
+        "StrictVendor",
+        "GraphicOID",
+        "gate_save",
+        "_Data.xml",
+        "_Meta.xml",
+        "gate_valve_alt",
+        "PID_AUTHOR",
+        "PID_SEMANTICS",
+        "UNDO",
+    ];
+    let assert_clean = |app: &OpenCADStudio, tag: &str| {
+        let texts = collect_all_texts(app);
+        for term in banned {
+            if let Some(hit) = texts.iter().find(|s| s.contains(term)) {
+                panic!("screen {tag} leaked internal developer term {term:?} in {hit:?}");
+            }
+        }
+    };
+
+    let mut app = launched_default();
+    assert_clean(&app, "S01");
+
+    app.pid_shell.batch_convert.inputs = vec![PathBuf::from("PID-1001.dwg")];
+    assert_clean(&app, "S01a");
+
+    app.pid_shell.batch_convert.running = true;
+    assert_clean(&app, "S01b");
+    app.pid_shell.batch_convert.running = false;
+    app.pid_shell.batch_convert.inputs.clear();
+
+    app.pid_shell.batch_convert.results = vec![
+        BatchSheetRow {
+            path: PathBuf::from("PID-1001.dwg"),
+            file_name: "PID-1001.dwg".to_owned(),
+            format_tag: "DWG".to_owned(),
+            drawing_number: "PID-1001".to_owned(),
+            drawing_title: "急冷油系统".to_owned(),
+            symbol_count: 12,
+            high_count: 12,
+            medium_count: 0,
+            low_count: 0,
+            fallback_count: 0,
+            pipe_runs: 4,
+            nozzle_count: 2,
+            duplicate_count: 0,
+            recognized_tags: vec!["V-101".to_owned()],
+            recognized_lines: vec!["QO-101".to_owned()],
+            strict_ok: true,
+            error: None,
+        },
+        BatchSheetRow {
+            path: PathBuf::from("PID-1002.dxf"),
+            file_name: "PID-1002.dxf".to_owned(),
+            format_tag: "DXF".to_owned(),
+            drawing_number: "PID-1002".to_owned(),
+            drawing_title: "分离塔".to_owned(),
+            symbol_count: 8,
+            high_count: 6,
+            medium_count: 2,
+            low_count: 0,
+            fallback_count: 0,
+            pipe_runs: 2,
+            nozzle_count: 1,
+            duplicate_count: 1,
+            recognized_tags: vec!["T-102".to_owned()],
+            recognized_lines: vec!["QO-102".to_owned()],
+            strict_ok: false,
+            error: None,
+        },
+    ];
+    assert_clean(&app, "S02");
+    assert!(
+        !says(&app, "裸 .pid 0"),
+        "S02 subtitle must omit zero raw pid count"
+    );
+
+    let _ = app.update(AppMessage::PidShell(Message::OpenExport(ExportScope::Batch)));
+    assert_clean(&app, "S05b");
+    let _ = app.update(AppMessage::PidShell(Message::ExportModal(
+        export_modal::Message::Close,
+    )));
+
+    let _ = app.show_pid_screen(PidScreen::SppidFiles);
+    assert_clean(&app, "S06");
+
+    let _ = app.show_pid_screen(PidScreen::Review);
+    app.pid_shell.review.evidence_expanded = true;
+    assert_clean(&app, "S03");
+    app.pid_shell.review.evidence_expanded = false;
+
+    let _ = app.show_pid_screen(PidScreen::Editor);
+    assert_clean(&app, "E01");
+
+    let _ = app.show_pid_screen(PidScreen::AssetSymbols);
+    assert_clean(&app, "A01");
+}
+
+#[test]
+fn s05b_batch_partial_export_skips_blocked_sheets() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    app.pid_shell.batch_convert.results = vec![
+        BatchSheetRow {
+            path: PathBuf::from("PID-OK.dwg"),
+            file_name: "PID-OK.dwg".to_owned(),
+            format_tag: "DWG".to_owned(),
+            drawing_number: "PID-OK".to_owned(),
+            drawing_title: "正常图纸".to_owned(),
+            symbol_count: 10,
+            high_count: 10,
+            medium_count: 0,
+            low_count: 0,
+            fallback_count: 0,
+            pipe_runs: 3,
+            nozzle_count: 1,
+            duplicate_count: 0,
+            recognized_tags: vec!["V-1001".to_owned()],
+            recognized_lines: vec![],
+            strict_ok: true,
+            error: None,
+        },
+        BatchSheetRow {
+            path: PathBuf::from("PID-DUP.dxf"),
+            file_name: "PID-DUP.dxf".to_owned(),
+            format_tag: "DXF".to_owned(),
+            drawing_number: "PID-DUP".to_owned(),
+            drawing_title: "重号图纸".to_owned(),
+            symbol_count: 6,
+            high_count: 4,
+            medium_count: 2,
+            low_count: 0,
+            fallback_count: 0,
+            pipe_runs: 2,
+            nozzle_count: 0,
+            duplicate_count: 1,
+            recognized_tags: vec!["XV-1012".to_owned()],
+            recognized_lines: vec![],
+            strict_ok: false,
+            error: None,
+        },
+    ];
+
+    let _ = app.update(AppMessage::PidShell(Message::OpenExport(ExportScope::Batch)));
+    assert!(app.pid_shell.export_modal.open);
+    let pf = export_modal::compute_preflight(&app);
+    assert_eq!(pf.valid_batch_count, 1);
+    assert!(!pf.can_export);
+    assert!(pf.can_export_valid_only);
+    assert!(says(&app, "仅导出已通过的 1 张图纸"));
+    assert!(says(&app, "返回核对剩余异常图"));
+    render_once(&app);
+}
+
+#[test]
+fn s01a_s01b_queue_ready_and_cancel_progress() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::BatchConvert));
+
+    app.pid_shell.batch_convert.inputs = vec![
+        PathBuf::from("PID-1001-01.dwg"),
+        PathBuf::from("PID-1001-02.dxf"),
+    ];
+    assert!(says(&app, "开始识别与转换 (2)"));
+    assert!(says(&app, "批量转换 · 确认队列与配置"));
+    render_once(&app);
+
+    app.pid_shell.batch_convert.running = true;
+    assert!(says(&app, "取消转换"));
+    assert!(says(&app, "正在识别与映射"));
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
+        batch_convert::Message::CancelBatch,
+    )));
+    assert!(!app.pid_shell.batch_convert.running);
+    assert!(app.pid_shell.batch_convert.cancelled);
+    assert!(says(&app, "开始识别与转换 (2)"));
+
+    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
+        batch_convert::Message::BatchFinished(Ok(Vec::new())),
+    )));
+    assert!(!app.pid_shell.batch_convert.cancelled);
+    assert!(app.pid_shell.batch_convert.results.is_empty());
+}
+
+#[test]
+fn s03_reclass_and_apply_to_same_block() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let _ = app.dispatch_command("NEW");
+    let _ = app.show_pid_screen(PidScreen::Editor);
+
+    for x in [100.0_f64, 260.0_f64] {
+        let _ = app.dispatch_command("PIDINSERT vessel");
+        let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
+            x, 140.0, 0.0,
+        )));
+        app.drive_headless_task(t).unwrap();
+        let t = app.feed_command(crate::command::StepInput::Enter);
+        app.drive_headless_task(t).unwrap();
+    }
+
+    let _ = app.show_pid_screen(PidScreen::Review);
+    let ti = app.active_tab;
+    let handles: Vec<document::Handle> = app.tabs[ti]
+        .scene
+        .document
+        .entities()
+        .filter_map(|e| {
+            PidAuthor::load(&app.tabs[ti].scene.document, e.common().handle)
+                .map(|_| e.common().handle)
+        })
+        .collect();
+    assert_eq!(handles.len(), 2);
+
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::SelectQueueItem(handles[0]),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::ChangeSelectedClass("VALVE".to_owned()),
+    )));
+    assert!(says(&app, "应用到同类块"));
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::Review(
+        review::Message::ApplyClassToSameBlock,
+    )));
+    for h in handles {
+        let a = PidAuthor::load(&app.tabs[ti].scene.document, h).unwrap();
+        assert_eq!(a.type_code, "VALVE");
+    }
     render_once(&app);
 }

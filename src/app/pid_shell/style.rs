@@ -1,6 +1,8 @@
 //! 阶段一 v2 界面公共样式原语：全部读取 `pid_tokens` 与 `pid_fonts`，无硬编码色值。
 
-use iced::widget::{button, container, row, text, text_input};
+use std::time::Duration;
+
+use iced::widget::{button, container, row, text, text_input, tooltip};
 use iced::{alignment, font, Background, Border, Color, Element, Font, Padding};
 
 use crate::app::Message as AppMessage;
@@ -22,6 +24,65 @@ pub fn icon_tinted<'a>(
     tint: ColorToken,
 ) -> Element<'a, AppMessage> {
     crate::ui::icons::tinted(bytes, size, move |_| tint.color(theme))
+}
+
+/// 统一 400ms 悬浮提示气泡（Wave 0 规范：深对比底，短句，含快捷键说明）。
+pub fn pid_tooltip<'a>(
+    theme: PidTheme,
+    content: impl Into<Element<'a, AppMessage>>,
+    tip: impl Into<String>,
+    position: tooltip::Position,
+) -> Element<'a, AppMessage> {
+    let radius = NumberToken::RadiusSm.value(theme);
+    tooltip(
+        content,
+        container(
+            text(tip.into())
+                .size(11)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(ColorToken::BgPanel.color(theme)),
+        )
+        .padding([5, 9])
+        .style(move |_| {
+            surface_style(
+                theme,
+                ColorToken::TextPrimary,
+                Some(ColorToken::BorderStrong),
+                radius,
+            )
+        }),
+        position,
+    )
+    .delay(Duration::from_millis(400))
+    .gap(6)
+    .into()
+}
+
+/// 强制携带 400ms 悬浮提示的纯图标按钮原语（从类型约束上杜绝无 Tooltip 的纯图标按钮）。
+#[allow(dead_code)]
+pub fn icon_action<'a>(
+    theme: PidTheme,
+    icon_bytes: &'static [u8],
+    size: f32,
+    tint: ColorToken,
+    tip: impl Into<String>,
+    position: tooltip::Position,
+    on_press: Option<AppMessage>,
+) -> Element<'a, AppMessage> {
+    let radius = NumberToken::RadiusSm.value(theme);
+    let enabled = on_press.is_some();
+    let fg = if enabled { tint } else { ColorToken::TextMuted };
+    let inner = container(icon_tinted(icon_bytes, size, theme, fg))
+        .width(28)
+        .height(28)
+        .center_x(28)
+        .center_y(28)
+        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius));
+    let btn = button(inner)
+        .padding(0)
+        .style(bare_button)
+        .on_press_maybe(on_press);
+    pid_tooltip(theme, btn, tip, position)
 }
 
 pub fn panel_style(theme: PidTheme) -> container::Style {

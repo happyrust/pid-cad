@@ -2505,13 +2505,6 @@ bg={bg_ms:.1}ms n={view_count}"
             // viewport drawing / selection is unaffected. In a paper layout
             // the active viewport gets its own picker (below) instead.
             if bare && !tab.is_start {
-                // The P&ID editor's own control, where its design has it.
-                viewport_stack = viewport_stack.push(
-                    iced::widget::pin(iced::widget::opaque(
-                        super::pid_shell::editor::zoom_control(self),
-                    ))
-                    .position(iced::Point::new(16.0, 16.0)),
-                );
                 if self.pid_shell.current() == Some(super::pid_shell::PidScreen::Editor) {
                     for layer in super::pid_shell::editor::canvas_overlays(self) {
                         viewport_stack = viewport_stack.push(layer);

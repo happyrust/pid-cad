@@ -2105,50 +2105,45 @@ pub(in crate::app) fn no_drawing(app: &OpenCADStudio) -> Element<'_, AppMessage>
         .into()
 }
 
-/// The design's zoom control, at the drawing's top left: out, in, fit. The
-/// design's percentage is not drawn — the viewport has no 100 %.
-/// `OpenCADStudio::view_classic` puts it over the drawing.
+/// 收口至底栏右侧的紧凑缩放控件（Wave 1：消除画布内双重缩放入口），保留 `zoom:out/in/fit` 边界键。
 pub(in crate::app) fn zoom_control(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
-    let step = |name: &str, art: &'static [u8], line: &str| {
+    let step = |name: &str, art: &'static [u8], line: &str, tip: &'static str| {
         PosReport::owned(
             part(name),
-            button(icon(art, 14.0, theme, ColorToken::TextSecondary))
-                .padding(0)
-                .style(bare)
-                .on_press(AppMessage::Command(line.to_owned())),
+            super::style::pid_tooltip(
+                theme,
+                button(icon(art, 12.0, theme, ColorToken::TextSecondary))
+                    .padding([1, 2])
+                    .style(bare)
+                    .on_press(AppMessage::Command(line.to_owned())),
+                tip,
+                iced::widget::tooltip::Position::Top,
+            ),
         )
     };
-    container(
-        row![
-            step(
-                "zoom:out",
-                include_bytes!("../../../assets/icons/ui/minus.svg"),
-                "ZOOM OUT"
-            ),
-            step(
-                "zoom:in",
-                include_bytes!("../../../assets/icons/ui/plus.svg"),
-                "ZOOM IN"
-            ),
-            step(
-                "zoom:fit",
-                include_bytes!("../../../assets/icons/zoom_ext.svg"),
-                "ZOOM EXTENTS"
-            ),
-        ]
-        .spacing(10)
-        .align_y(alignment::Vertical::Center),
-    )
-    .padding([5, 8])
-    .style(move |_| {
-        filled(
-            theme,
-            ColorToken::BgPanel,
-            Some(ColorToken::Border),
-            NumberToken::RadiusSm.value(theme),
-        )
-    })
+    row![
+        step(
+            "zoom:out",
+            include_bytes!("../../../assets/icons/ui/minus.svg"),
+            "ZOOM OUT",
+            "缩小画布视图"
+        ),
+        step(
+            "zoom:in",
+            include_bytes!("../../../assets/icons/ui/plus.svg"),
+            "ZOOM IN",
+            "放大画布视图"
+        ),
+        step(
+            "zoom:fit",
+            include_bytes!("../../../assets/icons/zoom_ext.svg"),
+            "ZOOM EXTENTS",
+            "适应画布显示（Ctrl+0）"
+        ),
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center)
     .into()
 }
 

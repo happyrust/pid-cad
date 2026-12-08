@@ -5,13 +5,13 @@
 use document::objects::{XRecordEntry, XRecordValue};
 use document::Document;
 use iced::widget::{
-    button, column, container, row, scrollable, stack, text, text_input, Space,
+    button, column, container, pick_list, row, scrollable, stack, text, text_input, Space,
 };
 use iced::{alignment, font, Element, Fill, Length, Padding, Task};
 
 use super::style::{
     action_button, badge, bare_button, card_style, icon_tinted, input_style, mono_font,
-    panel_style, surface_style, ui_font, ButtonTone,
+    panel_style, pid_tooltip, surface_style, ui_font, ButtonTone,
 };
 use super::{export_modal, Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -68,6 +68,41 @@ pub struct TitleBlockOverride {
     pub main_pipe_spec: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PidClassChoice {
+    code: &'static str,
+    label: &'static str,
+}
+
+impl std::fmt::Display for PidClassChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label)
+    }
+}
+
+const CLASS_CHOICES: [PidClassChoice; 5] = [
+    PidClassChoice {
+        code: "EQUIPMENT",
+        label: "设备",
+    },
+    PidClassChoice {
+        code: "VALVE",
+        label: "阀门",
+    },
+    PidClassChoice {
+        code: "INSTRUMENT",
+        label: "仪表",
+    },
+    PidClassChoice {
+        code: "FITTING",
+        label: "管件",
+    },
+    PidClassChoice {
+        code: "PIPE_LINE",
+        label: "管线",
+    },
+];
+
 #[derive(Debug)]
 pub struct State {
     pub queue_collapsed: bool,
@@ -76,6 +111,7 @@ pub struct State {
     pub layer_menu_open: bool,
     pub evidence_expanded: bool,
     pub selected_queue_handle: Option<document::Handle>,
+    pub last_reclass: Option<(String, String)>,
     editing: Option<(document::Handle, String, String)>,
     tb_editing: Option<(String, String)>,
 }
@@ -89,6 +125,7 @@ impl Default for State {
             layer_menu_open: false,
             evidence_expanded: false,
             selected_queue_handle: None,
+            last_reclass: None,
             editing: None,
             tb_editing: None,
         }
@@ -118,6 +155,9 @@ pub enum Message {
     DedupAll,
     PromoteCurrent,
     FitCanvas,
+    ChangeSelectedClass(String),
+    ApplyClassToSameBlock,
+    SaveAsSymbol,
     FieldInput {
         handle: document::Handle,
         field: String,
@@ -503,6 +543,97 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::PromoteCurrent => app.dispatch_command("PIDPROMOTE"),
         Message::FitCanvas => app.dispatch_command("ZOOM E"),
+        Message::ChangeSelectedClass(new_code) => {
+            let i = app.active_tab;
+            if i >= app.tabs.len() || app.tabs[i].is_start {
+                return Task::none();
+            }
+            let raw_targets = {
+                let selected = app.tabs[i].scene.selected_handles_in_order();
+                if selected.is_empty() {
+                    app.pid_shell
+                        .review
+                        .selected_queue_handle
+                        .into_iter()
+                        .collect()
+                } else {
+                    selected
+                }
+            };
+            let owner_handles = crate::io::pid_convert::resolve_owning_author_handles(
+                &app.tabs[i].scene.document,
+                &raw_targets,
+            );
+            let target_h = owner_handles
+                .into_iter()
+                .chain(raw_targets)
+                .find(|&h| PidAuthor::load(&app.tabs[i].scene.document, h).is_some());
+            let Some(h) = target_h else {
+                return Task::none();
+            };
+            let Some(mut author) = PidAuthor::load(&app.tabs[i].scene.document, h) else {
+                return Task::none();
+            };
+            let blk = source_block_key(&app.tabs[i].scene.document, h, &author);
+            app.push_undo_snapshot(i, "PIDREVIEW_RECLASS");
+            author.type_code = new_code.clone();
+            author.tag_source = "manual".to_owned();
+            author.store(&mut app.tabs[i].scene.document, h);
+            app.tabs[i]
+                .scene
+                .bump_entities(&[(h, crate::scene::ChangeKind::Modified)]);
+            app.tabs[i].dirty = true;
+            app.pid_shell.review.last_reclass = blk.map(|b| (b, new_code.clone()));
+            app.refresh_properties();
+            Task::none()
+        }
+        Message::ApplyClassToSameBlock => {
+            let Some((blk, new_code)) = app.pid_shell.review.last_reclass.take() else {
+                return Task::none();
+            };
+            let i = app.active_tab;
+            if i >= app.tabs.len() || app.tabs[i].is_start {
+                return Task::none();
+            }
+            let matching: Vec<document::Handle> = app.tabs[i]
+                .scene
+                .document
+                .entities()
+                .filter_map(|e| {
+                    let h = e.common().handle;
+                    let a = PidAuthor::load(&app.tabs[i].scene.document, h)?;
+                    let b = source_block_key(&app.tabs[i].scene.document, h, &a)?;
+                    (b == blk && a.type_code != new_code).then_some(h)
+                })
+                .collect();
+            if matching.is_empty() {
+                return Task::none();
+            }
+            app.push_undo_snapshot(i, "PIDREVIEW_RECLASS_BATCH");
+            let mut changes = Vec::with_capacity(matching.len());
+            for h in matching {
+                if let Some(mut a) = PidAuthor::load(&app.tabs[i].scene.document, h) {
+                    a.type_code = new_code.clone();
+                    a.tag_source = "manual".to_owned();
+                    a.store(&mut app.tabs[i].scene.document, h);
+                    changes.push((h, crate::scene::ChangeKind::Modified));
+                }
+            }
+            app.tabs[i].scene.bump_entities(&changes);
+            app.tabs[i].dirty = true;
+            app.refresh_properties();
+            app.command_line.push_output(&format!(
+                "已将同类图块「{blk}」其余 {} 个对象批量修改为 {new_code}。",
+                changes.len()
+            ));
+            Task::none()
+        }
+        Message::SaveAsSymbol => {
+            let _ = app.show_pid_screen(PidScreen::AssetSymbols);
+            app.command_line
+                .push_info("已转入「标准与模板」元件库目录，可浏览或新建自定义符号。");
+            Task::none()
+        }
         Message::FieldInput {
             handle,
             field,
@@ -696,7 +827,7 @@ fn review_toolbar<'a>(
     let sheet_pos = current_batch_row_index(app)
         .and_then(|r| anomaly_sheets.iter().position(|&x| x == r));
 
-    let icon_ctrl = |svg: &'static [u8], msg: Option<AppMessage>| -> Element<'a, AppMessage> {
+    let icon_ctrl = |svg: &'static [u8], msg: Option<AppMessage>, tip: &'static str| -> Element<'a, AppMessage> {
         let fg = if msg.is_some() {
             ColorToken::TextPrimary
         } else {
@@ -714,7 +845,7 @@ fn review_toolbar<'a>(
         if let Some(m) = msg {
             btn = btn.on_press(m);
         }
-        btn.into()
+        pid_tooltip(theme, btn, tip, iced::widget::tooltip::Position::Bottom)
     };
 
     let mut bar = row![
@@ -735,10 +866,12 @@ fn review_toolbar<'a>(
         icon_ctrl(
             include_bytes!("../../../assets/icons/ui/undo.svg"),
             can_undo.then(|| send(Message::Undo)),
+            "撤销上一步复核调整（Ctrl+Z）",
         ),
         icon_ctrl(
             include_bytes!("../../../assets/icons/ui/redo.svg"),
             can_redo.then(|| send(Message::Redo)),
+            "重做已撤销调整（Ctrl+Y）",
         ),
         sep(),
         action_button(
@@ -776,6 +909,7 @@ fn review_toolbar<'a>(
             .push(icon_ctrl(
                 include_bytes!("../../../assets/icons/ui/tri_left.svg"),
                 Some(send(Message::PrevAnomalySheet)),
+                "切换上一张待复核异常图",
             ))
             .push(
                 text(format!("异常图 {}/{}", pos + 1, anomaly_sheets.len()))
@@ -786,6 +920,7 @@ fn review_toolbar<'a>(
             .push(icon_ctrl(
                 include_bytes!("../../../assets/icons/ui/tri_right.svg"),
                 Some(send(Message::NextAnomalySheet)),
+                "切换下一张待复核异常图",
             ));
     }
 
@@ -1141,30 +1276,21 @@ fn review_queue_pane<'a>(
         .into()
 }
 
-fn review_canvas_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
-    let radius = NumberToken::RadiusSm.value(theme);
-    let canvas: Element<'a, AppMessage> = super::rebase::Rebase::new(app.view_classic()).into();
-    let zoom_hud = container(
-        button(
-            text("适应画布")
-                .size(11)
-                .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
-        )
-        .padding([5, 10])
-        .style(bare_button)
-        .on_press(send(Message::FitCanvas)),
-    )
-    .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius));
+fn review_canvas_pane<'a>(app: &'a OpenCADStudio, _theme: PidTheme) -> Element<'a, AppMessage> {
+    super::rebase::Rebase::new(app.view_classic()).into()
+}
 
-    let hud_layer = container(zoom_hud)
-        .width(Fill)
-        .height(Fill)
-        .padding(14)
-        .align_x(alignment::Horizontal::Right)
-        .align_y(alignment::Vertical::Bottom);
-
-    stack![canvas, hud_layer].width(Fill).height(Fill).into()
+fn source_block_key(doc: &Document, h: document::Handle, author: &PidAuthor) -> Option<String> {
+    let (values, _) = split_props(&author.props);
+    if let Some(src) = values.get("_source").filter(|s| !s.trim().is_empty()) {
+        return Some(src.clone());
+    }
+    if let Some(document::EntityType::Insert(ins)) = doc.get_entity(h) {
+        if !ins.block_name.trim().is_empty() {
+            return Some(ins.block_name.clone());
+        }
+    }
+    None
 }
 
 fn review_inspector_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
@@ -1256,7 +1382,7 @@ fn object_inspector<'a>(
                     theme,
                     "采纳确认 (A)",
                     None,
-                    ButtonTone::Primary,
+                    ButtonTone::Secondary,
                     Some(send(Message::AcceptSelected)),
                 ),
                 action_button(
@@ -1266,8 +1392,15 @@ fn object_inspector<'a>(
                     ButtonTone::Secondary,
                     Some(send(Message::RejectSelected)),
                 ),
+                action_button(
+                    theme,
+                    "另存为符号",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::SaveAsSymbol)),
+                ),
             ]
-            .spacing(8),
+            .spacing(6),
         ]
         .spacing(8),
     )
@@ -1297,22 +1430,94 @@ fn object_inspector<'a>(
         }
     }
 
+    let current_class = CLASS_CHOICES
+        .iter()
+        .find(|c| c.code.eq_ignore_ascii_case(&author.type_code))
+        .copied();
+    let class_row = row![
+        text("对象类别")
+            .size(11.5)
+            .font(ui_font(theme, font::Weight::Medium))
+            .color(ColorToken::TextSecondary.color(theme))
+            .width(Length::Fixed(64.0)),
+        pick_list(current_class, CLASS_CHOICES, |c| c.to_string())
+            .text_size(12)
+            .width(Fill)
+            .on_select(|picked| send(Message::ChangeSelectedClass(picked.code.to_owned()))),
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+
+    let same_block_banner = app
+        .pid_shell
+        .review
+        .last_reclass
+        .as_ref()
+        .and_then(|(blk, new_code)| {
+            let cur_blk = source_block_key(doc, handle, &author)?;
+            if &cur_blk != blk || &author.type_code != new_code {
+                return None;
+            }
+            let same_n = doc
+                .entities()
+                .filter(|e| {
+                    let h = e.common().handle;
+                    PidAuthor::load(doc, h).is_some_and(|a| {
+                        a.type_code != *new_code
+                            && source_block_key(doc, h, &a).as_deref() == Some(blk.as_str())
+                    })
+                })
+                .count();
+            (same_n > 0).then(|| (same_n, new_code.clone()))
+        });
+
     let mut g1 = column![
-        text("P&ID 属性（可编辑 · PID_AUTHOR）")
+        text("P&ID 属性")
             .size(11.5)
             .font(ui_font(theme, font::Weight::Semibold))
             .color(ColorToken::TextSecondary.color(theme)),
-        prop_edit_row(
-            app,
-            theme,
-            handle,
-            "位号".to_owned(),
-            "pid_tag".to_owned(),
-            author.tag.clone(),
-            author.tag_source == "manual",
-        ),
+        class_row,
     ]
     .spacing(9);
+
+    if let Some((same_n, _)) = same_block_banner {
+        let radius = NumberToken::RadiusSm.value(theme);
+        g1 = g1.push(
+            container(
+                row![
+                    text(format!("同图另有 {same_n} 处相同图块"))
+                        .size(11)
+                        .font(ui_font(theme, font::Weight::Medium))
+                        .color(ColorToken::Accent.color(theme))
+                        .width(Fill),
+                    action_button(
+                        theme,
+                        "应用到同类块",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::ApplyClassToSameBlock)),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([6, 8])
+            .style(move |_| {
+                surface_style(theme, ColorToken::AccentSoft, Some(ColorToken::Accent), radius)
+            }),
+        );
+    }
+
+    g1 = g1.push(prop_edit_row(
+        app,
+        theme,
+        handle,
+        "位号".to_owned(),
+        "pid_tag".to_owned(),
+        author.tag.clone(),
+        author.tag_source == "manual",
+    ));
 
     for (k, v) in ordered_props {
         let is_ov = overridden.contains(&k);
@@ -1327,7 +1532,7 @@ fn object_inspector<'a>(
         ));
     }
     g1 = g1.push(
-        text("修改位号回车后同步刷新图面标注（支持 UNDO）")
+        text("修改位号回车后同步刷新图面标注（支持撤销）")
             .size(10.5)
             .font(ui_font(theme, font::Weight::Normal))
             .color(ColorToken::TextMuted.color(theme)),
@@ -1342,7 +1547,7 @@ fn object_inspector<'a>(
     let mut g2 = column![
         button(
             row![
-                text("P&ID 来源证据（只读 · PID_SEMANTICS）")
+                text("识别来源与依据（只读）")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextSecondary.color(theme)),
@@ -1366,7 +1571,7 @@ fn object_inspector<'a>(
             ("实体句柄", format!("0x{:X}", handle.value())),
             ("SPPID 类", values.get("_sppid_class").cloned().unwrap_or_else(|| author.type_code.clone())),
             ("映射变体", values.get("_variant_id").cloned().unwrap_or_else(|| "-".to_owned())),
-            ("GraphicOID", values.get("_graphic_oid").cloned().unwrap_or_else(|| "-".to_owned())),
+            ("对象标识", values.get("_graphic_oid").cloned().unwrap_or_else(|| "-".to_owned())),
             ("识别分值", conf),
         ];
         for (lbl, val) in ev_rows {

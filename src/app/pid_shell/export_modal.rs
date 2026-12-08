@@ -11,7 +11,7 @@ use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
     action_button, badge, bare_button, card_style, icon_tinted, input_style, modal_backdrop_style,
-    mono_font, surface_style, ui_font, ButtonTone,
+    mono_font, pid_tooltip, surface_style, ui_font, ButtonTone,
 };
 use super::{review, Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -89,6 +89,7 @@ pub enum Message {
     ToggleVerifyAb(bool),
     LocateDuplicate,
     StartExport,
+    StartExportValidOnly,
     #[cfg(not(target_arch = "wasm32"))]
     PickedOutDir(Option<PathBuf>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -176,6 +177,8 @@ pub(crate) struct PreflightState {
     pub duplicate_tags: Vec<String>,
     pub duplicate_detail: String,
     pub can_export: bool,
+    pub valid_batch_count: usize,
+    pub can_export_valid_only: bool,
 }
 
 pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
@@ -192,6 +195,8 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                     duplicate_tags: Vec::new(),
                     duplicate_detail: "无图纸".to_owned(),
                     can_export: false,
+                    valid_batch_count: 0,
+                    can_export_valid_only: false,
                 };
             };
             let doc = &tab.scene.document;
@@ -235,20 +240,22 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 };
                 format!("发现重复位号冲突：{list}（已阻断保存与导出）")
             } else {
-                "同类型编码 0 处位号重复，gate_save 检查通过".to_owned()
+                "同类型编码 0 处位号重复，位号唯一性检查通过".to_owned()
             };
             let has_dir = !modal.out_dir.trim().is_empty();
             PreflightState {
-                scope_desc: format!("当前范围：{name}（单图模式，PIDSAVEPID / PIDCONVERT）"),
+                scope_desc: format!("当前范围：{name}（单图导出）"),
                 strict_ok: true,
-                strict_detail: format!("220 条真值规则就绪 · 标题栏图号 {dwg_no}"),
+                strict_detail: format!("导出规范校验就绪 · 标题栏图号 {dwg_no}"),
                 oid_aligned_count: obj_count,
                 oid_detail: format!(
-                    "{obj_count} / {obj_count} 个对象将在 .pid 与 _Data.xml 共享确定性 UID"
+                    "{obj_count} / {obj_count} 个对象将在智能图纸与 XML 中保持唯一标识一致"
                 ),
                 duplicate_tags: dup_tags,
                 duplicate_detail,
                 can_export: !has_dup && has_dir && (modal.write_pid || modal.write_xml || modal.write_pdf),
+                valid_batch_count: 0,
+                can_export_valid_only: false,
             }
         }
         ExportScope::Batch => {
@@ -259,28 +266,76 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 .filter(|r| r.duplicate_count > 0)
                 .map(|r| format!("{}({})", r.file_name, r.duplicate_count))
                 .collect();
+            let valid_batch_count = rows
+                .iter()
+                .filter(|r| r.error.is_none() && r.duplicate_count == 0)
+                .count();
             let total_syms: usize = rows.iter().map(|r| r.symbol_count).sum();
             let has_dup = !dup_sheets.is_empty();
             let has_dir = !modal.out_dir.trim().is_empty();
+            let any_output = modal.write_pid || modal.write_xml || modal.write_pdf;
             let dup_detail = if has_dup {
                 format!("{} 张图纸存在重号阻断：{}", dup_sheets.len(), dup_sheets.join("、"))
             } else {
-                format!("全部 {total} 张图纸 0 重号冲突，gate_save 检查通过")
+                format!("全部 {total} 张图纸 0 重号冲突，位号唯一性检查通过")
             };
             PreflightState {
-                scope_desc: format!("当前范围：批量转换 {total} 张图纸（PIDCONVERT BATCH）"),
+                scope_desc: format!("当前范围：批量转换 {total} 张图纸（批量导出）"),
                 strict_ok: total > 0 && rows.iter().all(|r| r.error.is_none()),
-                strict_detail: format!("已预检 {total} 张图纸 · StrictVendor 结构校核就绪"),
+                strict_detail: format!("已预检 {total} 张图纸 · 导出规范校验就绪"),
                 oid_aligned_count: total_syms,
                 oid_detail: format!(
-                    "{total_syms} 个识别符号与管段将分配跨文件对称 GraphicOID"
+                    "{total_syms} 个识别符号与管段将分配跨文件唯一对象标识"
                 ),
                 duplicate_tags: dup_sheets,
                 duplicate_detail: dup_detail,
-                can_export: total > 0 && !has_dup && has_dir && (modal.write_pid || modal.write_xml || modal.write_pdf),
+                can_export: total > 0 && !has_dup && has_dir && any_output,
+                valid_batch_count,
+                can_export_valid_only: has_dup && valid_batch_count > 0 && has_dir && any_output,
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_batch_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
+    let files: Vec<PathBuf> = app
+        .pid_shell
+        .batch_convert
+        .results
+        .iter()
+        .filter(|r| r.error.is_none() && (!valid_only || r.duplicate_count == 0))
+        .map(|r| r.path.clone())
+        .collect();
+    if files.is_empty() {
+        return Task::none();
+    }
+    app.pid_shell.export_modal.running = true;
+    app.pid_shell.export_modal.error = None;
+    app.pid_shell.export_modal.result = None;
+    let modal = &app.pid_shell.export_modal;
+    let out_dir = PathBuf::from(modal.out_dir.trim());
+    let seed_opt = (!modal.seed_path.trim().is_empty())
+        .then(|| modal.seed_path.trim().to_owned());
+    let write_pid = modal.write_pid;
+    let write_xml = modal.write_xml;
+    let write_pdf = modal.write_pdf;
+    let verify_ab = modal.verify_ab;
+    let ext_props = (!app.pid_shell.batch_convert.external_props_path.trim().is_empty())
+        .then(|| app.pid_shell.batch_convert.external_props_path.trim().to_owned());
+    let class_map = (!app.pid_shell.batch_convert.class_map_path.trim().is_empty())
+        .then(|| app.pid_shell.batch_convert.class_map_path.trim().to_owned());
+    let opts = ConvertOptions {
+        seed_pid_path: if write_pid { seed_opt } else { None },
+        external_props_path: ext_props,
+        class_map_path: class_map,
+        verify_plot_pdf: write_pid && (write_pdf || verify_ab),
+        ..Default::default()
+    };
+    Task::perform(
+        async move { run_batch_export(&files, &out_dir, &opts, write_xml, verify_ab) },
+        |res| send(Message::Finished(res)),
+    )
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
@@ -439,34 +494,24 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                             |res| send(Message::Finished(res)),
                         )
                     }
-                    ExportScope::Batch => {
-                        let files: Vec<PathBuf> = app
-                            .pid_shell
-                            .batch_convert
-                            .results
-                            .iter()
-                            .filter(|r| r.error.is_none())
-                            .map(|r| r.path.clone())
-                            .collect();
-                        let ext_props = (!app.pid_shell.batch_convert.external_props_path.trim().is_empty())
-                            .then(|| app.pid_shell.batch_convert.external_props_path.trim().to_owned());
-                        let class_map = (!app.pid_shell.batch_convert.class_map_path.trim().is_empty())
-                            .then(|| app.pid_shell.batch_convert.class_map_path.trim().to_owned());
-                        let opts = ConvertOptions {
-                            seed_pid_path: if write_pid { seed_opt } else { None },
-                            external_props_path: ext_props,
-                            class_map_path: class_map,
-                            verify_plot_pdf: write_pid && (write_pdf || verify_ab),
-                            ..Default::default()
-                        };
-                        Task::perform(
-                            async move {
-                                run_batch_export(&files, &out_dir, &opts, write_xml, verify_ab)
-                            },
-                            |res| send(Message::Finished(res)),
-                        )
-                    }
+                    ExportScope::Batch => start_batch_export(app, false),
                 }
+            }
+        }
+        Message::StartExportValidOnly => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                app.pid_shell.export_modal.error =
+                    Some("Web 版本暂不支持本地目录批量写入 .pid 与 XML。".to_owned());
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let pf = compute_preflight(app);
+                if !pf.can_export_valid_only {
+                    return Task::none();
+                }
+                start_batch_export(app, true)
             }
         }
         Message::Finished(res) => {
@@ -667,7 +712,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     let header = container(
         row![
             column![
-                text("预检并导出 .pid + publish XML")
+                text("预检并导出 .pid + XML")
                     .size(16)
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextPrimary.color(theme)),
@@ -678,15 +723,20 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             ]
             .spacing(3),
             Space::new().width(Fill),
-            button(icon_tinted(
-                include_bytes!("../../../assets/icons/ui/close.svg"),
-                14.0,
+            pid_tooltip(
                 theme,
-                ColorToken::TextSecondary,
-            ))
-            .padding(6)
-            .style(bare_button)
-            .on_press_maybe((!modal.running).then(|| send(Message::Close))),
+                button(icon_tinted(
+                    include_bytes!("../../../assets/icons/ui/close.svg"),
+                    14.0,
+                    theme,
+                    ColorToken::TextSecondary,
+                ))
+                .padding(6)
+                .style(bare_button)
+                .on_press_maybe((!modal.running).then(|| send(Message::Close))),
+                "关闭导出对话框（Esc）",
+                iced::widget::tooltip::Position::Bottom,
+            ),
         ]
         .align_y(alignment::Vertical::Center),
     )
@@ -697,7 +747,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     let dup_card = if pf.duplicate_tags.is_empty() {
         preflight_card(
             theme,
-            "gate_save 位号查重：通过".to_owned(),
+            "位号查重：通过".to_owned(),
             pf.duplicate_detail.clone(),
             ColorToken::Success,
             ColorToken::SuccessSoft,
@@ -706,7 +756,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     } else {
         preflight_card(
             theme,
-            format!("gate_save 位号查重：阻断（{} 处冲突）", pf.duplicate_tags.len()),
+            format!("位号查重：阻断（{} 处冲突）", pf.duplicate_tags.len()),
             pf.duplicate_detail.clone(),
             ColorToken::Danger,
             ColorToken::DangerSoft,
@@ -721,16 +771,16 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     };
 
     let mut body = column![
-        text("交付前实时预检（Preflight）")
+        text("交付前实时预检")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
             .color(ColorToken::TextSecondary.color(theme)),
         preflight_card(
             theme,
             if pf.strict_ok {
-                "StrictVendor XML 结构预检：通过".to_owned()
+                "导出数据结构预检：通过".to_owned()
             } else {
-                "StrictVendor XML 结构预检：待就绪".to_owned()
+                "导出数据结构预检：待就绪".to_owned()
             },
             pf.strict_detail,
             if pf.strict_ok {
@@ -747,7 +797,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         ),
         preflight_card(
             theme,
-            "GraphicOID 双向分配对齐：就绪".to_owned(),
+            "对象唯一标识对齐：就绪".to_owned(),
             pf.oid_detail,
             ColorToken::Success,
             ColorToken::SuccessSoft,
@@ -795,25 +845,25 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         container(
             column![
                 checkbox(modal.write_pid)
-                    .label("写出二进制 .pid 文件（L5 记录链与 Q9 索引同步）")
+                    .label("写出智能图纸文件（.pid）")
                     .size(15)
                     .text_size(12)
                     .font(ui_font(theme, font::Weight::Normal))
                     .on_toggle(|v| send(Message::ToggleWritePid(v))),
                 checkbox(modal.write_xml)
-                    .label("写出成对 publish XML（_Data.xml + _Meta.xml）")
+                    .label("写出配套属性与结构 XML")
                     .size(15)
                     .text_size(12)
                     .font(ui_font(theme, font::Weight::Normal))
                     .on_toggle(|v| send(Message::ToggleWriteXml(v))),
                 checkbox(modal.write_pdf)
-                    .label("同步导出对照 PDF（PIDPLOT）")
+                    .label("同步导出对照 PDF")
                     .size(15)
                     .text_size(12)
                     .font(ui_font(theme, font::Weight::Normal))
                     .on_toggle(|v| send(Message::ToggleWritePdf(v))),
                 checkbox(modal.verify_ab)
-                    .label("写出后自动执行 a 级重读与 b 级出图自检")
+                    .label("写出后自动执行重读与出图校验")
                     .size(15)
                     .text_size(12)
                     .font(ui_font(theme, font::Weight::Normal))
@@ -849,11 +899,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::Success.color(theme)),
                 Space::new().width(Fill),
-                badge(theme, "StrictVendor 0 违规", ColorToken::Success, ColorToken::SuccessSoft, false),
+                badge(theme, "导出规范 0 违规", ColorToken::Success, ColorToken::SuccessSoft, false),
             ]
             .align_y(alignment::Vertical::Center),
             text(format!(
-                "GraphicOID 对齐：{} 对象 / {} 关系 · .pid {} 份 · PDF {} 份 · a/b 级校验：{}",
+                "对象唯一标识对齐：{} 对象 / {} 关系 · .pid {} 份 · PDF {} 份 · 出图校验：{}",
                 sum.items_written,
                 sum.relations_written,
                 sum.pid_files,
@@ -893,13 +943,19 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
 
     let hint_text = if modal.running {
         "正在执行预检与写出产物，请稍候…".to_owned()
+    } else if pf.can_export_valid_only {
+        format!(
+            "存在 {} 张冲突图纸，可返回核对或仅导出已通过的 {} 张图纸",
+            pf.duplicate_tags.len(),
+            pf.valid_batch_count
+        )
     } else if !pf.duplicate_tags.is_empty() {
         format!(
             "请先点击「定位修复」解决 {} 重号冲突后再导出",
             pf.duplicate_tags.join("、")
         )
     } else if modal.write_pid && modal.seed_path.trim().is_empty() {
-        "提示：未填写种子 .pid 模板时，仅能写出 publish XML（或补选种子模板后双产物导出）".to_owned()
+        "提示：未填写种子 .pid 模板时，仅能写出配套 XML（或补选种子模板后双产物导出）".to_owned()
     } else {
         "通过全部交付门禁校验，可安全写出双产物".to_owned()
     };
@@ -909,46 +965,64 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         ColorToken::TextMuted
     };
 
-    let start_label = if modal.running {
-        "正在导出…".to_owned()
-    } else if !pf.duplicate_tags.is_empty() {
-        "开始导出（已阻断）".to_owned()
-    } else {
-        "开始导出".to_owned()
-    };
+    let mut footer_row = row![
+        text(hint_text)
+            .size(11.5)
+            .font(ui_font(theme, font::Weight::Normal))
+            .color(hint_color.color(theme))
+            .width(Fill),
+        action_button(
+            theme,
+            "关闭",
+            None,
+            ButtonTone::Secondary,
+            (!modal.running).then(|| send(Message::Close)),
+        ),
+    ]
+    .spacing(10)
+    .align_y(alignment::Vertical::Center);
 
-    let footer = container(
-        row![
-            text(hint_text)
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Normal))
-                .color(hint_color.color(theme))
-                .width(Fill),
-            action_button(
+    if pf.can_export_valid_only {
+        footer_row = footer_row
+            .push(action_button(
                 theme,
-                "关闭",
+                "返回核对剩余异常图",
                 None,
                 ButtonTone::Secondary,
-                (!modal.running).then(|| send(Message::Close)),
-            ),
-            action_button(
+                (!modal.running).then(|| send(Message::LocateDuplicate)),
+            ))
+            .push(action_button(
                 theme,
-                start_label,
+                format!("仅导出已通过的 {} 张图纸", pf.valid_batch_count),
                 Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
-                if pf.can_export && !modal.running {
-                    ButtonTone::Primary
-                } else {
-                    ButtonTone::Subtle
-                },
-                (pf.can_export && !modal.running).then(|| send(Message::StartExport)),
-            ),
-        ]
-        .spacing(10)
-        .align_y(alignment::Vertical::Center),
-    )
-    .width(Fill)
-    .padding([12, 20])
-    .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
+                ButtonTone::Primary,
+                (!modal.running).then(|| send(Message::StartExportValidOnly)),
+            ));
+    } else {
+        let start_label = if modal.running {
+            "正在导出…".to_owned()
+        } else if !pf.duplicate_tags.is_empty() {
+            "开始导出（已阻断）".to_owned()
+        } else {
+            "开始导出".to_owned()
+        };
+        footer_row = footer_row.push(action_button(
+            theme,
+            start_label,
+            Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+            if pf.can_export && !modal.running {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Subtle
+            },
+            (pf.can_export && !modal.running).then(|| send(Message::StartExport)),
+        ));
+    }
+
+    let footer = container(footer_row)
+        .width(Fill)
+        .padding([12, 20])
+        .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
     let card = container(
         column![

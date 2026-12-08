@@ -107,6 +107,7 @@ pub struct State {
     pub show_advanced: bool,
     pub show_recent: bool,
     pub running: bool,
+    pub cancelled: bool,
     pub status_error: Option<String>,
     pub results: Vec<BatchSheetRow>,
     pub facet: BatchFacet,
@@ -132,6 +133,7 @@ impl Default for State {
             show_advanced: false,
             show_recent: false,
             running: false,
+            cancelled: false,
             status_error: None,
             results: Vec::new(),
             facet: BatchFacet::All,
@@ -178,6 +180,7 @@ pub enum Message {
     ClearInputs,
     BackToImport,
     StartBatch,
+    CancelBatch,
     BatchFinished(Result<Vec<BatchSheetRow>, String>),
     SetFacet(BatchFacet),
     SearchChanged(String),
@@ -508,6 +511,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     return Task::none();
                 }
                 bc.running = true;
+                bc.cancelled = false;
                 bc.status_error = None;
                 let inputs = bc.inputs.clone();
                 let ext_props = (!bc.external_props_path.trim().is_empty())
@@ -530,8 +534,21 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 )
             }
         }
+        Message::CancelBatch => {
+            let bc = &mut app.pid_shell.batch_convert;
+            bc.cancelled = true;
+            bc.running = false;
+            app.command_line
+                .push_info("已取消当前批量转换，已保留待处理图纸队列。");
+            Task::none()
+        }
         Message::BatchFinished(res) => {
             let bc = &mut app.pid_shell.batch_convert;
+            if bc.cancelled {
+                bc.cancelled = false;
+                bc.running = false;
+                return Task::none();
+            }
             bc.running = false;
             match res {
                 Ok(rows) => {
@@ -859,11 +876,302 @@ fn run_batch_recognition(
 
 pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let bc = &app.pid_shell.batch_convert;
-    if bc.results.is_empty() {
-        empty_view(app)
-    } else {
+    if bc.running {
+        progress_view(app)
+    } else if !bc.results.is_empty() {
         results_view(app)
+    } else if !bc.inputs.is_empty() {
+        queue_ready_view(app)
+    } else {
+        empty_view(app)
     }
+}
+
+fn short_name(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_owned()
+    }
+}
+
+/// S01a：队列就绪与配置确认态（选图后、开跑前）。
+fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let bc = &app.pid_shell.batch_convert;
+    let radius = NumberToken::RadiusSm.value(theme);
+    let total = bc.inputs.len();
+
+    let header = container(
+        row![
+            column![
+                text("批量转换 · 确认队列与配置")
+                    .size(18)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                text(format!("已就绪 {total} 张图纸 · 确认以下规则配置后即可开始批量识别"))
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            ]
+            .spacing(4),
+            Space::new().width(Fill),
+            action_button(
+                theme,
+                "添加图纸",
+                Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
+                ButtonTone::Secondary,
+                Some(send(Message::PickFiles)),
+            ),
+            action_button(
+                theme,
+                "清空列表",
+                None,
+                ButtonTone::Secondary,
+                Some(send(Message::ClearInputs)),
+            ),
+            action_button(
+                theme,
+                format!("开始识别与转换 ({total})"),
+                Some(include_bytes!("../../../assets/icons/ui/check.svg")),
+                ButtonTone::Primary,
+                Some(send(Message::StartBatch)),
+            ),
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([16, 24])
+    .style(move |_| panel_style(theme));
+
+    let stepper = workflow_stepper(theme, 1, false);
+    let props_summary = short_name(&bc.external_props_path, "未挂载（仅识别图面属性）");
+    let map_summary = short_name(&bc.class_map_path, "企业默认符号映射库");
+    let out_summary = if bc.preview_only || bc.output_dir.trim().is_empty() {
+        "仅识别预览（暂不写盘）".to_owned()
+    } else {
+        short_name(&bc.output_dir, "已指定目录")
+    };
+
+    let cfg_card = |title: &'static str, value: String, msg: Message| {
+        container(
+            row![
+                column![
+                    text(title)
+                        .size(11.5)
+                        .font(ui_font(theme, font::Weight::Medium))
+                        .color(ColorToken::TextSecondary.color(theme)),
+                    text(value)
+                        .size(12)
+                        .font(ui_font(theme, font::Weight::Semibold))
+                        .color(ColorToken::TextPrimary.color(theme)),
+                ]
+                .spacing(3)
+                .width(Fill),
+                action_button(
+                    theme,
+                    "更换",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(msg)),
+                ),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([12, 14])
+        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border))
+    };
+
+    let configs_row = row![
+        cfg_card("外置工程属性表", props_summary, Message::PickExternalProps),
+        cfg_card("符号映射规则", map_summary, Message::PickClassMap),
+        cfg_card("导出图框与输出（A1 默认）", out_summary, Message::PickOutputDir),
+    ]
+    .spacing(12)
+    .width(Fill);
+
+    let mut queue_rows = column![].spacing(6);
+    for (idx, p) in bc.inputs.iter().enumerate() {
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("DWG")
+            .to_ascii_uppercase();
+        queue_rows = queue_rows.push(
+            container(
+                row![
+                    text(format!("{:02}", idx + 1))
+                        .size(11.5)
+                        .font(mono_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextMuted.color(theme))
+                        .width(Length::Fixed(28.0)),
+                    text(fname)
+                        .size(12.5)
+                        .font(mono_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextPrimary.color(theme))
+                        .width(Fill),
+                    badge(theme, ext, ColorToken::TextSecondary, ColorToken::BgRaised, true),
+                    action_button(
+                        theme,
+                        "移除",
+                        None,
+                        ButtonTone::Subtle,
+                        Some(send(Message::RemoveInput(idx))),
+                    ),
+                ]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([8, 12])
+            .style(move |_| {
+                surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
+            }),
+        );
+    }
+
+    let queue_card = container(
+        column![
+            row![
+                text(format!("待转换队列（{total} 张图纸）"))
+                    .size(13)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                Space::new().width(Fill),
+                checkbox(bc.preview_only)
+                    .label("仅识别预览，暂不导出")
+                    .size(14)
+                    .text_size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .on_toggle(|v| send(Message::TogglePreviewOnly(v))),
+            ]
+            .align_y(alignment::Vertical::Center),
+            scrollable(queue_rows).height(Length::Fixed(340.0)),
+        ]
+        .spacing(12),
+    )
+    .width(Fill)
+    .padding(16)
+    .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
+
+    let body = scrollable(
+        column![stepper, configs_row, queue_card]
+            .spacing(16)
+            .padding([18, 24])
+            .width(Fill),
+    )
+    .height(Fill);
+
+    PosReport::owned(
+        "PID_BATCH:queue_ready".to_owned(),
+        column![header, body].width(Fill).height(Fill),
+    )
+    .into()
+}
+
+/// S01b：批量转换进度与容错取消态。
+fn progress_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let bc = &app.pid_shell.batch_convert;
+    let total = bc.inputs.len();
+    let radius = NumberToken::RadiusSm.value(theme);
+
+    let header = container(
+        row![
+            column![
+                text("批量转换 · 正在识别与映射")
+                    .size(18)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                text(format!("1. 正在识别与映射（共 {total} 张图纸，损坏文件将自动跳过并保留摘要）"))
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            ]
+            .spacing(4),
+            Space::new().width(Fill),
+            action_button(
+                theme,
+                "取消转换",
+                Some(include_bytes!("../../../assets/icons/ui/close.svg")),
+                ButtonTone::Secondary,
+                Some(send(Message::CancelBatch)),
+            ),
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([16, 24])
+    .style(move |_| panel_style(theme));
+
+    let props_summary = short_name(&bc.external_props_path, "未挂载");
+    let map_summary = short_name(&bc.class_map_path, "企业默认库");
+    let card = container(
+        column![
+            workflow_stepper(theme, 1, false),
+            text(format!("正在逐图提取图元、配对位号与推断管路连通性（{total} 张）…"))
+                .size(14)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.color(theme)),
+            container(
+                container(Space::new())
+                    .width(Length::FillPortion(2))
+                    .height(6)
+                    .style(move |_| surface_style(theme, ColorToken::Accent, None, 3.0)),
+            )
+            .width(Fill)
+            .height(6)
+            .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 3.0)),
+            container(
+                row![
+                    text(format!("生效配置：属性表 {props_summary} · 符号映射 {map_summary}"))
+                        .size(11.5)
+                        .font(ui_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextSecondary.color(theme)),
+                    Space::new().width(Fill),
+                    text("单图读取异常不会中断其余批次")
+                        .size(11)
+                        .font(ui_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextMuted.color(theme)),
+                ]
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([8, 12])
+            .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+        ]
+        .spacing(14),
+    )
+    .width(Length::Fixed(760.0))
+    .padding(24)
+    .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
+
+    let main_area = container(card)
+        .width(Fill)
+        .height(Fill)
+        .center_x(Fill)
+        .center_y(Fill)
+        .padding(24);
+
+    PosReport::owned(
+        "PID_BATCH:progress".to_owned(),
+        column![header, main_area].width(Fill).height(Fill),
+    )
+    .into()
 }
 
 fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
@@ -1051,11 +1359,16 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Medium))
                     .color(ColorToken::TextSecondary.color(theme)),
-                icon_tinted(
-                    include_bytes!("../../../assets/icons/ui/info.svg"),
-                    12.0,
+                super::style::pid_tooltip(
                     theme,
-                    ColorToken::TextMuted,
+                    icon_tinted(
+                        include_bytes!("../../../assets/icons/ui/info.svg"),
+                        12.0,
+                        theme,
+                        ColorToken::TextMuted,
+                    ),
+                    "未挂载外部表时自动按内置工业标准识别",
+                    iced::widget::tooltip::Position::Top,
                 ),
                 Space::new().width(Fill),
                 text(if bc.show_optional { "收起配置" } else { "选图后可预览配置再开始" })
@@ -1400,6 +1713,12 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let dwg_n = bc.results.iter().filter(|r| r.format_tag == "DWG").count();
     let pid_n = bc.results.iter().filter(|r| r.format_tag == "裸 .pid").count();
 
+    let format_desc = if pid_n > 0 {
+        format!("DXF {dxf_n} / DWG {dwg_n} / 裸 .pid {pid_n}")
+    } else {
+        format!("DXF {dxf_n} / DWG {dwg_n}")
+    };
+
     let header = container(
         row![
             column![
@@ -1408,7 +1727,7 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextPrimary.color(theme)),
                 text(format!(
-                    "批次 {}（共 {total} 张图纸：DXF {dxf_n} / DWG {dwg_n} / 裸 .pid {pid_n}）",
+                    "批次 {}（共 {total} 张图纸：{format_desc}）",
                     if bc.batch_label.is_empty() { "当前批次" } else { &bc.batch_label }
                 ))
                 .size(12)
