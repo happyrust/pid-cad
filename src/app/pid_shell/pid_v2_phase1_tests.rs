@@ -546,8 +546,29 @@ fn wave0_ui_copy_has_no_banned_internal_jargon() {
     let _ = app.show_pid_screen(PidScreen::Editor);
     assert_clean(&app, "E01");
 
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::OpenTemplateModal,
+    )));
+    assert_clean(&app, "E01b");
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::CloseTemplateModal,
+    )));
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ToggleOverlay(editor::CanvasOverlay::Flow),
+    )));
+    assert_clean(&app, "E01c");
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ToggleOverlay(editor::CanvasOverlay::Flow),
+    )));
+
     let _ = app.show_pid_screen(PidScreen::AssetSymbols);
     assert_clean(&app, "A01");
+
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::OpenNewSymbol,
+    )));
+    assert_clean(&app, "A02");
 }
 
 #[test]
@@ -685,5 +706,111 @@ fn s03_reclass_and_apply_to_same_block() {
         let a = PidAuthor::load(&app.tabs[ti].scene.document, h).unwrap();
         assert_eq!(a.type_code, "VALVE");
     }
+    render_once(&app);
+}
+
+#[test]
+fn wave2_e01b_template_modal_and_e01c_flow_trace_drawer() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let _ = app.show_pid_screen(PidScreen::Editor);
+    let initial_tabs = app.tabs.len();
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::OpenTemplateModal,
+    )));
+    assert!(app.pid_shell.editor.template_modal_open);
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::SetTemplateSize("A2"),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::TemplateDwgNoChanged("PID-2026-01".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::TemplateDwgTitleChanged("新建急冷油流程".to_owned()),
+    )));
+    assert!(says(&app, "新建标准图纸与参考底图"));
+    assert!(says(&app, "创建图纸并进入画布"));
+    render_once(&app);
+
+    let t = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ConfirmCreateFromTemplate,
+    )));
+    app.drive_headless_task(t).unwrap();
+    assert!(!app.pid_shell.editor.template_modal_open);
+    assert!(app.tabs.len() > initial_tabs);
+    let ov = review::read_title_block_override(&app.tabs[app.active_tab].scene.document);
+    assert_eq!(ov.drawing_number, "PID-2026-01");
+    assert_eq!(ov.drawing_title, "新建急冷油流程");
+    assert_eq!(ov.seed_template, "A2");
+
+    // E01c: place two objects and open Flow trace drawer.
+    for x in [120.0_f64, 240.0_f64] {
+        let _ = app.dispatch_command("PIDINSERT vessel");
+        let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
+            x, 150.0, 0.0,
+        )));
+        app.drive_headless_task(t).unwrap();
+        let t = app.feed_command(crate::command::StepInput::Enter);
+        app.drive_headless_task(t).unwrap();
+    }
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ToggleOverlay(editor::CanvasOverlay::Flow),
+    )));
+    assert!(says(&app, "工艺流路追踪"));
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ToggleOverlay(editor::CanvasOverlay::Flow),
+    )));
+    assert!(!says(&app, "工艺流路追踪"));
+}
+
+#[test]
+fn wave2_a02_custom_symbol_editor_hot_reloads_into_e01() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let before_count = app
+        .pid_symbols
+        .categories()
+        .iter()
+        .map(|c| c.symbols.len())
+        .sum::<usize>();
+
+    let _ = app.show_pid_screen(PidScreen::Editor);
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::OpenAssetSymbols,
+    )));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::AssetSymbols));
+    assert!(app.pid_shell.assets_studio.editor_open);
+    assert!(says(&app, "符号编辑器 · 自定义建库"));
+    render_once(&app);
+
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::DraftNameChanged("高压夹套球阀".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::DraftCategoryChanged("valve".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::DraftPresetChanged(assets_studio::ShapePreset::JacketedBallValve),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::SaveCustomSymbol,
+    )));
+
+    let after_count = app
+        .pid_symbols
+        .categories()
+        .iter()
+        .map(|c| c.symbols.len())
+        .sum::<usize>();
+    assert_eq!(after_count, before_count + 1);
+    assert!(!app.pid_shell.assets_studio.editor_open);
+    assert!(says(&app, "已保存并同步自定义符号"));
+
+    // Return to E01 editor -> hot-reloaded symbol immediately appears in left drawer!
+    let _ = app.show_pid_screen(PidScreen::Editor);
+    assert!(says(&app, "高压夹套球阀"));
     render_once(&app);
 }

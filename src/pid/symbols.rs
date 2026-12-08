@@ -618,6 +618,81 @@ impl SymbolLibrary {
             .unwrap_or_default()
     }
 
+    /// 注册或更新自定义符号并同步双向映射（Wave 2：供 A02 符号编辑器实时热更新）。
+    pub fn upsert_custom_symbol(
+        &mut self,
+        category_id: &str,
+        symbol: SymbolDefinition,
+        types: &[&str],
+    ) -> Result<String, PidError> {
+        if !valid_id(category_id) {
+            return Err(PidError::InvalidId {
+                id: category_id.to_owned(),
+            });
+        }
+        if !valid_id(&symbol.id) {
+            return Err(PidError::InvalidId {
+                id: symbol.id.clone(),
+            });
+        }
+        let name = block_name(category_id, &symbol.id);
+        if symbol.geometry.is_empty() {
+            return Err(PidError::EmptyGeometry { block_name: name });
+        }
+        for geometry in &symbol.geometry {
+            geometry.validate(&name)?;
+        }
+        let mut seen_ports: Vec<&str> = Vec::with_capacity(symbol.ports.len());
+        for port in &symbol.ports {
+            if port.name.is_empty() {
+                return Err(PidError::InvalidId {
+                    id: port.name.clone(),
+                });
+            }
+            if seen_ports.contains(&port.name.as_str()) {
+                return Err(PidError::DuplicatePort {
+                    block_name: name,
+                    port: port.name.clone(),
+                });
+            }
+            seen_ports.push(&port.name);
+        }
+        let Some(cat) = self.categories.iter_mut().find(|c| c.id == category_id) else {
+            return Err(PidError::InvalidId {
+                id: category_id.to_owned(),
+            });
+        };
+        if let Some(existing) = cat.symbols.iter_mut().find(|s| s.id == symbol.id) {
+            *existing = symbol.clone();
+        } else {
+            cat.symbols.push(symbol.clone());
+        }
+        self.symbols.insert(name.clone(), symbol);
+
+        if let Some(old_types) = self.symbol_to_types.remove(&name) {
+            for t in old_types {
+                if let Some(list) = self.type_to_symbols.get_mut(&t) {
+                    list.retain(|b| b != &name);
+                }
+            }
+        }
+        let mut new_types = Vec::new();
+        for &type_code in types {
+            if !type_code.trim().is_empty() && !new_types.iter().any(|x| x == type_code) {
+                let code = type_code.to_owned();
+                new_types.push(code.clone());
+                let reverse = self.type_to_symbols.entry(code).or_default();
+                if !reverse.contains(&name) {
+                    reverse.push(name.clone());
+                }
+            }
+        }
+        if !new_types.is_empty() {
+            self.symbol_to_types.insert(name.clone(), new_types);
+        }
+        Ok(name)
+    }
+
     /// 对每个符号调 `Scene::define_block_raw`，返回生成的块名。
     ///
     /// 幂等：同名块已存在时 `define_block_raw` 直接 return，块数量不变。

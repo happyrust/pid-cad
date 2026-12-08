@@ -218,7 +218,7 @@ pub(crate) fn read_title_block_override(doc: &Document) -> TitleBlockOverride {
     ov
 }
 
-fn store_title_block_override(doc: &mut Document, ov: &TitleBlockOverride) {
+pub(crate) fn store_title_block_override(doc: &mut Document, ov: &TitleBlockOverride) {
     let owner = doc.header.model_space_block_handle;
     doc.ensure_xrecord(owner, TITLEBLOCK_XRECORD_KEY);
     if let Some(rec) = doc.xrecord_mut(owner, TITLEBLOCK_XRECORD_KEY) {

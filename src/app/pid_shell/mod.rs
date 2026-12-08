@@ -429,6 +429,9 @@ pub(in crate::app) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage
     if let Some(props_modal) = batch_convert::props_preview_modal(app) {
         layers.push(props_modal);
     }
+    if let Some(tpl_modal) = editor::template_modal_view(app) {
+        layers.push(tpl_modal);
+    }
     if let Some(palette) = command_palette::view(app) {
         layers.push(palette);
     }

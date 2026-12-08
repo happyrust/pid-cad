@@ -43,8 +43,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use iced::widget::{button, column, container, opaque, row, scrollable, stack, text, text_input, Space};
-use iced::{alignment, font, Background, Border, Color, Element, Fill, Length, Task};
+use iced::widget::{
+    button, checkbox, column, container, opaque, row, scrollable, stack, text, text_input, Space,
+};
+use iced::{alignment, font, Background, Border, Color, Element, Fill, Length, Padding, Task};
 
 use super::{chrome, Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::commands::pidverify::TAG_NAME;
@@ -197,7 +199,7 @@ pub enum CanvasOverlay {
 }
 
 /// What the screen remembers between frames.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct State {
     /// Whether the list of connector kinds is open under its tool.
     pub connector_menu: bool,
@@ -210,6 +212,12 @@ pub struct State {
     pub inspector_tab: InspectorTab,
     /// Active overlay badge on canvas top-right.
     pub active_overlay: Option<CanvasOverlay>,
+    /// E01b 新建标准图幅与参考底图弹窗状态。
+    pub template_modal_open: bool,
+    pub template_size: &'static str,
+    pub template_dwg_no: String,
+    pub template_dwg_title: String,
+    pub template_with_underlay: bool,
     /// The row of the inspector being typed in: the object, the row's id
     /// and the text so far. Enter commits it; it is dropped as soon as the
     /// object is no longer the one selected ([`selection_refreshed`]).
@@ -224,6 +232,28 @@ pub struct State {
     /// Whether the inline modification history panel is currently open inside
     /// the Inspector (#66).
     pub history_open: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            connector_menu: false,
+            dock_collapsed: false,
+            dock_tab: DockTab::Symbols,
+            symbol_query: String::new(),
+            symbol_category: None,
+            inspector_tab: InspectorTab::Properties,
+            active_overlay: None,
+            template_modal_open: false,
+            template_size: "A1",
+            template_dwg_no: String::new(),
+            template_dwg_title: String::new(),
+            template_with_underlay: false,
+            editing: None,
+            paired: RefCell::new(None),
+            history_open: false,
+        }
+    }
 }
 
 /// What the screen's widgets send.
@@ -244,6 +274,14 @@ pub enum Message {
     SetInspectorTab(InspectorTab),
     ToggleOverlay(CanvasOverlay),
     OpenAssetSymbols,
+    OpenTemplateModal,
+    CloseTemplateModal,
+    SetTemplateSize(&'static str),
+    TemplateDwgNoChanged(String),
+    TemplateDwgTitleChanged(String),
+    ToggleTemplateUnderlay(bool),
+    ConfirmCreateFromTemplate,
+    SaveSelectedAsSymbol(Option<String>),
     /// A row of the inspector was typed in.
     FieldInput {
         /// The object the row is of.
@@ -361,6 +399,69 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::OpenAssetSymbols => {
+            super::assets_studio::open_new_symbol_editor(app, None);
+            let _ = app.show_pid_screen(PidScreen::AssetSymbols);
+            Task::none()
+        }
+        Message::OpenTemplateModal => {
+            app.pid_shell.editor.template_modal_open = true;
+            if app.pid_shell.editor.template_size.is_empty() {
+                app.pid_shell.editor.template_size = "A1";
+            }
+            Task::none()
+        }
+        Message::CloseTemplateModal => {
+            app.pid_shell.editor.template_modal_open = false;
+            Task::none()
+        }
+        Message::SetTemplateSize(sz) => {
+            app.pid_shell.editor.template_size = sz;
+            Task::none()
+        }
+        Message::TemplateDwgNoChanged(v) => {
+            app.pid_shell.editor.template_dwg_no = v;
+            Task::none()
+        }
+        Message::TemplateDwgTitleChanged(v) => {
+            app.pid_shell.editor.template_dwg_title = v;
+            Task::none()
+        }
+        Message::ToggleTemplateUnderlay(on) => {
+            app.pid_shell.editor.template_with_underlay = on;
+            Task::none()
+        }
+        Message::ConfirmCreateFromTemplate => {
+            let sz = if app.pid_shell.editor.template_size.is_empty() {
+                "A1"
+            } else {
+                app.pid_shell.editor.template_size
+            };
+            let dwg_no = app.pid_shell.editor.template_dwg_no.trim().to_owned();
+            let dwg_title = app.pid_shell.editor.template_dwg_title.trim().to_owned();
+            let with_underlay = app.pid_shell.editor.template_with_underlay;
+            app.pid_shell.editor.template_modal_open = false;
+
+            let task = app.update(AppMessage::TabNew);
+            let ti = app.active_tab;
+            if ti < app.tabs.len() && !app.tabs[ti].is_start {
+                let ov = super::review::TitleBlockOverride {
+                    drawing_number: dwg_no.clone(),
+                    drawing_title: dwg_title,
+                    seed_template: sz.to_owned(),
+                    ..Default::default()
+                };
+                super::review::store_title_block_override(&mut app.tabs[ti].scene.document, &ov);
+                app.tabs[ti].dirty = true;
+                if with_underlay {
+                    app.command_line.push_info(&format!(
+                        "已按图幅 {sz} 创建图纸，并预留只读参考底图挂载状态。"
+                    ));
+                }
+            }
+            task
+        }
+        Message::SaveSelectedAsSymbol(preset_name) => {
+            super::assets_studio::open_new_symbol_editor(app, preset_name);
             let _ = app.show_pid_screen(PidScreen::AssetSymbols);
             Task::none()
         }
@@ -1120,6 +1221,27 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         include_bytes!("../../../assets/icons/ui/plus.svg"),
         AppMessage::TabNew,
     ));
+    strip = strip.push(PosReport::owned(
+        part("template_modal"),
+        super::style::pid_tooltip(
+            theme,
+            button(
+                container(
+                    text("图幅与底图")
+                        .size(11)
+                        .font(ui(theme, font::Weight::Medium))
+                        .color(ColorToken::TextSecondary.color(theme)),
+                )
+                .padding([3, 8])
+                .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+            )
+            .padding(0)
+            .style(bare)
+            .on_press(send(Message::OpenTemplateModal)),
+            "按标准图幅新建图纸或挂载只读参考底图",
+            iced::widget::tooltip::Position::Bottom,
+        ),
+    ));
     strip = strip.push(chip_btn(
         "open",
         "打开",
@@ -1579,7 +1701,285 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
         .align_x(alignment::Horizontal::Center)
         .align_y(alignment::Vertical::Bottom);
 
-    vec![top_right.into(), bottom_center.into()]
+    let mut out: Vec<Element<'a, AppMessage>> = vec![top_right.into(), bottom_center.into()];
+    if active_ov == Some(CanvasOverlay::Flow) {
+        out.push(flow_trace_drawer(app));
+    }
+    out
+}
+
+/// E01c：按需从底部滑出的 72px 工艺流路追踪抽屉（默认收起，仅开启 Flow 叠加层时渲染）。
+fn flow_trace_drawer<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let radius = NumberToken::RadiusSm.value(theme);
+    let md_radius = NumberToken::RadiusMd.value(theme);
+    let interactive = !app.dialog_is_up();
+
+    let mut nodes_row = row![
+        text("工艺流路追踪")
+            .size(11.5)
+            .font(ui(theme, font::Weight::Semibold))
+            .color(ColorToken::Accent.color(theme)),
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+
+    let mut count = 0usize;
+    if has_drawing(app) {
+        let doc = &app.tabs[app.active_tab].scene.document;
+        for ent in doc.model_space_entities() {
+            let h = ent.common().handle;
+            let Some(author) = PidAuthor::load(doc, h) else {
+                continue;
+            };
+            if count > 0 {
+                nodes_row = nodes_row.push(
+                    text("→")
+                        .size(11)
+                        .color(ColorToken::TextMuted.color(theme)),
+                );
+            }
+            let tag = if author.tag.trim().is_empty() {
+                class_name(&author.type_code)
+                    .unwrap_or(&author.type_code)
+                    .to_owned()
+            } else {
+                author.tag.clone()
+            };
+            nodes_row = nodes_row.push(
+                button(
+                    container(
+                        text(tag)
+                            .size(11)
+                            .font(mono(theme, font::Weight::Semibold))
+                            .color(ColorToken::TextPrimary.color(theme)),
+                    )
+                    .padding([4, 8])
+                    .style(move |_| {
+                        filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
+                    }),
+                )
+                .padding(0)
+                .style(bare)
+                .on_press_maybe(interactive.then(|| send(Message::SelectOutlineHandle(h)))),
+            );
+            count += 1;
+            if count >= 8 {
+                break;
+            }
+        }
+    }
+    if count == 0 {
+        nodes_row = nodes_row.push(
+            text("当前图纸暂无可追踪的工艺连接节点")
+                .size(11.5)
+                .font(ui(theme, font::Weight::Normal))
+                .color(ColorToken::TextMuted.color(theme)),
+        );
+    }
+
+    let drawer = container(
+        row![
+            scrollable(nodes_row)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default(),
+                ))
+                .width(Fill),
+            super::style::pid_tooltip(
+                theme,
+                button(icon(
+                    include_bytes!("../../../assets/icons/ui/close.svg"),
+                    12.0,
+                    theme,
+                    ColorToken::TextSecondary,
+                ))
+                .padding(4)
+                .style(bare)
+                .on_press_maybe(interactive.then(|| send(Message::ToggleOverlay(CanvasOverlay::Flow)))),
+                "收起工艺流路追踪抽屉（Esc）",
+                iced::widget::tooltip::Position::Top,
+            ),
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Length::Fixed(760.0))
+    .height(Length::Fixed(52.0))
+    .padding([0, 14])
+    .align_y(alignment::Vertical::Center)
+    .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::BorderStrong), md_radius));
+
+    container(opaque(drawer))
+        .width(Fill)
+        .height(Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 24.0,
+            bottom: 64.0,
+            left: 24.0,
+        })
+        .align_x(alignment::Horizontal::Center)
+        .align_y(alignment::Vertical::Bottom)
+        .into()
+}
+
+/// E01b 新建标准图纸与只读参考底图弹窗。
+pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
+    let ed = &app.pid_shell.editor;
+    if !ed.template_modal_open {
+        return None;
+    }
+    let theme = app.pid_shell.theme;
+    let radius = NumberToken::RadiusSm.value(theme);
+    let md_radius = NumberToken::RadiusMd.value(theme);
+
+    let mut size_row = row![].spacing(8);
+    for sz in ["A0", "A1", "A2", "A3"] {
+        let active = ed.template_size == sz;
+        size_row = size_row.push(
+            button(
+                container(
+                    text(sz)
+                        .size(12)
+                        .font(mono(
+                            theme,
+                            if active {
+                                font::Weight::Bold
+                            } else {
+                                font::Weight::Normal
+                            },
+                        ))
+                        .color(if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::TextPrimary
+                        }
+                        .color(theme)),
+                )
+                .padding([6, 14])
+                .style(move |_| {
+                    filled(
+                        theme,
+                        if active {
+                            ColorToken::AccentSoft
+                        } else {
+                            ColorToken::BgRaised
+                        },
+                        Some(if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::Border
+                        }),
+                        radius,
+                    )
+                }),
+            )
+            .padding(0)
+            .style(bare)
+            .on_press(send(Message::SetTemplateSize(sz))),
+        );
+    }
+
+    let card = container(
+        column![
+            row![
+                text("新建标准图纸与参考底图")
+                    .size(15)
+                    .font(ui(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                Space::new().width(Fill),
+                button(icon(
+                    include_bytes!("../../../assets/icons/ui/close.svg"),
+                    13.0,
+                    theme,
+                    ColorToken::TextSecondary,
+                ))
+                .padding(4)
+                .style(bare)
+                .on_press(send(Message::CloseTemplateModal)),
+            ]
+            .align_y(alignment::Vertical::Center),
+            text("选择标准图幅")
+                .size(12)
+                .font(ui(theme, font::Weight::Medium))
+                .color(ColorToken::TextSecondary.color(theme)),
+            size_row,
+            text("图纸图号与名称（可选，后续可在图签内补充）")
+                .size(12)
+                .font(ui(theme, font::Weight::Medium))
+                .color(ColorToken::TextSecondary.color(theme)),
+            text_input("图号，例如 PID-1001-01", &ed.template_dwg_no)
+                .size(12.5)
+                .font(ui(theme, font::Weight::Normal))
+                .padding([8, 10])
+                .style(move |g, s| super::style::input_style(theme, g, s))
+                .on_input(|v| send(Message::TemplateDwgNoChanged(v))),
+            text_input("图名，例如 急冷油循环系统", &ed.template_dwg_title)
+                .size(12.5)
+                .font(ui(theme, font::Weight::Normal))
+                .padding([8, 10])
+                .style(move |g, s| super::style::input_style(theme, g, s))
+                .on_input(|v| send(Message::TemplateDwgTitleChanged(v))),
+            checkbox(ed.template_with_underlay)
+                .label("挂载只读参考底图图层（不纳入工程位号识别）")
+                .size(14)
+                .text_size(12)
+                .font(ui(theme, font::Weight::Normal))
+                .on_toggle(|v| send(Message::ToggleTemplateUnderlay(v))),
+            row![
+                Space::new().width(Fill),
+                super::style::action_button(
+                    theme,
+                    "取消",
+                    None,
+                    super::style::ButtonTone::Secondary,
+                    Some(send(Message::CloseTemplateModal)),
+                ),
+                super::style::action_button(
+                    theme,
+                    "创建图纸并进入画布",
+                    Some(include_bytes!("../../../assets/icons/ui/check.svg")),
+                    super::style::ButtonTone::Primary,
+                    Some(send(Message::ConfirmCreateFromTemplate)),
+                ),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fixed(500.0))
+    .padding(20)
+    .style(move |_| {
+        super::style::surface_style(
+            theme,
+            ColorToken::BgPanel,
+            Some(ColorToken::BorderStrong),
+            md_radius,
+        )
+    });
+
+    let overlay = container(
+        stack![
+            button(Space::new().width(Fill).height(Fill))
+                .padding(0)
+                .style(bare)
+                .on_press(send(Message::CloseTemplateModal)),
+            container(card)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(24),
+        ]
+        .width(Fill)
+        .height(Fill),
+    )
+    .width(Fill)
+    .height(Fill)
+    .style(move |_| super::style::modal_backdrop_style(theme));
+
+    Some(PosReport::owned("PID_EDITOR:template_modal".to_owned(), opaque(overlay)).into())
 }
 
 /// Left 244px dock drawer: 元件库 / 图纸图层 / 大纲 + 底部图层快捷条。
@@ -2724,6 +3124,45 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 blocks = blocks.push(hairline(theme));
                 blocks = blocks.push(container(topology).width(Fill).padding(16));
             }
+            let ctx_row = row![
+                super::style::action_button(
+                    theme,
+                    "追踪工艺流路",
+                    None,
+                    super::style::ButtonTone::Secondary,
+                    Some(send(Message::ToggleOverlay(CanvasOverlay::Flow))),
+                ),
+                super::style::action_button(
+                    theme,
+                    "另存为符号",
+                    None,
+                    super::style::ButtonTone::Secondary,
+                    row_editable.then(|| {
+                        let name = if object.tag.trim().is_empty() {
+                            None
+                        } else {
+                            Some(object.tag.clone())
+                        };
+                        send(Message::SaveSelectedAsSymbol(name))
+                    }),
+                ),
+            ]
+            .spacing(8);
+            blocks = blocks.push(hairline(theme));
+            blocks = blocks.push(
+                container(
+                    column![
+                        text("对象上下文操作")
+                            .size(11)
+                            .font(ui(theme, font::Weight::Semibold))
+                            .color(ColorToken::TextMuted.color(theme)),
+                        ctx_row,
+                    ]
+                    .spacing(8),
+                )
+                .width(Fill)
+                .padding(16),
+            );
             scrollable(blocks).height(Fill).into()
         }
     };
