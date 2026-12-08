@@ -1,31 +1,627 @@
-//! 09 位号规则 — screen `tag-rules`; in the design, frame `noGC0` with
-//! its content in `AxA5l`. What the design draws there and where each
-//! piece would come from is in
-//! `docs/plans/2026-11-11-pid-ui-overhaul-map.md`, section 3.9.
-//!
-//! Not implemented: [`VIEW`] is `None`, so the screen is not in the
-//! navigation, cannot be shown, and nothing is drawn for it. The task that
-//! builds it writes `view` in this file, sets [`VIEW`] to `Some(view)` and
-//! gives [`State`] and [`Message`] what the screen needs (see "What a screen
-//! module is" in [`super`]).
+//! 第三工作区「标准与模板」· 工程规则中心（A04）。
+//! 四页签管理项目位号规则、线型色板、校审开关及项目主数据预设；
+//! 校审开关直接作用于 `E04` 工程校审与 `E05` 发布门禁。
 
-use iced::Task;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::ViewFn;
+use iced::widget::{
+    button, checkbox, column, container, row, scrollable, text, text_input, Space,
+};
+use iced::{alignment, font, Element, Fill, Length, Task};
+
+use super::style::{
+    action_button, badge, bare_button, card_style, input_style, panel_style, surface_style,
+    ui_font, ButtonTone,
+};
+use super::{Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::{Message as AppMessage, OpenCADStudio};
+use crate::pid::drc::{builtin_rules, RuleSet, Severity};
+use crate::pid::master_data;
+use crate::pid::type_lib::TypeLib;
+use crate::ui::style::pid_tokens::{ColorToken, NumberToken};
+use crate::ui::wrap_bar::PosReport;
 
-/// What the screen remembers between frames.
-#[derive(Debug, Default)]
-pub struct State {}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuleTab {
+    #[default]
+    TagRules,
+    PipeColors,
+    DrcSwitches,
+    MasterData,
+}
 
-/// What the screen's widgets send.
+impl RuleTab {
+    pub const ALL: [RuleTab; 4] = [
+        RuleTab::TagRules,
+        RuleTab::PipeColors,
+        RuleTab::DrcSwitches,
+        RuleTab::MasterData,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TagRules => "位号规则",
+            Self::PipeColors => "线型色板",
+            Self::DrcSwitches => "校审开关",
+            Self::MasterData => "主数据与预设",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct State {
+    pub active_tab: RuleTab,
+    pub selected_type: String,
+    pub rule_query: String,
+    pub disabled_rules: BTreeSet<String>,
+    pub tag_start_override: BTreeMap<String, i64>,
+    pub tag_step_override: BTreeMap<String, i64>,
+    pub notice: Option<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            active_tab: RuleTab::TagRules,
+            selected_type: "EQUIPMENT".to_owned(),
+            rule_query: String::new(),
+            disabled_rules: BTreeSet::new(),
+            tag_start_override: BTreeMap::new(),
+            tag_step_override: BTreeMap::new(),
+            notice: None,
+        }
+    }
+}
+
+impl State {
+    /// 生成带用户启停开关的生效工程校审规则集，供 `E04` 与 `E05` 统一调用。
+    pub(crate) fn effective_ruleset(&self) -> RuleSet {
+        let mut set = builtin_rules::builtin();
+        for rule in &mut set.rules {
+            if self.disabled_rules.contains(&rule.id) {
+                rule.enabled = false;
+            }
+        }
+        set
+    }
+}
+
 #[derive(Debug, Clone)]
-pub enum Message {}
+pub enum Message {
+    SwitchTab(RuleTab),
+    SelectType(String),
+    QueryChanged(String),
+    ToggleRule { id: String, enabled: bool },
+    BumpTagStart { type_code: String, delta: i64 },
+    BumpTagStep { type_code: String, delta: i64 },
+    ResetDefaults,
+    GoToValidation,
+}
 
-/// The function that draws the screen: none yet.
-pub(crate) const VIEW: Option<ViewFn> = None;
+fn send(msg: Message) -> AppMessage {
+    AppMessage::PidShell(ShellMessage::TagRules(msg))
+}
 
-/// Take one of the screen's messages.
-pub(crate) fn update(_app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
-    match message {}
+pub(crate) const VIEW: Option<ViewFn> = Some(view);
+
+/// 从 `E04` 工程校审带上下文直达「校审开关」页签。
+pub(crate) fn open_drc_switches(app: &mut OpenCADStudio) {
+    app.pid_shell.tag_rules.active_tab = RuleTab::DrcSwitches;
+    app.pid_shell.tag_rules.notice = None;
+    let _ = app.show_pid_screen(PidScreen::AssetRules);
+}
+
+pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    match message {
+        Message::SwitchTab(tab) => {
+            app.pid_shell.tag_rules.active_tab = tab;
+            app.pid_shell.tag_rules.notice = None;
+            Task::none()
+        }
+        Message::SelectType(code) => {
+            app.pid_shell.tag_rules.selected_type = code;
+            Task::none()
+        }
+        Message::QueryChanged(q) => {
+            app.pid_shell.tag_rules.rule_query = q;
+            Task::none()
+        }
+        Message::ToggleRule { id, enabled } => {
+            let st = &mut app.pid_shell.tag_rules;
+            if enabled {
+                st.disabled_rules.remove(&id);
+                st.notice = Some(format!("已启用检查项 {id}，返回「工程校审」将按新配置重算。"));
+            } else {
+                st.disabled_rules.insert(id.clone());
+                st.notice = Some(format!("已停用检查项 {id}，返回「工程校审」将按新配置重算。"));
+            }
+            Task::none()
+        }
+        Message::BumpTagStart { type_code, delta } => {
+            let st = &mut app.pid_shell.tag_rules;
+            let base = st.tag_start_override.get(&type_code).copied().unwrap_or(101);
+            let next = (base + delta).max(1);
+            st.tag_start_override.insert(type_code.clone(), next);
+            st.notice = Some(format!("类型「{type_code}」起始序号已调整为 {next}。"));
+            Task::none()
+        }
+        Message::BumpTagStep { type_code, delta } => {
+            let st = &mut app.pid_shell.tag_rules;
+            let base = st.tag_step_override.get(&type_code).copied().unwrap_or(1);
+            let next = (base + delta).clamp(1, 20);
+            st.tag_step_override.insert(type_code.clone(), next);
+            st.notice = Some(format!("类型「{type_code}」编号步长已调整为 {next}。"));
+            Task::none()
+        }
+        Message::ResetDefaults => {
+            let st = &mut app.pid_shell.tag_rules;
+            st.disabled_rules.clear();
+            st.tag_start_override.clear();
+            st.tag_step_override.clear();
+            st.notice = Some("已恢复全库默认规则配置与校审开关。".to_owned());
+            Task::none()
+        }
+        Message::GoToValidation => {
+            super::validation::run_check_now(app);
+            let _ = app.show_pid_screen(PidScreen::Validation);
+            Task::none()
+        }
+    }
+}
+
+pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let st = &app.pid_shell.tag_rules;
+    let radius = NumberToken::RadiusSm.value(theme);
+
+    let mut tabs_row = row![].spacing(6);
+    for tab in RuleTab::ALL {
+        let active = st.active_tab == tab;
+        tabs_row = tabs_row.push(
+            button(
+                container(
+                    text(tab.label())
+                        .size(12)
+                        .font(ui_font(
+                            theme,
+                            if active {
+                                font::Weight::Semibold
+                            } else {
+                                font::Weight::Normal
+                            },
+                        ))
+                        .color(if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::TextSecondary
+                        }
+                        .color(theme)),
+                )
+                .padding([6, 12])
+                .style(move |_| {
+                    surface_style(
+                        theme,
+                        if active {
+                            ColorToken::AccentSoft
+                        } else {
+                            ColorToken::BgRaised
+                        },
+                        Some(if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::Border
+                        }),
+                        radius,
+                    )
+                }),
+            )
+            .padding(0)
+            .style(bare_button)
+            .on_press(send(Message::SwitchTab(tab))),
+        );
+    }
+
+    let header = container(
+        row![
+            column![
+                text("工程规则中心")
+                    .size(18)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextPrimary.color(theme)),
+                text("集中管理位号格式、管线色板、工程校审规则与项目主数据")
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            ]
+            .spacing(3),
+            Space::new().width(Fill),
+            tabs_row,
+            action_button(
+                theme,
+                "恢复默认规则",
+                None,
+                ButtonTone::Secondary,
+                Some(send(Message::ResetDefaults)),
+            ),
+            action_button(
+                theme,
+                "前往工程校审 →",
+                Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
+                ButtonTone::Primary,
+                Some(send(Message::GoToValidation)),
+            ),
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([14, 24])
+    .style(move |_| panel_style(theme));
+
+    let body: Element<'_, AppMessage> = match st.active_tab {
+        RuleTab::TagRules => tag_rules_tab(theme, st),
+        RuleTab::PipeColors => pipe_colors_tab(theme),
+        RuleTab::DrcSwitches => drc_switches_tab(theme, st),
+        RuleTab::MasterData => master_data_tab(theme),
+    };
+
+    let mut content = column![].spacing(14).padding(24).width(Fill);
+    if let Some(ref msg) = st.notice {
+        content = content.push(
+            container(
+                text(msg)
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(ColorToken::Success.color(theme)),
+            )
+            .width(Fill)
+            .padding([10, 14])
+            .style(move |_| card_style(theme, ColorToken::SuccessSoft, ColorToken::Success)),
+        );
+    }
+    content = content.push(body);
+
+    PosReport::owned(
+        "PID_ASSETS:rules".to_owned(),
+        column![header, scrollable(content).width(Fill).height(Fill)]
+            .width(Fill)
+            .height(Fill),
+    )
+    .into()
+}
+
+fn tag_rules_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) -> Element<'a, AppMessage> {
+    let lib = TypeLib::embedded();
+    let mut rows = column![].spacing(10).width(Fill);
+    let mut nodes: Vec<_> = lib.types().collect();
+    nodes.sort_by(|a, b| a.type_code.cmp(&b.type_code));
+
+    for node in nodes {
+        let resolved = lib.resolve_tag_rule(&node.type_code);
+        let (pattern, def_start, def_step, source) = match resolved {
+            Some((rule, from)) => (rule.pattern, rule.start.max(1), rule.step.max(1), from),
+            None => ("{PREFIX}-{SEQ:3}".to_owned(), 101, 1, node.type_code.clone()),
+        };
+        let cur_start = st
+            .tag_start_override
+            .get(&node.type_code)
+            .copied()
+            .unwrap_or(def_start);
+        let cur_step = st
+            .tag_step_override
+            .get(&node.type_code)
+            .copied()
+            .unwrap_or(def_step);
+        let active = st.selected_type == node.type_code;
+        let code_sel = node.type_code.clone();
+        let code_s_dec = node.type_code.clone();
+        let code_s_inc = node.type_code.clone();
+        let code_st_dec = node.type_code.clone();
+        let code_st_inc = node.type_code.clone();
+        let title_str = if node.label.is_empty() {
+            node.type_code.clone()
+        } else {
+            format!("{} ({})", node.label, node.type_code)
+        };
+
+        rows = rows.push(
+            button(
+                container(
+                    row![
+                        column![
+                            text(title_str)
+                                .size(13)
+                                .font(ui_font(theme, font::Weight::Semibold))
+                                .color(ColorToken::TextPrimary.color(theme)),
+                            text(format!("拼装模板：{pattern} · 规则继承自 {source}"))
+                                .size(11.5)
+                                .font(ui_font(theme, font::Weight::Normal))
+                                .color(ColorToken::TextSecondary.color(theme)),
+                        ]
+                        .spacing(3)
+                        .width(Fill),
+                        row![
+                            badge(
+                                theme,
+                                format!("起始 {cur_start}"),
+                                ColorToken::Accent,
+                                ColorToken::AccentSoft,
+                                false,
+                            ),
+                            action_button(
+                                theme,
+                                "-",
+                                None,
+                                ButtonTone::Subtle,
+                                Some(send(Message::BumpTagStart {
+                                    type_code: code_s_dec,
+                                    delta: -10,
+                                })),
+                            ),
+                            action_button(
+                                theme,
+                                "+",
+                                None,
+                                ButtonTone::Subtle,
+                                Some(send(Message::BumpTagStart {
+                                    type_code: code_s_inc,
+                                    delta: 10,
+                                })),
+                            ),
+                            badge(
+                                theme,
+                                format!("步长 {cur_step}"),
+                                ColorToken::TextSecondary,
+                                ColorToken::BgRaised,
+                                false,
+                            ),
+                            action_button(
+                                theme,
+                                "-1",
+                                None,
+                                ButtonTone::Subtle,
+                                Some(send(Message::BumpTagStep {
+                                    type_code: code_st_dec,
+                                    delta: -1,
+                                })),
+                            ),
+                            action_button(
+                                theme,
+                                "+1",
+                                None,
+                                ButtonTone::Subtle,
+                                Some(send(Message::BumpTagStep {
+                                    type_code: code_st_inc,
+                                    delta: 1,
+                                })),
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(alignment::Vertical::Center),
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .padding([12, 16])
+                .style(move |_| {
+                    card_style(
+                        theme,
+                        ColorToken::BgPanel,
+                        if active {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::Border
+                        },
+                    )
+                }),
+            )
+            .width(Fill)
+            .padding(0)
+            .style(bare_button)
+            .on_press(send(Message::SelectType(code_sel))),
+        );
+    }
+    rows.into()
+}
+
+fn pipe_colors_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme) -> Element<'a, AppMessage> {
+    let entries = [
+        ("主工艺管线", "常规工艺介质主管道，标准粗线宽呈现", ColorToken::LineProcess),
+        ("辅助与公用工程线", "冷却水、蒸汽、氮气、压缩空气等公用介质", ColorToken::Success),
+        ("仪表与信号回路线", "控制信号、联锁虚线、调节阀控制信号", ColorToken::LineSignal),
+        ("高亮选中与连通追踪", "流路分析或选中对象在深浅双主题下的高亮轮廓", ColorToken::Accent),
+    ];
+    let mut col = column![].spacing(10).width(Fill);
+    for (name, desc, tok) in entries {
+        col = col.push(
+            container(
+                row![
+                    container(Space::new().width(42).height(8))
+                        .padding(2)
+                        .style(move |_| surface_style(theme, tok, None, 4.0)),
+                    column![
+                        text(name)
+                            .size(13)
+                            .font(ui_font(theme, font::Weight::Semibold))
+                            .color(ColorToken::TextPrimary.color(theme)),
+                        text(desc)
+                            .size(11.5)
+                            .font(ui_font(theme, font::Weight::Normal))
+                            .color(ColorToken::TextSecondary.color(theme)),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                    badge(theme, "自动随主题适配", ColorToken::Success, ColorToken::SuccessSoft, false),
+                ]
+                .spacing(14)
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([14, 18])
+            .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border)),
+        );
+    }
+    col.into()
+}
+
+fn drc_switches_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) -> Element<'a, AppMessage> {
+    let ruleset = st.effective_ruleset();
+    let q = st.rule_query.trim().to_ascii_lowercase();
+    let total = ruleset.rules.len();
+    let enabled_count = ruleset
+        .rules
+        .iter()
+        .filter(|r| ruleset.is_enabled(r))
+        .count();
+
+    let search = container(
+        row![
+            text_input("按规则编号或名称检索工程校审规则…", &st.rule_query)
+                .size(12)
+                .padding([7, 10])
+                .style(move |general, status| input_style(theme, general, status))
+                .on_input(|v| send(Message::QueryChanged(v)))
+                .width(Length::Fixed(340.0)),
+            Space::new().width(Fill),
+            badge(
+                theme,
+                format!("已启用 {enabled_count} / 共 {total} 条"),
+                ColorToken::Accent,
+                ColorToken::AccentSoft,
+                false,
+            ),
+        ]
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding([12, 16])
+    .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
+
+    let mut list = column![search].spacing(10).width(Fill);
+    for rule in &ruleset.rules {
+        if !q.is_empty()
+            && !rule.id.to_ascii_lowercase().contains(&q)
+            && !rule.name.to_ascii_lowercase().contains(&q)
+            && !rule.set.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let is_on = !st.disabled_rules.contains(&rule.id);
+        let rule_id = rule.id.clone();
+        let (sev_label, sev_fg, sev_bg) = match rule.severity {
+            Severity::Error => ("严重阻断", ColorToken::Danger, ColorToken::DangerSoft),
+            Severity::Warning => ("一般警告", ColorToken::Amber, ColorToken::AmberSoft),
+            Severity::Info => ("检查提示", ColorToken::TextSecondary, ColorToken::BgRaised),
+        };
+        list = list.push(
+            container(
+                row![
+                    checkbox(is_on)
+                        .label(format!("{} · {}", rule.id, rule.name))
+                        .size(15)
+                        .text_size(12.5)
+                        .font(ui_font(theme, font::Weight::Medium))
+                        .on_toggle(move |v| send(Message::ToggleRule {
+                            id: rule_id.clone(),
+                            enabled: v,
+                        })),
+                    Space::new().width(Fill),
+                    badge(theme, rule.set.clone(), ColorToken::TextMuted, ColorToken::BgRaised, false),
+                    badge(theme, sev_label, sev_fg, sev_bg, false),
+                ]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([10, 14])
+            .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border)),
+        );
+    }
+    list.into()
+}
+
+fn master_data_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme) -> Element<'a, AppMessage> {
+    let md = master_data::defaults("HG/T 20519");
+    let dn_list = md
+        .nominal_diameters
+        .iter()
+        .take(12)
+        .map(|d| d.label.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let pipes = md
+        .pipe_classes
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let insul = md
+        .insulation_classes
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let fluids = md
+        .fluid_codes
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+
+    let section = |title: &'static str, body: String, count: usize| {
+        container(
+            column![
+                row![
+                    text(title)
+                        .size(13)
+                        .font(ui_font(theme, font::Weight::Semibold))
+                        .color(ColorToken::TextPrimary.color(theme)),
+                    Space::new().width(Fill),
+                    badge(
+                        theme,
+                        format!("{count} 项"),
+                        ColorToken::Accent,
+                        ColorToken::AccentSoft,
+                        false,
+                    ),
+                ]
+                .align_y(alignment::Vertical::Center),
+                text(body)
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.color(theme)),
+            ]
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding([14, 18])
+        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border))
+    };
+
+    column![
+        section(
+            "公称直径系列（HG/T 20519 默认序列）",
+            dn_list,
+            md.nominal_diameters.len(),
+        ),
+        section(
+            "管道等级表",
+            if pipes.is_empty() { "内置基准等级序列" .to_owned() } else { pipes },
+            md.pipe_classes.len(),
+        ),
+        section(
+            "绝热与伴热等级",
+            if insul.is_empty() { "内置常规保温/保冷/伴热分类".to_owned() } else { insul },
+            md.insulation_classes.len(),
+        ),
+        section(
+            "工艺流体介质代号",
+            if fluids.is_empty() { "内置工艺与公用流体介质".to_owned() } else { fluids },
+            md.fluid_codes.len(),
+        ),
+    ]
+    .spacing(12)
+    .width(Fill)
+    .into()
 }

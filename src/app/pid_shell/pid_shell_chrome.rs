@@ -302,7 +302,9 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
         }
     }
     assert!(says(&app, WINDOW, "绘图编辑"));
-    assert!(says(&app, WINDOW, "阶段二"));
+    assert!(says(&app, WINDOW, "批量属性"));
+    assert!(says(&app, WINDOW, "工程校审"));
+    assert!(says(&app, WINDOW, "清册与移交"));
 
     // 2. Convert workspace lists the 3 Phase-1 screens.
     assert!(app.show_pid_screen(PidScreen::BatchConvert));
@@ -481,10 +483,16 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
     app.collab.user_id = "wang".to_owned();
     let at = drawn(&app, WINDOW);
 
-    // Clicking a Phase-2 placeholder nav item does not navigate away from Editor.
+    // Clicking a Wave-3 Phase-2 nav item switches to that screen cleanly, then return to Editor.
     let props_entry = at[&chrome::nav_bounds_id(PidScreen::Properties)].center();
     let published = pointer(&mut app, WINDOW, &click(props_entry));
-    assert!(published.is_empty(), "disabled nav item does not fire");
+    assert_eq!(published, ["PidShell(Show(Properties))"]);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Properties));
+    let at_props = drawn(&app, WINDOW);
+    let editor_entry = at_props[&chrome::nav_bounds_id(PidScreen::Editor)].center();
+    let published = pointer(&mut app, WINDOW, &click(editor_entry));
+    assert_eq!(published, ["PidShell(Show(Editor))"]);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
 
     // Workspace pill switches to Convert workspace and back to Edit.
     let ws_convert = at["PID_CHROME:ws:convert"].center();

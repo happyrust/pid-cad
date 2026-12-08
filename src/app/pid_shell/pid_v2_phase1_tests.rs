@@ -569,6 +569,34 @@ fn wave0_ui_copy_has_no_banned_internal_jargon() {
         assets_studio::Message::OpenNewSymbol,
     )));
     assert_clean(&app, "A02");
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::CloseEditor,
+    )));
+
+    let _ = app.show_pid_screen(PidScreen::AssetFrames);
+    assert_clean(&app, "A03");
+
+    let _ = app.show_pid_screen(PidScreen::AssetRules);
+    for tab in [
+        tag_rules::RuleTab::TagRules,
+        tag_rules::RuleTab::PipeColors,
+        tag_rules::RuleTab::DrcSwitches,
+        tag_rules::RuleTab::MasterData,
+    ] {
+        let _ = app.update(AppMessage::PidShell(Message::TagRules(
+            tag_rules::Message::SwitchTab(tab),
+        )));
+        assert_clean(&app, &format!("A04:{:?}", tab));
+    }
+
+    let _ = app.show_pid_screen(PidScreen::Properties);
+    assert_clean(&app, "E03");
+
+    let _ = app.show_pid_screen(PidScreen::Validation);
+    assert_clean(&app, "E04");
+
+    let _ = app.show_pid_screen(PidScreen::Deliverables);
+    assert_clean(&app, "E05");
 }
 
 #[test]
@@ -812,5 +840,159 @@ fn wave2_a02_custom_symbol_editor_hot_reloads_into_e01() {
     // Return to E01 editor -> hot-reloaded symbol immediately appears in left drawer!
     let _ = app.show_pid_screen(PidScreen::Editor);
     assert!(says(&app, "高压夹套球阀"));
+    render_once(&app);
+}
+
+#[test]
+fn wave3_a03_frame_template_syncs_to_e01b_and_a04_rule_switch_drives_e04() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+
+    // A03: configure frame template and sync to E01b.
+    assert!(app.show_pid_screen(PidScreen::AssetFrames));
+    let _ = app.update(AppMessage::PidShell(Message::AssetFrames(
+        asset_frames::Message::SelectSize("A0"),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetFrames(
+        asset_frames::Message::DwgNoChanged("PID-9001".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetFrames(
+        asset_frames::Message::DwgTitleChanged("全厂核心工艺区".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::AssetFrames(
+        asset_frames::Message::SaveAndSync,
+    )));
+    assert!(says(&app, "已保存 A0 图框与标题栏模板"));
+    assert_eq!(app.pid_shell.editor.template_size, "A0");
+    assert_eq!(app.pid_shell.editor.template_dwg_no, "PID-9001");
+    assert_eq!(app.pid_shell.editor.template_dwg_title, "全厂核心工艺区");
+    render_once(&app);
+
+    // A04: toggle a rule off and verify E04 ruleset reflects it.
+    assert!(app.show_pid_screen(PidScreen::AssetRules));
+    assert!(says(&app, "工程规则中心"));
+    let _ = app.update(AppMessage::PidShell(Message::TagRules(
+        tag_rules::Message::SwitchTab(tag_rules::RuleTab::DrcSwitches),
+    )));
+    let first_rule_id = crate::pid::drc::builtin_rules::builtin()
+        .rules
+        .first()
+        .map(|r| r.id.clone())
+        .unwrap();
+    let _ = app.update(AppMessage::PidShell(Message::TagRules(
+        tag_rules::Message::ToggleRule {
+            id: first_rule_id.clone(),
+            enabled: false,
+        },
+    )));
+    let eff = app.pid_shell.tag_rules.effective_ruleset();
+    assert!(!eff.rule(&first_rule_id).unwrap().enabled);
+    render_once(&app);
+
+    // Jump directly to E04 Validation via A04 CTA.
+    let _ = app.update(AppMessage::PidShell(Message::TagRules(
+        tag_rules::Message::GoToValidation,
+    )));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Validation));
+    assert!(says(&app, "工程校审"));
+    render_once(&app);
+}
+
+#[test]
+fn wave3_e03_batch_property_edit_preview_apply_and_undo() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+
+    let _ = app.show_pid_screen(PidScreen::Editor);
+    let _ = app.dispatch_command("PIDINSERT vessel");
+    let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
+        100.0, 120.0, 0.0,
+    )));
+    app.drive_headless_task(t).unwrap();
+    let t = app.feed_command(crate::command::StepInput::Enter);
+    app.drive_headless_task(t).unwrap();
+
+    assert!(app.show_pid_screen(PidScreen::Properties));
+    assert!(says(&app, "批量属性"));
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::ToggleSelectAll,
+    )));
+    assert!(!app.pid_shell.properties.selected.is_empty());
+
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::ValueChanged("重油反应塔".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::TogglePreview(true),
+    )));
+    assert!(says(&app, "改前影响预览"));
+
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::ApplyBatch,
+    )));
+    assert!(says(&app, "批量更新为「重油反应塔」"));
+    assert!(says(&app, "重油反应塔"));
+
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::UndoLastBatch,
+    )));
+    assert!(says(&app, "已整批撤回"));
+    render_once(&app);
+}
+
+#[test]
+fn wave3_e04_drc_check_waiver_and_e05_deliverables_gate() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+
+    let _ = app.show_pid_screen(PidScreen::Editor);
+    let _ = app.dispatch_command("PIDINSERT pump");
+    let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
+        180.0, 140.0, 0.0,
+    )));
+    app.drive_headless_task(t).unwrap();
+    let t = app.feed_command(crate::command::StepInput::Enter);
+    app.drive_headless_task(t).unwrap();
+
+    // E04 runs check automatically on entry.
+    assert!(app.show_pid_screen(PidScreen::Validation));
+    let report = app
+        .pid_shell
+        .validation
+        .last_report
+        .clone()
+        .expect("E04 validation report populated");
+    if let Some(warn_item) = report
+        .results
+        .iter()
+        .find(|r| r.severity != crate::pid::drc::Severity::Error)
+    {
+        let _ = app.update(AppMessage::PidShell(Message::Validation(
+            validation::Message::BeginWaive {
+                rule_id: warn_item.rule_id.clone(),
+                object_key: warn_item.object_key.clone(),
+            },
+        )));
+        let _ = app.update(AppMessage::PidShell(Message::Validation(
+            validation::Message::WaiverReasonChanged("工艺试车阶段暂保留预留口".to_owned()),
+        )));
+        let _ = app.update(AppMessage::PidShell(Message::Validation(
+            validation::Message::SubmitWaiver,
+        )));
+        assert!(says(&app, "已登记规则"));
+        assert!(!crate::pid::drc::waivers(&app.tabs[app.active_tab].scene.document).is_empty());
+    }
+
+    // E05 Deliverables renders all catalogs and enforces gate.
+    assert!(app.show_pid_screen(PidScreen::Deliverables));
+    assert!(says(&app, "清册与移交"));
+    assert!(says(&app, "01 设备清册"));
+    assert!(says(&app, "S4 合规校审签核底稿"));
+    let _ = app.update(AppMessage::PidShell(Message::Bom(
+        bom::Message::SelectCatalog("01"),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Bom(
+        bom::Message::DeliverPackage,
+    )));
     render_once(&app);
 }

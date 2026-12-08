@@ -1,5 +1,6 @@
 //! 智能 P&ID 平台 v2.2 外壳与三工作区调度（基于 `docs/pid-platform/design/pid-studio-v2.pen`）。
 
+pub mod asset_frames;
 pub mod assets_studio;
 pub mod batch_convert;
 pub mod canvas;
@@ -221,11 +222,11 @@ impl PidScreen {
             PidScreen::SppidFiles => Some(sppid_files::view),
             PidScreen::Editor => editor::VIEW,
             PidScreen::AssetSymbols => Some(assets_studio::view),
-            PidScreen::Properties
-            | PidScreen::Validation
-            | PidScreen::Deliverables
-            | PidScreen::AssetFrames
-            | PidScreen::AssetRules => None,
+            PidScreen::Properties => properties::VIEW,
+            PidScreen::Validation => validation::VIEW,
+            PidScreen::Deliverables => bom::VIEW,
+            PidScreen::AssetFrames => asset_frames::VIEW,
+            PidScreen::AssetRules => tag_rules::VIEW,
         }
     }
 
@@ -255,6 +256,7 @@ pub struct PidShell {
     pub last_assets_screen: Option<PidScreen>,
     /// 手动展开/收起左侧导航覆盖（`None` 时按界面自动进入 `Rail 48` / `Nav 200`）。
     pub nav_expanded_override: Option<bool>,
+    pub asset_frames: asset_frames::State,
     pub assets_studio: assets_studio::State,
     pub batch_convert: batch_convert::State,
     pub review: review::State,
@@ -387,6 +389,7 @@ pub enum Message {
     SwitchWorkspace(PidWorkspace),
     ToggleNavRail,
     ToggleTheme,
+    AssetFrames(asset_frames::Message),
     AssetsStudio(assets_studio::Message),
     BatchConvert(batch_convert::Message),
     Review(review::Message),
@@ -539,6 +542,7 @@ impl OpenCADStudio {
                 }
                 Task::none()
             }
+            Message::AssetFrames(m) => asset_frames::update(self, m),
             Message::AssetsStudio(m) => assets_studio::update(self, m),
             Message::ToggleTheme => {
                 let next = match self.pid_shell.theme {
@@ -596,6 +600,9 @@ impl OpenCADStudio {
             && self.tabs.get(self.active_tab).is_some_and(|t| t.is_start)
         {
             let _ = self.update(AppMessage::TabNew);
+        }
+        if screen == PidScreen::Validation && self.pid_shell.validation.last_report.is_none() {
+            validation::run_check_now(self);
         }
         if let Some((width, height)) = self.pid_shell.window() {
             let _ = self.update(AppMessage::WindowResized(width, height));

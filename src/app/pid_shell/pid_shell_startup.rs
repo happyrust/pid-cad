@@ -565,16 +565,7 @@ fn the_call_example_of_the_module_docs_runs() {
 fn pid_shell_ui3_backup_screen_is_registered_in_nav_and_draws_its_frame() {
     let _one = crate::headless_ui_lock();
     let listed: Vec<PidScreen> = nav().collect();
-    assert_eq!(
-        listed,
-        [
-            PidScreen::BatchConvert,
-            PidScreen::Review,
-            PidScreen::SppidFiles,
-            PidScreen::Editor,
-            PidScreen::AssetSymbols,
-        ]
-    );
+    assert_eq!(listed, PidScreen::ALL);
     assert_eq!(PidScreen::SppidFiles.id(), "sppid-files");
     assert_eq!(PidScreen::SppidFiles.title(), "SPPID 文件");
     assert_eq!(PidScreen::SppidFiles.group(), PidWorkspace::Convert);
