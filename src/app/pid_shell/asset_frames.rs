@@ -2,13 +2,14 @@
 //! 支持标准图幅（A0–A3）预览与标题栏字段绑定，保存后热同步至 `E01b` 新建图纸与 `S04` 图签校验。
 
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, text, text_input, Space,
+    button, checkbox, column, container, row, scrollable, text, text_input, tooltip::Position,
+    Space,
 };
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
-    action_button, badge, bare_button, card_style, input_style, panel_style, surface_style,
-    ui_font, ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, panel_style, pid_tooltip,
+    surface_style, ui_font, ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -165,19 +166,29 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ]
             .spacing(3),
             Space::new().width(Fill),
-            action_button(
+            pid_tooltip(
                 theme,
-                "返回编辑器",
-                Some(include_bytes!("../../../assets/icons/ui/arrow_long_right.svg")),
-                ButtonTone::Secondary,
-                Some(send(Message::GoToEditor)),
+                action_button(
+                    theme,
+                    "返回编辑器",
+                    Some(include_bytes!("../../../assets/icons/ui/arrow_long_right.svg")),
+                    ButtonTone::Secondary,
+                    Some(send(Message::GoToEditor)),
+                ),
+                "返回绘图编辑器主画布",
+                Position::Bottom,
             ),
-            action_button(
+            pid_tooltip(
                 theme,
-                "保存并同步模板",
-                Some(include_bytes!("../../../assets/icons/ui/save.svg")),
-                ButtonTone::Primary,
-                Some(send(Message::SaveAndSync)),
+                action_button(
+                    theme,
+                    "保存并同步模板",
+                    Some(include_bytes!("../../../assets/icons/ui/save.svg")),
+                    ButtonTone::Primary,
+                    Some(send(Message::SaveAndSync)),
+                ),
+                "保存标准图幅与标题栏绑定并实时同步至新建图纸弹窗",
+                Position::Bottom,
             ),
         ]
         .spacing(12)

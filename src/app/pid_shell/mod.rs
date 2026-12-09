@@ -129,17 +129,17 @@ pub enum PidScreen {
     SppidFiles,
     /// E01/E01c P&ID 编辑器.
     Editor,
-    /// E03 批量属性（阶段二占位）.
+    /// E03 批量属性.
     Properties,
-    /// E04 工程校审（阶段二占位）.
+    /// E04 工程校审.
     Validation,
-    /// E05 清册与移交（阶段二占位）.
+    /// E05 清册与移交.
     Deliverables,
     /// A01/A02 元件库与建库.
     AssetSymbols,
-    /// A03 图框与标题栏（占位）.
+    /// A03 图框与标题栏.
     AssetFrames,
-    /// A04 工程规则（占位）.
+    /// A04 工程规则中心.
     AssetRules,
 }
 
@@ -601,7 +601,7 @@ impl OpenCADStudio {
         {
             let _ = self.update(AppMessage::TabNew);
         }
-        if screen == PidScreen::Validation && self.pid_shell.validation.last_report.is_none() {
+        if screen == PidScreen::Validation {
             validation::run_check_now(self);
         }
         if let Some((width, height)) = self.pid_shell.window() {

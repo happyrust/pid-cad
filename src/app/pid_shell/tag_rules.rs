@@ -5,13 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, text, text_input, Space,
+    button, checkbox, column, container, row, scrollable, text, text_input, tooltip::Position,
+    Space,
 };
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
-    action_button, badge, bare_button, card_style, input_style, panel_style, surface_style,
-    ui_font, ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, panel_style, pid_tooltip,
+    surface_style, ui_font, ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -84,6 +85,34 @@ impl State {
         }
         set
     }
+
+    /// 读取供 `E03` 批量重编号使用的类别起始序号与步长，优先取当前规则中心调整值。
+    pub(crate) fn renum_defaults(&self, cat: super::properties::CategoryFilter) -> (i64, i64) {
+        let type_code = match cat {
+            super::properties::CategoryFilter::All | super::properties::CategoryFilter::Equipment => {
+                "EQUIPMENT"
+            }
+            super::properties::CategoryFilter::Valve => "VALVE",
+            super::properties::CategoryFilter::Instrument => "INSTRUMENT",
+            super::properties::CategoryFilter::Pipe => "PIPE_LINE",
+        };
+        let lib = TypeLib::embedded();
+        let (lib_start, lib_step) = match lib.resolve_tag_rule(type_code) {
+            Some((rule, _)) => (rule.start.max(1), rule.step.max(1)),
+            None => (101, 1),
+        };
+        let start = self
+            .tag_start_override
+            .get(type_code)
+            .copied()
+            .unwrap_or(lib_start);
+        let step = self
+            .tag_step_override
+            .get(type_code)
+            .copied()
+            .unwrap_or(lib_step);
+        (start, step)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -138,19 +167,52 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::BumpTagStart { type_code, delta } => {
-            let st = &mut app.pid_shell.tag_rules;
-            let base = st.tag_start_override.get(&type_code).copied().unwrap_or(101);
-            let next = (base + delta).max(1);
-            st.tag_start_override.insert(type_code.clone(), next);
-            st.notice = Some(format!("类型「{type_code}」起始序号已调整为 {next}。"));
+            let (next, _) = {
+                let st = &mut app.pid_shell.tag_rules;
+                let base = st.tag_start_override.get(&type_code).copied().unwrap_or(101);
+                let next = (base + delta).max(1);
+                st.tag_start_override.insert(type_code.clone(), next);
+                st.notice = Some(format!(
+                    "类型「{type_code}」起始序号已调整为 {next}，已同步至批量重编号默认值。"
+                ));
+                (next, ())
+            };
+            let props_cat = app.pid_shell.properties.category;
+            let (synced_start, _) = app.pid_shell.tag_rules.renum_defaults(props_cat);
+            if type_code == "EQUIPMENT"
+                || matches!(
+                    (props_cat, type_code.as_str()),
+                    (super::properties::CategoryFilter::Valve, "VALVE")
+                        | (super::properties::CategoryFilter::Instrument, "INSTRUMENT")
+                        | (super::properties::CategoryFilter::Pipe, "PIPE_LINE")
+                )
+            {
+                app.pid_shell.properties.renum_start = next.max(synced_start.min(next));
+            }
             Task::none()
         }
         Message::BumpTagStep { type_code, delta } => {
-            let st = &mut app.pid_shell.tag_rules;
-            let base = st.tag_step_override.get(&type_code).copied().unwrap_or(1);
-            let next = (base + delta).clamp(1, 20);
-            st.tag_step_override.insert(type_code.clone(), next);
-            st.notice = Some(format!("类型「{type_code}」编号步长已调整为 {next}。"));
+            let next = {
+                let st = &mut app.pid_shell.tag_rules;
+                let base = st.tag_step_override.get(&type_code).copied().unwrap_or(1);
+                let next = (base + delta).clamp(1, 20);
+                st.tag_step_override.insert(type_code.clone(), next);
+                st.notice = Some(format!(
+                    "类型「{type_code}」编号步长已调整为 {next}，已同步至批量重编号默认值。"
+                ));
+                next
+            };
+            let props_cat = app.pid_shell.properties.category;
+            if type_code == "EQUIPMENT"
+                || matches!(
+                    (props_cat, type_code.as_str()),
+                    (super::properties::CategoryFilter::Valve, "VALVE")
+                        | (super::properties::CategoryFilter::Instrument, "INSTRUMENT")
+                        | (super::properties::CategoryFilter::Pipe, "PIPE_LINE")
+                )
+            {
+                app.pid_shell.properties.renum_step = next;
+            }
             Task::none()
         }
         Message::ResetDefaults => {
@@ -159,6 +221,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             st.tag_start_override.clear();
             st.tag_step_override.clear();
             st.notice = Some("已恢复全库默认规则配置与校审开关。".to_owned());
+            let (def_start, def_step) = app
+                .pid_shell
+                .tag_rules
+                .renum_defaults(app.pid_shell.properties.category);
+            app.pid_shell.properties.renum_start = def_start;
+            app.pid_shell.properties.renum_step = def_step;
             Task::none()
         }
         Message::GoToValidation => {
@@ -236,19 +304,29 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .spacing(3),
             Space::new().width(Fill),
             tabs_row,
-            action_button(
+            pid_tooltip(
                 theme,
-                "恢复默认规则",
-                None,
-                ButtonTone::Secondary,
-                Some(send(Message::ResetDefaults)),
+                action_button(
+                    theme,
+                    "恢复默认规则",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::ResetDefaults)),
+                ),
+                "重置全部校审规则开关与位号起始号段为内置默认",
+                Position::Bottom,
             ),
-            action_button(
+            pid_tooltip(
                 theme,
-                "前往工程校审 →",
-                Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
-                ButtonTone::Primary,
-                Some(send(Message::GoToValidation)),
+                action_button(
+                    theme,
+                    "前往工程校审 →",
+                    Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
+                    ButtonTone::Primary,
+                    Some(send(Message::GoToValidation)),
+                ),
+                "按当前规则开关立即重算并跳转工程校审",
+                Position::Bottom,
             ),
         ]
         .spacing(10)

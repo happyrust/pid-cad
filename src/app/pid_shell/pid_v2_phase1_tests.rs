@@ -596,7 +596,12 @@ fn wave0_ui_copy_has_no_banned_internal_jargon() {
     assert_clean(&app, "E04");
 
     let _ = app.show_pid_screen(PidScreen::Deliverables);
-    assert_clean(&app, "E05");
+    for code in ["10", "07", "08", "09", "S1", "S2", "S3", "S4"] {
+        let _ = app.update(AppMessage::PidShell(Message::Bom(
+            bom::Message::SelectCatalog(code),
+        )));
+        assert_clean(&app, &format!("E05:{code}"));
+    }
 }
 
 #[test]
@@ -889,12 +894,50 @@ fn wave3_a03_frame_template_syncs_to_e01b_and_a04_rule_switch_drives_e04() {
     assert!(!eff.rule(&first_rule_id).unwrap().enabled);
     render_once(&app);
 
-    // Jump directly to E04 Validation via A04 CTA.
+    // Bump EQUIPMENT tag rules and verify A04 -> E03 renumber defaults stay synced.
     let _ = app.update(AppMessage::PidShell(Message::TagRules(
-        tag_rules::Message::GoToValidation,
+        tag_rules::Message::SwitchTab(tag_rules::RuleTab::TagRules),
     )));
+    let _ = app.update(AppMessage::PidShell(Message::TagRules(
+        tag_rules::Message::BumpTagStart {
+            type_code: "EQUIPMENT".to_owned(),
+            delta: 20,
+        },
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::TagRules(
+        tag_rules::Message::BumpTagStep {
+            type_code: "EQUIPMENT".to_owned(),
+            delta: 2,
+        },
+    )));
+    let (expected_start, expected_step) = app
+        .pid_shell
+        .tag_rules
+        .renum_defaults(properties::CategoryFilter::Equipment);
+    assert!(app.show_pid_screen(PidScreen::Properties));
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::SetMode(properties::BatchMode::Renumber),
+    )));
+    assert_eq!(app.pid_shell.properties.renum_start, expected_start);
+    assert_eq!(app.pid_shell.properties.renum_step, expected_step);
+
+    // Direct navigation to E04 Validation on an open drawing automatically recomputes report.
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    assert!(app.show_pid_screen(PidScreen::Validation));
     assert_eq!(app.pid_shell.current(), Some(PidScreen::Validation));
     assert!(says(&app, "工程校审"));
+    let report = app
+        .pid_shell
+        .validation
+        .last_report
+        .as_ref()
+        .expect("E04 validation report auto-refreshed on entry");
+    let total_builtin = crate::pid::drc::builtin_rules::builtin()
+        .rules
+        .iter()
+        .filter(|r| r.enabled)
+        .count();
+    assert!(report.summary.rules_run < total_builtin);
     render_once(&app);
 }
 
@@ -904,6 +947,7 @@ fn wave3_e03_batch_property_edit_preview_apply_and_undo() {
     let mut app = launched_default();
 
     let _ = app.show_pid_screen(PidScreen::Editor);
+    let tab_a_idx = app.active_tab;
     let _ = app.dispatch_command("PIDINSERT vessel");
     let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
         100.0, 120.0, 0.0,
@@ -933,10 +977,28 @@ fn wave3_e03_batch_property_edit_preview_apply_and_undo() {
     assert!(says(&app, "批量更新为「重油反应塔」"));
     assert!(says(&app, "重油反应塔"));
 
+    // Cross-tab safety: opening Tab B must block undo from Tab A without overwriting Tab B.
+    let t_new = app.update(AppMessage::TabNew);
+    app.drive_headless_task(t_new).unwrap();
+    let _ = app.update(AppMessage::PidShell(Message::Properties(
+        properties::Message::UndoLastBatch,
+    )));
+    assert!(
+        app.pid_shell
+            .properties
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("其他图纸标签页"))
+    );
+    assert!(app.pid_shell.properties.last_undo.is_some());
+
+    // Switch back to Tab A and undo cleanly succeeds.
+    app.active_tab = tab_a_idx;
     let _ = app.update(AppMessage::PidShell(Message::Properties(
         properties::Message::UndoLastBatch,
     )));
     assert!(says(&app, "已整批撤回"));
+    assert!(app.pid_shell.properties.last_undo.is_none());
     render_once(&app);
 }
 
@@ -946,7 +1008,7 @@ fn wave3_e04_drc_check_waiver_and_e05_deliverables_gate() {
     let mut app = launched_default();
 
     let _ = app.show_pid_screen(PidScreen::Editor);
-    let _ = app.dispatch_command("PIDINSERT pump");
+    let _ = app.dispatch_command("PIDINSERT transmitter");
     let t = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(
         180.0, 140.0, 0.0,
     )));
@@ -954,7 +1016,7 @@ fn wave3_e04_drc_check_waiver_and_e05_deliverables_gate() {
     let t = app.feed_command(crate::command::StepInput::Enter);
     app.drive_headless_task(t).unwrap();
 
-    // E04 runs check automatically on entry.
+    // E04 runs check automatically on entry; transmitter deterministically triggers a non-Error item.
     assert!(app.show_pid_screen(PidScreen::Validation));
     let report = app
         .pid_shell
@@ -962,37 +1024,95 @@ fn wave3_e04_drc_check_waiver_and_e05_deliverables_gate() {
         .last_report
         .clone()
         .expect("E04 validation report populated");
-    if let Some(warn_item) = report
+    let warn_item = report
         .results
         .iter()
         .find(|r| r.severity != crate::pid::drc::Severity::Error)
-    {
-        let _ = app.update(AppMessage::PidShell(Message::Validation(
-            validation::Message::BeginWaive {
-                rule_id: warn_item.rule_id.clone(),
-                object_key: warn_item.object_key.clone(),
-            },
-        )));
-        let _ = app.update(AppMessage::PidShell(Message::Validation(
-            validation::Message::WaiverReasonChanged("工艺试车阶段暂保留预留口".to_owned()),
-        )));
-        let _ = app.update(AppMessage::PidShell(Message::Validation(
-            validation::Message::SubmitWaiver,
-        )));
-        assert!(says(&app, "已登记规则"));
-        assert!(!crate::pid::drc::waivers(&app.tabs[app.active_tab].scene.document).is_empty());
-    }
+        .expect("transmitter must yield at least one waivable warning/info rule")
+        .clone();
 
-    // E05 Deliverables renders all catalogs and enforces gate.
-    assert!(app.show_pid_screen(PidScreen::Deliverables));
-    assert!(says(&app, "清册与移交"));
-    assert!(says(&app, "01 设备清册"));
-    assert!(says(&app, "S4 合规校审签核底稿"));
-    let _ = app.update(AppMessage::PidShell(Message::Bom(
-        bom::Message::SelectCatalog("01"),
+    let _ = app.update(AppMessage::PidShell(Message::Validation(
+        validation::Message::BeginWaive {
+            rule_id: warn_item.rule_id.clone(),
+            object_key: warn_item.object_key.clone(),
+        },
     )));
+    let _ = app.update(AppMessage::PidShell(Message::Validation(
+        validation::Message::WaiverReasonChanged("工艺试车阶段暂保留预留口".to_owned()),
+    )));
+    let _ = app.update(AppMessage::PidShell(Message::Validation(
+        validation::Message::SubmitWaiver,
+    )));
+    assert!(says(&app, "已登记规则"));
+    assert!(!crate::pid::drc::waivers(&app.tabs[app.active_tab].scene.document).is_empty());
+
+    // Gate must block delivery when DR-009 (missing legend standard) or other Error exists.
+    assert!(app.show_pid_screen(PidScreen::Deliverables));
     let _ = app.update(AppMessage::PidShell(Message::Bom(
         bom::Message::DeliverPackage,
     )));
-    render_once(&app);
+    assert!(app.pid_shell.bom.package_error.is_some());
+    assert!(app.pid_shell.bom.package_summary.is_none());
+
+    // Resolve DR-009 by storing MasterData and disable remaining blocking Error rules in A04 to test release flow.
+    let ti = app.active_tab;
+    crate::pid::master_data::store_in_drawing(
+        &mut app.tabs[ti].scene.document,
+        &crate::pid::master_data::defaults("HG/T 20519"),
+    );
+    assert!(app.show_pid_screen(PidScreen::Validation));
+    let after_md = app
+        .pid_shell
+        .validation
+        .last_report
+        .clone()
+        .expect("E04 auto-rechecked after master data update");
+    for r in after_md
+        .results
+        .iter()
+        .filter(|r| !r.waived && r.severity == crate::pid::drc::Severity::Error)
+    {
+        let _ = app.update(AppMessage::PidShell(Message::TagRules(
+            tag_rules::Message::ToggleRule {
+                id: r.rule_id.clone(),
+                enabled: false,
+            },
+        )));
+    }
+
+    // E05 Deliverables renders filtered catalogs and writes deliverable package on pass.
+    assert!(app.show_pid_screen(PidScreen::Deliverables));
+    assert!(says(&app, "清册与移交"));
+    for code in ["01", "04", "07", "08", "09", "S1", "S2", "S3", "S4"] {
+        let _ = app.update(AppMessage::PidShell(Message::Bom(
+            bom::Message::SelectCatalog(code),
+        )));
+        render_once(&app);
+    }
+    let _ = app.update(AppMessage::PidShell(Message::Bom(
+        bom::Message::DeliverPackage,
+    )));
+    assert!(
+        app.pid_shell.bom.package_error.is_none(),
+        "unexpected gate error: {:?}",
+        app.pid_shell.bom.package_error
+    );
+    assert!(
+        app.pid_shell
+            .bom
+            .package_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("发布门禁全项放行"))
+    );
+    let export_dir = app
+        .pid_shell
+        .bom
+        .last_export_dir
+        .clone()
+        .expect("deliverables export directory recorded");
+    assert!(export_dir.join("00-总图清册摘要.txt").is_file());
+    let bom_csv = export_dir.join("10-综合材料总表.csv");
+    assert!(bom_csv.is_file());
+    assert!(std::fs::metadata(&bom_csv).unwrap().len() > 0);
+    let _ = std::fs::remove_dir_all(&export_dir);
 }

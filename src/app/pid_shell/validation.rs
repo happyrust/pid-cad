@@ -5,13 +5,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{
-    button, column, container, row, scrollable, text, text_input, Space,
+    button, column, container, row, scrollable, text, text_input, tooltip::Position, Space,
 };
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
-    action_button, badge, bare_button, card_style, input_style, kpi_card, panel_style, ui_font,
-    ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, kpi_card, panel_style, pid_tooltip,
+    ui_font, ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -217,26 +217,45 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ]
             .spacing(3),
             Space::new().width(Fill),
-            action_button(
+            pid_tooltip(
                 theme,
-                "规则设置 →",
-                None,
-                ButtonTone::Secondary,
-                Some(send(Message::OpenRuleSettings)),
+                action_button(
+                    theme,
+                    "规则设置 →",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::OpenRuleSettings)),
+                ),
+                "前往工程规则中心启停检查规则（自动同步校审结果）",
+                Position::Bottom,
             ),
-            action_button(
+            pid_tooltip(
                 theme,
-                "前往清册与移交",
-                None,
-                ButtonTone::Subtle,
-                Some(send(Message::GoToDeliverables)),
+                action_button(
+                    theme,
+                    "前往清册与移交",
+                    None,
+                    ButtonTone::Subtle,
+                    Some(send(Message::GoToDeliverables)),
+                ),
+                "查看 15 套工程清册汇总并执行发布门禁校验",
+                Position::Bottom,
             ),
-            action_button(
+            pid_tooltip(
                 theme,
-                "重新校审",
-                Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
-                ButtonTone::Primary,
-                has_drawing.then(|| send(Message::RunCheck)),
+                action_button(
+                    theme,
+                    "重新校审",
+                    Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
+                    ButtonTone::Primary,
+                    has_drawing.then(|| send(Message::RunCheck)),
+                ),
+                if has_drawing {
+                    "按当前规则集对活动图纸执行全量工程校审"
+                } else {
+                    "当前无打开图纸：请先在绘图编辑器中新建或打开图纸"
+                },
+                Position::Bottom,
             ),
         ]
         .spacing(10)
