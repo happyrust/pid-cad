@@ -302,6 +302,29 @@ struct PreflightIndicator {
 }
 
 fn preflight_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndicator {
+    // Scope and handoff policy belong to the engineering check and handoff screens;
+    // other workspaces retain their existing conversion status and navigation.
+    if !matches!(screen, PidScreen::Validation | PidScreen::Deliverables) {
+        return conversion_indicator(app, screen);
+    }
+    if app.tabs.get(app.active_tab).is_some_and(|t| !t.is_start)
+        && super::project_index::snapshot(app).is_err()
+    {
+        return PreflightIndicator {
+            dot: ColorToken::Danger, label: "范围未能校审 · 禁止移交".into(),
+            target_screen: Some(PidScreen::Validation),
+        };
+    }
+    match super::validation::display_report(app).map_or(0, |r| r.summary.errors) {
+        0 => conversion_indicator(app, screen),
+        n => PreflightIndicator {
+            dot: ColorToken::Danger, label: format!("工程校审 {n} 项阻断"),
+            target_screen: Some(PidScreen::Validation),
+        },
+    }
+}
+
+fn conversion_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndicator {
     let tab = &app.tabs[app.active_tab];
     if !tab.is_start {
         let rev = summarize_author_review(&tab.scene.document);

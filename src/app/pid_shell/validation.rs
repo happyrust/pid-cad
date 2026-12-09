@@ -2,6 +2,9 @@
 //! 调用内置规则检查当前图纸工艺对象、支持按严重度分面筛选、
 //! 原地跳转编辑器定位问题对象，以及对非阻断警告记录豁免原因并写回图纸。
 
+use std::cell::RefCell;
+use std::sync::Arc;
+use super::project_index::{self, Snapshot};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{
@@ -47,10 +50,12 @@ impl SeverityFilter {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct State {
     pub filter: SeverityFilter,
     pub last_report: Option<CheckReport>,
+    display_report: RefCell<Option<(Arc<Snapshot>, Arc<CheckReport>)>>,
+    waiver_tab: Option<u64>,
     pub waiving: Option<(String, String)>,
     pub waiver_reason: String,
     pub notice: Option<String>,
@@ -62,7 +67,8 @@ pub enum Message {
     RunCheck,
     SetFilter(SeverityFilter),
     OpenRuleSettings,
-    LocateResult(Option<String>),
+    LocateOn { drawing: String, handle: Option<String> },
+    WaiveOn { drawing: String, rule_id: String, object_key: String },
     BeginWaive { rule_id: String, object_key: String },
     WaiverReasonChanged(String),
     SubmitWaiver,
@@ -83,18 +89,56 @@ fn unix_seconds_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// 以当前激活的规则集开关实时校验当前图纸并刷新 `E04` 校审结果。
-pub(crate) fn run_check_now(app: &mut OpenCADStudio) {
-    let i = app.active_tab;
-    if i >= app.tabs.len() || app.tabs[i].is_start {
-        app.pid_shell.validation.last_report = None;
+/// Rendering shares the same immutable drawing set and rules as the ledger and handoff.
+pub(super) fn display_report(app: &OpenCADStudio) -> Option<Arc<CheckReport>> {
+    let snapshot = project_index::snapshot(app).ok()?;
+    if let Some((known, report)) = app.pid_shell.validation.display_report.borrow().as_ref() {
+        if Arc::ptr_eq(&snapshot, known) { return Some(Arc::clone(report)); }
+    }
+    Some(cache_report(app, snapshot, Trigger::OnDemand))
+}
+
+fn cache_report(app: &OpenCADStudio, snapshot: Arc<Snapshot>, trigger: Trigger) -> Arc<CheckReport> {
+    let report = Arc::new(snapshot.report(app, trigger));
+    app.pid_shell.validation.display_report.replace(Some((snapshot, Arc::clone(&report))));
+    report
+}
+
+pub(super) fn fresh_report(app: &OpenCADStudio, trigger: Trigger) -> Option<Arc<CheckReport>> {
+    let snapshot = project_index::fresh_snapshot(app).ok()?;
+    Some(cache_report(app, snapshot, trigger))
+}
+
+fn owner(app: &OpenCADStudio, drawing: &str) -> Option<usize> {
+    let tab = project_index::snapshot(app).ok()?.tab_for(drawing)?;
+    app.tabs.iter().position(|t| !t.is_start && t.id == tab)
+}
+
+fn start_waiver(app: &mut OpenCADStudio, drawing: &str, rule_id: String, object_key: String) {
+    let Some(index) = owner(app, drawing) else {
+        app.pid_shell.validation.error = Some("请先打开该结果所属的图纸再登记豁免。".into());
+        return;
+    };
+    let valid = display_report(app).is_some_and(|r| r.results.iter().any(|i|
+        i.object.drawing_id == drawing && i.rule_id == rule_id && i.object_key == object_key
+            && !i.waived && i.severity != Severity::Error));
+    if !valid || !project_index::editable(app,app.tabs[index].id,"") || app.refuses_history_replay(index, "登记校审豁免") {
+        app.pid_shell.validation.error = Some("该项不可豁免，或所属图纸只读。".into());
         return;
     }
-    let rules = app.pid_shell.tag_rules.effective_ruleset();
-    let doc = &app.tabs[i].scene.document;
-    let path = doc.source_path.as_deref().map(std::path::Path::new);
-    let report = drc::check_drawing(doc, path, &rules, Trigger::OnDemand);
-    app.pid_shell.validation.last_report = Some(report);
+    let st = &mut app.pid_shell.validation;
+    st.waiving = Some((rule_id, object_key));
+    st.waiver_tab = Some(app.tabs[index].id);
+    st.waiver_reason.clear();
+    st.error = None;
+}
+
+pub(crate) fn run_check_now(app: &mut OpenCADStudio) {
+    app.pid_shell.validation.last_report =
+        fresh_report(app, Trigger::OnDemand).map(|report| (*report).clone());
+    if app.pid_shell.validation.last_report.is_none() {
+        app.pid_shell.validation.error = project_index::snapshot(app).err();
+    }
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
@@ -121,26 +165,33 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             super::tag_rules::open_drc_switches(app);
             Task::none()
         }
-        Message::LocateResult(handle_str) => {
-            let _ = app.show_pid_screen(PidScreen::Editor);
-            let ti = app.active_tab;
-            if ti < app.tabs.len() && !app.tabs[ti].is_start {
-                if let Some(h) = handle_str.as_deref().and_then(parse_handle) {
-                    app.tabs[ti].scene.deselect_all();
-                    app.tabs[ti].scene.select_entities(&[h]);
-                    let _ = app.tabs[ti].scene.zoom_to_entities(&[h]);
+        Message::LocateOn { drawing, handle } => {
+            if let Some(i) = owner(app, &drawing) {
+                let _ = app.update(AppMessage::TabSwitch(i));
+                let _ = app.show_pid_screen(PidScreen::Editor);
+                if let Some(h) = handle.as_deref().and_then(parse_handle) {
+                    app.tabs[i].scene.deselect_all();
+                    app.tabs[i].scene.select_entities(&[h]);
+                    let _ = app.tabs[i].scene.zoom_to_entities(&[h]);
                     app.refresh_properties();
                 }
+            } else {
+                app.pid_shell.validation.error = Some(format!("图号 {drawing} 仅以只读方式汇总，请先打开原图定位。"));
             }
             Task::none()
         }
-        Message::BeginWaive {
-            rule_id,
-            object_key,
-        } => {
-            app.pid_shell.validation.waiving = Some((rule_id, object_key));
-            app.pid_shell.validation.waiver_reason.clear();
-            app.pid_shell.validation.error = None;
+        Message::WaiveOn { drawing, rule_id, object_key } => {
+            start_waiver(app, &drawing, rule_id, object_key);
+            Task::none()
+        }
+        Message::BeginWaive { rule_id, object_key } => {
+            // Legacy single-drawing callers may omit the owner, but an ambiguous key never selects a tab.
+            if let Some(report) = display_report(app) {
+                let mut matches = report.results.iter().filter(|r|r.rule_id == rule_id && r.object_key == object_key);
+                if let (Some(item), None) = (matches.next(), matches.next()) {
+                    start_waiver(app, &item.object.drawing_id, rule_id, object_key);
+                }
+            }
             Task::none()
         }
         Message::WaiverReasonChanged(r) => {
@@ -154,13 +205,21 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SubmitWaiver => {
-            let ti = app.active_tab;
-            if ti >= app.tabs.len() || app.tabs[ti].is_start {
-                return Task::none();
-            }
-            let Some((rule_id, object_key)) = app.pid_shell.validation.waiving.clone() else {
+            let Some((rule_id, object_key)) = app.pid_shell.validation.waiving.clone() else { return Task::none(); };
+            let Some(id) = app.pid_shell.validation.waiver_tab else { return Task::none(); };
+            let Some(ti) = app.tabs.iter().position(|t| !t.is_start && t.id == id) else {
+                app.pid_shell.validation.error = Some("所属图纸已关闭，未写入豁免。".into());
                 return Task::none();
             };
+            let valid = project_index::fresh_snapshot(app).ok().is_some_and(|s| {
+                s.report(app, Trigger::OnDemand).results.iter().any(|r|
+                    s.tab_for(&r.object.drawing_id) == Some(id) && r.rule_id == rule_id
+                    && r.object_key == object_key && !r.waived && r.severity != Severity::Error)
+            });
+            if !valid || !project_index::editable(app,id,"") || app.refuses_history_replay(ti, "登记校审豁免") {
+                app.pid_shell.validation.error = Some("图纸范围或结果已变化，或图纸只读；请重新校审。".into());
+                return Task::none();
+            }
             let operator = if app.collab.user_id.trim().is_empty() {
                 "engineer".to_owned()
             } else {
@@ -175,6 +234,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     return Task::none();
                 }
             };
+            app.push_undo_snapshot(ti, "工程校审豁免");
             let doc = &mut app.tabs[ti].scene.document;
             let mut list = drc::waivers(doc);
             list.retain(|w| !(w.rule_id == waiver.rule_id && w.object_key == waiver.object_key));
@@ -200,6 +260,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
 pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
     let st = &app.pid_shell.validation;
+    let snapshot = project_index::snapshot(app);
     let has_drawing =
         app.active_tab < app.tabs.len() && !app.tabs[app.active_tab].is_start;
 
@@ -265,6 +326,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding([14, 24])
     .style(move |_| panel_style(theme));
 
+    let header = column![header, project_index::scope_bar(app)].spacing(6);
+    if let Err(reason) = &snapshot {
+        if has_drawing {
+            return column![header, text(format!("所选范围未能校审：{reason}；不能据此发布。")).size(14)].spacing(10).into();
+        }
+    }
     if !has_drawing {
         let empty = container(
             container(
@@ -297,7 +364,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .into();
     }
 
-    let summary = st.last_report.as_ref().map(|r| r.summary).unwrap_or_default();
+    let report = display_report(app);
+    let summary = report.as_ref().map(|r| r.summary).unwrap_or_default();
     let kpis = row![
         kpi_card(
             theme,
@@ -437,8 +505,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         );
     }
 
-    let items: Vec<_> = st
-        .last_report
+    let items: Vec<_> = report
         .as_ref()
         .map(|rep| {
             rep.results
@@ -461,7 +528,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         .size(14)
                         .font(ui_font(theme, font::Weight::Semibold))
                         .color(ColorToken::Success.color(theme)),
-                    text("图纸满足当前启用的全部校审规则，可直接前往「清册与移交」打包交付。")
+                    text(if summary.errors > 0 {
+                        "其他筛选中仍有严重错误；请切换到「严重错误」整改后再打包。"
+                    } else if summary.warnings + summary.infos > 0 {
+                        "请切换筛选查看其他校审结果。"
+                    } else {
+                        "当前工程校审没有未处理的严重错误；可前往「清册与移交」查看发布门禁。"
+                    })
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
                         .color(ColorToken::TextSecondary.color(theme)),
@@ -490,7 +563,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .unwrap_or(r.object.type_code.as_str())
                 .to_owned();
             let handle_opt = r.object.handle.clone();
-            let can_waive = !r.waived && r.severity != Severity::Error;
+            let open_tab = snapshot.as_ref().ok().and_then(|s|s.tab_for(&r.object.drawing_id));
+            let can_waive = open_tab.is_some_and(|t|project_index::editable(app,t,r.object.tag.as_deref().unwrap_or(""))) && !r.waived && r.severity != Severity::Error;
+            let owner = r.object.drawing_id.clone();
             let waive_rule = r.rule_id.clone();
             let waive_key = r.object_key.clone();
 
@@ -500,7 +575,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     "定位",
                     None,
                     ButtonTone::Secondary,
-                    Some(send(Message::LocateResult(handle_opt))),
+                    open_tab.is_some().then(|| send(Message::LocateOn { drawing: owner.clone(), handle: handle_opt })),
                 ),
             ]
             .spacing(8);
@@ -510,7 +585,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     "豁免",
                     None,
                     ButtonTone::Subtle,
-                    Some(send(Message::BeginWaive {
+                    Some(send(Message::WaiveOn {
+                        drawing: owner.clone(),
                         rule_id: waive_rule,
                         object_key: waive_key,
                     })),
@@ -530,7 +606,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             row![
                                 badge(theme, sev_label, sev_fg, sev_bg, false),
                                 badge(theme, r.rule_id.clone(), ColorToken::TextSecondary, ColorToken::BgRaised, false),
-                                text(format!("{} · {}", r.rule_name, target_tag))
+                                text(format!("{} · {} · 图号 {}", r.rule_name, target_tag, owner))
                                     .size(13)
                                     .font(ui_font(theme, font::Weight::Semibold))
                                     .color(ColorToken::TextPrimary.color(theme)),
