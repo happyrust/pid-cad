@@ -38,6 +38,9 @@ struct Cache { stamp: u64, watch: Vec<PathBuf>, value: Result<Arc<Snapshot>, Str
 pub struct Snapshot {
     pub scope: Scope,
     pub summaries: Vec<model::DrawingSummary>,
+    // Captured from the same open/file document as its summary, including cold publication.
+    // A CAD sheet with no P&ID records must not be confused with a truly empty drawing.
+    pub(super) populated_drawings: BTreeSet<String>,
     pub waivers: Vec<(String, Vec<drc::Waiver>)>,
     pub index: Option<model::ProjectIndex>,
     tabs: BTreeMap<String, u64>,
@@ -314,6 +317,16 @@ fn strict_document(path:&Path) -> Result<Document,String> {
     Ok(parsed.document)
 }
 
+/// Unused block definitions and the bookkeeping of a blank DWG are not sheet content.
+fn has_sheet_content(doc: &Document) -> bool {
+    let drawn = |e: &document::EntityType| !matches!(e,
+        document::EntityType::Block(_) | document::EntityType::BlockEnd(_) | document::EntityType::Viewport(_));
+    doc.model_space_entities().any(drawn) || doc.block_records.iter()
+        .filter(|record| record.is_paper_space())
+        .flat_map(|record| record.entity_handles.iter())
+        .filter_map(|&h| doc.get_entity(h)).any(drawn)
+}
+
 fn assemble(app: &OpenCADStudio, watch: &mut Watch) -> Result<Snapshot,String> {
     if !app.tabs.get(app.active_tab).is_some_and(|t| !t.is_start) { return Err("请先打开一张图纸".into()); }
     let scope = app.pid_shell.project_index.scope;
@@ -332,7 +345,7 @@ fn assemble(app: &OpenCADStudio, watch: &mut Watch) -> Result<Snapshot,String> {
     }
     let library=SymbolLibrary::load_from_env();
     let tolerance=app.pid_shell.tag_rules.effective_ruleset().connect_tolerance;
-    let mut snap=Snapshot{scope,summaries:Vec::new(),waivers:Vec::new(),index:None,tabs:BTreeMap::new(),masters:Vec::new()};
+    let mut snap=Snapshot{scope,summaries:Vec::new(),populated_drawings:BTreeSet::new(),waivers:Vec::new(),index:None,tabs:BTreeMap::new(),masters:Vec::new()};
     for m in members {
         let owned;
         let (doc,source,tid) = match m.tab {
@@ -353,6 +366,7 @@ fn assemble(app: &OpenCADStudio, watch: &mut Watch) -> Result<Snapshot,String> {
             if let master_data::Resolved::Unreadable {error,..}=&master {return Err(format!("{} 主数据不可读：{error}",m.id));}
         }
         snap.masters.push(master);
+        if has_sheet_content(doc) { snap.populated_drawings.insert(m.id.clone()); }
         if let Some(id)=tid {snap.tabs.insert(m.id.clone(),id);}
         snap.waivers.push((m.id.clone(),drc::waivers(doc)));
         snap.summaries.push(model::summarize(doc,&library,model::SummaryMeta{drawing_id:m.id,

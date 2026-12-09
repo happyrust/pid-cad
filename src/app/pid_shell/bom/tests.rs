@@ -387,3 +387,169 @@ fn wave4_e05_allproject_cold_gate_reads_unopened_dwg_even_if_size_and_mtime_matc
         assert_eq!(fs::read_dir(&first).unwrap().count(), 15);
     }
 }
+
+#[test]
+fn wave41_e05_coverage_accepts_topology_and_typed_custom_data_not_blank_author_records() {
+    let mut d = drawing("SPARSE", vec![obj(model::ObjectKind::Other, "", "")]);
+    assert!(!has_engineering_data(&d));
+    d.objects.clear();
+    d.connectors.push(connector("pipe_out", "PEER"));
+    assert!(
+        has_engineering_data(&d),
+        "a verified endpoint is not an empty sheet"
+    );
+    d.connectors.clear();
+    d.segments.push(model::SummarySegment {
+        line: "L-1001".into(),
+        run: None,
+        a: [0., 0.],
+        b: [1., 0.],
+        length: 1.,
+        joint_a: None,
+        joint_b: None,
+        handle: "AB".into(),
+    });
+    assert!(
+        has_engineering_data(&d),
+        "a pipe-only sheet has engineering data"
+    );
+    d.segments.clear();
+    d.objects
+        .push(obj(model::ObjectKind::Other, "CUSTOM_TYPE", "C-1001"));
+    assert!(
+        has_engineering_data(&d),
+        "tagged custom types appear in the combined BOM"
+    );
+}
+
+// Model entities are identical except for their author metadata. Use an actual DWG
+// for the closed member; a test that only injects summary rows misses the original bug.
+fn coverage_document(equipment_tag: Option<&str>) -> document::Document {
+    use crate::pid::persist::PidAuthor;
+    use document::{entities::Circle, Document, EntityType};
+    let mut doc = Document::new();
+    let mut circle = Circle::new();
+    circle.radius = 4.0;
+    let h = doc.add_entity(EntityType::Circle(circle)).unwrap();
+    if let Some(tag) = equipment_tag {
+        PidAuthor {
+            type_code: "EQUIPMENT".into(),
+            tag: tag.into(),
+            tag_source: "manual".into(),
+            tag_status: "ok".into(),
+            props: r#"{"名称":"测试设备"}"#.into(),
+            ..Default::default()
+        }
+        .store(&mut doc, h);
+    }
+    doc
+}
+
+#[test]
+fn wave41_e05_mixed_project_geometry_only_closed_member_blocks_preview_and_both_writes() {
+    let _lock = crate::headless_ui_lock();
+    let project = Scratch::new();
+    let positive = Scratch::new();
+    let denied = Scratch::new();
+    let (a, b, c) = (
+        project.0.join("A.dwg"),
+        project.0.join("B.dwg"),
+        project.0.join("C.dwg"),
+    );
+    let bytes = |doc: &document::Document| {
+        crate::io::save_to_bytes(doc, "dwg", document::DxfVersion::AC1032).unwrap()
+    };
+    // All standard checks stay enabled; the previous false green required an initialized standard.
+    let marker = project.0.join(crate::pid::master_data::PROJECT_FILE);
+    let mut master = crate::pid::master_data::defaults("HG/T 20519");
+    master.revision = 1;
+    let manifest = serde_json::json!({
+        "version":1, "master_data":master.to_json(),
+        "drawings":[{"file":"A.dwg","drawing_id":"A-TYPED"},
+                    {"file":"B.dwg","drawing_id":"B-PEER"},
+                    {"file":"C.dwg","drawing_id":"C-EMPTY"}]
+    })
+    .to_string();
+    fs::write(&marker, &manifest).unwrap();
+    let typed_a = coverage_document(Some("E-1001"));
+    let a_bytes = bytes(&typed_a);
+    fs::write(&a, &a_bytes).unwrap();
+    fs::write(&b, bytes(&coverage_document(Some("E-1002")))).unwrap();
+    let blank = bytes(&document::Document::new());
+    fs::write(&c, &blank).unwrap();
+
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let i = app.active_tab;
+    app.pid_shell.tag_rules.disabled_rules.clear();
+    app.tabs[i].scene.document = typed_a;
+    app.tabs[i].scene.document.source_path = Some(a.display().to_string());
+    app.tabs[i].current_path = Some(a.clone());
+    app.tabs[i].scene.bump_geometry();
+    app.pid_shell.project_index.scope = Scope::AllProject;
+    let _ = update(
+        &mut app,
+        Message::OutputRootPicked(Some(positive.0.clone())),
+    );
+    let initial = preview(&app).unwrap();
+    assert!(initial.gate.is_none(), "{:?}", initial.gate);
+    assert_eq!(
+        (
+            initial.drawings,
+            initial.books[1].rows.len(),
+            initial.books[2].rows.len()
+        ),
+        (3, 2, 0)
+    );
+    let _ = update(&mut app, Message::SelectCatalog("02"));
+    let _ = update(&mut app, Message::ExportSelectedVolume);
+    let first = app
+        .pid_shell
+        .bom
+        .last_export_dir
+        .clone()
+        .expect("legitimate empty valve volume");
+    let single_file = first.join(initial.books[2].filename());
+    let prior_output = fs::read(&single_file).unwrap();
+    assert_eq!(prior_output, initial.books[2].bytes());
+    assert_eq!(fs::read_dir(&first).unwrap().count(), 1);
+
+    // Do not refresh the green preview before dispatching the first write action.
+    // The fresh on-disk peer lost all engineering data but retained its geometry.
+    let flattened = bytes(&coverage_document(None));
+    fs::write(&b, &flattened).unwrap();
+    let _ = update(&mut app, Message::OutputRootPicked(Some(denied.0.clone())));
+    let named_only_bad_sheet = |why: &str| {
+        assert!(
+            why.contains("1 张图纸") && why.contains("B-PEER") && why.contains("识别核对"),
+            "{why}"
+        );
+        assert!(
+            !why.contains("A-TYPED") && !why.contains("C-EMPTY"),
+            "{why}"
+        );
+    };
+    for action in [Message::DeliverPackage, Message::ExportSelectedVolume] {
+        let _ = update(&mut app, action);
+        named_only_bad_sheet(app.pid_shell.bom.package_error.as_deref().unwrap());
+        assert!(app.pid_shell.bom.package_summary.is_none());
+        assert_eq!(app.pid_shell.bom.last_export_dir.as_ref(), Some(&first));
+        assert_eq!(denied.entries(), 0, "no publish or staging directory");
+    }
+    let snap = project_index::snapshot(&app).unwrap();
+    assert!(
+        snap.populated_drawings.contains("A-TYPED") && snap.populated_drawings.contains("B-PEER")
+    );
+    assert!(!snap.populated_drawings.contains("C-EMPTY"));
+    let engineering = snap.report(&app, Trigger::BeforePublish);
+    assert!(
+        !engineering.blocked && engineering.summary.errors == 0,
+        "the engineering report alone is green"
+    );
+    named_only_bad_sheet(&preview(&app).expect_err("whole-project preview cannot be green"));
+    assert_eq!(fs::read(&a).unwrap(), a_bytes);
+    assert_eq!(fs::read(&b).unwrap(), flattened);
+    assert_eq!(fs::read(&c).unwrap(), blank);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), manifest);
+    assert_eq!(fs::read(single_file).unwrap(), prior_output);
+}

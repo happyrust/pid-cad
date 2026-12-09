@@ -131,6 +131,12 @@ pub const CATALOG: [CatalogItem; 15] = [
     },
 ];
 
+#[derive(Debug)]
+struct Coverage {
+    scope: std::sync::Weak<Snapshot>,
+    missing: Arc<[String]>,
+}
+
 struct Preview {
     index: Arc<Snapshot>,
     labels: BTreeMap<String, String>,
@@ -152,6 +158,7 @@ pub struct State {
     pub package_summary: Option<String>,
     pub package_error: Option<String>,
     preview: RefCell<Option<Preview>>,
+    coverage: RefCell<Option<Coverage>>,
     result_scope: Option<Scope>,
     page: Option<(Scope, usize)>,
 }
@@ -165,6 +172,7 @@ impl Default for State {
             package_summary: None,
             package_error: None,
             preview: RefCell::new(None),
+            coverage: RefCell::new(None),
             result_scope: None,
             page: None,
         }
@@ -199,6 +207,62 @@ fn default_root() -> PathBuf {
     std::env::temp_dir().join("OpenCADStudio-Deliverables")
 }
 
+/// Recognized input is independent of whether any one output register has rows.
+fn has_engineering_data(d: &crate::pid::project_index::DrawingSummary) -> bool {
+    use crate::pid::project_index::ObjectKind;
+    !d.segments.is_empty()
+        || !d.signal_ends.is_empty()
+        || !d.connectors.is_empty()
+        || !d.ports.is_empty()
+        || d.objects.iter().any(|o| {
+            // A blank author record is decoded as Other. It is not a typed
+            // engineering object; tagged custom types, however, are valid in BOM 10.
+            o.kind != ObjectKind::Other
+                || (!o.type_code.trim().is_empty()
+                    && (!o.tag.trim().is_empty()
+                        || !o.overrides.is_empty()
+                        || o.props.values().any(|v| !v.trim().is_empty())))
+        })
+}
+
+/// Check each member, not the aggregate BOM. A title or a successful DRC report
+/// alone does not establish that a drawing's CAD entities were recognized.
+pub(super) fn unrecognized_drawings(
+    app: &OpenCADStudio,
+    snapshot: &Arc<Snapshot>,
+) -> Arc<[String]> {
+    // The footer and E05 may render in either order. Scan a given working set
+    // once; a fresh publication snapshot can never hit an older scope's entry.
+    let key = Arc::downgrade(snapshot);
+    let cache = &app.pid_shell.bom.coverage;
+    if let Some(old) = cache.borrow().as_ref() {
+        if old.scope.ptr_eq(&key) {
+            return Arc::clone(&old.missing);
+        }
+    }
+    let missing: Arc<[String]> = snapshot
+        .summaries
+        .iter()
+        .filter(|d| snapshot.populated_drawings.contains(&d.drawing_id) && !has_engineering_data(d))
+        .map(|d| d.drawing_id.clone())
+        .collect();
+    cache.replace(Some(Coverage {
+        scope: key,
+        missing: Arc::clone(&missing),
+    }));
+    missing
+}
+
+fn coverage_gate(missing: &[String]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "不能导出：{} 张图纸含有图形，但未识别到工程对象或连接关系：{}。请使用带工程数据的源图完成「识别核对」，确认结果后再导出。设置图例标准不能代替识别。",
+        missing.len(), missing.join("、")
+    ))
+}
+
 fn evaluate(
     app: &OpenCADStudio,
     snapshot: &Arc<Snapshot>,
@@ -219,6 +283,14 @@ fn evaluate(
             .ok_or("未取得所选范围的校审结果，请重新校审后重试。")?
     };
     let drc_gate = catalog::release_gate(&report);
+    if let Some(reason) = coverage_gate(&unrecognized_drawings(app, snapshot)) {
+        // Never label an incomplete input set as a clean empty register. Preserve
+        // independent DRC errors too; fixing coverage does not waive them.
+        return Err(match drc_gate {
+            Some(drc) => format!("{reason}\n{drc}"),
+            None => reason,
+        });
+    }
     if publishing {
         if let Some(reason) = drc_gate {
             return Err(reason);
