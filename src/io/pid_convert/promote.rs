@@ -1363,6 +1363,7 @@ pub fn promote_semantics_to_author(
     let mut standalone_label_texts: BTreeMap<(String, String), Vec<Handle>> = BTreeMap::new();
     let mut promoted_sym_owners: Vec<(Handle, Vec<(f64, f64)>)> = Vec::new();
     let mut pipe_candidates: Vec<(String, SemPipeItem)> = Vec::new();
+    let mut native_opc_targets = Vec::new();
 
     // First pass: collect standalone text-only `oid` groups so they can bind to matching symbol owners
     for key in &group_order {
@@ -1741,9 +1742,15 @@ pub fn promote_semantics_to_author(
             pmap.insert("_symbol_path".to_string(), serde_json::Value::String(sp));
         }
         if sppid_cls == "PIDBranchPoint" {
-            if let Some(ref tf) = label_opt {
-                pmap.entry("对端图号".to_string())
-                    .or_insert_with(|| serde_json::Value::String(tf.clone()));
+            // Only the typed, UID-bound source field identifies the target, not the item label.
+            let targets: BTreeSet<&str> = indices.iter()
+                .filter_map(|&i| raw_ents[i].kv.get("opc_target").map(String::as_str))
+                .filter(|s| !s.is_empty()).collect();
+            if targets.len() == 1 {
+                let target = targets.into_iter().next().unwrap();
+                pmap.insert("_to_from_text".into(), serde_json::Value::String(target.into()));
+                pmap.entry("对端图号".to_string()).or_insert_with(|| target.into());
+                native_opc_targets.push((primary_h, target.to_owned()));
             }
         }
         author.props = serde_json::Value::Object(pmap).to_string();
@@ -1765,10 +1772,18 @@ pub fn promote_semantics_to_author(
         promoted_sym_owners.push((primary_h, ports));
     }
 
-    if !pipe_candidates.is_empty() {
+    if !pipe_candidates.is_empty() || !native_opc_targets.is_empty() {
         let upm = guess_units_per_mm(doc).max(1e-6);
         let snap_tol = 4.0 * upm;
         let mut topo = TopologyTable::load(doc);
+        for (handle, target) in native_opc_targets {
+            // Preserve any existing authored pairing. A target drawing is not a known peer.
+            if topo.connector_by_handle(handle).is_none() {
+                let mut record = ConnectorRecord::new(handle_text(handle), ConnectorKind::PipeOut, String::new());
+                record.peer_drawing = Some(target);
+                topo.upsert_connector(record);
+            }
+        }
         let mut by_line: BTreeMap<String, Vec<SemPipeItem>> = BTreeMap::new();
         for (lbl, pitem) in pipe_candidates {
             by_line.entry(lbl).or_default().push(pitem);

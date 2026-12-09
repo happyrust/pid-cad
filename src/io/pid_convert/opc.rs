@@ -269,7 +269,13 @@ fn extract_sheet_connectors(
                 }
             }
             let (x, y) = entity_xy(ent).unwrap_or((0.0, 0.0));
-            let target_raw = pmap
+            let native = pmap.get("_source").and_then(Value::as_str) == Some("import:pid");
+            // A manual topology decision, including an explicitly cleared target, takes
+            // precedence on a re-opened native drawing.
+            let record = native.then(|| topo.connector_by_handle(h)).flatten();
+            let target_raw = if let Some(record) = record {
+                record.peer_drawing.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+            } else { pmap
                 .get("IOffpageConnector.ToFromText")
                 .or_else(|| pmap.get("ToFromText"))
                 .or_else(|| pmap.get("_to_from_text"))
@@ -279,12 +285,12 @@ fn extract_sheet_connectors(
                 .map(str::to_string)
                 .or_else(|| {
                     let t = auth.tag.trim();
-                    if t.to_ascii_uppercase().starts_with("DWG-") {
+                    if !native && t.to_ascii_uppercase().starts_with("DWG-") {
                         Some(t.to_string())
                     } else {
                         None
                     }
-                });
+                }) };
 
             let mut line_label = None;
             let mut best_d = 40.0_f64;
@@ -443,7 +449,21 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
         sheet_codes_by_pos.push(codes);
     }
 
-    let mut cand_pairs: Vec<(u8, usize, usize)> = Vec::new();
+    // A published drawing number is not an endpoint. Resolve a pair only when each
+    // end has a unique best reciprocal candidate; never break a tie by iteration order.
+    let open_targets: Vec<BTreeSet<usize>> = connectors.iter().enumerate().map(|(i, c)| {
+        c.expanded_targets.iter().flat_map(|t| code_to_tabs.get(t).into_iter().flatten())
+            .filter(|(pos, _)| *pos != conn_sheet_pos[i]).map(|(_, tab)| *tab).collect()
+    }).collect();
+    let mut best: Vec<Option<(u8, Option<usize>)>> = vec![None; connectors.len()];
+    let consider = |current: &mut Option<(u8, Option<usize>)>, rank: u8, peer: usize| {
+        match *current {
+            None => *current = Some((rank, Some(peer))),
+            Some((old, _)) if rank < old => *current = Some((rank, Some(peer))),
+            Some((old, _)) if rank == old => *current = Some((rank, None)),
+            _ => {}
+        }
+    };
     for i in 0..connectors.len() {
         if connectors[i].expanded_targets.is_empty() {
             continue;
@@ -470,22 +490,23 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
                 .expanded_targets
                 .iter()
                 .any(|t| codes_i.contains(t));
-            if i_hits_j && j_hits_i {
+            if i_hits_j && j_hits_i && open_targets[i].len() == 1 && open_targets[j].len() == 1 {
                 let rank = match (&connectors[i].line_label, &connectors[j].line_label) {
-                    (Some(la), Some(lb)) if !la.is_empty() && la == lb => 0,
-                    (None, None) => 1,
-                    _ => 2,
+                    (Some(a), Some(b)) if !a.is_empty() && a == b => 0,
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => continue,
+                    _ => 1,
                 };
-                cand_pairs.push((rank, i, j));
+                consider(&mut best[i], rank, j);
+                consider(&mut best[j], rank, i);
             }
         }
     }
-    cand_pairs.sort_by_key(|&(rank, i, j)| (rank, i, j));
 
     let mut paired_mask = vec![false; connectors.len()];
     let mut reciprocal_pairs = 0usize;
-    for (_, i, j) in cand_pairs {
-        if paired_mask[i] || paired_mask[j] {
+    for i in 0..connectors.len() {
+        let Some((_, Some(j))) = best[i] else { continue };
+        if i >= j || !matches!(best[j], Some((_, Some(back))) if back == i) {
             continue;
         }
         paired_mask[i] = true;
@@ -533,17 +554,12 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
             missing_target += 1;
             continue;
         }
-        let open_hit = item.expanded_targets.iter().find_map(|t| {
-            code_to_tabs.get(t).and_then(|owners| {
-                owners
-                    .iter()
-                    .find(|&&(pos, _)| pos != conn_sheet_pos[idx])
-                    .map(|&(_, tab_idx)| tab_idx)
-            })
-        });
-        if let Some(other_tab) = open_hit {
+        let tabs = &open_targets[idx];
+        if !tabs.is_empty() {
             item.status = OpcStatus::OneWayOpen;
-            item.target_open_tab = Some(other_tab);
+            if tabs.len() == 1 {
+                item.target_open_tab = tabs.iter().next().copied();
+            }
             one_way_open += 1;
         } else {
             item.status = OpcStatus::ExternalUnopened;
