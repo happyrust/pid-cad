@@ -1298,6 +1298,8 @@ pub fn promote_semantics_to_author(
         is_poly: bool,
     }
     struct BareFreeText {
+        // Native label records identify the placement (graphic), not its proximity or tag.
+        owner_graphic: Option<String>,
         handle: Handle,
         text: String,
         at: (f64, f64),
@@ -1350,7 +1352,16 @@ pub fn promote_semantics_to_author(
         if trimmed.contains('-') && parse_sppid_line_number(trimmed).is_some() {
             bare_line_labels.push((trimmed.to_string(), at));
         } else if looks_like_item_tag(trimmed) {
+            let owner_graphic = match (
+                ent.kv.get("label_on").map(String::as_str),
+                ent.kv.get("label_of").filter(|s| !s.is_empty()),
+            ) {
+                (None, None) => None, // genuinely free text on a bare sheet
+                (None | Some("symbol"), Some(graphic)) => Some(graphic.clone()),
+                _ => continue, // line/title labels and incomplete links are not item tags
+            };
             bare_item_tags.push(BareFreeText {
+                owner_graphic,
                 handle: ent.handle,
                 text: trimmed.to_string(),
                 at,
@@ -1619,12 +1630,19 @@ pub fn promote_semantics_to_author(
                 .iter()
                 .enumerate()
                 .filter(|(_, bt)| !bt.used)
+                .filter(|(_, bt)| {
+                    bt.owner_graphic.as_ref().is_none_or(|owner| {
+                        geom_indices
+                            .iter()
+                            .any(|&i| raw_ents[i].kv.get("graphic") == Some(owner))
+                    })
+                })
                 .filter_map(|(ti, bt)| {
                     let d = (bt.at.0 - center_at.0).hypot(bt.at.1 - center_at.1);
-                    (d <= max_pair_d).then_some((d, ti))
+                    (d <= max_pair_d).then_some((bt.owner_graphic.is_none(), d, ti))
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, ti)| ti);
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+                .map(|(_, _, ti)| ti);
             if let Some(ti) = best_ti {
                 bare_item_tags[ti].used = true;
                 label_opt = Some(bare_item_tags[ti].text.clone());
@@ -2473,6 +2491,10 @@ pub fn save_author_document_to_dual(
         loose,
     })
 }
+
+#[cfg(test)]
+#[path = "promote_tag_owner_tests.rs"]
+mod tag_owner_tests;
 
 #[cfg(test)]
 mod tests {
