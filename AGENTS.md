@@ -29,3 +29,9 @@
 - v2.2 视觉与令牌契约：`docs/pid-platform/design/02-v2.2视觉与画板规格契约.md`（唯一视觉源文件 `docs/pid-platform/design/pid-studio-v2.pen`）
 - 一二阶段交互与 400ms 悬浮文案表：`docs/pid-platform/design/03-一二阶段交互与悬浮文案规格表.md`
 - 核心工作流深度样板：`docs/pid-platform/design/04-核心工作流样板-E01绘图编辑器.md`
+
+## 本地桌面端唯一构建出口（AutoPID）
+
+- **唯一本地发布路径**：`..\AutoPID-latest\autopid.exe`（相对 `pid-cad/` 根目录，即 `e:\桌面\pid自主程序研发\AutoPID-latest\autopid.exe`），同目录附带 `version.txt` 记录构建时间、来源、Git 分支/提交与是否含未提交改动。
+- **唯一构建与更新入口**：`powershell -ExecutionPolicy Bypass -File scripts/build-autopid.ps1`（离线环境加 `-Offline`；若已有现成可执行文件仅需同步出口可传 `-NoBuild -SourceExe <path>`）。
+- **禁止散落编译副本**：所有对话与脚本均**禁止**在 `target/` 下新建 `*-acceptance/candidate/release` 等临时 `CARGO_TARGET_DIR` 副本输出独立 Release `.exe`；如需交付桌面可运行包，统一复用标准 `target/release` 并经上述脚本原子覆盖到 `..\AutoPID-latest\autopid.exe`。
