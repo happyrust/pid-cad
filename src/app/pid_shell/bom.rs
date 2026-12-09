@@ -207,7 +207,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                         ev.report.summary.warnings
                     );
                     let out_dir = std::env::temp_dir()
-                        .join("OpenCADStudio-Deliverables")
+                        .join("AutoPID-Deliverables")
                         .join(format!(
                             "{}-{}",
                             sanitize_dir_component(&ev.dwg_id),

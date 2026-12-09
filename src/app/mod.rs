@@ -7648,14 +7648,9 @@ impl OpenCADStudio {
         s.main_window = Some(id);
         tool_windows::set_main_window(id);
         let open_main = open_task.map(|_| Message::Noop);
-        let check_update = if crate::config::managed() {
-            Task::none()
-        } else {
-            Task::perform(
-                crate::io::update_check::check_for_update(),
-                Message::UpdateCheckResult,
-            )
-        };
+        // 已独立为 AutoPID，启动时禁用上游自动更新弹窗，避免弹出不匹配的外部版本提示。
+        let _ = crate::config::managed();
+        let check_update: Task<Message> = Task::none();
         let focus_cmd = s.focus_cmd_input();
         // Startup configuration from the command line (see `cli`). File
         // arguments — also how the OS file association launches us when
@@ -7749,57 +7744,10 @@ impl OpenCADStudio {
         if !has_script {
             s.queue_startup_prompts();
         }
-        // Fetch the Patreon supporters list once at boot for the Start page.
-        #[cfg(not(target_arch = "wasm32"))]
-        let patrons_fetch = Task::perform(
-            async { crate::patreon::fetch_patrons() },
-            Message::PatronsFetched,
-        );
-        #[cfg(target_arch = "wasm32")]
-        let patrons_fetch = Task::none();
-        // Tutorial videos: show the on-disk cache instantly, refresh from the
-        // live playlist in the background. Nothing ships in the binary. The
-        // fetch runs on its own OS thread — its several sequential HTTP
-        // requests would otherwise sit on the async executor and hold up the
-        // rest of the boot tasks (the Start page waited on it).
-        #[cfg(not(target_arch = "wasm32"))]
-        let videos_fetch = {
-            s.set_videos(crate::videos::load_cached());
-            s.videos_loading = true;
-            let (tx, rx) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::videos::fetch_playlist());
-            });
-            Task::perform(
-                async move {
-                    rx.await
-                        .unwrap_or_else(|_| Err("video fetch thread died".into()))
-                },
-                Message::VideosFetched,
-            )
-        };
-        #[cfg(target_arch = "wasm32")]
-        let videos_fetch = Task::none();
-        // GitHub Discussions: seed from the last successful fetch, then refresh
-        // the public feed and pinned section on a background thread.
-        #[cfg(not(target_arch = "wasm32"))]
-        let discussions_fetch = {
-            s.discussions = crate::discussions::load_cached();
-            s.discussions_loading = true;
-            let (tx, rx) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::discussions::fetch_discussions());
-            });
-            Task::perform(
-                async move {
-                    rx.await
-                        .unwrap_or_else(|_| Err("discussion fetch thread died".into()))
-                },
-                Message::DiscussionsFetched,
-            )
-        };
-        #[cfg(target_arch = "wasm32")]
-        let discussions_fetch = Task::none();
+        // 独立产品模式：启动时不静默请求上游赞助名单、教学播放列表或外部 Discussions。
+        let patrons_fetch: Task<Message> = Task::none();
+        let videos_fetch: Task<Message> = Task::none();
+        let discussions_fetch: Task<Message> = Task::none();
         // Recent-file thumbnails: decoded off-thread — parsing every recent
         // DWG's preview on the boot path held the first frame back.
         let thumbs_fetch = s.refresh_recent_thumbs();
@@ -7974,13 +7922,13 @@ pub fn run() -> iced::Result {
             let dot = if tab.dirty { "● " } else { "" };
             let name = tab.tab_display_name();
             format!(
-                "{}Open CAD Studio {} - {}",
+                "{}AutoPID v{} - {}",
                 dot,
                 env!("OCS_APP_VERSION"),
                 name
             )
         } else {
-            concat!("Open CAD Studio ", env!("OCS_APP_VERSION")).to_string()
+            concat!("AutoPID v", env!("OCS_APP_VERSION")).to_string()
         }
     })
     .theme(|state: &OpenCADStudio, _| state.active_theme.clone())
@@ -8028,7 +7976,7 @@ pub fn run_web() -> iced::Result {
     )
     .subscription(OpenCADStudio::subscription)
     .title(|_state: &OpenCADStudio| {
-        concat!("Open CAD Studio ", env!("OCS_APP_VERSION")).to_string()
+        concat!("AutoPID v", env!("OCS_APP_VERSION")).to_string()
     })
     .theme(|state: &OpenCADStudio| state.active_theme.clone())
     .backend(iced::Backend::Hardware(iced::backend::Api::OpenGL))

@@ -85,7 +85,7 @@ fn main() {
     // Bounded selection UI construction exceeds the 1 MiB default in release;
     // link every profile explicitly because rustflags may be overridden/bypassed.
     if std::env::var("TARGET").is_ok_and(|t| t.ends_with("-pc-windows-msvc")) {
-        println!("cargo:rustc-link-arg-bin=OpenCADStudio=/STACK:16777216");
+        println!("cargo:rustc-link-arg-bin=autopid=/STACK:16777216");
     }
     let mut features: Vec<String> = std::env::vars()
         .filter_map(|(name, value)| {
@@ -125,6 +125,8 @@ fn main() {
         if Path::new(icon).exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(icon);
+            res.set("ProductName", "AutoPID");
+            res.set("FileDescription", "AutoPID - 智能工艺流程图平台");
             res.set("ProductVersion", &full_version);
             res.set("FileVersion", &app_version);
             if let Err(e) = res.compile() {

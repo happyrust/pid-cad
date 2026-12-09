@@ -548,7 +548,7 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
     assert_eq!(published, ["Command(\"HELP\")"]);
     assert_eq!(
         crate::sys::launches::taken(),
-        ["open https://github.com/HakanSeven12/OpenCADStudio/wiki"]
+        ["open https://github.com/happyrust/pid-cad/wiki"]
     );
 
     // The two drafting aids the status bar names are their switches.

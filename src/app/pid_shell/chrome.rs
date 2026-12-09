@@ -492,11 +492,11 @@ fn title_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppMe
         });
     let brand = row![
         mark,
-        text("OpenCADStudio")
+        text("AutoPID")
             .size(13)
             .font(ui_font(theme, font::Weight::Semibold))
             .color(colour(ColorToken::TextPrimary)),
-        text("P&ID")
+        text("v0.1")
             .size(11)
             .font(mono_font(theme, font::Weight::Semibold))
             .color(colour(ColorToken::Accent)),

@@ -1,6 +1,6 @@
 use super::*;
 
-const WIKI_URL: &str = "https://github.com/HakanSeven12/OpenCADStudio/wiki";
+const WIKI_URL: &str = "https://github.com/happyrust/pid-cad/wiki";
 
 /// The wiki page for a help topic: a system variable has a page of its own
 /// (`OSMODE-System-Variable`), and so has a registered command (`LINE-Command`;
@@ -24,7 +24,7 @@ fn help_url(topic: Option<&str>) -> String {
     match base {
         Some(name) => format!("{WIKI_URL}/{}-Command", name.to_ascii_uppercase()),
         None => format!(
-            "https://github.com/HakanSeven12/OpenCADStudio/search?type=wikis&q={}",
+            "https://github.com/happyrust/pid-cad/search?type=wikis&q={}",
             topic
                 .bytes()
                 .filter(u8::is_ascii_alphanumeric)
@@ -69,13 +69,13 @@ mod no_external_program {
         let _ = app.dispatch_command("HELP");
         assert_eq!(
             launches::taken(),
-            ["open https://github.com/HakanSeven12/OpenCADStudio/wiki"]
+            ["open https://github.com/happyrust/pid-cad/wiki"]
         );
         // A command has a page of its own.
         let _ = app.dispatch_command("HELP LINE");
         assert_eq!(
             launches::taken(),
-            ["open https://github.com/HakanSeven12/OpenCADStudio/wiki/LINE-Command"]
+            ["open https://github.com/happyrust/pid-cad/wiki/LINE-Command"]
         );
         assert!(launches::taken().is_empty(), "taking empties the list");
     }
@@ -271,7 +271,7 @@ impl OpenCADStudio {
                 // Markdown heading.
                 let body = format!(
                     "<!-- Describe the issue and the steps to reproduce it. -->\n\n\n\
-                     ***\n- Open CAD Studio: v{}\n- Revision: {} ({}, {})\n- Platform: {}\n",
+                     ***\n- AutoPID: v{}\n- Revision: {} ({}, {})\n- Platform: {}\n",
                     env!("OCS_FULL_VERSION"),
                     env!("OCS_GIT_REV"),
                     env!("OCS_COMMIT_DATE"),
@@ -279,7 +279,7 @@ impl OpenCADStudio {
                     crate::sys::platform_info(),
                 );
                 let url = format!(
-                    "https://github.com/HakanSeven12/OpenCADStudio/issues/new?body={}",
+                    "https://github.com/happyrust/pid-cad/issues/new?body={}",
                     crate::sys::percent_encode(&body)
                 );
                 self.command_line
@@ -337,7 +337,7 @@ impl OpenCADStudio {
                 self.command_line
                     .push_info(crate::t!("Opening release notes...").as_ref());
                 return Some(crate::sys::open_url(
-                    "https://github.com/HakanSeven12/OpenCADStudio/releases",
+                    "https://github.com/happyrust/pid-cad/releases",
                     self.main_window,
                 ));
             }
