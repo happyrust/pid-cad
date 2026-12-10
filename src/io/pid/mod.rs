@@ -115,6 +115,7 @@ mod database_tags;
 mod items;
 mod labels;
 mod metadata;
+mod opc_targets;
 mod page;
 mod styles;
 mod summary;

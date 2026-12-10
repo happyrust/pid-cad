@@ -12,12 +12,8 @@ use pid_parse::parsers::psm_tables::{parse_psm_space_map, SPACE_MAP_MAGIC};
 use pid_parse::parsers::sheet_display_order::{sheet_display_order_or_why, NoDisplayOrder};
 use pid_parse::parsers::sheet_layers::PSM_TYPE_CODE_JSHEET_LAYER;
 use pid_parse::parsers::sheet_records::{
-    decode_igarcs, decode_igcircles, decode_iglines, decode_iglinestrings, decode_igsymbols,
-    decode_igtextboxes, jsheet_oids, parse_live_psm_header, sheet_record_starts, SheetChain,
-    PSM_TYPE_CODE_IGARC2D, PSM_TYPE_CODE_IGBOUNDARY2D, PSM_TYPE_CODE_IGBSPCURVE2D,
-    PSM_TYPE_CODE_IGCIRCLE2D, PSM_TYPE_CODE_IGDIMENSION, PSM_TYPE_CODE_IGELLIPSE2D,
-    PSM_TYPE_CODE_IGELLIPTICALARC2D, PSM_TYPE_CODE_IGLINE2D, PSM_TYPE_CODE_IGLINESTRING2D,
-    PSM_TYPE_CODE_IGRECTANGLE2D, PSM_TYPE_CODE_IGTEXTBOX,
+    decode_iglines, decode_iglinestrings, decode_igsymbols, decode_igtextboxes,
+    parse_live_psm_header, sheet_record_starts, SheetChain,
 };
 use pid_parse::style_link::DocumentStyleTable;
 use pid_parse::{PidPackage, PidWriter, WritePlan};
@@ -25,11 +21,16 @@ use serde::{Deserialize, Serialize};
 
 use super::oid::{attribute_oid_segments, sheet_oid_segments, SeedOidPool};
 use super::records::{
-    build_fallback_jsite_streams, encode_freeform_attr_row_record, encode_igline2d_record,
-    encode_iglinestring2d_record, encode_igsymbol2d_record, encode_igtextbox_record,
-    encode_jproperties_for_sym_path, mm_to_sheet_m, SymbolRecordParams, TextAnchor, TextPlacement,
+    encode_freeform_attr_row_record, encode_igline2d_record, encode_iglinestring2d_record,
+    encode_igsymbol2d_record, encode_igtextbox_record, encode_jproperties_for_sym_path,
+    mm_to_sheet_m, SymbolRecordParams, TextAnchor, TextPlacement,
 };
 use super::seed::stamp_seed_drawing_identity;
+use super::server_doc::{
+    encode_flavor_manager_record, encode_ldc_site_record, encode_site_ldc_relation_record,
+    ensure_psm_roots_named, scan_flavor_managers, update_site_ldc_relation_count,
+    ServerDocumentState, SERVER_DOCUMENT_ROOT_NAME,
+};
 use super::sheet_table::{EntryPen, Extent, SheetTable, SYMBOL_ENTRY_WORD};
 use super::styles::{LineLook, TextLook, TextStyles};
 
@@ -134,6 +135,8 @@ pub struct PidWriteStats {
     pub symbol_oids: Vec<u32>,
     pub attribute_row_oids: Vec<u32>,
     pub cloned_jsite_ids: Vec<u32>,
+    #[serde(default)]
+    pub server_document_oid: Option<u32>,
 }
 
 /// Post-write index & record-chain consistency check report (`L5-5`).
@@ -167,6 +170,31 @@ impl IndexCheckReport {
             && self.missing_jsites.is_empty()
             && self.unlisted_sheet_records == 0
             && self.misplaced_oids == 0
+    }
+}
+
+fn append_to_top_cluster(
+    existing: Option<&[u8]>,
+    appended: &[u8],
+    added_count: u32,
+) -> Result<Vec<u8>, String> {
+    match existing {
+        Some(raw) if !raw.is_empty() => {
+            let walk = SheetChain::walk(raw);
+            if walk.wrong_magic().is_none() && walk.stop.is_none() {
+                append_to_chain_stream(Some(raw), appended)
+            } else {
+                // 兼容前部含非连续段/string-table 的文档 `/PSMcluster0`（含合成夹具与部分真值图）
+                let mut out = raw.to_vec();
+                out.extend_from_slice(appended);
+                if out.len() >= 8 {
+                    let old = u32::from_le_bytes([out[4], out[5], out[6], out[7]]);
+                    out[4..8].copy_from_slice(&old.saturating_add(added_count).to_le_bytes());
+                }
+                Ok(out)
+            }
+        }
+        _ => append_to_chain_stream(None, appended),
     }
 }
 
@@ -255,106 +283,17 @@ fn ensure_jsites_list_contains(existing: Option<&[u8]>, new_sites: &[u32]) -> Ve
     buf
 }
 
-/// 读图的一方当符号本体画的图形记录。
-const SYMBOL_BODY_TYPES: [u16; 11] = [
-    PSM_TYPE_CODE_IGLINE2D,
-    PSM_TYPE_CODE_IGLINESTRING2D,
-    PSM_TYPE_CODE_IGCIRCLE2D,
-    PSM_TYPE_CODE_IGARC2D,
-    PSM_TYPE_CODE_IGELLIPSE2D,
-    PSM_TYPE_CODE_IGELLIPTICALARC2D,
-    PSM_TYPE_CODE_IGBSPCURVE2D,
-    PSM_TYPE_CODE_IGRECTANGLE2D,
-    PSM_TYPE_CODE_IGBOUNDARY2D,
-    PSM_TYPE_CODE_IGTEXTBOX,
-    PSM_TYPE_CODE_IGDIMENSION,
-];
-
-/// 一页的记录里，画在 `layers` 这些层上的图形记录，原样连成一串。
-fn body_records(sheet: &[u8], layers: &BTreeSet<u32>) -> Vec<u8> {
-    let mut records = Vec::new();
-    for start in sheet_record_starts(sheet) {
-        let Some(header) = parse_live_psm_header(sheet, start) else {
-            continue;
-        };
-        if !SYMBOL_BODY_TYPES.contains(&header.type_code) {
-            continue;
-        }
-        let Some(end) = header
-            .body_start
-            .checked_add(header.bytes_to_follow as usize)
-        else {
-            continue;
-        };
-        // 图形记录的第 8 到 12 字节是它所在的层
-        let Some(layer) = sheet
-            .get(header.body_start..end)
-            .and_then(|payload| payload.get(8..12))
-        else {
-            continue;
-        };
-        let layer = u32::from_le_bytes([layer[0], layer[1], layer[2], layer[3]]);
-        if layers.contains(&layer) {
-            records.extend_from_slice(&sheet[start..end]);
-        }
-    }
-    records
-}
-
-/// 符号文件里读图的一方会画的那一页，和带着这一页图形的 `PSMcluster0`。
-///
-/// 符号文件把每一页的图形放在各自的 `Sheet<N>` 流里；图纸里的符号定义则把图形和页、层的
-/// 声明放在同一个 `PSMcluster0` 里，读图的一方只到那里找符号的图形。所以把要画的那一页上
-/// 显示的图形记录原样接到 `PSMcluster0` 的记录后面。
-///
-/// 画的不一定是文件里的第一页：有的符号第一页只是个简图，比如离心泵的第一页没有泵壳那个圆。
-/// 文件里没有 `PSMcluster0` 时返回 `None`。
-fn symbol_definition(sym: &PidPackage) -> Option<(u32, Vec<u8>)> {
-    let cluster = &sym.get_stream("/PSMcluster0")?.data;
-    let body = pid_parse::symbol_library::symbol_geometry_of_package(sym);
-    let shown = body.displayed_primitives();
-    let mut strokes: BTreeMap<u32, usize> = BTreeMap::new();
-    for styled in &shown {
-        if styled.sheet_ref != 0 {
-            *strokes.entry(styled.sheet_ref).or_default() += 1;
-        }
-    }
-    // 笔画最多的一页，一样多时取页号小的；一笔都读不出来就取文件里的第一页
-    let sheet = strokes
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        .map(|(sheet, _)| sheet)
-        .or_else(|| jsheet_oids(cluster).into_iter().next())?;
-    let layers: BTreeSet<u32> = shown
-        .iter()
-        .filter(|styled| styled.sheet_ref == sheet)
-        .map(|styled| styled.sheet_layer_ref)
-        .collect();
-    let records = sym
-        .get_stream(&format!("/Sheet{sheet}"))
-        .map(|stream| body_records(&stream.data, &layers))
-        .unwrap_or_default();
-    // 接不上（`PSMcluster0` 自己的记录链就不完整）时原样带着：图纸里没有这个符号的图形，
-    // 读图的一方再去符号库找
-    let merged =
-        append_to_chain_stream(Some(cluster), &records).unwrap_or_else(|_| cluster.clone());
-    Some((sheet, merged))
-}
-
-/// 符号文件根下的一页：`Sheet<N>`。
-fn is_sheet_stream(leaf: &str) -> bool {
-    leaf.strip_prefix("Sheet")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn resolve_or_clone_symbol_jsite(
+fn resolve_or_add_symbol_flavor(
     seed: &mut PidPackage,
     pool: &mut SeedOidPool,
+    server_doc: &mut ServerDocumentState,
+    existing_fm: &BTreeMap<u32, (u32, u32)>,
     sym_rel_path: &str,
     sym_library_dir: Option<&Path>,
-    cache: &mut BTreeMap<String, (u32, u32)>,
+    cache: &mut BTreeMap<String, (u32, u32, Option<Extent>)>,
+    new_flavor_records: &mut Vec<u8>,
     cloned_ids: &mut Vec<u32>,
-) -> Result<(u32, u32), String> {
+) -> Result<(u32, u32, Option<Extent>), String> {
     let norm_key = sym_rel_path
         .trim()
         .trim_start_matches(['\\', '/'])
@@ -364,7 +303,7 @@ fn resolve_or_clone_symbol_jsite(
         return Ok(hit);
     }
 
-    // Reuse an existing JSite in the seed if its symbol_path ends with `norm_key`
+    // 在已有顶层符号 JSite 中复用匹配路径的条目
     for js in &seed.parsed.jsites {
         let Some(num_str) = js.name.strip_prefix("JSite") else {
             continue;
@@ -372,26 +311,35 @@ fn resolve_or_clone_symbol_jsite(
         let Ok(site_id) = num_str.parse::<u32>() else {
             continue;
         };
+        if site_id == server_doc.server_doc_oid {
+            continue;
+        }
         if let Some(ref sp) = js.symbol_path {
             if sp
                 .replace('/', "\\")
                 .to_ascii_uppercase()
                 .ends_with(&norm_key)
             {
-                let def_sheet = js
-                    .nested_geometry
-                    .as_ref()
-                    .and_then(|ng| ng.sheets.first().copied())
+                let def_sheet = existing_fm
+                    .get(&site_id)
+                    .and_then(|&(holder_oid, _)| server_doc.find_def_sheet_by_holder(holder_oid))
+                    .or_else(|| {
+                        js.nested_geometry
+                            .as_ref()
+                            .and_then(|ng| ng.sheets.first().copied())
+                    })
                     .unwrap_or(6);
-                cache.insert(norm_key, (site_id, def_sheet));
-                return Ok((site_id, def_sheet));
+                let extent = server_doc.symbol_extent_by_sheet(def_sheet);
+                let hit = (site_id, def_sheet, extent);
+                cache.insert(norm_key, hit);
+                return Ok(hit);
             }
         }
     }
 
-    let site_id = pool.alloc_oid(None)?;
-    let mut loaded_from_sym = None;
-
+    // 分配顶层符号 JSite（与 `0x00EC` OID 相同），并在 `Server Document` 中写入定义子图
+    let jsite_ref = pool.alloc_oid(None)?;
+    let mut loaded_pkg: Option<PidPackage> = None;
     if let Some(lib_dir) = sym_library_dir {
         let mut candidate = lib_dir.to_path_buf();
         for part in sym_rel_path
@@ -404,46 +352,25 @@ fn resolve_or_clone_symbol_jsite(
             }
         }
         if candidate.is_file() {
-            let definition = PidPackage::from_path(&candidate)
-                .ok()
-                .and_then(|sym_pkg| Some((symbol_definition(&sym_pkg)?, sym_pkg)));
-            if let Some(((def_sheet, cluster), sym_pkg)) = definition {
-                let mut copied = Vec::new();
-                for (sub_path, raw) in &sym_pkg.streams {
-                    let leaf = sub_path.trim_start_matches('/');
-                    if leaf == "\x05SummaryInformation" || leaf == "\x05DocumentSummaryInformation"
-                    {
-                        continue;
-                    }
-                    // 各页自己的流不带：要画的图形已经在 `PSMcluster0` 里了，留着的话读图的一方会把它
-                    // 当成嵌在图纸里的另一张图，画到页面原点上
-                    if is_sheet_stream(leaf) {
-                        continue;
-                    }
-                    let data = if leaf == "PSMcluster0" {
-                        cluster.clone()
-                    } else {
-                        raw.data.clone()
-                    };
-                    copied.push((format!("/JSite{site_id}{sub_path}"), data));
-                }
-                copied.push((
-                    format!("/JSite{site_id}/JProperties"),
-                    encode_jproperties_for_sym_path(sym_rel_path),
-                ));
-                loaded_from_sym = Some((def_sheet, copied));
-            }
+            loaded_pkg = PidPackage::from_path(&candidate).ok();
         }
     }
 
-    let (def_sheet_oid, site_streams) =
-        loaded_from_sym.unwrap_or_else(|| build_fallback_jsite_streams(site_id, sym_rel_path));
-    for (p, bytes) in site_streams {
-        seed.replace_stream(p, bytes);
-    }
-    cloned_ids.push(site_id);
-    cache.insert(norm_key, (site_id, def_sheet_oid));
-    Ok((site_id, def_sheet_oid))
+    let added = server_doc.add_symbol_definition(loaded_pkg.as_ref())?;
+    seed.replace_stream(
+        format!("/JSite{jsite_ref}/JProperties"),
+        encode_jproperties_for_sym_path(sym_rel_path),
+    );
+    new_flavor_records.extend_from_slice(&encode_flavor_manager_record(
+        jsite_ref,
+        added.holder_oid,
+        added.sym_info_oid,
+    ));
+    cloned_ids.push(jsite_ref);
+
+    let res = (jsite_ref, added.sheet_oid, added.body_extent);
+    cache.insert(norm_key, res);
+    Ok(res)
 }
 
 /// `taken` 是这次在这一段里发出去的编号：发出去的编号不能还留在空闲表里。
@@ -451,6 +378,7 @@ fn update_spacemap_segment(
     existing: Option<&[u8]>,
     max_index_used: u16,
     incoming_by_index: &BTreeMap<u16, Vec<(u32, u16)>>,
+    forms_by_index: &BTreeMap<u16, u16>,
     taken: &BTreeSet<u16>,
 ) -> Result<Vec<u8>, String> {
     let required_next = max_index_used
@@ -490,9 +418,13 @@ fn update_spacemap_segment(
     });
 
     for (&target_idx, new_edges) in incoming_by_index {
+        let desired_form = forms_by_index.get(&target_idx).copied().unwrap_or(2);
         let slot = entry_map
             .entry(target_idx)
-            .or_insert_with(|| (2u16, Vec::new()));
+            .or_insert_with(|| (desired_form, Vec::new()));
+        if desired_form > slot.0 {
+            slot.0 = desired_form;
+        }
         for &(val, tag) in new_edges {
             if !slot.1.contains(&(val, tag)) {
                 slot.1.push((val, tag));
@@ -605,42 +537,6 @@ fn text_extent(tx: &AddedTextSpec, normal_height_mm: f64) -> Option<Extent> {
     })
     .collect();
     extent_of_mm(&corners)
-}
-
-/// 符号定义里图形的范围，本体坐标，米。只量直线、折线、圆和圆弧（圆弧按整圆算）。
-fn definition_extent(cluster: &[u8]) -> Option<Extent> {
-    let mut points: Vec<(f64, f64)> = Vec::new();
-    for line in decode_iglines(cluster) {
-        points.push(line.start);
-        points.push(line.end);
-    }
-    for string in decode_iglinestrings(cluster) {
-        points.extend(string.vertices.iter().copied());
-    }
-    let round = decode_igcircles(cluster)
-        .into_iter()
-        .map(|circle| (circle.center, circle.radius))
-        .chain(
-            decode_igarcs(cluster)
-                .into_iter()
-                .map(|arc| (arc.center, arc.radius)),
-        );
-    for (center, radius) in round {
-        points.push((center.0 - radius, center.1 - radius));
-        points.push((center.0 + radius, center.1 + radius));
-    }
-    points.retain(|p| p.0.is_finite() && p.1.is_finite());
-    let first = points.first()?;
-    let mut extent = (first.0, first.1, first.0, first.1);
-    for &(x, y) in &points {
-        extent = (
-            extent.0.min(x),
-            extent.1.min(y),
-            extent.2.max(x),
-            extent.3.max(y),
-        );
-    }
-    Some(extent)
 }
 
 /// 符号放到页面上以后占的范围：本体的四个角按摆放的矩阵、比例、插入点换到页面上。
@@ -762,14 +658,24 @@ pub fn apply_increments_to_seed(
     let normal_height_mm = text_styles
         .as_ref()
         .map_or(NORMAL_TEXT_HEIGHT_MM, TextStyles::normal_height_mm);
-    let mut body_extents: BTreeMap<u32, Option<Extent>> = BTreeMap::new();
 
     let mut stats = PidWriteStats::default();
     let mut sheet_appended = Vec::new();
     let mut da_appended = Vec::new();
     let mut layer_deltas: BTreeMap<u32, u32> = BTreeMap::new();
     let mut incoming_edges: BTreeMap<u32, Vec<(u32, u16)>> = BTreeMap::new();
-    let mut sym_site_cache: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut incoming_forms: BTreeMap<u32, u16> = BTreeMap::new();
+    let mut sym_site_cache: BTreeMap<String, (u32, u32, Option<Extent>)> = BTreeMap::new();
+    let mut server_doc = if !increments.symbols.is_empty() {
+        Some(ServerDocumentState::open_or_create(seed, &mut pool)?)
+    } else {
+        None
+    };
+    let existing_fm = seed
+        .get_stream("/PSMcluster0")
+        .map(|s| scan_flavor_managers(&s.data))
+        .unwrap_or_default();
+    let mut new_flavor_records = Vec::new();
 
     for ln in &increments.lines {
         let oid = pool.alloc_oid(ln.preferred_oid)?;
@@ -860,65 +766,96 @@ pub fn apply_increments_to_seed(
         stats.text_oids.push(oid);
     }
 
-    for sym in &increments.symbols {
-        let oid = pool.alloc_oid(sym.preferred_oid)?;
-        let (site_id, def_sheet_oid) = resolve_or_clone_symbol_jsite(
-            seed,
-            &mut pool,
-            &sym.symbol_rel_path,
-            sym_library_dir,
-            &mut sym_site_cache,
-            &mut stats.cloned_jsite_ids,
-        )?;
-        let (sin_v, cos_v) = sym.rotation_rad.sin_cos();
-        let flip = if sym.mirrored { -1.0 } else { 1.0 };
-        // 第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的，读图的一方按这个读。
-        let transform = [cos_v * flip, sin_v * flip, -sin_v, cos_v];
-        let insertion_m = (
-            mm_to_sheet_m(sym.insertion_mm.0),
-            mm_to_sheet_m(sym.insertion_mm.1),
-        );
-        let rec = encode_igsymbol2d_record(&SymbolRecordParams {
-            oid,
-            sheet_layer_oid: default_layer,
-            style_ref: sym.style_ref,
-            jsite_ref: site_id,
-            transform,
-            insertion_m,
-            uniform_scale: sym.scale,
-            definition_sheet_ref: def_sheet_oid,
-            definition_site_ref: site_id,
-        })?;
-        let rec = owned_by(rec, owner);
-        if let Some(table) = sheet_table.as_mut() {
-            // 范围盒：符号定义里的图形按摆放换到页面上；定义里量不出图形的取插入点四周一小块
-            let body = *body_extents.entry(site_id).or_insert_with(|| {
-                seed.get_stream(&format!("/JSite{site_id}/PSMcluster0"))
-                    .and_then(|cluster| definition_extent(&cluster.data))
-            });
-            let scale = if sym.scale.is_finite() && sym.scale > 0.0 {
-                sym.scale
-            } else {
-                1.0
+    if let Some(ref mut sd) = server_doc {
+        let sd_oid = sd.server_doc_oid;
+        let rel_oid = sd.rel_0x4f_oid;
+        let has_oid2 = pool.is_used(2);
+        if sd.is_new {
+            if has_oid2 {
+                incoming_edges.entry(sd_oid).or_default().push((2, 182));
+            }
+            incoming_edges.entry(sd_oid).or_default().push((rel_oid, 261));
+            incoming_forms.entry(sd_oid).or_insert(2);
+        }
+
+        for sym in &increments.symbols {
+            let oid = pool.alloc_oid(sym.preferred_oid)?;
+            let prev_cloned = stats.cloned_jsite_ids.len();
+            let (site_id, def_sheet_oid, body_extent) = resolve_or_add_symbol_flavor(
+                seed,
+                &mut pool,
+                sd,
+                &existing_fm,
+                &sym.symbol_rel_path,
+                sym_library_dir,
+                &mut sym_site_cache,
+                &mut new_flavor_records,
+                &mut stats.cloned_jsite_ids,
+            )?;
+            if stats.cloned_jsite_ids.len() > prev_cloned {
+                if has_oid2 {
+                    incoming_edges.entry(site_id).or_default().push((2, 182));
+                }
+                incoming_edges
+                    .entry(site_id)
+                    .or_default()
+                    .push((rel_oid, 261));
+                incoming_forms.entry(site_id).or_insert(2);
+            }
+
+            let sym_style_ref = match (
+                sym.style_ref,
+                line_styles.as_ref().filter(|t| !t.is_empty()),
+            ) {
+                (0, _) => 1,
+                (id, Some(table)) if table.resolve_line_style(id).is_none() => 1,
+                (id, _) => id,
             };
-            let extent = body.map_or(
-                (
-                    insertion_m.0 - SYMBOL_REACH_M,
-                    insertion_m.1 - SYMBOL_REACH_M,
-                    insertion_m.0 + SYMBOL_REACH_M,
-                    insertion_m.1 + SYMBOL_REACH_M,
-                ),
-                |body| placed_extent(body, transform, insertion_m, scale),
+
+            let (sin_v, cos_v) = sym.rotation_rad.sin_cos();
+            let flip = if sym.mirrored { -1.0 } else { 1.0 };
+            // 第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的，读图的一方按这个读。
+            let transform = [cos_v * flip, sin_v * flip, -sin_v, cos_v];
+            let insertion_m = (
+                mm_to_sheet_m(sym.insertion_mm.0),
+                mm_to_sheet_m(sym.insertion_mm.1),
             );
-            table.add(oid, Some(extent), EntryPen::Word(SYMBOL_ENTRY_WORD));
+            let rec = encode_igsymbol2d_record(&SymbolRecordParams {
+                oid,
+                sheet_layer_oid: default_layer,
+                style_ref: sym_style_ref,
+                jsite_ref: site_id,
+                transform,
+                insertion_m,
+                uniform_scale: sym.scale,
+                definition_sheet_ref: def_sheet_oid,
+                definition_site_ref: sd_oid,
+            })?;
+            let rec = owned_by(rec, owner);
+            if let Some(table) = sheet_table.as_mut() {
+                let scale = if sym.scale.is_finite() && sym.scale > 0.0 {
+                    sym.scale
+                } else {
+                    1.0
+                };
+                let extent = body_extent.map_or(
+                    (
+                        insertion_m.0 - SYMBOL_REACH_M,
+                        insertion_m.1 - SYMBOL_REACH_M,
+                        insertion_m.0 + SYMBOL_REACH_M,
+                        insertion_m.1 + SYMBOL_REACH_M,
+                    ),
+                    |body| placed_extent(body, transform, insertion_m, scale),
+                );
+                table.add(oid, Some(extent), EntryPen::Word(SYMBOL_ENTRY_WORD));
+            }
+            sheet_appended.extend_from_slice(&rec);
+            *layer_deltas.entry(default_layer).or_default() += 1;
+            incoming_edges.entry(site_id).or_default().push((oid, 181));
+            incoming_edges.entry(oid).or_default().push((site_id, 182));
+            incoming_forms.insert(oid, 3);
+            stats.symbol_oids.push(oid);
         }
-        sheet_appended.extend_from_slice(&rec);
-        *layer_deltas.entry(default_layer).or_default() += 1;
-        incoming_edges.entry(site_id).or_default().push((oid, 181));
-        if pool.is_used(2) {
-            incoming_edges.entry(site_id).or_default().push((2, 182));
-        }
-        stats.symbol_oids.push(oid);
     }
 
     for attr in &increments.attributes {
@@ -952,6 +889,7 @@ pub fn apply_increments_to_seed(
             .entry(attr.described_graphic_oid)
             .or_default()
             .push((row_oid, 190));
+        incoming_forms.insert(attr.described_graphic_oid, 3);
         stats.attribute_row_oids.push(row_oid);
     }
 
@@ -993,7 +931,63 @@ pub fn apply_increments_to_seed(
         }
     }
 
-    if !stats.cloned_jsite_ids.is_empty() {
+    if let Some(sd) = server_doc {
+        let sd_oid = sd.server_doc_oid;
+        let rel_oid = sd.rel_0x4f_oid;
+        let flavor_count = sd.flavor_count;
+        let is_new = sd.is_new;
+        stats.server_document_oid = Some(sd_oid);
+
+        // 更新顶层 `/PSMcluster0` 中的 `0x004A`、`0x004F` 与新建 `0x00EC`
+        let mut cluster_appended = Vec::new();
+        let mut added_count = 0u32;
+        if is_new {
+            cluster_appended.extend_from_slice(&encode_ldc_site_record(sd_oid));
+            cluster_appended.extend_from_slice(&encode_site_ldc_relation_record(
+                rel_oid,
+                sd_oid,
+                flavor_count,
+            ));
+            added_count += 2;
+        } else if let Some(cur) = seed.get_stream("/PSMcluster0").map(|s| s.data.clone()) {
+            if let Some(updated_rel) = update_site_ldc_relation_count(&cur, sd_oid, flavor_count) {
+                seed.replace_stream("/PSMcluster0", updated_rel);
+            } else {
+                cluster_appended.extend_from_slice(&encode_site_ldc_relation_record(
+                    rel_oid,
+                    sd_oid,
+                    flavor_count,
+                ));
+                added_count += 1;
+            }
+        }
+        added_count += u32::try_from(stats.cloned_jsite_ids.len()).unwrap_or(0);
+        cluster_appended.extend_from_slice(&new_flavor_records);
+        if !cluster_appended.is_empty() {
+            let new_cluster = append_to_top_cluster(
+                seed.get_stream("/PSMcluster0").map(|s| s.data.as_slice()),
+                &cluster_appended,
+                added_count,
+            )?;
+            seed.replace_stream("/PSMcluster0", new_cluster);
+        }
+
+        let new_roots = ensure_psm_roots_named(
+            seed.get_stream("/PSMroots").map(|s| s.data.as_slice()),
+            &[(sd_oid, SERVER_DOCUMENT_ROOT_NAME)],
+        );
+        seed.replace_stream("/PSMroots", new_roots);
+
+        let mut list_sites = vec![sd_oid];
+        list_sites.extend_from_slice(&stats.cloned_jsite_ids);
+        let new_list = ensure_jsites_list_contains(
+            seed.get_stream("/JSitesList").map(|s| s.data.as_slice()),
+            &list_sites,
+        );
+        seed.replace_stream("/JSitesList", new_list);
+
+        sd.write_into(seed)?;
+    } else if !stats.cloned_jsite_ids.is_empty() {
         let new_list = ensure_jsites_list_contains(
             seed.get_stream("/JSitesList").map(|s| s.data.as_slice()),
             &stats.cloned_jsite_ids,
@@ -1014,6 +1008,11 @@ pub fn apply_increments_to_seed(
             .filter(|(&target_oid, _)| (target_oid >> 13) == seg)
             .map(|(&target_oid, edges)| ((target_oid & 0x1FFF) as u16, edges.clone()))
             .collect();
+        let seg_forms: BTreeMap<u16, u16> = incoming_forms
+            .iter()
+            .filter(|(&target_oid, _)| (target_oid >> 13) == seg)
+            .map(|(&target_oid, &form)| ((target_oid & 0x1FFF) as u16, form))
+            .collect();
         if !seg_edges.is_empty() || seed.get_stream(&sm_path).is_some() || seg == 0 {
             let taken: BTreeSet<u16> = pool
                 .used_oids()
@@ -1025,6 +1024,7 @@ pub fn apply_increments_to_seed(
                 seed.get_stream(&sm_path).map(|s| s.data.as_slice()),
                 max_idx,
                 &seg_edges,
+                &seg_forms,
                 &taken,
             )?;
             // 样式那一段的简单槽容量跟着新样式对象的个数加：模板里它就是样式表的记录数
@@ -1101,7 +1101,12 @@ pub fn verify_package_index_consistency(pkg: &PidPackage) -> Result<IndexCheckRe
             report.decoded_texts += decode_igtextboxes(&raw.data).len();
             let syms = decode_igsymbols(&raw.data);
             for s in &syms {
-                referenced_jsites.insert(s.jsite_ref);
+                if s.jsite_ref > 0 {
+                    referenced_jsites.insert(s.jsite_ref);
+                }
+                if s.definition_site_ref > 0 {
+                    referenced_jsites.insert(s.definition_site_ref);
+                }
             }
             report.decoded_symbols += syms.len();
         } else if trimmed == "Unclustered Dynamic Attributes" {
@@ -1992,6 +1997,9 @@ mod tests {
     /// 那一页的图形接在 `PSMcluster0` 的记录后面，另一页的不带。
     #[test]
     fn a_symbol_body_is_the_sheet_a_reader_draws_and_not_the_first_one() {
+        use super::super::records::build_fallback_jsite_streams;
+        use super::super::server_doc::symbol_definition_with_merged_cluster;
+        use pid_parse::parsers::sheet_records::jsheet_oids;
         let chain = |records: &[Vec<u8>]| {
             let mut stream = CHAIN_MAGIC.to_le_bytes().to_vec();
             stream.extend_from_slice(&(records.len() as u32).to_le_bytes());
@@ -2033,7 +2041,7 @@ mod tests {
         let bytes = PidWriter::write_to_bytes(&raw, &WritePlan::default()).unwrap();
         let sym = PidPackage::from_bytes(&bytes).unwrap();
 
-        let (sheet, merged) = symbol_definition(&sym).unwrap();
+        let (sheet, merged) = symbol_definition_with_merged_cluster(&sym).unwrap();
         assert_eq!(sheet, 251);
         let walk = SheetChain::walk(&merged);
         assert!(walk.stop.is_none() && walk.wrong_magic().is_none());
@@ -2192,5 +2200,179 @@ mod tests {
             before_geom.entities.len(),
             after_geom.entities.len()
         );
+    }
+
+    #[test]
+    fn symbol_placement_writes_native_server_document_and_relations() {
+        use super::super::server_doc::{
+            find_server_document_oid, SERVER_DOCUMENT_CLSID, TYPE_FLAVOR_MANAGER, TYPE_LDC_SITE,
+            TYPE_SITE_LDC_RELATION,
+        };
+        use pid_parse::parsers::jproperties::parse_jproperties;
+        use pid_parse::PidGraphicKind;
+
+        let mut pkg = seed_with_styles();
+        let inc1 = PidWriteIncrements {
+            symbols: vec![
+                AddedSymbolSpec {
+                    preferred_oid: Some(150),
+                    symbol_rel_path: r"Piping\Valves\Ball Valve.sym".to_string(),
+                    insertion_mm: (120.0, 80.0),
+                    rotation_rad: 0.0,
+                    mirrored: false,
+                    scale: 1.0,
+                    style_ref: 1,
+                },
+                AddedSymbolSpec {
+                    preferred_oid: Some(151),
+                    symbol_rel_path: r"Piping\Valves\Ball Valve.sym".to_string(),
+                    insertion_mm: (160.0, 80.0),
+                    rotation_rad: 0.0,
+                    mirrored: false,
+                    scale: 1.0,
+                    style_ref: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let stats1 = apply_increments_to_seed(&mut pkg, &inc1, None).unwrap();
+        assert_eq!(stats1.cloned_jsite_ids.len(), 1);
+        let sd_oid = stats1
+            .server_document_oid
+            .expect("server_document_oid assigned");
+
+        // 二次增量追加新种类与已有种类符号
+        let inc2 = PidWriteIncrements {
+            symbols: vec![
+                AddedSymbolSpec {
+                    preferred_oid: Some(180),
+                    symbol_rel_path: r"Piping\Valves\Ball Valve.sym".to_string(),
+                    insertion_mm: (200.0, 80.0),
+                    rotation_rad: 0.0,
+                    mirrored: false,
+                    scale: 1.0,
+                    style_ref: 1,
+                },
+                AddedSymbolSpec {
+                    preferred_oid: Some(181),
+                    symbol_rel_path: r"Equipment\Vessels\Vertical Drum.sym".to_string(),
+                    insertion_mm: (260.0, 140.0),
+                    rotation_rad: 0.0,
+                    mirrored: false,
+                    scale: 1.0,
+                    style_ref: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let stats2 = apply_increments_to_seed(&mut pkg, &inc2, None).unwrap();
+        assert_eq!(stats2.server_document_oid, Some(sd_oid));
+        assert_eq!(stats2.cloned_jsite_ids.len(), 1);
+
+        let chk = verify_package_index_consistency(&pkg).unwrap();
+        assert!(chk.is_consistent(), "index check failed: {chk:?}");
+        assert_eq!(chk.decoded_symbols, 4);
+
+        let out = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let reparsed = load_seed_from_bytes(&out).unwrap();
+        assert_eq!(find_server_document_oid(&reparsed), Some(sd_oid));
+
+        let sd_prefix = format!("/JSite{sd_oid}");
+        assert_eq!(
+            reparsed.storage_clsids.get(&sd_prefix).copied(),
+            Some(SERVER_DOCUMENT_CLSID)
+        );
+        let sd_streams: Vec<&str> = reparsed
+            .streams
+            .keys()
+            .filter(|p| p.starts_with(&format!("{sd_prefix}/")))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(sd_streams.len(), 14, "{sd_streams:?}");
+
+        // 顶层 /PSMcluster0 应包含 1 条 0x004A、1 条 0x004F(count=2)、2 条 0x00EC
+        let cluster = &reparsed.get_stream("/PSMcluster0").unwrap().data;
+        let recs: Vec<_> = SheetChain::walk(cluster)
+            .starts
+            .into_iter()
+            .filter_map(|at| {
+                let hdr = parse_live_psm_header(cluster, at)?;
+                let payload = cluster.get(hdr.body_start..hdr.body_start + hdr.bytes_to_follow as usize)?;
+                Some((hdr.type_code, payload))
+            })
+            .collect();
+        let c4a = recs.iter().filter(|(tc, _)| *tc == TYPE_LDC_SITE).count();
+        let c4f: Vec<_> = recs
+            .iter()
+            .filter(|(tc, _)| *tc == TYPE_SITE_LDC_RELATION)
+            .collect();
+        let cec = recs
+            .iter()
+            .filter(|(tc, _)| *tc == TYPE_FLAVOR_MANAGER)
+            .count();
+        assert_eq!(c4a, 1);
+        assert_eq!(c4f.len(), 1);
+        assert_eq!(
+            u32::from_le_bytes(c4f[0].1[18..22].try_into().unwrap()),
+            2
+        );
+        assert_eq!(cec, 2);
+
+        // 单符号 JSite 仅包含 1 个 `"OLES"` 格式 `JProperties` 流
+        for &jid in stats1.cloned_jsite_ids.iter().chain(&stats2.cloned_jsite_ids) {
+            let sub: Vec<&str> = reparsed
+                .streams
+                .keys()
+                .filter(|p| p.starts_with(&format!("/JSite{jid}/")))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(sub, vec![format!("/JSite{jid}/JProperties").as_str()]);
+            let jp = &reparsed
+                .get_stream(&format!("/JSite{jid}/JProperties"))
+                .unwrap()
+                .data;
+            assert!(jp.starts_with(b"OLES"));
+            assert!(!parse_jproperties(jp).strings.is_empty());
+        }
+
+        // 顶层 0x00CE 全部指向 Server Document，且 sym_oid <-> jsite_ref 双向入边完整
+        let syms = decode_igsymbols(&reparsed.get_stream("/Sheet6").unwrap().data);
+        assert_eq!(syms.len(), 4);
+        let find_sm_entry = |oid: u32| {
+            let seg_path = format!("/PSMspacemap/0x{:08x}", (oid >> 13) << 13);
+            let sm = parse_psm_space_map(&reparsed.get_stream(&seg_path).unwrap().data).unwrap();
+            let local_idx = (oid & 0x1FFF) as u16;
+            sm.entries.into_iter().find(|e| e.index == local_idx).unwrap()
+        };
+        for s in &syms {
+            assert_eq!(s.definition_site_ref, sd_oid);
+            let sym_entry = find_sm_entry(s.oid);
+            assert_eq!(sym_entry.form, 3);
+            assert!(sym_entry
+                .members
+                .iter()
+                .any(|m| m.value == s.jsite_ref && m.tag == 182));
+            let jsite_entry = find_sm_entry(s.jsite_ref);
+            assert_eq!(jsite_entry.form, 2);
+        }
+        let sd_entry = find_sm_entry(sd_oid);
+        assert_eq!(sd_entry.form, 2);
+
+        // 不依赖外部符号库即可重解析并画全所有 4 个符号的几何定义
+        let geom = build_normalized_geometry(&reparsed.parsed);
+        let sym_entities: Vec<_> = geom
+            .entities
+            .iter()
+            .filter_map(|e| match &e.kind {
+                PidGraphicKind::SymbolInstance { definition, .. } => *definition,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sym_entities.len(), 4);
+        for def_ref in sym_entities {
+            assert_eq!(def_ref.site, sd_oid);
+            let body = geom.symbol_definition(def_ref).expect("definition present");
+            assert!(body.visible_primitives().into_iter().next().is_some());
+        }
     }
 }

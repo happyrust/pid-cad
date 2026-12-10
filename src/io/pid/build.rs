@@ -81,6 +81,7 @@ pub(super) fn build_document_entities(
         ..
     } = lookups;
     let Stated { items, labels } = stated;
+    let opc_targets = super::opc_targets::PublishedTargets::for_index(semantics.as_ref());
     let projection = Projection::for_geometry(geometry, unit);
     let mut bounds = Bounds::new(projection);
     let mut decoded = 0usize;
@@ -309,6 +310,7 @@ pub(super) fn build_document_entities(
                     style_name,
                     measures.as_ref(),
                 );
+                opc_targets.stamp(&mut one, semantic_hit.as_ref());
             }
             let source_layer = entity.source_layer.as_ref();
             let hidden = source_layer.is_some_and(sheet_layer_is_hidden);
@@ -406,6 +408,7 @@ pub(super) fn build_document_entities(
                 style_name,
                 measures.as_ref(),
             );
+            opc_targets.stamp(&mut reference, semantic_hit.as_ref());
             if let Some(name) = name.as_deref() {
                 attach_symbol_name(&mut reference, name);
             }
