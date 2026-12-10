@@ -887,6 +887,12 @@ impl OpenCADStudio {
                 };
                 return self.on_pid_shell(crate::app::pid_shell::Message::CommandPalette(next_msg));
             }
+            if matches!(
+                &msg,
+                Message::ShortcutPressed(k) if k == "CTRL+B" || k == "CMD+B"
+            ) {
+                return self.on_pid_shell(crate::app::pid_shell::Message::ToggleNavRail);
+            }
             if self.pid_shell.command_palette.open {
                 match &msg {
                     Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE") => {

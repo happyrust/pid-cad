@@ -363,15 +363,21 @@ fn a01_assets_studio_review_collapse_and_nav_rail_toggle() {
     assert_eq!(review::QUEUE_WIDTH, 240.0);
     assert_eq!(review::INSPECTOR_WIDTH, 292.0);
 
-    // Editor uses Rail 48 by default and toggles to Nav 200 on ToggleNavRail.
+    // Editor and Review stay expanded (Nav 200) by default, collapse manually on ToggleNavRail,
+    // and preserve manual state across screen switches until toggled back.
     assert!(app.show_pid_screen(PidScreen::Editor));
-    assert!(app.pid_shell.use_rail(PidScreen::Editor));
-    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
     assert!(!app.pid_shell.use_rail(PidScreen::Editor));
+    assert!(app.show_pid_screen(PidScreen::Review));
+    assert!(!app.pid_shell.use_rail(PidScreen::Review));
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
+    assert!(app.pid_shell.use_rail(PidScreen::Review));
 
-    // Switch to third workspace Assets Studio (A01), filter, select symbol, and switch back.
+    // Switch to third workspace Assets Studio (A01), verify collapsed state persists, then expand back.
     assert!(app.show_pid_screen(PidScreen::AssetSymbols));
     assert_eq!(app.pid_shell.current(), Some(PidScreen::AssetSymbols));
+    assert!(app.pid_shell.use_rail(PidScreen::AssetSymbols));
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
+    assert!(!app.pid_shell.use_rail(PidScreen::AssetSymbols));
     render_once(&app);
 
     let first_cat = app
@@ -407,7 +413,7 @@ fn e01_v22_editor_drawer_inspector_tabs_and_overlays() {
     let mut app = launched_default();
     assert!(app.command_line_hidden);
     assert!(app.show_pid_screen(PidScreen::Editor));
-    assert_eq!(app.win_size, (1016.0, 892.0));
+    assert_eq!(app.win_size, (864.0, 892.0));
 
     let _ = app.update(AppMessage::PidShell(Message::Editor(
         editor::Message::SetDockTab(editor::DockTab::Layers),
@@ -439,7 +445,7 @@ fn e01_v22_editor_drawer_inspector_tabs_and_overlays() {
         editor::Message::ToggleDock,
     )));
     assert!(app.pid_shell.editor.dock_collapsed);
-    assert_eq!(app.win_size, (1260.0, 892.0));
+    assert_eq!(app.win_size, (1108.0, 892.0));
     render_once(&app);
 }
 

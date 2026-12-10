@@ -256,7 +256,7 @@ pub struct PidShell {
     pub last_convert_screen: Option<PidScreen>,
     pub last_edit_screen: Option<PidScreen>,
     pub last_assets_screen: Option<PidScreen>,
-    /// 手动展开/收起左侧导航覆盖（`None` 时按界面自动进入 `Rail 48` / `Nav 200`）。
+    /// 手动收起/展开左侧导航状态（默认 `None` 展开；仅在用户手动收起时为 `Some(false)`，切屏不重置）。
     pub nav_expanded_override: Option<bool>,
     pub asset_frames: asset_frames::State,
     pub assets_studio: assets_studio::State,
@@ -288,13 +288,8 @@ impl PidShell {
         self.current
     }
 
-    pub fn use_rail(&self, screen: PidScreen) -> bool {
-        if let Some(expanded) = self.nav_expanded_override {
-            return !expanded;
-        }
-        matches!(screen, PidScreen::Editor | PidScreen::Review)
-            || (screen == PidScreen::SppidFiles
-                && self.sppid_files.mode == sppid_files::SppidMode::SingleOrPair)
+    pub fn use_rail(&self, _screen: PidScreen) -> bool {
+        matches!(self.nav_expanded_override, Some(false))
     }
 
     pub fn nav_width_for(&self, screen: PidScreen) -> f32 {
@@ -311,7 +306,6 @@ impl PidShell {
         }
         pid_fonts::ensure_loaded();
         self.current = Some(screen);
-        self.nav_expanded_override = None;
         match screen.workspace() {
             PidWorkspace::Convert => self.last_convert_screen = Some(screen),
             PidWorkspace::Edit => self.last_edit_screen = Some(screen),

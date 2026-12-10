@@ -18,7 +18,7 @@ const WINDOW: Size = Size::new(1600.0, 1000.0);
 /// What the shell's bars and the editor's own parts leave of it for the
 /// drawing: the frame the general interface's drawing area is laid out in.
 const CONTENT: Size = Size::new(
-    WINDOW.width - chrome::NAV_RAIL_WIDTH - editor::PALETTE_WIDTH - editor::INSPECTOR_WIDTH,
+    WINDOW.width - chrome::NAV_WIDTH - editor::PALETTE_WIDTH - editor::INSPECTOR_WIDTH,
     WINDOW.height
         - chrome::TITLE_BAR_HEIGHT
         - chrome::STATUS_BAR_HEIGHT
@@ -27,7 +27,7 @@ const CONTENT: Size = Size::new(
 );
 /// Where that frame starts in the window.
 const ORIGIN: iced::Vector = iced::Vector::new(
-    chrome::NAV_RAIL_WIDTH + editor::PALETTE_WIDTH,
+    chrome::NAV_WIDTH + editor::PALETTE_WIDTH,
     chrome::TITLE_BAR_HEIGHT + editor::TOOLBAR_HEIGHT + editor::TABS_HEIGHT,
 );
 
@@ -237,9 +237,9 @@ fn the_three_bars_have_the_sizes_the_design_gives_them() {
     let app = shell();
     let at = drawn(&app, WINDOW);
     assert_eq!(at["PID_CHROME:title"], rect(0.0, 0.0, 1600.0, 44.0));
-    assert_eq!(at["PID_CHROME:nav"], rect(0.0, 44.0, 48.0, 930.0));
+    assert_eq!(at["PID_CHROME:nav"], rect(0.0, 44.0, 200.0, 930.0));
     assert_eq!(at["PID_CHROME:status"], rect(0.0, 974.0, 1600.0, 26.0));
-    assert_eq!(at["PID_SHELL:editor"], rect(48.0, 44.0, 1552.0, 930.0));
+    assert_eq!(at["PID_SHELL:editor"], rect(200.0, 44.0, 1400.0, 930.0));
     // What the drawing measures by is its own frame inside that area.
     assert_eq!(app.win_size, (CONTENT.width, CONTENT.height));
 }
@@ -261,31 +261,13 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
     }
 
     let _one = crate::headless_ui_lock();
-    // 1. Edit workspace starts collapsed as Rail 48, then expands to Nav 200 on ToggleNavRail.
+    // 1. Edit workspace starts expanded as Nav 200, collapses to Rail 48 on ToggleNavRail,
+    // and keeps that manual state across screen/workspace switches until toggled back.
     let mut app = shell();
-    let at_rail = drawn(&app, WINDOW);
-    let rail_area = at_rail["PID_CHROME:nav"];
-    assert_eq!(rail_area.width, chrome::NAV_RAIL_WIDTH);
-    assert!(at_rail.contains_key("PID_CHROME:nav_toggle"));
-    for screen in PidScreen::ALL {
-        let entry = at_rail.get(&chrome::nav_bounds_id(screen));
-        assert_eq!(
-            entry.is_some(),
-            screen.workspace() == PidWorkspace::Edit,
-            "{screen:?} in Edit workspace rail"
-        );
-        if let Some(entry) = entry {
-            assert!(
-                entry.x >= rail_area.x && entry.x + entry.width <= rail_area.x + rail_area.width,
-                "{screen:?} is in the rail navigation: {entry:?}"
-            );
-        }
-    }
-
-    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
     let at_edit = drawn(&app, WINDOW);
     let nav_area = at_edit["PID_CHROME:nav"];
     assert_eq!(nav_area.width, chrome::NAV_WIDTH);
+    assert!(at_edit.contains_key("PID_CHROME:nav_toggle"));
     for screen in PidScreen::ALL {
         let entry = at_edit.get(&chrome::nav_bounds_id(screen));
         assert_eq!(
@@ -306,9 +288,34 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
     assert!(says(&app, WINDOW, "工程校审"));
     assert!(says(&app, WINDOW, "清册与移交"));
 
-    // 2. Convert workspace lists the 3 Phase-1 screens.
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
+    let at_rail = drawn(&app, WINDOW);
+    let rail_area = at_rail["PID_CHROME:nav"];
+    assert_eq!(rail_area.width, chrome::NAV_RAIL_WIDTH);
+    assert!(at_rail.contains_key("PID_CHROME:nav_toggle"));
+    for screen in PidScreen::ALL {
+        let entry = at_rail.get(&chrome::nav_bounds_id(screen));
+        assert_eq!(
+            entry.is_some(),
+            screen.workspace() == PidWorkspace::Edit,
+            "{screen:?} in Edit workspace rail"
+        );
+        if let Some(entry) = entry {
+            assert!(
+                entry.x >= rail_area.x && entry.x + entry.width <= rail_area.x + rail_area.width,
+                "{screen:?} is in the rail navigation: {entry:?}"
+            );
+        }
+    }
+
+    assert!(app.show_pid_screen(PidScreen::Review));
+    assert!(app.pid_shell.use_rail(PidScreen::Review));
     assert!(app.show_pid_screen(PidScreen::BatchConvert));
-    app.pid_shell.nav_expanded_override = None;
+    assert!(app.pid_shell.use_rail(PidScreen::BatchConvert));
+
+    // 2. Toggle back to Nav 200 and verify Convert workspace lists the 3 Phase-1 screens.
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
+    assert!(!app.pid_shell.use_rail(PidScreen::BatchConvert));
     let at_conv = drawn(&app, WINDOW);
     for screen in PidScreen::ALL {
         let entry = at_conv.get(&chrome::nav_bounds_id(screen));
@@ -516,14 +523,18 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
     assert_eq!(published, ["PidShell(SwitchWorkspace(Edit))"]);
     assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
 
-    // Nav rail toggle expands and collapses without disrupting the editor.
+    // Nav rail toggle collapses and expands manually (and via Ctrl+B) without disrupting the editor.
     let published = pointer(&mut app, WINDOW, &click(at["PID_CHROME:nav_toggle"].center()));
     assert_eq!(published, ["PidShell(ToggleNavRail)"]);
-    assert!(!app.pid_shell.use_rail(PidScreen::Editor));
-    let at_expanded = drawn(&app, WINDOW);
-    let published = pointer(&mut app, WINDOW, &click(at_expanded["PID_CHROME:nav_toggle"].center()));
-    assert_eq!(published, ["PidShell(ToggleNavRail)"]);
     assert!(app.pid_shell.use_rail(PidScreen::Editor));
+    let at_collapsed = drawn(&app, WINDOW);
+    let published = pointer(&mut app, WINDOW, &click(at_collapsed["PID_CHROME:nav_toggle"].center()));
+    assert_eq!(published, ["PidShell(ToggleNavRail)"]);
+    assert!(!app.pid_shell.use_rail(PidScreen::Editor));
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+B".into()));
+    assert!(app.pid_shell.use_rail(PidScreen::Editor));
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+B".into()));
+    assert!(!app.pid_shell.use_rail(PidScreen::Editor));
 
     // Theme toggle flips Light <-> Dark and syncs active_theme.
     let theme_before = app.pid_shell.theme;

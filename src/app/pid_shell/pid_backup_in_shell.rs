@@ -868,6 +868,7 @@ fn a_canvas_wide_enough_for_the_sheet_leaves_the_view_as_it_is_framed() {
     let backup = backup_folder(scratch.path());
     let mut app = launched(false);
     let _ = app.update(AppMessage::WindowResized(SCREEN.width, SCREEN.height));
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
     restores_into(&mut app, scratch.path());
     say(&mut app, &open_line(&backup));
     give(
