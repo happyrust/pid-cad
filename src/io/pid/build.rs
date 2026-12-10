@@ -433,6 +433,11 @@ pub(super) fn build_document_entities(
     // otherwise.
     let mut symbol_labels = 0usize;
     let mut other_labels = 0usize;
+    // Graphic numbers are local to a storage stream. A title on one sheet
+    // must never endorse an unrelated row with the same number on another.
+    let streams: BTreeMap<_, _> = labelled.iter().map(|(_, stream, _)| *stream)
+        .collect::<BTreeSet<_>>().into_iter().enumerate()
+        .map(|(n, stream)| (stream, n + 1)).collect();
     for (handle, stream, graphic) in labelled {
         let on = if placed.contains(&(stream, graphic)) {
             LabelOn::Symbol
@@ -445,6 +450,9 @@ pub(super) fn build_document_entities(
             continue;
         };
         attach_label_owner(text, graphic, on);
+        if on == LabelOn::Other && streams.len() > 1 {
+            stamp_pid_pairs(text, &[("label_stream", &streams[stream].to_string())]);
+        }
         match on {
             LabelOn::Symbol => symbol_labels += 1,
             LabelOn::Line | LabelOn::Other => other_labels += 1,

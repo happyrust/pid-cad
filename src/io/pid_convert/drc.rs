@@ -334,7 +334,6 @@ pub fn audit_sheet_drc(active_tab: usize, open_sheets: &[OpcSheetInput<'_>]) -> 
         .filter(|c| c.tab_index == active_tab)
     {
         if c.status == OpcStatus::OneWayOpen {
-            let tgt = c.target_dwg_raw.clone().unwrap_or_default();
             findings.push(DrcFinding {
                 severity: DrcSeverity::Error,
                 kind: DrcKind::OneWayOpc,
@@ -344,7 +343,7 @@ pub fn audit_sheet_drc(active_tab: usize, open_sheets: &[OpcSheetInput<'_>]) -> 
                 x: c.x,
                 y: c.y,
                 tag_or_label: c.target_dwg_raw.clone(),
-                message: format!("页间连接符指向已打开图纸 {tgt}，但对端缺少指回本图的互逆连接符"),
+                message: c.unresolved_explanation(),
             });
         }
     }

@@ -366,6 +366,26 @@ fn wave4_e05_allproject_cold_gate_reads_unopened_dwg_even_if_size_and_mtime_matc
     assert_eq!(fs::read(&a).unwrap(), drawing);
     assert_eq!(fs::read(&b).unwrap(), broken);
     assert_eq!(fs::read_to_string(&marker).unwrap(), manifest);
+
+    // A missing declared member must also block both writers, even after a good
+    // persisted package. Do not publish an incomplete project to an empty destination.
+    fs::write(&b, &drawing).unwrap();
+    let mut expanded: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    expanded["drawings"].as_array_mut().unwrap().push(serde_json::json!({
+        "file":"MISSING-FIXTURE.dwg","drawing_id":"ABSENT-FIXTURE"
+    }));
+    fs::write(&marker, expanded.to_string()).unwrap();
+    let denied = Scratch::new();
+    let _ = update(&mut app, Message::OutputRootPicked(Some(denied.0.clone())));
+    for action in [Message::DeliverPackage, Message::ExportSelectedVolume] {
+        let _ = update(&mut app, action);
+        let why = app.pid_shell.bom.package_error.as_deref().unwrap();
+        assert!(why.contains("MISSING-FIXTURE.dwg") || why.contains("ABSENT-FIXTURE"), "{why}");
+        assert!(app.pid_shell.bom.package_summary.is_none());
+        assert_eq!(denied.entries(), 0);
+        assert_eq!(app.pid_shell.bom.last_export_dir.as_ref(), Some(&first));
+        assert_eq!(fs::read_dir(&first).unwrap().count(), 15);
+    }
 }
 
 #[test]

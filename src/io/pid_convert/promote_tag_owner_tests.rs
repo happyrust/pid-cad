@@ -53,21 +53,21 @@ fn text(doc: &mut Document, x: f64, value: &str, owner: &str, on: &str) {
 #[test]
 fn wave41_duplicate_a_display_label_is_not_a_second_engineering_tag() {
     let mut doc = Document::new();
-    // Sheet A: ball valve 739 has a tag; adjacent reducer 1046 has none.
+    // Synthetic placements: a tagged valve sits beside an untagged reducer.
     // Place the display text even closer to the reducer than to its owner.
-    let valve = fitting(&mut doc, 50.0, "739", "VALVE", "BV0112107A");
-    let reducer = fitting(&mut doc, 53.0, "1046", "REDUCER", "");
-    text(&mut doc, 54.0, "BV0112107A", "739", "symbol");
+    let valve = fitting(&mut doc, 50.0, "31001", "VALVE", "BV900001X");
+    let reducer = fitting(&mut doc, 53.0, "31002", "REDUCER", "");
+    text(&mut doc, 54.0, "BV900001X", "31001", "symbol");
     // An otherwise blank placement may still use its OWN attached text. A line's
     // display string is never a fallback item tag, even when right on the reducer.
-    let local = fitting(&mut doc, 75.0, "905", "LOCAL", "");
-    text(&mut doc, 76.0, "BV999A", "905", "symbol");
-    text(&mut doc, 54.0, "LINE123A", "1046", "line");
+    let local = fitting(&mut doc, 75.0, "31003", "LOCAL", "");
+    text(&mut doc, 76.0, "BV900002X", "31003", "symbol");
+    text(&mut doc, 54.0, "PIPE900003X", "31002", "line");
     for _ in 0..2 {
         promote_semantics_to_author(&mut doc, None);
-        assert_eq!(PidAuthor::load(&doc, valve).unwrap().tag, "BV0112107A");
+        assert_eq!(PidAuthor::load(&doc, valve).unwrap().tag, "BV900001X");
         assert_eq!(PidAuthor::load(&doc, reducer).unwrap().tag, "");
-        assert_eq!(PidAuthor::load(&doc, local).unwrap().tag, "BV999A");
+        assert_eq!(PidAuthor::load(&doc, local).unwrap().tag, "BV900002X");
         assert!(gate_save(&doc).is_ok());
     }
 }
@@ -75,12 +75,12 @@ fn wave41_duplicate_a_display_label_is_not_a_second_engineering_tag() {
 #[test]
 fn wave41_duplicate_distinct_source_items_with_same_tag_still_block_save() {
     let mut doc = Document::new();
-    let a = fitting(&mut doc, 20.0, "1542", "ITEM-A", "BV0112107A");
-    let b = fitting(&mut doc, 80.0, "1645", "ITEM-B", "BV0112107A");
+    let a = fitting(&mut doc, 20.0, "32001", "ITEM-A", "BV900001X");
+    let b = fitting(&mut doc, 80.0, "32002", "ITEM-B", "BV900001X");
     promote_semantics_to_author(&mut doc, None);
     for h in [a, b] {
         let author = PidAuthor::load(&doc, h).unwrap();
-        assert_eq!(author.tag, "BV0112107A");
+        assert_eq!(author.tag, "BV900001X");
         assert_eq!(author.tag_status, "duplicated");
     }
     assert_eq!(
