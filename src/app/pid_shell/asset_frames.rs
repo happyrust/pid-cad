@@ -33,6 +33,9 @@ pub struct State {
     pub default_pipe_spec: String,
     pub show_safe_margin: bool,
     pub notice: Option<String>,
+    pub(super) error: Option<String>,
+    file: super::local_settings::LocalFile,
+    applied: Option<super::review::TitleBlockOverride>,
 }
 
 impl Default for State {
@@ -46,7 +49,92 @@ impl Default for State {
             default_pipe_spec: "A1A".to_owned(),
             show_safe_margin: true,
             notice: None,
+            error: None,
+            file: Default::default(),
+            applied: None,
         }
+    }
+}
+
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct FrameProfile {
+    size: String,
+    drawing_number: String,
+    drawing_title: String,
+    revision: String,
+    unit_code: String,
+    main_pipe_spec: String,
+    show_safe_margin: bool,
+}
+
+impl FrameProfile {
+    fn size_key(&self) -> Result<&'static str, String> {
+        SIZE_OPTIONS.iter().map(|(key, _, _)| *key)
+            .find(|key| *key == self.size).ok_or_else(|| format!("不支持图幅“{}”；请选择 A0 至 A3。", self.size))
+    }
+
+    fn title(&self) -> super::review::TitleBlockOverride {
+        super::review::TitleBlockOverride {
+            drawing_number: self.drawing_number.clone(),
+            drawing_title: self.drawing_title.clone(),
+            revision: self.revision.clone(),
+            unit_code: self.unit_code.clone(),
+            seed_template: self.size.clone(),
+            main_pipe_spec: self.main_pipe_spec.clone(),
+        }
+    }
+}
+
+impl super::local_settings::Profile for FrameProfile {
+    const FILENAME: &'static str = "frame-template.json";
+    fn validate(&self) -> Result<(), String> {
+        self.size_key().map(|_| ())
+    }
+}
+
+impl State {
+    fn draft(&self) -> FrameProfile {
+        FrameProfile {
+            size: self.selected_size.to_owned(),
+            drawing_number: self.default_dwg_no.trim().to_owned(),
+            drawing_title: self.default_dwg_title.trim().to_owned(),
+            revision: self.default_revision.trim().to_owned(),
+            unit_code: self.default_unit_code.trim().to_owned(),
+            main_pipe_spec: self.default_pipe_spec.trim().to_owned(),
+            show_safe_margin: self.show_safe_margin,
+        }
+    }
+
+    fn install(&mut self, frame: FrameProfile, editor: &mut super::editor::State) {
+        // The schema only admits the four supported sizes on both save and load.
+        self.selected_size = frame.size_key().expect("validated frame size");
+        self.default_dwg_no.clone_from(&frame.drawing_number);
+        self.default_dwg_title.clone_from(&frame.drawing_title);
+        self.default_revision.clone_from(&frame.revision);
+        self.default_unit_code.clone_from(&frame.unit_code);
+        self.default_pipe_spec.clone_from(&frame.main_pipe_spec);
+        self.show_safe_margin = frame.show_safe_margin;
+        editor.template_size = self.selected_size;
+        editor.template_dwg_no.clone_from(&frame.drawing_number);
+        editor.template_dwg_title.clone_from(&frame.drawing_title);
+        self.applied = Some(frame.title());
+    }
+
+    pub(super) fn restore(&mut self, dir: Option<&std::path::Path>, editor: &mut super::editor::State) {
+        let (file, result) = super::local_settings::LocalFile::open::<FrameProfile>(dir);
+        self.file = file;
+        match result {
+            Ok(Some(frame)) => self.install(frame, editor),
+            Ok(None) => {}
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    // An unsaved form is a draft, never metadata for a new drawing.
+    pub(super) fn applied_title(&self) -> super::review::TitleBlockOverride {
+        self.applied.clone().unwrap_or_default()
     }
 }
 
@@ -101,43 +189,32 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SaveAndSync => {
-            let st = &app.pid_shell.asset_frames;
-            let sz = st.selected_size;
-            let dwg_no = st.default_dwg_no.trim().to_owned();
-            let dwg_title = st.default_dwg_title.trim().to_owned();
-            let rev = st.default_revision.trim().to_owned();
-            let unit = st.default_unit_code.trim().to_owned();
-            let pipe_spec = st.default_pipe_spec.trim().to_owned();
-
-            // 同步给 E01b 新建标准图纸弹窗默认项
-            app.pid_shell.editor.template_size = sz;
-            if !dwg_no.is_empty() {
-                app.pid_shell.editor.template_dwg_no = dwg_no.clone();
+            let frame = app.pid_shell.asset_frames.draft();
+            if let Err(error) = app.pid_shell.asset_frames.file.save(&frame) {
+                let st = &mut app.pid_shell.asset_frames;
+                st.notice = None;
+                st.error = Some(error);
+                return Task::none();
             }
-            if !dwg_title.is_empty() {
-                app.pid_shell.editor.template_dwg_title = dwg_title.clone();
-            }
-
-            // 若当前存在打开的非起始页图纸，将模板标题栏写入图内覆盖记录
-            let ti = app.active_tab;
-            if ti < app.tabs.len() && !app.tabs[ti].is_start {
-                let ov = super::review::TitleBlockOverride {
-                    drawing_number: dwg_no,
-                    drawing_title: dwg_title,
-                    revision: rev,
-                    unit_code: unit,
-                    seed_template: sz.to_owned(),
-                    main_pipe_spec: pipe_spec,
-                };
-                super::review::store_title_block_override(&mut app.tabs[ti].scene.document, &ov);
-                app.tabs[ti].dirty = true;
-            }
-
-            app.pid_shell.asset_frames.notice = Some(format!(
-                "已保存 {sz} 图框与标题栏模板，并热同步至新建图纸弹窗与图签核对。"
-            ));
-            app.command_line
-                .push_output(&format!("已同步 {sz} 标准图框与标题栏默认绑定模板。"));
+            let sz = app.pid_shell.asset_frames.selected_size;
+            let title = frame.title();
+            app.pid_shell.asset_frames.install(frame, &mut app.pid_shell.editor);
+            // Saving a *local* default is allowed in read-only mode; modifying the drawing is not.
+            let writable = super::editor::writable(app);
+            let tab = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start);
+            let note = match tab {
+                Some(tab) if writable => {
+                    super::review::store_title_block_override(&mut tab.scene.document, &title);
+                    tab.dirty = true;
+                    "当前图纸的图签也已更新。"
+                }
+                Some(_) => "当前图纸只读，图签未修改。",
+                None => "未修改现有图纸。",
+            };
+            let st = &mut app.pid_shell.asset_frames;
+            st.error = None;
+            st.notice = Some(format!("已保存 {sz} 图框与标题栏模板；新建图纸将使用此模板。{note}"));
+            app.command_line.push_output(&format!("已同步 {sz} 标准图框与标题栏默认绑定模板。"));
             Task::none()
         }
         Message::GoToEditor => {
@@ -375,17 +452,20 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding(18)
     .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
-    let left_col = if let Some(ref msg) = st.notice {
+    let feedback = st.error.as_ref()
+        .map(|msg| (msg, ColorToken::Danger, ColorToken::DangerSoft))
+        .or_else(|| st.notice.as_ref().map(|msg| (msg, ColorToken::Success, ColorToken::SuccessSoft)));
+    let left_col = if let Some((msg, ink, fill)) = feedback {
         column![
             container(
                 text(msg)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Success.color(theme)),
+                    .color(ink.color(theme)),
             )
             .width(Fill)
             .padding([10, 14])
-            .style(move |_| card_style(theme, ColorToken::SuccessSoft, ColorToken::Success)),
+            .style(move |_| card_style(theme, fill, ink)),
             size_row,
             title_preview,
         ]

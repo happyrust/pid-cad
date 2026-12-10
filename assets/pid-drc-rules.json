@@ -155,7 +155,7 @@
       "severity": "错误",
       "expr": "图例标准 = NULL",
       "message": "图纸 {图号} 没有设图例标准",
-      "fix": "配置项目主数据并写明图例标准（PIDMASTERDATA）",
+      "fix": "在项目主数据中填写采用的图例标准；没有项目主数据时，在当前图纸的主数据中填写。保存后回到「工程校审」，点击「重新校审」。",
       "scope": "项目",
       "scope_ref": null,
       "enabled": true,

@@ -52,11 +52,15 @@ fn headless() -> iced::Renderer {
 /// Draw the window once, what is open over it included; where every
 /// reporting widget is, in window coordinates.
 fn drawn(app: &OpenCADStudio) -> BTreeMap<String, Rectangle> {
+    drawn_at(app, WINDOW)
+}
+
+fn drawn_at(app: &OpenCADStudio, window: Size) -> BTreeMap<String, Rectangle> {
     use iced_test::core::{mouse, renderer, shell, window as core_window};
     use iced_test::runtime::user_interface::{Cache, UserInterface};
     crate::ui::wrap_bar::forget_bounds("");
     let mut renderer = headless();
-    let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut renderer);
+    let mut ui = UserInterface::build(app.view_main(), window, Cache::default(), &mut renderer);
     // An interface lays what is open over it out when it is updated, and
     // draws none of it that it has not laid out.
     let _ = ui.update(
@@ -105,6 +109,10 @@ fn says(app: &OpenCADStudio, label: &str) -> bool {
 /// A click of the left button at `place`: what the widgets publish.
 /// Nothing is given to the application.
 fn press(app: &OpenCADStudio, place: Point) -> Vec<AppMessage> {
+    press_at(app, WINDOW, place)
+}
+
+fn press_at(app: &OpenCADStudio, window: Size, place: Point) -> Vec<AppMessage> {
     use iced_test::core::{mouse, shell, window as core_window};
     use iced_test::runtime::user_interface::{Cache, UserInterface};
     let mut renderer = headless();
@@ -115,7 +123,7 @@ fn press(app: &OpenCADStudio, place: Point) -> Vec<AppMessage> {
         mouse::Event::ButtonPressed(mouse::Button::Left),
         mouse::Event::ButtonReleased(mouse::Button::Left),
     ] {
-        let mut ui = UserInterface::build(app.view_main(), WINDOW, cache, &mut renderer);
+        let mut ui = UserInterface::build(app.view_main(), window, cache, &mut renderer);
         let _ = ui.update(
             &core_window::Headless,
             &shell::Waker::noop(),
@@ -433,6 +441,57 @@ fn tools(app: &OpenCADStudio) -> Vec<Tool> {
     );
     tools.extend(editor::CONNECTOR_KINDS.map(Tool::Connector));
     tools
+}
+
+/// The assembled window, with both side panels open, leaves about 442px for the canvas.
+#[test]
+fn all_floating_tools_remain_clickable_inside_a_narrow_editor_canvas() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let window = Size::new(1024.0, 800.0);
+    let _ = app.update(AppMessage::WindowResized(window.width, window.height));
+    let before = drawing(&app);
+    let parts = drawn_at(&app, window);
+    let canvas = at(&parts, "drawing");
+    assert!((400.0..465.0).contains(&canvas.width), "{canvas:?}");
+    let inside = |bounds: Rectangle| {
+        assert!(
+            bounds.width > 10.0 && bounds.height > 10.0
+                && bounds.x >= canvas.x - 0.5 && bounds.y >= canvas.y - 0.5
+                && bounds.x + bounds.width <= canvas.x + canvas.width + 0.5
+                && bounds.y + bounds.height <= canvas.y + canvas.height + 0.5,
+            "full target {bounds:?} must fit inside {canvas:?}"
+        );
+        bounds.center()
+    };
+
+    for tool in std::iter::once(Tool::Select)
+        .chain(tools(&app).into_iter().filter(|t| !matches!(t, Tool::Connector(_))))
+    {
+        let target = at(&parts, &format!("tool:{}", tool.key()));
+        assert_eq!(
+            told(&press_at(&app, window, inside(target))),
+            [format!("PidShell(Editor(Tool({tool:?})))")]
+        );
+    }
+
+    let head = at(&parts, "tool:connector");
+    assert!(head.y > at(&parts, "tool:select").y, "the capsule should wrap");
+    let toggle = press_at(&app, window, inside(head));
+    assert_eq!(told(&toggle), ["PidShell(Editor(ConnectorMenu(true)))"]);
+    for message in toggle {
+        let _ = app.update(message);
+    }
+    let opened = drawn_at(&app, window);
+    for kind in editor::CONNECTOR_KINDS {
+        let tool = Tool::Connector(kind);
+        let target = at(&opened, &format!("tool:{}", tool.key()));
+        assert_eq!(
+            told(&press_at(&app, window, inside(target))),
+            [format!("PidShell(Editor(Tool({tool:?})))")]
+        );
+    }
+    assert_eq!(drawing(&app), before, "layout and opening the menu do not edit the drawing");
 }
 
 /// Pressing a tool is typing its command: the same command is running

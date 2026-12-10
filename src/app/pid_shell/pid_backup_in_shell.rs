@@ -430,7 +430,7 @@ fn the_panel_leaves_the_modules_own_parts_where_they_were_and_closes() {
     let backup = backup_folder(scratch.path());
     let mut app = launched(false);
     restores_into(&mut app, scratch.path());
-    let own = ["toolbar", "palette", "tabs", "drawing", "inspector"];
+    let own = ["toolbar", "palette", "drawing", "inspector"];
     let tab = editor::part(&format!("tab:{}", app.tabs[app.active_tab].id));
     let before = drawn(&app);
     assert!(
@@ -475,6 +475,7 @@ fn the_panel_leaves_the_modules_own_parts_where_they_were_and_closes() {
     for name in own {
         assert_eq!(part_at(&closed, name), part_at(&before, name), "{name}");
     }
+    assert_eq!(closed.get(&tab), before.get(&tab));
     assert_eq!(
         app.pid_backup_browser
             .index()

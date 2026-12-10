@@ -563,12 +563,29 @@ fn every_part_of_the_shell_that_can_be_pressed_does_something() {
     assert_eq!(pointer(&mut app, WINDOW, &click(place)), ["ToggleOrtho"]);
     assert_eq!(app.ortho_mode, !ortho);
 
-    // The rest shows and takes no press.
-    for part in ["server", "crumb", "avatar", "sync", "preflight", "scope"] {
+    // These read-only parts never navigate.
+    for part in ["server", "crumb", "avatar", "sync", "scope"] {
         let place = at[&format!("PID_CHROME:{part}")].center();
         let published = pointer(&mut app, WINDOW, &click(place));
         assert!(published.is_empty(), "{part}: {published:?}");
     }
+
+    // A blank drawing has a missing legend standard. Its footer opens Engineering Review.
+    assert!(says(&app, WINDOW, "工程校审 1 项阻断"));
+    let place = drawn(&app, WINDOW)["PID_CHROME:preflight"].center();
+    assert_eq!(pointer(&mut app, WINDOW, &click(place)), ["PidShell(Show(Validation))"]);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Validation));
+
+    // After correcting the actual issue, the same widget is only an indicator again.
+    let i = app.active_tab;
+    crate::pid::master_data::store_in_drawing(
+        &mut app.tabs[i].scene.document,
+        &crate::pid::master_data::defaults("HG/T 20519"),
+    );
+    assert!(says(&app, WINDOW, "预检就绪 · 0 阻断"));
+    let place = drawn(&app, WINDOW)["PID_CHROME:preflight"].center();
+    assert!(pointer(&mut app, WINDOW, &click(place)).is_empty());
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Validation));
     // And nothing in the shell is left out of this test: these are all its parts.
     let parts: Vec<&str> = at
         .keys()

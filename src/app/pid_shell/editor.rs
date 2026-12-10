@@ -448,7 +448,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     drawing_number: dwg_no.clone(),
                     drawing_title: dwg_title,
                     seed_template: sz.to_owned(),
-                    ..Default::default()
+                    ..app.pid_shell.asset_frames.applied_title()
                 };
                 super::review::store_title_block_override(&mut app.tabs[ti].scene.document, &ov);
                 app.tabs[ti].dirty = true;
@@ -628,7 +628,7 @@ pub(crate) fn has_drawing(app: &OpenCADStudio) -> bool {
 
 /// Whether the drawing may be written to from here: not a read-only file,
 /// not a read-only session.
-fn writable(app: &OpenCADStudio) -> bool {
+pub(super) fn writable(app: &OpenCADStudio) -> bool {
     !app.read_only && !app.collab.readonly
 }
 
@@ -1576,9 +1576,15 @@ fn floating_toolbar<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
     }
     capsule_items.push(conn_btn.into());
 
-    let capsule = container(row(capsule_items).spacing(4).align_y(alignment::Vertical::Center))
-        .padding([4, 8])
-        .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::BorderStrong), radius));
+    let capsule = container(
+        row(capsule_items)
+            .spacing(4)
+            .align_y(alignment::Vertical::Center)
+            .wrap()
+            .align_x(alignment::Horizontal::Center),
+    )
+    .padding([4, 8])
+    .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::BorderStrong), radius));
 
     if open {
         let mut kinds = column![].spacing(2);

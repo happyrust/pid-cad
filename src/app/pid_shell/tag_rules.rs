@@ -58,6 +58,8 @@ pub struct State {
     pub tag_start_override: BTreeMap<String, i64>,
     pub tag_step_override: BTreeMap<String, i64>,
     pub notice: Option<String>,
+    pub(super) error: Option<String>,
+    file: super::local_settings::LocalFile,
 }
 
 impl Default for State {
@@ -70,11 +72,73 @@ impl Default for State {
             tag_start_override: BTreeMap::new(),
             tag_step_override: BTreeMap::new(),
             notice: None,
+            error: None,
+            file: Default::default(),
         }
     }
 }
 
+
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RuleProfile {
+    disabled_rules: BTreeSet<String>,
+    tag_start_override: BTreeMap<String, i64>,
+    tag_step_override: BTreeMap<String, i64>,
+}
+
+impl super::local_settings::Profile for RuleProfile {
+    const FILENAME: &'static str = "engineering-rules.json";
+    fn validate(&self) -> Result<(), String> {
+        // Keep named overrides even if the installed rule/type library does not currently
+        // know the ID. It might belong to an earlier local library.
+        if self.disabled_rules.iter().any(|id| id.trim().is_empty())
+            || self.tag_start_override.iter().any(|(id, n)| id.trim().is_empty() || *n < 1)
+            || self.tag_step_override.iter().any(|(id, n)| id.trim().is_empty() || !(1..=20).contains(n)) {
+            return Err("规则编号不能为空；起始序号须为正数，步长须为 1 至 20。".into());
+        }
+        Ok(())
+    }
+}
+
+fn category_type(cat: super::properties::CategoryFilter) -> &'static str {
+    use super::properties::CategoryFilter::*;
+    match cat { All | Equipment => "EQUIPMENT", Valve => "VALVE", Instrument => "INSTRUMENT", Pipe => "PIPE_LINE" }
+}
+
+fn library_defaults(code: &str) -> (i64, i64) {
+    TypeLib::embedded().resolve_tag_rule(code)
+        .map_or((101, 1), |(r, _)| (r.start.max(1), r.step.max(1)))
+}
+
 impl State {
+    fn profile(&self) -> RuleProfile {
+        RuleProfile {
+            disabled_rules: self.disabled_rules.clone(),
+            tag_start_override: self.tag_start_override.clone(),
+            tag_step_override: self.tag_step_override.clone(),
+        }
+    }
+
+    fn install(&mut self, profile: RuleProfile) {
+        self.disabled_rules = profile.disabled_rules;
+        self.tag_start_override = profile.tag_start_override;
+        self.tag_step_override = profile.tag_step_override;
+    }
+
+    pub(super) fn restore(&mut self, dir: Option<&std::path::Path>, props: &mut super::properties::State) {
+        let (file, result) = super::local_settings::LocalFile::open::<RuleProfile>(dir);
+        self.file = file;
+        match result {
+            Ok(Some(profile)) => {
+                self.install(profile);
+                (props.renum_start, props.renum_step) = self.renum_defaults(props.category);
+            }
+            Ok(None) => {}
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     /// 生成带用户启停开关的生效工程校审规则集，供 `E04` 与 `E05` 统一调用。
     pub(crate) fn effective_ruleset(&self) -> RuleSet {
         let mut set = builtin_rules::builtin();
@@ -88,19 +152,8 @@ impl State {
 
     /// 读取供 `E03` 批量重编号使用的类别起始序号与步长，优先取当前规则中心调整值。
     pub(crate) fn renum_defaults(&self, cat: super::properties::CategoryFilter) -> (i64, i64) {
-        let type_code = match cat {
-            super::properties::CategoryFilter::All | super::properties::CategoryFilter::Equipment => {
-                "EQUIPMENT"
-            }
-            super::properties::CategoryFilter::Valve => "VALVE",
-            super::properties::CategoryFilter::Instrument => "INSTRUMENT",
-            super::properties::CategoryFilter::Pipe => "PIPE_LINE",
-        };
-        let lib = TypeLib::embedded();
-        let (lib_start, lib_step) = match lib.resolve_tag_rule(type_code) {
-            Some((rule, _)) => (rule.start.max(1), rule.step.max(1)),
-            None => (101, 1),
-        };
+        let type_code = category_type(cat);
+        let (lib_start, lib_step) = library_defaults(type_code);
         let start = self
             .tag_start_override
             .get(type_code)
@@ -141,100 +194,61 @@ pub(crate) fn open_drc_switches(app: &mut OpenCADStudio) {
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
-    match message {
-        Message::SwitchTab(tab) => {
-            app.pid_shell.tag_rules.active_tab = tab;
-            app.pid_shell.tag_rules.notice = None;
-            Task::none()
-        }
-        Message::SelectType(code) => {
-            app.pid_shell.tag_rules.selected_type = code;
-            Task::none()
-        }
-        Message::QueryChanged(q) => {
-            app.pid_shell.tag_rules.rule_query = q;
-            Task::none()
-        }
-        Message::ToggleRule { id, enabled } => {
-            let st = &mut app.pid_shell.tag_rules;
-            if enabled {
-                st.disabled_rules.remove(&id);
-                st.notice = Some(format!("已启用检查项 {id}，返回「工程校审」将按新配置重算。"));
-            } else {
-                st.disabled_rules.insert(id.clone());
-                st.notice = Some(format!("已停用检查项 {id}，返回「工程校审」将按新配置重算。"));
-            }
-            Task::none()
-        }
-        Message::BumpTagStart { type_code, delta } => {
-            let (next, _) = {
-                let st = &mut app.pid_shell.tag_rules;
-                let base = st.tag_start_override.get(&type_code).copied().unwrap_or(101);
-                let next = (base + delta).max(1);
-                st.tag_start_override.insert(type_code.clone(), next);
-                st.notice = Some(format!(
-                    "类型「{type_code}」起始序号已调整为 {next}，已同步至批量重编号默认值。"
-                ));
-                (next, ())
-            };
-            let props_cat = app.pid_shell.properties.category;
-            let (synced_start, _) = app.pid_shell.tag_rules.renum_defaults(props_cat);
-            if type_code == "EQUIPMENT"
-                || matches!(
-                    (props_cat, type_code.as_str()),
-                    (super::properties::CategoryFilter::Valve, "VALVE")
-                        | (super::properties::CategoryFilter::Instrument, "INSTRUMENT")
-                        | (super::properties::CategoryFilter::Pipe, "PIPE_LINE")
-                )
-            {
-                app.pid_shell.properties.renum_start = next.max(synced_start.min(next));
-            }
-            Task::none()
-        }
-        Message::BumpTagStep { type_code, delta } => {
-            let next = {
-                let st = &mut app.pid_shell.tag_rules;
-                let base = st.tag_step_override.get(&type_code).copied().unwrap_or(1);
-                let next = (base + delta).clamp(1, 20);
-                st.tag_step_override.insert(type_code.clone(), next);
-                st.notice = Some(format!(
-                    "类型「{type_code}」编号步长已调整为 {next}，已同步至批量重编号默认值。"
-                ));
-                next
-            };
-            let props_cat = app.pid_shell.properties.category;
-            if type_code == "EQUIPMENT"
-                || matches!(
-                    (props_cat, type_code.as_str()),
-                    (super::properties::CategoryFilter::Valve, "VALVE")
-                        | (super::properties::CategoryFilter::Instrument, "INSTRUMENT")
-                        | (super::properties::CategoryFilter::Pipe, "PIPE_LINE")
-                )
-            {
-                app.pid_shell.properties.renum_step = next;
-            }
-            Task::none()
-        }
-        Message::ResetDefaults => {
-            let st = &mut app.pid_shell.tag_rules;
-            st.disabled_rules.clear();
-            st.tag_start_override.clear();
-            st.tag_step_override.clear();
-            st.notice = Some("已恢复全库默认规则配置与校审开关。".to_owned());
-            let (def_start, def_step) = app
-                .pid_shell
-                .tag_rules
-                .renum_defaults(app.pid_shell.properties.category);
-            app.pid_shell.properties.renum_start = def_start;
-            app.pid_shell.properties.renum_step = def_step;
-            Task::none()
-        }
+    let st = &mut app.pid_shell.tag_rules;
+    // Browsing and filtering are transient; only effective changes go to disk.
+    let edit = match message {
+        Message::SwitchTab(tab) => { st.active_tab = tab; st.notice = None; return Task::none(); }
+        Message::SelectType(code) => { st.selected_type = code; return Task::none(); }
+        Message::QueryChanged(q) => { st.rule_query = q; return Task::none(); }
         Message::GoToValidation => {
             super::validation::run_check_now(app);
             let _ = app.show_pid_screen(PidScreen::Validation);
-            Task::none()
+            return Task::none();
         }
+        edit => edit,
+    };
+    let mut next = st.profile();
+    let active_type = category_type(app.pid_shell.properties.category);
+    let (notice, update_start, update_step) = match edit {
+        Message::ToggleRule { id, enabled } => {
+            if enabled { next.disabled_rules.remove(&id); } else { next.disabled_rules.insert(id.clone()); }
+            let action = if enabled { "启用" } else { "停用" };
+            (format!("已{action}检查项 {id}，返回「工程校审」将按新配置重算。"), false, false)
+        }
+        Message::BumpTagStart { type_code, delta } => {
+            let base = next.tag_start_override.get(&type_code).copied().unwrap_or_else(|| library_defaults(&type_code).0);
+            let value = base.saturating_add(delta).max(1);
+            next.tag_start_override.insert(type_code.clone(), value);
+            (format!("类型「{type_code}」起始序号已保存为 {value}。"), type_code == active_type, false)
+        }
+        Message::BumpTagStep { type_code, delta } => {
+            let base = next.tag_step_override.get(&type_code).copied().unwrap_or_else(|| library_defaults(&type_code).1);
+            let value = base.saturating_add(delta).clamp(1, 20);
+            next.tag_step_override.insert(type_code.clone(), value);
+            (format!("类型「{type_code}」编号步长已保存为 {value}。"), false, type_code == active_type)
+        }
+        Message::ResetDefaults => {
+            next = RuleProfile::default();
+            ("已恢复并保存全库默认规则配置与校审开关。".to_owned(), true, true)
+        }
+        _ => unreachable!("transient actions returned above"),
+    };
+    if let Err(error) = st.file.save(&next) {
+        st.notice = None;
+        st.error = Some(error);
+        return Task::none();
     }
+    st.install(next);
+    st.error = None;
+    st.notice = Some(notice);
+    if update_start || update_step {
+        let props = &mut app.pid_shell.properties;
+        let (start, step) = st.renum_defaults(props.category);
+        if update_start { props.renum_start = start; }
+        if update_step { props.renum_step = step; }
+    }
+    Task::none()
+
 }
 
 pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
@@ -344,17 +358,20 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     };
 
     let mut content = column![].spacing(14).padding(24).width(Fill);
-    if let Some(ref msg) = st.notice {
+    let feedback = st.error.as_ref()
+        .map(|msg| (msg, ColorToken::Danger, ColorToken::DangerSoft))
+        .or_else(|| st.notice.as_ref().map(|msg| (msg, ColorToken::Success, ColorToken::SuccessSoft)));
+    if let Some((msg, ink, fill)) = feedback {
         content = content.push(
             container(
                 text(msg)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Success.color(theme)),
+                    .color(ink.color(theme)),
             )
             .width(Fill)
             .padding([10, 14])
-            .style(move |_| card_style(theme, ColorToken::SuccessSoft, ColorToken::Success)),
+            .style(move |_| card_style(theme, fill, ink)),
         );
     }
     content = content.push(body);

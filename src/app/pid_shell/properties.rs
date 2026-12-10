@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use document::Handle;
+use document::{Document, Handle};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use super::project_index;
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, text, text_input, tooltip::Position,
     Space,
@@ -16,7 +18,7 @@ use super::style::{
     surface_style, ui_font, ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen, ViewFn};
-use crate::app::commands::pidprops::{PROPS_FIELD_PREFIX, TAG_FIELD};
+use crate::app::commands::pidprops::PROPS_FIELD_PREFIX;
 use crate::app::{Message as AppMessage, OpenCADStudio};
 use crate::pid::persist::PidAuthor;
 use crate::pid::propagate::split_props;
@@ -85,7 +87,8 @@ pub const EDITABLE_FIELDS: [&str; 6] = [
 pub struct State {
     pub category: CategoryFilter,
     pub query: String,
-    pub selected: BTreeSet<Handle>,
+    pub selected: BTreeSet<RowKey>,
+    preview_stamp: Option<u64>,
     pub mode: BatchMode,
     pub target_field: String,
     pub target_value: String,
@@ -93,8 +96,7 @@ pub struct State {
     pub renum_prefix: String,
     pub renum_start: i64,
     pub renum_step: i64,
-    /// `(归属标签页 id, 修改前对象语义快照)`，严格防止跨标签页串写撤销。
-    pub last_undo: Option<(u64, Vec<(Handle, PidAuthor)>)>,
+    pub last_undo: Option<UndoGroup>,
     pub notice: Option<String>,
     pub error: Option<String>,
 }
@@ -105,6 +107,7 @@ impl Default for State {
             category: CategoryFilter::All,
             query: String::new(),
             selected: BTreeSet::new(),
+            preview_stamp: None,
             mode: BatchMode::EditProp,
             target_field: "名称".to_owned(),
             target_value: String::new(),
@@ -123,7 +126,7 @@ impl Default for State {
 pub enum Message {
     SetCategory(CategoryFilter),
     QueryChanged(String),
-    ToggleRow(Handle),
+    ToggleRow(RowKey),
     ToggleSelectAll,
     SetMode(BatchMode),
     SelectField(String),
@@ -134,7 +137,7 @@ pub enum Message {
     TogglePreview(bool),
     ApplyBatch,
     UndoLastBatch,
-    LocateInEditor(Handle),
+    LocateInEditor(RowKey),
     GoToEditor,
 }
 
@@ -144,8 +147,14 @@ fn send(msg: Message) -> AppMessage {
 
 pub(crate) const VIEW: Option<ViewFn> = Some(view);
 
-struct ObjectRow {
-    handle: Handle,
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RowKey { tab: Option<u64>, handle: Handle }
+#[derive(Debug)]
+pub struct UndoGroup { scope:project_index::Scope, origin: u64, steps: Vec<(u64,u64,usize)>, count: usize }
+#[derive(Debug)]
+pub(super) struct ObjectRow {
+    key: RowKey,
+    drawing: String,
     type_code: String,
     kind_label: &'static str,
     tag_display: String,
@@ -170,13 +179,7 @@ fn kind_label_of(type_code: &str) -> &'static str {
     }
 }
 
-fn collect_rows(app: &OpenCADStudio) -> Vec<ObjectRow> {
-    let i = app.active_tab;
-    if i >= app.tabs.len() || app.tabs[i].is_start {
-        return Vec::new();
-    }
-    let doc = &app.tabs[i].scene.document;
-    let mut rows = Vec::new();
+pub(super) fn append_rows(rows: &mut Vec<ObjectRow>, doc: &Document, drawing: &str, tab: Option<u64>) {
     for entity in doc.entities() {
         let handle = entity.common().handle;
         let Some(author) = PidAuthor::load(doc, handle) else {
@@ -193,7 +196,7 @@ fn collect_rows(app: &OpenCADStudio) -> Vec<ObjectRow> {
             author.tag_status.clone(),
         );
         rows.push(ObjectRow {
-            handle,
+            key: RowKey {tab,handle}, drawing: drawing.to_owned(),
             kind_label: kind_label_of(&author.type_code),
             type_code: author.type_code,
             tag_display: tv.display,
@@ -202,7 +205,6 @@ fn collect_rows(app: &OpenCADStudio) -> Vec<ObjectRow> {
             props,
         });
     }
-    rows
 }
 
 fn filtered_rows<'a>(rows: &'a [ObjectRow], st: &State) -> Vec<&'a ObjectRow> {
@@ -223,10 +225,10 @@ fn filtered_rows<'a>(rows: &'a [ObjectRow], st: &State) -> Vec<&'a ObjectRow> {
         .collect()
 }
 
-fn compute_renumber_plan(rows: &[ObjectRow], st: &State) -> (Vec<(Handle, String, String)>, Option<String>) {
+fn compute_renumber_plan(rows: &[ObjectRow], st: &State) -> (Vec<(RowKey, String, String)>, Option<String>) {
     let mut occupied: BTreeSet<String> = rows
         .iter()
-        .filter(|r| !st.selected.contains(&r.handle) && !r.raw_tag.trim().is_empty())
+        .filter(|r| !st.selected.contains(&r.key) && !r.raw_tag.trim().is_empty())
         .map(|r| r.raw_tag.trim().to_owned())
         .collect();
     let prefix = st.renum_prefix.trim();
@@ -235,18 +237,141 @@ fn compute_renumber_plan(rows: &[ObjectRow], st: &State) -> (Vec<(Handle, String
     let mut conflict = None;
     let mut idx = 0i64;
     for r in rows {
-        if !st.selected.contains(&r.handle) {
+        if !st.selected.contains(&r.key) {
             continue;
         }
-        let next_num = st.renum_start + idx * step;
+        let Some(next_num) = idx.checked_mul(step).and_then(|v| st.renum_start.checked_add(v)) else {
+            return (Vec::new(), Some("编号超出有效范围".into()));
+        };
         let new_tag = format!("{prefix}{next_num:03}");
         if !occupied.insert(new_tag.clone()) {
             conflict = Some(format!("重编号试算冲突：位号「{new_tag}」已被其他对象占用。"));
         }
-        plan.push((r.handle, r.raw_tag.clone(), new_tag));
+        plan.push((r.key, r.raw_tag.clone(), new_tag));
         idx += 1;
     }
     (plan, conflict)
+}
+
+fn available(app: &OpenCADStudio, key: RowKey, tag: &str) -> bool {
+    key.tab.is_some_and(|t|project_index::editable(app,t,tag))
+}
+
+fn preview_stamp(app: &OpenCADStudio, rows: &[ObjectRow]) -> u64 {
+    let st=&app.pid_shell.properties;
+    let mut h=DefaultHasher::new();
+    (app.pid_shell.project_index.scope, &st.selected, st.mode==BatchMode::Renumber,
+        &st.target_field,&st.target_value,&st.renum_prefix,st.renum_start,st.renum_step).hash(&mut h);
+    for r in rows {
+        if st.selected.contains(&r.key) || st.mode==BatchMode::Renumber {
+            (&r.key,&r.drawing,&r.type_code,&r.raw_tag,&r.props).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn undo_steps(app:&mut OpenCADStudio, steps:&[(u64,u64,usize)]) -> Result<(),String> {
+    let original=app.active_tab;
+    let mut positions=Vec::new();
+    for &(id,rev,len) in steps {
+        let i=app.tabs.iter().position(|t|t.id==id && !t.is_start).ok_or("原图纸已关闭，未撤回任何图纸")?;
+        app.finish_pending_history(i);
+        if app.tabs[i].edit_revision!=rev || app.tabs[i].history.undo_stack.len()!=len
+            || len==0 || app.refuses_history_replay(i,"批量撤回") || app.claim_refuses_replay(i,true,1) {
+            return Err("原图纸已被后续编辑、锁定或变为只读，未撤回任何图纸。".into());
+        }
+        positions.push(i);
+    }
+    for i in positions.into_iter().rev() {app.active_tab=i; app.undo_steps_reported(1,false);}
+    app.active_tab=original;
+    app.refresh_properties();
+    Ok(())
+}
+
+fn apply_batch(app:&mut OpenCADStudio) -> Result<(),String> {
+    let scope=project_index::fresh_snapshot(app)?;
+    let rows=&scope.rows;
+    let st=&app.pid_shell.properties;
+    if !st.preview_open || st.preview_stamp!=Some(preview_stamp(app,rows)) {
+        return Err("所选对象、范围或值已变化，请先重新预览。".into());
+    }
+    let selected:Vec<_>=rows.iter().filter(|r|st.selected.contains(&r.key)).collect();
+    if selected.is_empty() || selected.len()!=st.selected.len() {
+        return Err("所选对象已离开范围或不存在，请重新勾选。".into());
+    }
+    let origin=app.tabs[app.active_tab].id;
+    let mode=st.mode;
+    let field=st.target_field.trim().to_owned(); let value=st.target_value.trim().to_owned();
+    if mode==BatchMode::EditProp && (value.is_empty() || !EDITABLE_FIELDS.contains(&field.as_str())) {
+        return Err("请选择允许修改的字段并填写新值。".into());
+    }
+    let targets:BTreeMap<RowKey,String>= if mode==BatchMode::Renumber {
+        if st.renum_prefix.trim().is_empty() {return Err("编号前缀不能为空".into());}
+        let (plan,conflict)=compute_renumber_plan(rows,st);
+        if let Some(e)=conflict {return Err(e);}
+        plan.into_iter().map(|(key,_,tag)|(key,tag)).collect()
+    } else {BTreeMap::new()};
+    let mut groups=BTreeMap::<usize,Vec<(Handle, String)>>::new();
+    for row in selected {
+        let next=targets.get(&row.key).map(String::as_str).unwrap_or("");
+        if !available(app,row.key,&row.raw_tag) || !available(app,row.key,next) {
+            return Err(format!("{} 的对象未打开、只读或被占用；未写入任何图纸。",row.drawing));
+        }
+        let i=app.tabs.iter().position(|t|Some(t.id)==row.key.tab).ok_or("目标图纸已关闭")?;
+        if app.refuses_step(i) {return Err(format!("{} 为只读图纸",row.drawing));}
+        let handle=row.key.handle;
+        let actual=PidAuthor::load(&app.tabs[i].scene.document,handle).ok_or("对象已不存在，请重新预览")?;
+        if mode==BatchMode::EditProp && split_props(&actual.props).0.get(&field)==Some(&value) {continue;}
+        if mode==BatchMode::Renumber && actual.tag==next && actual.tag_status=="ok" {continue;}
+        groups.entry(i).or_default().push((handle,next.to_owned()));
+    }
+    if groups.is_empty() {return Err("已选对象无实际变化，未写入任何图纸。".into());}
+    if app.graph_undo_open {return Err("请先完成当前编辑命令，再应用批量修改。".into());}
+    let count=groups.values().map(Vec::len).sum::<usize>();
+    let sheets=groups.len();
+    // A server may reject a collaboration write after this UI transaction. Never promise an
+    // atomic multi-drawing edit across an independently controlled collaboration session.
+    if sheets>1 && groups.keys().any(|&i| {
+        let tid=app.tabs[i].id;
+        app.drawing_sessions.iter().any(|s|s.tab==tid) ||
+            (app.collab.wanted() && (app.collab.document==Some(tid) || app.collab.document.is_none()))
+    }) {return Err("协同图纸须按单图应用，不能合并为跨图事务。".into());}
+    let mut receipts=Vec::new();
+    for (i,items) in groups {
+        app.finish_pending_history(i);
+        let before=app.tabs[i].edit_revision;
+        let handles:Vec<_>=items.iter().map(|(h,_)|*h).collect();
+        match mode {
+            BatchMode::EditProp => {app.commit_pid_author_property(i,&handles,&format!("{PROPS_FIELD_PREFIX}{field}"),&value);}
+            BatchMode::Renumber => {
+                app.push_undo_snapshot(i,"批量重编号");
+                for (h,tag) in items {
+                    let mut a=PidAuthor::load(&app.tabs[i].scene.document,h).expect("preflighted author");
+                    a.tag=tag; a.tag_source="manual".into(); a.tag_status="ok".into();
+                    a.store(&mut app.tabs[i].scene.document,h);
+                }
+                let _=crate::io::pid_convert::sync_paired_canvas_tag_texts(&mut app.tabs[i].scene.document);
+                app.tabs[i].dirty=true;
+            }
+        }
+        app.finish_pending_history(i);
+        let t=&mut app.tabs[i];
+        if t.edit_revision==before || t.history.undo_stack.is_empty() {
+            undo_steps(app,&receipts)?;
+            return Err("写入未被该图接受，已撤回本批之前的改动。".into());
+        }
+        t.scene.bump_geometry();
+        receipts.push((t.id,t.edit_revision,t.history.undo_stack.len()));
+    }
+    app.refresh_properties();
+    let st=&mut app.pid_shell.properties;
+    st.last_undo=Some(UndoGroup{scope:scope.scope,origin,steps:receipts,count});
+    st.preview_open=false; st.preview_stamp=None;
+    st.notice=Some(match mode {
+        BatchMode::EditProp=>format!("已将 {sheets} 张图的 {count} 个对象的「{field}」批量更新为「{value}」（支持整批撤回）。"),
+        BatchMode::Renumber=>format!("已对 {sheets} 张图的 {count} 个对象完成批量重编号（支持整批撤回）。"),
+    });
+    Ok(())
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
@@ -263,34 +388,26 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             app.pid_shell.properties.query = q;
             Task::none()
         }
-        Message::ToggleRow(handle) => {
-            let sel = &mut app.pid_shell.properties.selected;
-            if !sel.remove(&handle) {
-                sel.insert(handle);
+        Message::ToggleRow(key) => {
+            let Ok(scope)=project_index::snapshot(app) else {return Task::none();};
+            if let Some(row)=scope.rows.iter().find(|r|r.key==key && available(app,r.key,&r.raw_tag)) {
+                let sel=&mut app.pid_shell.properties.selected;
+                sel.retain(|k|scope.rows.iter().any(|r|r.key==*k));
+                if !sel.remove(&row.key) {sel.insert(row.key);}
             }
-            app.pid_shell.properties.preview_open = false;
-            app.pid_shell.properties.error = None;
+            app.pid_shell.properties.preview_open=false;
             Task::none()
         }
         Message::ToggleSelectAll => {
-            let rows = collect_rows(app);
-            let visible: Vec<Handle> = filtered_rows(&rows, &app.pid_shell.properties)
-                .into_iter()
-                .map(|r| r.handle)
-                .collect();
-            let sel = &mut app.pid_shell.properties.selected;
-            let all_selected = !visible.is_empty() && visible.iter().all(|h| sel.contains(h));
-            if all_selected {
-                for h in visible {
-                    sel.remove(&h);
-                }
-            } else {
-                for h in visible {
-                    sel.insert(h);
-                }
-            }
-            app.pid_shell.properties.preview_open = false;
-            app.pid_shell.properties.error = None;
+            let Ok(scope)=project_index::snapshot(app) else {return Task::none();};
+            let visible:Vec<_>=filtered_rows(&scope.rows,&app.pid_shell.properties).into_iter()
+                .filter(|r|available(app,r.key,&r.raw_tag)).map(|r|r.key).collect();
+            let sel=&mut app.pid_shell.properties.selected;
+            sel.retain(|k|scope.rows.iter().any(|r|r.key==*k));
+            if !visible.is_empty() && visible.iter().all(|k|sel.contains(k)) {
+                for k in visible {sel.remove(&k);}
+            } else {sel.extend(visible);}
+            app.pid_shell.properties.preview_open=false;
             Task::none()
         }
         Message::SetMode(mode) => {
@@ -313,158 +430,60 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::ValueChanged(v) => {
             app.pid_shell.properties.target_value = v;
+            app.pid_shell.properties.preview_open = false;
             app.pid_shell.properties.error = None;
             Task::none()
         }
         Message::RenumPrefixChanged(p) => {
             app.pid_shell.properties.renum_prefix = p;
+            app.pid_shell.properties.preview_open = false;
             app.pid_shell.properties.error = None;
             Task::none()
         }
         Message::BumpRenumStart(delta) => {
             let st = &mut app.pid_shell.properties;
             st.renum_start = (st.renum_start + delta).max(1);
+            st.preview_open = false;
             Task::none()
         }
         Message::BumpRenumStep(delta) => {
             let st = &mut app.pid_shell.properties;
             st.renum_step = (st.renum_step + delta).clamp(1, 50);
+            st.preview_open = false;
             Task::none()
         }
         Message::TogglePreview(open) => {
-            app.pid_shell.properties.preview_open = open;
-            app.pid_shell.properties.error = None;
+            let stamp=open.then(||project_index::snapshot(app).ok()).flatten().map(|s|preview_stamp(app,&s.rows));
+            let st=&mut app.pid_shell.properties;
+            st.preview_open=stamp.is_some();
+            st.preview_stamp=stamp;
+            st.error=None;
             Task::none()
         }
         Message::ApplyBatch => {
-            if app.refuse_if_readonly("PIDSETPROP") {
-                app.pid_shell.properties.error =
-                    Some("当前会话为只读模式，禁止批量修改工程属性。".to_owned());
-                return Task::none();
-            }
-            let ti = app.active_tab;
-            if ti >= app.tabs.len() || app.tabs[ti].is_start {
-                app.pid_shell.properties.error = Some("当前未打开可编辑图纸。".to_owned());
-                return Task::none();
-            }
-            let rows = collect_rows(app);
-            let selected_handles: Vec<Handle> = rows
-                .iter()
-                .filter(|r| app.pid_shell.properties.selected.contains(&r.handle))
-                .map(|r| r.handle)
-                .collect();
-            if selected_handles.is_empty() {
-                app.pid_shell.properties.error = Some("请至少勾选 1 个对象后再应用修改。".to_owned());
-                return Task::none();
-            }
-
-            let backups: Vec<(Handle, PidAuthor)> = selected_handles
-                .iter()
-                .filter_map(|h| PidAuthor::load(&app.tabs[ti].scene.document, *h).map(|a| (*h, a)))
-                .collect();
-
-            match app.pid_shell.properties.mode {
-                BatchMode::EditProp => {
-                    let field_name = app.pid_shell.properties.target_field.trim().to_owned();
-                    let val = app.pid_shell.properties.target_value.trim().to_owned();
-                    if field_name.is_empty() || val.is_empty() {
-                        app.pid_shell.properties.error =
-                            Some("请选择目标属性并输入新值后再应用。".to_owned());
-                        return Task::none();
-                    }
-                    let prop_key = if field_name == "位号" {
-                        TAG_FIELD.to_owned()
-                    } else {
-                        format!("{PROPS_FIELD_PREFIX}{field_name}")
-                    };
-                    if app.commit_pid_author_property(ti, &selected_handles, &prop_key, &val) {
-                        app.refresh_properties();
-                        let tab_id = app.tabs[ti].id;
-                        let count = backups.len();
-                        let st = &mut app.pid_shell.properties;
-                        st.last_undo = Some((tab_id, backups));
-                        st.preview_open = false;
-                        st.error = None;
-                        st.notice = Some(format!(
-                            "已将 {count} 个对象的「{field_name}」批量更新为「{val}」（支持整批撤回）。"
-                        ));
-                    } else {
-                        app.pid_shell.properties.error =
-                            Some("选中的对象当前未携带可改写的属性记录，未产生改动。".to_owned());
-                    }
-                }
-                BatchMode::Renumber => {
-                    let (plan, conflict) = compute_renumber_plan(&rows, &app.pid_shell.properties);
-                    if let Some(msg) = conflict {
-                        app.pid_shell.properties.error = Some(msg);
-                        return Task::none();
-                    }
-                    let count = plan.len();
-                    for (handle, _, new_tag) in plan {
-                        if let Some(mut author) =
-                            PidAuthor::load(&app.tabs[ti].scene.document, handle)
-                        {
-                            author.tag = new_tag;
-                            author.tag_source = "manual".to_owned();
-                            author.tag_status = "ok".to_owned();
-                            author.store(&mut app.tabs[ti].scene.document, handle);
-                        }
-                    }
-                    app.tabs[ti].dirty = true;
-                    app.tabs[ti].scene.bump_geometry();
-                    app.refresh_properties();
-                    let tab_id = app.tabs[ti].id;
-                    let st = &mut app.pid_shell.properties;
-                    st.last_undo = Some((tab_id, backups));
-                    st.preview_open = false;
-                    st.error = None;
-                    st.notice = Some(format!(
-                        "已按规则完成 {count} 个对象的批量重编号（支持整批撤回）。"
-                    ));
-                }
-            }
+            let error=apply_batch(app).err();
+            app.pid_shell.properties.error=error;
             Task::none()
         }
         Message::UndoLastBatch => {
-            let ti = app.active_tab;
-            if ti >= app.tabs.len() || app.tabs[ti].is_start {
+            let Some(group)=app.pid_shell.properties.last_undo.as_ref() else {return Task::none();};
+            if app.tabs.get(app.active_tab).map(|t|t.id)!=Some(group.origin) || group.scope!=app.pid_shell.project_index.scope {
+                app.pid_shell.properties.error=Some("最近一次批量修改属于其他图纸标签页或范围，请切回操作发起页及原范围。".into());
                 return Task::none();
             }
-            let active_tab_id = app.tabs[ti].id;
-            let Some((undo_tab_id, _)) = app.pid_shell.properties.last_undo.as_ref() else {
-                return Task::none();
-            };
-            if *undo_tab_id != active_tab_id {
-                app.pid_shell.properties.error = Some(
-                    "最近一次批量修改记录属于其他图纸标签页，请切回原图纸后再撤回。".to_owned(),
-                );
-                return Task::none();
+            let steps=group.steps.clone(); let count=group.count;
+            match undo_steps(app,&steps) {
+                Ok(())=>{let st=&mut app.pid_shell.properties;st.last_undo=None;st.error=None;
+                    st.notice=Some(format!("已整批撤回 {} 张图、{count} 个对象的修改。",steps.len()));}
+                Err(e)=>app.pid_shell.properties.error=Some(e),
             }
-            let Some((_, backups)) = app.pid_shell.properties.last_undo.take() else {
-                return Task::none();
-            };
-            let count = backups.len();
-            if count == 0 {
-                return Task::none();
-            }
-            for (handle, prev) in backups {
-                prev.store(&mut app.tabs[ti].scene.document, handle);
-            }
-            app.tabs[ti].dirty = true;
-            app.tabs[ti].scene.bump_geometry();
-            app.refresh_properties();
-            app.pid_shell.properties.notice = Some(format!("已整批撤回最近一次对 {count} 个对象的修改。"));
-            app.pid_shell.properties.error = None;
             Task::none()
         }
-        Message::LocateInEditor(handle) => {
-            let _ = app.show_pid_screen(PidScreen::Editor);
-            let ti = app.active_tab;
-            if ti < app.tabs.len() && !app.tabs[ti].is_start {
-                app.tabs[ti].scene.deselect_all();
-                app.tabs[ti].scene.select_entities(&[handle]);
-                let _ = app.tabs[ti].scene.zoom_to_entities(&[handle]);
-                app.refresh_properties();
+        Message::LocateInEditor(key) => {
+            if let Some(i)=app.tabs.iter().position(|t|Some(t.id)==key.tab && !t.is_start) {
+                let _=app.update(AppMessage::TabSwitch(i)); let _=app.show_pid_screen(PidScreen::Editor);
+                app.tabs[i].scene.deselect_all();app.tabs[i].scene.select_entities(&[key.handle]);
+                let _=app.tabs[i].scene.zoom_to_entities(&[key.handle]);app.refresh_properties();
             }
             Task::none()
         }
@@ -487,9 +506,15 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let can_undo_here = st
         .last_undo
         .as_ref()
-        .is_some_and(|(tab_id, rows)| !rows.is_empty() && Some(*tab_id) == active_tab_id);
-    let all_rows = collect_rows(app);
-    let visible = filtered_rows(&all_rows, st);
+        .is_some_and(|g| !g.steps.is_empty() && Some(g.origin) == active_tab_id && g.scope==app.pid_shell.project_index.scope);
+    let snap=match project_index::snapshot(app) {
+        Ok(s)=>s,
+        Err(reason)=>return column![text("批量属性"),project_index::scope_bar(app),text(format!("范围不可读取：{reason}；未写入任何图纸。"))].spacing(8).into(),
+    };
+    let all_rows=&snap.rows;
+    let visible = filtered_rows(all_rows, st);
+    let selected_count=all_rows.iter().filter(|r|st.selected.contains(&r.key)).count();
+    let selected_drawings=all_rows.iter().filter(|r|st.selected.contains(&r.key)).map(|r|r.drawing.as_str()).collect::<BTreeSet<_>>().len();
 
     let mut filter_bar = row![].spacing(6);
     for cat in CategoryFilter::ALL {
@@ -524,9 +549,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextPrimary.color(theme)),
                 text(format!(
-                    "当前图纸工艺台账 · 共 {} 个工艺对象 / 已勾选 {} 项",
-                    all_rows.len(),
-                    st.selected.len()
+                    "{} · {} 张图 / 共 {} 个工艺对象 / 已勾选 {} 项",
+                    snap.scope.label(), snap.summaries.len(), all_rows.len(), selected_count
                 ))
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
@@ -544,9 +568,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     can_undo_here.then(|| send(Message::UndoLastBatch)),
                 ),
                 if can_undo_here {
-                    "将当前图纸最近一次批量改写或重编号整批还原"
+                    "将上次操作明确勾选的图纸与对象整批还原"
                 } else if st.last_undo.is_some() {
-                    "撤销快照属于其他图纸标签页：请切回原图纸后再撤回"
+                    "请回到发起编辑的原图纸和范围后整批撤回"
                 } else {
                     "暂无可撤回修改：请先在当前图纸执行一次批量修改"
                 },
@@ -572,6 +596,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding([14, 24])
     .style(move |_| panel_style(theme));
 
+    let header=column![header,project_index::scope_bar(app)].spacing(6);
     if all_rows.is_empty() {
         let empty = container(
             container(
@@ -611,7 +636,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .into();
     }
 
-    let all_checked = !visible.is_empty() && visible.iter().all(|r| st.selected.contains(&r.handle));
+    let editable:Vec<_>=visible.iter().filter(|r|available(app,r.key,&r.raw_tag)).collect();
+    let all_checked=!editable.is_empty() && editable.iter().all(|r|st.selected.contains(&r.key));
     let toolbar = container(
         row![
             checkbox(all_checked)
@@ -665,8 +691,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
 
     for r in &visible {
-        let checked = st.selected.contains(&r.handle);
-        let h = r.handle;
+        let checked = st.selected.contains(&r.key);
+        let h = r.key;
+        let editable=available(app,h,&r.raw_tag);
         let name_val = r.props.get("名称").cloned().unwrap_or_else(|| "—".to_owned());
         let spec_val = r.props.get("规格").cloned().unwrap_or_else(|| {
             r.props
@@ -691,7 +718,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     checkbox(checked)
                         .label("")
                         .size(14)
-                        .on_toggle(move |_| send(Message::ToggleRow(h))),
+                        .on_toggle_maybe(editable.then_some(move |_| send(Message::ToggleRow(h)))),
                     badge(
                         theme,
                         r.kind_label,
@@ -709,7 +736,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         }
                         .color(theme))
                         .width(Length::Fixed(140.0)),
-                    text(format!("名称：{name_val} · 规格/等级：{spec_val} · 直径：{dn_val}"))
+                    text(format!("{} · {}名称：{name_val} · 规格/等级：{spec_val} · 直径：{dn_val}",r.drawing,if editable {""} else {"只读 · "}))
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
                         .color(ColorToken::TextSecondary.color(theme))
@@ -719,7 +746,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         "定位",
                         None,
                         ButtonTone::Subtle,
-                        Some(send(Message::LocateInEditor(h))),
+                        h.tab.map(|_|send(Message::LocateInEditor(h))),
                     ),
                 ]
                 .spacing(10)
@@ -744,18 +771,18 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let mut preview_box: Option<Element<'_, AppMessage>> = None;
     let can_apply = match st.mode {
         BatchMode::EditProp => {
-            !st.selected.is_empty()
+            selected_count>0
                 && !st.target_field.trim().is_empty()
                 && !st.target_value.trim().is_empty()
         }
-        BatchMode::Renumber => !st.selected.is_empty() && !st.renum_prefix.trim().is_empty(),
+        BatchMode::Renumber => selected_count>0 && !st.renum_prefix.trim().is_empty(),
     };
 
-    if st.preview_open && !st.selected.is_empty() {
+    if st.preview_open && selected_count>0 {
         let mut preview_lines = column![].spacing(4);
         match st.mode {
             BatchMode::EditProp => {
-                for r in all_rows.iter().filter(|r| st.selected.contains(&r.handle)).take(6) {
+                for r in all_rows.iter().filter(|r| st.selected.contains(&r.key)).take(6) {
                     let before = if st.target_field == "位号" {
                         r.raw_tag.clone()
                     } else {
@@ -779,7 +806,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 }
             }
             BatchMode::Renumber => {
-                let (plan, conflict) = compute_renumber_plan(&all_rows, st);
+                let (plan, conflict) = compute_renumber_plan(all_rows, st);
                 if let Some(ref c) = conflict {
                     preview_lines = preview_lines.push(
                         text(c.clone())
@@ -805,7 +832,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         preview_box = Some(
             container(
                 column![
-                    text(format!("改前影响预览（已选 {} 个对象）", st.selected.len()))
+                    text(format!("改前影响预览（{} 张图 / 已选 {} 个对象）", selected_drawings,selected_count))
                         .size(12)
                         .font(ui_font(theme, font::Weight::Semibold))
                         .color(ColorToken::Accent.color(theme)),
@@ -960,9 +987,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     if st.preview_open { "收起预览" } else { "预览修改" },
                     None,
                     ButtonTone::Secondary,
-                    (!st.selected.is_empty()).then(|| send(Message::TogglePreview(!st.preview_open))),
+                    (selected_count>0).then(|| send(Message::TogglePreview(!st.preview_open))),
                 ),
-                if st.selected.is_empty() {
+                if selected_count==0 {
                     "请先在上方表格至少勾选 1 个工艺对象"
                 } else {
                     "展开或收起修改前/后的逐项对比预览"
@@ -976,11 +1003,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     if st.mode == BatchMode::EditProp { "确认应用" } else { "应用重编号" },
                     Some(include_bytes!("../../../assets/icons/ui/save.svg")),
                     ButtonTone::Primary,
-                    can_apply.then(|| send(Message::ApplyBatch)),
+                    (can_apply && st.preview_open && st.preview_stamp==Some(preview_stamp(app,all_rows))).then(|| send(Message::ApplyBatch)),
                 ),
                 if can_apply {
                     "原子写入全部已勾选对象，并记录可整批撤回快照"
-                } else if st.selected.is_empty() {
+                } else if selected_count==0 {
                     "未勾选任何对象：请至少勾选 1 个对象"
                 } else {
                     "请填写有效的目标新值或重编号前缀"

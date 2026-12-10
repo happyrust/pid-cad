@@ -302,6 +302,50 @@ struct PreflightIndicator {
 }
 
 fn preflight_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndicator {
+    let mut unrecognized = 0;
+    if app.tabs.get(app.active_tab).is_some_and(|t| !t.is_start) {
+        match super::project_index::snapshot(app) {
+            Ok(scope) if screen == PidScreen::Deliverables => {
+                unrecognized = super::bom::unrecognized_drawings(app, &scope).len();
+            }
+            Ok(_) => {}
+            Err(_) => return PreflightIndicator {
+                dot: ColorToken::Danger, label: "范围未能校审 · 禁止移交".into(),
+                target_screen: Some(PidScreen::Validation),
+            },
+        }
+    }
+    let errors = super::validation::display_report(app).map_or(0, |r| r.summary.errors);
+    if unrecognized != 0 {
+        let mut label = format!("移交阻断 · {unrecognized} 张图纸未识别");
+        if errors != 0 {
+            label.push_str(&format!(" · 工程校审 {errors} 项阻断"));
+        }
+        // Recognition is a separate prerequisite, not a fabricated DRC finding.
+        return PreflightIndicator {
+            dot: ColorToken::Danger, label, target_screen: Some(PidScreen::Review),
+        };
+    }
+    let conversion = conversion_indicator(app, screen);
+    if errors == 0 {
+        return conversion;
+    }
+    let label = format!("工程校审 {errors} 项阻断");
+    if screen.workspace() == PidWorkspace::Convert && !matches!(conversion.dot, ColorToken::Success) {
+        return PreflightIndicator {
+            dot: ColorToken::Danger,
+            label: format!("{} · {label}", conversion.label),
+            target_screen: conversion.target_screen.or(Some(PidScreen::Validation)),
+        };
+    }
+    PreflightIndicator {
+        dot: ColorToken::Danger,
+        label,
+        target_screen: Some(PidScreen::Validation),
+    }
+}
+
+fn conversion_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndicator {
     let tab = &app.tabs[app.active_tab];
     if !tab.is_start {
         let rev = summarize_author_review(&tab.scene.document);
@@ -1094,4 +1138,99 @@ pub(super) fn frame<'a>(
         ..container::Style::default()
     })
     .into()
+}
+
+#[cfg(test)]
+mod engineering_gate_tests {
+    use super::*;
+    use crate::app::pid_shell::{bom, validation};
+    use crate::pid::{graph_data, master_data};
+    use std::sync::Arc;
+
+    #[test]
+    fn wave41_e05_footer_uses_the_selected_scope_and_keeps_coverage_distinct_from_drc() {
+        use crate::app::pid_shell::project_index::{self, Scope};
+        use document::{entities::Circle, EntityType};
+        let _guard = crate::headless_ui_lock();
+        let mut app = OpenCADStudio::new_for_test();
+        assert!(app.show_pid_screen(PidScreen::Editor));
+        app.pid_shell.tag_rules.disabled_rules.clear();
+        let blank = app.active_tab;
+        let initialized = master_data::defaults("HG/T 20519");
+        master_data::store_in_drawing(&mut app.tabs[blank].scene.document, &initialized);
+        let screen = PidScreen::Deliverables;
+        let good = preflight_indicator(&app, screen);
+        assert!(matches!(good.dot, ColorToken::Success));
+        assert_eq!(good.label, "预检就绪 · 0 阻断");
+
+        for _ in 0..3 {
+            let task = app.update(AppMessage::TabNew);
+            app.drive_headless_task(task).unwrap();
+            let active = app.active_tab;
+            let tab = &mut app.tabs[active];
+            let mut circle = Circle::new();
+            circle.radius = 3.0;
+            tab.scene.document.add_entity(EntityType::Circle(circle)).unwrap();
+            master_data::store_in_drawing(&mut tab.scene.document, &initialized);
+            tab.scene.bump_geometry();
+        }
+        app.active_tab = blank;
+        app.pid_shell.project_index.scope = Scope::OpenTabs;
+        assert!(app.show_pid_screen(screen));
+        let idx = project_index::snapshot(&app).unwrap();
+        let ids = bom::unrecognized_drawings(&app, &idx);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(validation::display_report(&app).unwrap().summary.errors, 0);
+        let blocked = preflight_indicator(&app, screen);
+        assert!(matches!(blocked.dot, ColorToken::Danger));
+        assert_eq!(blocked.label, "移交阻断 · 3 张图纸未识别");
+        assert_eq!(blocked.target_screen, Some(PidScreen::Review));
+        assert!(Arc::ptr_eq(&ids, &bom::unrecognized_drawings(&app, &idx)));
+
+        let mut unset = initialized.clone();
+        unset.legend_standard = None;
+        master_data::store_in_drawing(&mut app.tabs[blank].scene.document, &unset);
+        let both = preflight_indicator(&app, screen);
+        assert_eq!(both.label, "移交阻断 · 3 张图纸未识别 · 工程校审 1 项阻断");
+        assert_eq!(both.target_screen, Some(PidScreen::Review));
+        // A genuinely blank current drawing is not a coverage failure.
+        app.pid_shell.project_index.scope = Scope::Current;
+        let drc_only = preflight_indicator(&app, screen);
+        assert_eq!(drc_only.label, "工程校审 1 项阻断");
+        assert_eq!(drc_only.target_screen, Some(PidScreen::Validation));
+        master_data::store_in_drawing(&mut app.tabs[blank].scene.document, &initialized);
+        assert!(matches!(preflight_indicator(&app, screen).dot, ColorToken::Success));
+    }
+
+    #[test]
+    fn blank_drawing_shares_engineering_blockers_before_review_and_at_handoff() {
+        let _guard = crate::headless_ui_lock();
+        let mut app = OpenCADStudio::new_for_test();
+        assert!(app.show_pid_screen(PidScreen::Editor));
+        let first = validation::display_report(&app).expect("active drawing");
+        assert_eq!(first.summary.errors, 1);
+        let issue = first.results.iter().find(|r| r.rule_id == "DR-009").unwrap();
+        assert!(issue.fix.contains("图例标准") && issue.fix.contains("重新校审"));
+        assert!(!issue.fix.contains("PIDMASTERDATA"));
+        assert!(Arc::ptr_eq(&first, &validation::display_report(&app).unwrap()));
+        let status = preflight_indicator(&app, PidScreen::Editor);
+        assert_eq!(status.label, "工程校审 1 项阻断");
+        assert_eq!(status.target_screen, Some(PidScreen::Validation));
+
+        assert!(app.show_pid_screen(PidScreen::Validation));
+        assert_eq!(app.pid_shell.validation.last_report.as_ref().unwrap().summary.errors, 1);
+        assert!(app.show_pid_screen(PidScreen::Deliverables));
+        let _ = bom::update(&mut app, bom::Message::DeliverPackage);
+        assert!(app.pid_shell.bom.package_error.as_deref().unwrap().contains("1 项"));
+        assert_eq!(preflight_indicator(&app, PidScreen::Deliverables).label, status.label);
+
+        // An embedded-record change need not be a geometric edit.
+        let i = app.active_tab;
+        master_data::store_in_drawing(&mut app.tabs[i].scene.document, &master_data::defaults("HG/T 20519"));
+        assert_eq!(validation::display_report(&app).unwrap().summary.errors, 0);
+        graph_data::store(&mut app.tabs[i].scene.document, master_data::PID_AUTHOR_MASTERDATA, &[]);
+        assert_eq!(validation::display_report(&app).unwrap().summary.errors, 1);
+        app.pid_shell.tag_rules.disabled_rules.insert("DR-009".into());
+        assert_eq!(validation::display_report(&app).unwrap().summary.errors, 0);
+    }
 }

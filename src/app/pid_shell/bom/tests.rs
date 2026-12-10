@@ -1,0 +1,535 @@
+use super::*;
+use crate::pid::{drc, project_index as model};
+use std::fs;
+use std::path::Path;
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        let mut id = [0; 8];
+        getrandom::fill(&mut id).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("autopid-e05-wave4-{:016x}", u64::from_le_bytes(id)));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn entries(&self) -> usize {
+        fs::read_dir(&self.0).unwrap().count()
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let (Ok(p), Ok(root)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize()) {
+            if p.parent() == Some(root.as_path())
+                && p.file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("autopid-e05-wave4-"))
+            {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+}
+
+fn obj(kind: model::ObjectKind, code: &str, tag: &str) -> model::SummaryObject {
+    model::SummaryObject {
+        kind,
+        type_code: code.into(),
+        type_label: code.into(),
+        tag: tag.into(),
+        own_tag: kind.has_own_tag(),
+        tag_source: String::new(),
+        tag_status: String::new(),
+        symbol: None,
+        symbol_known: true,
+        props: BTreeMap::new(),
+        overrides: vec![],
+        owner: None,
+        layer: "0".into(),
+        at: [0.; 2],
+        bbox: [0.; 4],
+        handle: tag.into(),
+    }
+}
+fn drawing(id: &str, objects: Vec<model::SummaryObject>) -> model::DrawingSummary {
+    model::DrawingSummary {
+        version: model::SUMMARY_VERSION,
+        drawing_id: id.into(),
+        file: Some(format!("{id}.dwg")),
+        source: model::SummarySource::Open,
+        fingerprint: None,
+        pbs: None,
+        length_unit: "mm".into(),
+        objects,
+        segments: vec![],
+        signal_ends: vec![],
+        connectors: vec![],
+        ports: vec![],
+    }
+}
+fn connector(kind: &str, peer: &str) -> model::SummaryConnector {
+    model::SummaryConnector {
+        kind: kind.into(),
+        line: "L-1001".into(),
+        at: [0.; 2],
+        radius: 2.,
+        peer_kind: model::PeerKind::Local,
+        peer_drawing: Some(peer.into()),
+        upstream: Some("P-101".into()),
+        downstream: Some("V-102".into()),
+        handle: kind.into(),
+    }
+}
+fn registers(blocked: bool) -> Registers {
+    let mut pump = obj(model::ObjectKind::Equipment, "PUMP", "P-101");
+    pump.props.insert("名称".into(), "泵, \"备用\"".into());
+    let mut valve = obj(model::ObjectKind::Valve, "VALVE", "PSV-204");
+    valve.props.insert("流体介质".into(), "蒸汽".into());
+    valve.props.insert("伴热".into(), "电伴热".into());
+    valve.overrides.push("设计温度".into());
+    let mut a = drawing("图A", vec![pump]);
+    let mut b = drawing(
+        "图B",
+        vec![valve, obj(model::ObjectKind::Instrument, "TX", "TI-201")],
+    );
+    a.connectors.push(connector("pipe_out", "图B"));
+    b.connectors.push(connector("pipe_in", "图A"));
+    let ds = vec![a, b];
+    let index = model::build_index(Path::new("."), &ds, &[]).unwrap();
+    let bom = bom::build(
+        &ds,
+        &BomOptions {
+            scope: BomScope::project(),
+            source: BomSource::Live,
+            generated_at: 1,
+            symbol_labels: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let report = drc::CheckReport {
+        version: drc::REPORT_VERSION,
+        rule_set_version: "v1".into(),
+        rule_set_digest: String::new(),
+        checked_at: 0,
+        trigger: Trigger::BeforePublish,
+        scope: drc::Scope {
+            kind: drc::ScopeKind::Project,
+            drawing_id: None,
+            pbs: None,
+            cross_drawing: true,
+        },
+        elapsed_ms: 0,
+        summary: drc::Summary {
+            errors: usize::from(blocked),
+            ..Default::default()
+        },
+        blocked,
+        results: vec![],
+        notices: vec![],
+        stale_waivers: vec![],
+    };
+    let waivers = vec![(
+        "图B".into(),
+        vec![drc::Waiver::new("DR-X", "阀", "测试理由", "甲", 1).unwrap()],
+    )];
+    Registers::new("全项目", &ds, &waivers, Some(&index), &bom, &report).unwrap()
+}
+
+#[test]
+fn wave4_e05_fifteen_volumes_match_preview_scope_and_canonical_csv() {
+    let scratch = Scratch::new();
+    let tables = registers(false);
+    let written = export::write(&tables, &scratch.0, false, Selection::All).unwrap();
+    assert_eq!(written.files, 15);
+    assert_eq!(written.dir.parent(), Some(scratch.0.as_path()));
+    assert_eq!(fs::read_dir(&written.dir).unwrap().count(), 15);
+    let mut seen = std::collections::BTreeSet::new();
+    for b in &tables.books {
+        let name = b.filename();
+        assert!(seen.insert(name.clone()));
+        assert!(name.starts_with(b.item.code));
+        assert_eq!(Path::new(&name).components().count(), 1);
+        let bytes = fs::read(written.dir.join(name)).unwrap();
+        assert_eq!(bytes, b.bytes());
+        assert!(b.rows.iter().all(|row| row.len() == b.header.len()));
+        if b.item.code != "00" {
+            assert!(bytes.starts_with(&[0xef, 0xbb, 0xbf]));
+        }
+    }
+    let index = fs::read_to_string(written.dir.join(tables.books[0].filename())).unwrap();
+    for required in [
+        "图A",
+        "图B",
+        "全项目",
+        "空册：0 条",
+        "S4-合规校审签核底稿.csv",
+    ] {
+        assert!(index.contains(required), "{required}");
+    }
+    assert!(tables.books[3].rows.is_empty());
+    assert_eq!(tables.books[1].rows.len(), 1);
+    assert_eq!(tables.books[2].rows.len(), 1);
+    let equipment = String::from_utf8(tables.books[1].bytes()).unwrap();
+    let valves = String::from_utf8(tables.books[2].bytes()).unwrap();
+    assert!(
+        equipment.contains("P-101") && equipment.contains("图A") && !equipment.contains("PSV-204")
+    );
+    assert!(valves.contains("PSV-204") && valves.contains("图B") && !valves.contains("P-101"));
+    assert!(tables.books[8]
+        .rows
+        .iter()
+        .any(|r| r.contains(&"图A".to_string())
+            && r.contains(&"图B".to_string())
+            && r.last().unwrap() == "已核对配对"));
+    for (n, needle) in [
+        (7, "电伴热"),
+        (9, "测试理由"),
+        (10, "P-101"),
+        (11, "蒸汽"),
+        (12, "PSV-204"),
+        (13, "TI-201"),
+        (14, "通过"),
+    ] {
+        assert!(
+            String::from_utf8(tables.books[n].bytes())
+                .unwrap()
+                .contains(needle),
+            "{n} lacks {needle}"
+        );
+    }
+    assert_eq!(tables.books[6].header.len(), 6);
+    assert_eq!(tables.books[10].header.len(), 9);
+}
+
+#[test]
+fn wave4_e05_repeat_single_volume_and_interrupted_export_never_publish_partial() {
+    let scratch = Scratch::new();
+    let tables = registers(false);
+    let out1 = export::write(&tables, &scratch.0, false, Selection::All).unwrap();
+    let file = out1.dir.join(tables.books[10].filename());
+    fs::write(&file, "保留的用户文件").unwrap();
+    let out2 = export::write(&tables, &scratch.0, false, Selection::All).unwrap();
+    assert_ne!(out1.dir, out2.dir);
+    assert_eq!(fs::read_to_string(file).unwrap(), "保留的用户文件");
+    let one = export::write(&tables, &scratch.0, false, Selection::One("03")).unwrap();
+    assert_eq!(one.files, 1);
+    assert_eq!(one.data_rows, 0);
+    assert_eq!(fs::read_dir(one.dir).unwrap().count(), 1);
+    let count = scratch.entries();
+    let mut n = 0;
+    let broken = export::write_with(
+        &tables,
+        &scratch.0,
+        false,
+        Selection::All,
+        |_, file, bytes| {
+            n += 1;
+            if n == 4 {
+                return Err(std::io::Error::other("模拟空间不足"));
+            }
+            std::io::Write::write_all(file, bytes)
+        },
+    );
+    assert!(broken.err().unwrap().contains("未发布任何分册"));
+    assert_eq!(scratch.entries(), count);
+    for pick in [Selection::All, Selection::One("S1")] {
+        assert!(export::write(&registers(true), &scratch.0, false, pick)
+            .err()
+            .unwrap()
+            .contains("1 项"));
+    }
+    assert_eq!(scratch.entries(), count);
+    let invalid = scratch.0.join("不存在");
+    assert!(export::write(&tables, &invalid, false, Selection::All).is_err());
+    assert!(!invalid.exists());
+}
+
+#[test]
+fn wave4_e05_picker_cancel_and_fresh_peer_blocker_apply_to_both_actions() {
+    let _lock = crate::headless_ui_lock();
+    let scratch = Scratch::new();
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let a = app.active_tab;
+    let _ = update(&mut app, Message::OutputRootPicked(Some(scratch.0.clone())));
+    let _ = update(&mut app, Message::OutputRootPicked(None));
+    assert_eq!(
+        app.pid_shell.bom.output_root.as_deref(),
+        Some(scratch.0.as_path())
+    );
+    let task = app.update(AppMessage::TabNew);
+    app.drive_headless_task(task).unwrap();
+    let b = app.active_tab;
+    assert_ne!(a, b);
+    for (i, name) in [(a, "图A"), (b, "图B")] {
+        let path = scratch.0.join(format!("{name}.dwg"));
+        app.tabs[i].scene.document.source_path = Some(path.display().to_string());
+        crate::pid::master_data::store_in_drawing(
+            &mut app.tabs[i].scene.document,
+            &crate::pid::master_data::defaults("HG/T 20519"),
+        );
+    }
+    app.active_tab = a;
+    app.pid_shell.project_index.scope = Scope::OpenTabs;
+    let initial = preview(&app).unwrap();
+    assert!(initial.gate.is_none(), "{:?}", initial.gate);
+    // A non-geometry edit on the inactive sheet after a clean preview must not use that preview to publish.
+    let mut unlocked = crate::pid::master_data::defaults("HG/T 20519");
+    unlocked.legend_standard = None;
+    crate::pid::master_data::store_in_drawing(&mut app.tabs[b].scene.document, &unlocked);
+    for msg in [Message::ExportSelectedVolume, Message::DeliverPackage] {
+        let _ = update(&mut app, msg);
+        let err = app.pid_shell.bom.package_error.as_deref().unwrap();
+        assert!(err.contains("图B") && err.contains("1 项"), "{err}");
+        assert!(app.pid_shell.bom.last_export_dir.is_none());
+        assert!(app.pid_shell.bom.package_summary.is_none());
+        assert_eq!(scratch.entries(), 0);
+    }
+    app.pid_shell.project_index.scope = Scope::Current;
+    let _ = update(&mut app, Message::ExportSelectedVolume);
+    assert!(
+        app.pid_shell.bom.package_error.is_none(),
+        "{:?}",
+        app.pid_shell.bom.package_error
+    );
+    assert_eq!(
+        fs::read_dir(app.pid_shell.bom.last_export_dir.as_ref().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn wave4_e05_allproject_cold_gate_reads_unopened_dwg_even_if_size_and_mtime_match() {
+    let _lock = crate::headless_ui_lock();
+    let project = Scratch::new();
+    let output = Scratch::new();
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let i = app.active_tab;
+    let a = project.0.join("A.dwg");
+    let b = project.0.join("B.dwg");
+    let mut master = crate::pid::master_data::defaults("HG/T 20519");
+    master.revision = 1;
+    let marker = project.0.join(crate::pid::master_data::PROJECT_FILE);
+    let manifest = serde_json::json!({"version":1,"master_data":master.to_json(),"drawings":[
+        {"file":"A.dwg","drawing_id":"A-FLOW"},{"file":"B.dwg","drawing_id":"B-CLOSED"}
+    ]})
+    .to_string();
+    fs::write(&marker, &manifest).unwrap();
+    let drawing = crate::io::save_to_bytes(
+        &app.tabs[i].scene.document,
+        "dwg",
+        document::DxfVersion::AC1032,
+    )
+    .unwrap();
+    fs::write(&a, &drawing).unwrap();
+    fs::write(&b, &drawing).unwrap();
+    app.tabs[i].current_path = Some(a.clone());
+    app.tabs[i].scene.document.source_path = Some(a.display().to_string());
+    app.pid_shell.project_index.scope = Scope::AllProject;
+    let _ = update(&mut app, Message::OutputRootPicked(Some(output.0.clone())));
+    let forecast = preview(&app).unwrap();
+    assert_eq!(forecast.drawings, 2);
+    assert!(forecast.gate.is_none(), "{:?}", forecast.gate);
+    let _ = update(&mut app, Message::DeliverPackage);
+    assert!(
+        app.pid_shell.bom.package_error.is_none(),
+        "{:?}",
+        app.pid_shell.bom.package_error
+    );
+    let first = app.pid_shell.bom.last_export_dir.clone().unwrap();
+    let index = fs::read_to_string(first.join("00-总图清册摘要.txt")).unwrap();
+    assert!(index.contains("A-FLOW") && index.contains("B-CLOSED"));
+    assert_eq!(fs::read_dir(&first).unwrap().count(), 15);
+
+    // Simulate a failed external save of B. Its path, byte length and mtime
+    // stay the same as the previous preview; a release must decode B again.
+    let timestamp = fs::metadata(&b).unwrap().modified().unwrap();
+    let broken = vec![0u8; drawing.len()];
+    fs::write(&b, &broken).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&b)
+        .unwrap()
+        .set_modified(timestamp)
+        .unwrap();
+    assert_eq!(fs::metadata(&b).unwrap().modified().unwrap(), timestamp);
+    for action in [Message::DeliverPackage, Message::ExportSelectedVolume] {
+        let _ = update(&mut app, action);
+        let err = app.pid_shell.bom.package_error.as_deref().unwrap();
+        assert!(err.contains("B-CLOSED") || err.contains("B.dwg"), "{err}");
+        assert!(app.pid_shell.bom.package_summary.is_none());
+        assert_eq!(app.pid_shell.bom.last_export_dir.as_ref(), Some(&first));
+        assert_eq!(output.entries(), 1);
+    }
+    assert_eq!(fs::read(&a).unwrap(), drawing);
+    assert_eq!(fs::read(&b).unwrap(), broken);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), manifest);
+}
+
+#[test]
+fn wave41_e05_coverage_accepts_topology_and_typed_custom_data_not_blank_author_records() {
+    let mut d = drawing("SPARSE", vec![obj(model::ObjectKind::Other, "", "")]);
+    assert!(!has_engineering_data(&d));
+    d.objects.clear();
+    d.connectors.push(connector("pipe_out", "PEER"));
+    assert!(
+        has_engineering_data(&d),
+        "a verified endpoint is not an empty sheet"
+    );
+    d.connectors.clear();
+    d.segments.push(model::SummarySegment {
+        line: "L-1001".into(),
+        run: None,
+        a: [0., 0.],
+        b: [1., 0.],
+        length: 1.,
+        joint_a: None,
+        joint_b: None,
+        handle: "AB".into(),
+    });
+    assert!(
+        has_engineering_data(&d),
+        "a pipe-only sheet has engineering data"
+    );
+    d.segments.clear();
+    d.objects
+        .push(obj(model::ObjectKind::Other, "CUSTOM_TYPE", "C-1001"));
+    assert!(
+        has_engineering_data(&d),
+        "tagged custom types appear in the combined BOM"
+    );
+}
+
+// Model entities are identical except for their author metadata. Use an actual DWG
+// for the closed member; a test that only injects summary rows misses the original bug.
+fn coverage_document(equipment_tag: Option<&str>) -> document::Document {
+    use crate::pid::persist::PidAuthor;
+    use document::{entities::Circle, Document, EntityType};
+    let mut doc = Document::new();
+    let mut circle = Circle::new();
+    circle.radius = 4.0;
+    let h = doc.add_entity(EntityType::Circle(circle)).unwrap();
+    if let Some(tag) = equipment_tag {
+        PidAuthor {
+            type_code: "EQUIPMENT".into(),
+            tag: tag.into(),
+            tag_source: "manual".into(),
+            tag_status: "ok".into(),
+            props: r#"{"名称":"测试设备"}"#.into(),
+            ..Default::default()
+        }
+        .store(&mut doc, h);
+    }
+    doc
+}
+
+#[test]
+fn wave41_e05_mixed_project_geometry_only_closed_member_blocks_preview_and_both_writes() {
+    let _lock = crate::headless_ui_lock();
+    let project = Scratch::new();
+    let positive = Scratch::new();
+    let denied = Scratch::new();
+    let (a, b, c) = (
+        project.0.join("A.dwg"),
+        project.0.join("B.dwg"),
+        project.0.join("C.dwg"),
+    );
+    let bytes = |doc: &document::Document| {
+        crate::io::save_to_bytes(doc, "dwg", document::DxfVersion::AC1032).unwrap()
+    };
+    // All standard checks stay enabled; the previous false green required an initialized standard.
+    let marker = project.0.join(crate::pid::master_data::PROJECT_FILE);
+    let mut master = crate::pid::master_data::defaults("HG/T 20519");
+    master.revision = 1;
+    let manifest = serde_json::json!({
+        "version":1, "master_data":master.to_json(),
+        "drawings":[{"file":"A.dwg","drawing_id":"A-TYPED"},
+                    {"file":"B.dwg","drawing_id":"B-PEER"},
+                    {"file":"C.dwg","drawing_id":"C-EMPTY"}]
+    })
+    .to_string();
+    fs::write(&marker, &manifest).unwrap();
+    let typed_a = coverage_document(Some("E-1001"));
+    let a_bytes = bytes(&typed_a);
+    fs::write(&a, &a_bytes).unwrap();
+    fs::write(&b, bytes(&coverage_document(Some("E-1002")))).unwrap();
+    let blank = bytes(&document::Document::new());
+    fs::write(&c, &blank).unwrap();
+
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let i = app.active_tab;
+    app.pid_shell.tag_rules.disabled_rules.clear();
+    app.tabs[i].scene.document = typed_a;
+    app.tabs[i].scene.document.source_path = Some(a.display().to_string());
+    app.tabs[i].current_path = Some(a.clone());
+    app.tabs[i].scene.bump_geometry();
+    app.pid_shell.project_index.scope = Scope::AllProject;
+    let _ = update(
+        &mut app,
+        Message::OutputRootPicked(Some(positive.0.clone())),
+    );
+    let initial = preview(&app).unwrap();
+    assert!(initial.gate.is_none(), "{:?}", initial.gate);
+    assert_eq!(
+        (
+            initial.drawings,
+            initial.books[1].rows.len(),
+            initial.books[2].rows.len()
+        ),
+        (3, 2, 0)
+    );
+    let _ = update(&mut app, Message::SelectCatalog("02"));
+    let _ = update(&mut app, Message::ExportSelectedVolume);
+    let first = app
+        .pid_shell
+        .bom
+        .last_export_dir
+        .clone()
+        .expect("legitimate empty valve volume");
+    let single_file = first.join(initial.books[2].filename());
+    let prior_output = fs::read(&single_file).unwrap();
+    assert_eq!(prior_output, initial.books[2].bytes());
+    assert_eq!(fs::read_dir(&first).unwrap().count(), 1);
+
+    // Do not refresh the green preview before dispatching the first write action.
+    // The fresh on-disk peer lost all engineering data but retained its geometry.
+    let flattened = bytes(&coverage_document(None));
+    fs::write(&b, &flattened).unwrap();
+    let _ = update(&mut app, Message::OutputRootPicked(Some(denied.0.clone())));
+    let named_only_bad_sheet = |why: &str| {
+        assert!(
+            why.contains("1 张图纸") && why.contains("B-PEER") && why.contains("识别核对"),
+            "{why}"
+        );
+        assert!(
+            !why.contains("A-TYPED") && !why.contains("C-EMPTY"),
+            "{why}"
+        );
+    };
+    for action in [Message::DeliverPackage, Message::ExportSelectedVolume] {
+        let _ = update(&mut app, action);
+        named_only_bad_sheet(app.pid_shell.bom.package_error.as_deref().unwrap());
+        assert!(app.pid_shell.bom.package_summary.is_none());
+        assert_eq!(app.pid_shell.bom.last_export_dir.as_ref(), Some(&first));
+        assert_eq!(denied.entries(), 0, "no publish or staging directory");
+    }
+    let snap = project_index::snapshot(&app).unwrap();
+    assert!(
+        snap.populated_drawings.contains("A-TYPED") && snap.populated_drawings.contains("B-PEER")
+    );
+    assert!(!snap.populated_drawings.contains("C-EMPTY"));
+    let engineering = snap.report(&app, Trigger::BeforePublish);
+    assert!(
+        !engineering.blocked && engineering.summary.errors == 0,
+        "the engineering report alone is green"
+    );
+    named_only_bad_sheet(&preview(&app).expect_err("whole-project preview cannot be green"));
+    assert_eq!(fs::read(&a).unwrap(), a_bytes);
+    assert_eq!(fs::read(&b).unwrap(), flattened);
+    assert_eq!(fs::read(&c).unwrap(), blank);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), manifest);
+    assert_eq!(fs::read(single_file).unwrap(), prior_output);
+}

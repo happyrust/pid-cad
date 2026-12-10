@@ -6444,6 +6444,10 @@ impl OpenCADStudio {
     }
 
     pub(crate) fn new() -> Self {
+        Self::new_with_pid_shell(pid_shell::PidShell::with_local_settings())
+    }
+
+    fn new_with_pid_shell(pid_shell: pid_shell::PidShell) -> Self {
         crate::sys::startup_times::mark("App::new: begin");
         let config = config::AppConfig::load();
         crate::sys::startup_times::mark("App::new: config loaded");
@@ -6458,7 +6462,7 @@ impl OpenCADStudio {
             collab: collab::State::new(),
             drawing_sessions: Vec::new(),
             // Off: `boot` turns the P&ID module on from the command line.
-            pid_shell: pid_shell::PidShell::default(),
+            pid_shell,
             start: Instant::now(),
             tabs: vec![start_tab],
             active_tab: 0,

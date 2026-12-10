@@ -46,7 +46,9 @@ pub mod bom;
 pub mod color_rules;
 pub mod drawings;
 pub mod editor;
+pub(crate) mod local_settings;
 pub mod masterdata;
+pub mod project_index;
 pub mod palette;
 pub mod permissions;
 pub mod properties;
@@ -269,6 +271,7 @@ pub struct PidShell {
     pub drawings: drawings::State,
     pub palette: palette::State,
     pub properties: properties::State,
+    pub project_index: project_index::State,
     pub typelib: typelib::State,
     pub symbols: symbols::State,
     pub symbol_editor: symbol_editor::State,
@@ -403,6 +406,7 @@ pub enum Message {
     Drawings(drawings::Message),
     Palette(palette::Message),
     Properties(properties::Message),
+    ProjectScope(project_index::Scope),
     TypeLib(typelib::Message),
     Symbols(symbols::Message),
     SymbolEditor(symbol_editor::Message),
@@ -569,6 +573,7 @@ impl OpenCADStudio {
             Message::Drawings(m) => drawings::update(self, m),
             Message::Palette(m) => palette::update(self, m),
             Message::Properties(m) => properties::update(self, m),
+            Message::ProjectScope(scope) => { project_index::set_scope(self, scope); Task::none() },
             Message::TypeLib(m) => typelib::update(self, m),
             Message::Symbols(m) => symbols::update(self, m),
             Message::SymbolEditor(m) => symbol_editor::update(self, m),
