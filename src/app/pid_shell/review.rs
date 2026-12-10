@@ -2,7 +2,7 @@
 //!
 //! 边界红线：本界面为「轻检视 + 复核微调」，严禁出现画管线、画分支、放阀门/仪表工具栏与符号调色板。
 
-use document::objects::{XRecordEntry, XRecordValue};
+use document::objects::XRecordEntry;
 use document::Document;
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, stack, text, text_input, Space,
@@ -34,7 +34,7 @@ pub const QUEUE_WIDTH: f32 = 240.0;
 pub const QUEUE_COLLAPSED_WIDTH: f32 = 30.0;
 pub const INSPECTOR_WIDTH: f32 = 292.0;
 
-const TITLEBLOCK_XRECORD_KEY: &str = "PID_TITLEBLOCK";
+use crate::io::pid_convert::recognize::{title_block_fields, TITLEBLOCK_XRECORD_KEY};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReviewFacet {
@@ -183,9 +183,6 @@ pub(crate) fn read_title_block_from_doc(doc: &Document) -> TitleBlockInfo {
         ConfidenceThresholds::default(),
     )
     .title_block;
-    if !ov.drawing_number.trim().is_empty() {
-        info.drawing_number = Some(ov.drawing_number);
-    }
     if !ov.drawing_title.trim().is_empty() {
         info.drawing_title = Some(ov.drawing_title);
     }
@@ -197,22 +194,15 @@ pub(crate) fn read_title_block_from_doc(doc: &Document) -> TitleBlockInfo {
 
 pub(crate) fn read_title_block_override(doc: &Document) -> TitleBlockOverride {
     let mut ov = TitleBlockOverride::default();
-    let owner = doc.header.model_space_block_handle;
-    if let Some(rec) = doc.xrecord(owner, TITLEBLOCK_XRECORD_KEY) {
-        for entry in &rec.entries {
-            if let XRecordValue::String(text) = &entry.value {
-                if let Some((k, v)) = text.split_once('=') {
-                    match k {
-                        "drawing_number" => ov.drawing_number = v.to_owned(),
-                        "drawing_title" => ov.drawing_title = v.to_owned(),
-                        "revision" => ov.revision = v.to_owned(),
-                        "unit_code" => ov.unit_code = v.to_owned(),
-                        "seed_template" => ov.seed_template = v.to_owned(),
-                        "main_pipe_spec" => ov.main_pipe_spec = v.to_owned(),
-                        _ => {}
-                    }
-                }
-            }
+    for (k, v) in title_block_fields(doc) {
+        match k {
+            "drawing_number" => ov.drawing_number = v.to_owned(),
+            "drawing_title" => ov.drawing_title = v.to_owned(),
+            "revision" => ov.revision = v.to_owned(),
+            "unit_code" => ov.unit_code = v.to_owned(),
+            "seed_template" => ov.seed_template = v.to_owned(),
+            "main_pipe_spec" => ov.main_pipe_spec = v.to_owned(),
+            _ => {}
         }
     }
     ov
