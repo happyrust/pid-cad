@@ -276,3 +276,57 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn keyboard_and_pointer_restore_drawing_filters_view_and_selection() {
+    use editor::Message as E;
+    let _one = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let (a, h) = vessel(&mut app, "V-8101");
+    let pose = |app: &OpenCADStudio| {
+        let c = app.tabs[app.active_tab].scene.camera.borrow();
+        (c.target, c.distance)
+    };
+    run(&mut app, "ZOOM EXTENTS");
+    let pose_a = pose(&app);
+    give(
+        &mut app,
+        Message::Editor(E::SymbolQueryChanged("阀".into())),
+    );
+    give(
+        &mut app,
+        Message::Editor(E::SelectSymbolCategory(Some("A".into()))),
+    );
+    new_tab(&mut app);
+    let (b, _) = vessel(&mut app, "V-8202");
+    assert_eq!(app.pid_shell.editor.symbol_query, "");
+    assert_eq!(app.pid_shell.editor.symbol_category, None);
+    give(
+        &mut app,
+        Message::Editor(E::SymbolQueryChanged("泵".into())),
+    );
+    run(&mut app, "ZOOM EXTENTS");
+    run(&mut app, "ZOOM OUT");
+    let pose_b = pose(&app);
+    assert_ne!(pose_a, pose_b);
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+TAB".into()));
+    assert_eq!(app.tabs[app.active_tab].id, a);
+    assert_eq!(pose(&app), pose_a);
+    assert_eq!(app.pid_shell.editor.symbol_query, "阀");
+    assert_eq!(app.pid_shell.editor.symbol_category.as_deref(), Some("A"));
+    assert!(
+        matches!(editor::inspected(&app), Inspected::Object(o) if o.tag=="V-8101" && o.handle==h)
+    );
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+SHIFT+TAB".into()));
+    assert_eq!(app.tabs[app.active_tab].id, b);
+    assert_eq!(pose(&app), pose_b);
+    assert_eq!(app.pid_shell.editor.symbol_query, "泵");
+    assert!(matches!(editor::inspected(&app), Inspected::Object(o) if o.tag=="V-8202"));
+    let _ = app.automation_op(r#"{"op":"select","clear":true}"#);
+    for id in [a, b] {
+        let p = at(&drawn(&app), &format!("tab:{id}")).center();
+        click(&mut app, p);
+        assert_eq!(app.tabs[app.active_tab].id, id);
+    }
+    assert_eq!(editor::inspected(&app), Inspected::Nothing);
+}

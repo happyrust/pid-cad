@@ -455,7 +455,28 @@ impl OpenCADStudio {
                 } else {
                     count - 1
                 };
-                Message::TabSwitch((self.active_tab + step) % count)
+                let browse = self.pid_shell.current() == Some(super::pid_shell::PidScreen::SppidFiles)
+                    && super::pid_shell::sppid_files::is_single_canvas_active(self);
+                let mut next = self.active_tab;
+                for _ in 0..count {
+                    next = (next + step) % count;
+                    let tab = &self.tabs[next];
+                    if self.pid_shell.current().is_some() && tab.is_start {
+                        continue;
+                    }
+                    if browse
+                        && !tab.current_path.as_ref().is_some_and(|p| {
+                            self.pid_shell.sppid_files.single.open_files.contains(p)
+                        })
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                if next == self.active_tab {
+                    return Task::none();
+                }
+                Message::TabSwitch(next)
             }
             "SELECTALL" => Message::SelectAllShortcut,
             "PASTECLIP" => Message::PasteShortcut,
