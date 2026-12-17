@@ -165,3 +165,46 @@ def test_two_rotated_fittings_on_zero_axis(tmp_path, angle, nps):
         for seg in top["pipe_segments"]:
             for end in ("start", "end"):
                 assert seg[end]["point"][int(angle == 180)] == 0
+
+
+@pytest.mark.parametrize("ext", ["dwg", "dxf"])
+def test_synthetic_reviewed_style_and_damage(tmp_path, ext):
+    import copy
+    import json
+    from native import build
+    from readback import check as verify_drawing
+    from test_native import inputs
+
+    # Test-only stand-in for the private receipt, never exported as a usable library.
+    report, views, decisions = inputs()
+    report["archive_sha256"] = decisions["archive_sha256"] = "87459747a657" + "0" * 52
+    lib = build(report, views, json.dumps(decisions).encode())
+    a, b = (tmp_path / f"{stem}.{ext}" for stem in ("first", "resaved"))
+    with Driver(EXE, lib, tmp_path) as d:
+        d.host(nps='1/2"')
+        assert d.draw("PALETTE valve/globe_g1_180", (40, 30))["ok"]
+        save(d, a)
+    with Driver(EXE, lib, tmp_path) as d:
+        fresh(d, a)
+        save(d, b)
+        assert d.draw("PIDFITTING globe_g1_180", (75, 30))["ok"]
+    original = inspect(READER, a)
+    assert original == inspect(READER, b)
+    receipt = verify_drawing(original, lib, 1e-8)
+    assert receipt["angle"] == 180 and receipt["family"] == "G1"
+    for field, replacement in (("rgb", [0, 0, 0]), ("width", 25), ("type", "dashed"),
+                               ("from", [-1.2, 0])):
+        bad = copy.deepcopy(original)
+        next(iter(bad["strokes"].values()))[0][field] = replacement
+        with pytest.raises(ValueError, match="stroke"):
+            verify_drawing(bad, lib, 1e-8)
+    bad = copy.deepcopy(original)
+    bad["records"][receipt["handle"]]["ports"] = "P2,P1"
+    with pytest.raises(ValueError, match="port order"):
+        verify_drawing(bad, lib, 1e-8)
+    lib["inline_mm"][0]["strokes"][0]["width"] = 25
+    with Driver(EXE, lib, tmp_path) as d:
+        d.host(nps='1/2"')
+        assert not d.q("start", cmd="PIDFITTING globe_g1_180")["ok"]
+        assert not d.top()["fittings"]
+        assert d.draw("PIDFITTING gate_valve", (40, 30))["ok"]
