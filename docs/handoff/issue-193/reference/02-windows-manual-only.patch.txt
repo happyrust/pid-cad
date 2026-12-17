@@ -1,0 +1,178 @@
+diff --git a/.github/workflows/pid-windows-readonly.yml b/.github/workflows/pid-windows-readonly.yml
+new file mode 100644
+index 0000000..d2cedff
+--- /dev/null
++++ b/.github/workflows/pid-windows-readonly.yml
+@@ -0,0 +1,78 @@
++name: PID synthetic Windows gate (manual)
++"on":
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  synthetic:
++    if: github.ref_type == 'branch'
++    runs-on: windows-2022
++    timeout-minutes: 150
++    env:
++      CARGO_TERM_COLOR: never
++      CARGO_INCREMENTAL: "0"
++      CARGO_BUILD_JOBS: "2"
++      RUST_MIN_STACK: "67108864"
++      PYTHONUTF8: "1"
++      GIT_CONFIG_COUNT: "1"
++      GIT_CONFIG_KEY_0: core.autocrlf
++      GIT_CONFIG_VALUE_0: "false"
++    steps:
++      - name: Checkout selected public branch
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
++        with:
++          path: pid-cad
++          persist-credentials: false
++
++      # Use the three pinned sibling revisions from checkout-fork-deps, but
++      # pin the action as well and avoid mutating runner-wide Git settings.
++      - name: Checkout iced
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
++        with:
++          repository: iced-rs/iced
++          ref: 23604ff22ab0aad9e00b9327cb7b8546ed84db39
++          path: iced
++          persist-credentials: false
++      - name: Checkout cryoglyph
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
++        with:
++          repository: iced-rs/cryoglyph
++          ref: 53ba3e879539d19ed8162942126a977ec896cc3b
++          path: cryoglyph
++          persist-credentials: false
++      - name: Checkout bevy
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
++        with:
++          repository: bevyengine/bevy
++          ref: e8b3598ff5e5ec40e8ba84edd5750a1c0e4d4e59
++          path: bevy
++          persist-credentials: false
++
++      - name: Apply the two public fork patches
++        shell: bash
++        run: |
++          set -euo pipefail
++          for sibling in iced cryoglyph; do
++            patch="../pid-cad/.github/ci/$sibling-wgpu-30.patch"
++            git -C "$sibling" apply --check "$patch"
++            git -C "$sibling" apply "$patch"
++          done
++
++      - name: Install Rust for this runner
++        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
++        with:
++          toolchain: 1.100.1
++      - name: Build desktop and CLI, require synthetic cases, compare two formats
++        shell: bash
++        working-directory: pid-cad
++        run: |
++          set -euo pipefail
++          git rev-parse HEAD
++          rustc -Vv | tee rustc-host.txt
++          grep -Fx 'host: x86_64-pc-windows-msvc' rustc-host.txt
++          cargo --version
++          cargo build --release --locked --bin autopid --example pid_convert
++          test -s target/release/autopid.exe
++          python -B scripts/pid-ci/synthetic_gate.py
+diff --git a/scripts/pid-ci/synthetic_gate.py b/scripts/pid-ci/synthetic_gate.py
+new file mode 100644
+index 0000000..7ade326
+--- /dev/null
++++ b/scripts/pid-ci/synthetic_gate.py
+@@ -0,0 +1,88 @@
++"""Manual Windows CI. Public fixtures only; no native runner or publication."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT / "scripts/sppid"))
++import precheck_and_receipt as gate  # noqa: E402
++
++# These are public in-memory tests, excluding external sheets that soft-skip.
++MINIMUM = {"pid_legend": 29, "pid_panel_localization": 2}
++
++
++def require(condition: bool, why: str) -> None:
++    if not condition:
++        raise RuntimeError(why)
++
++
++def expected_names(suite: str) -> set[str]:
++    text = (ROOT / "tests" / (suite + ".rs")).read_text(encoding="utf-8")
++    names = set(re.findall(r"^#\[test\]\s+fn\s+(\w+)\(", text, re.MULTILINE))
++    names = {name for name in names if not name.startswith("cpecc_")}
++    require(len(names) >= MINIMUM[suite], f"{suite}: synthetic tests removed or renamed")
++    return names
++
++
++def check_transcript(suite: str, output: str) -> None:
++    expected = expected_names(suite)
++    actual = re.findall(r"^test (\w+) \.\.\. ok\s*$", output, re.MULTILINE)
++    require(set(actual) == expected and len(actual) == len(expected), f"{suite}: cases absent or repeated")
++    result = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored;", output, re.MULTILINE)
++    require(result == [str(len(expected))], f"{suite}: missing or inconsistent final count")
++
++
++def rust_cases(suite: str) -> None:
++    cmd = ["cargo", "test", "--release", "--locked", "--test", suite, "--",
++           "--test-threads=1", "--skip", "cpecc_", "--color", "never", "--format", "pretty"]
++    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
++    print(proc.stdout, flush=True)
++    proc.check_returncode()
++    check_transcript(suite, proc.stdout)
++
++
++def cli_cases(exe: Path) -> None:
++    require(exe.is_file(), "missing pid_convert")
++    require(not os.getenv("OCS_PID_SPPID_RUNNER"), "no external runner allowed in synthetic CI")
++    stem = "page-setups-metric"
++    baseline = {}
++    with tempfile.TemporaryDirectory(prefix="pid-synthetic-") as path:
++        for ext in ("dwg", "dxf"):
++            src = ROOT / "tests/fixtures/plot" / (stem + "." + ext)
++            require(src.is_file() and src.stat().st_size > 0, f"{ext}: missing public fixture")
++            out = Path(path) / ext
++            out.mkdir()
++            summary = out / "summary.json"
++            subprocess.run([str(exe), str(src), "--out", str(out), "--plant", "P01",
++                            "--summary-json", str(summary)], cwd=ROOT, check=True)
++            result = json.loads(summary.read_text(encoding="utf-8"))
++            require(result["files_converted"] == 1 and result["files_failed"] == 0 and
++                    result["total_items_written"] > 0 and result["total_relations_written"] > 0,
++                    f"{ext}: no meaningful model output")
++            for suffix in ("_Data.xml", "_Meta.xml", "_Coverage.json"):
++                payload = (out / (stem + suffix)).read_bytes()
++                require(len(payload) > 0, f"{ext}: empty {suffix}")
++                digest = hashlib.sha256(payload).hexdigest()
++                require(baseline.setdefault(suffix, digest) == digest, f"{suffix}: DWG/DXF mismatch")
++            for plant, expected_rc in (("P01", 2), ("WRONG", 1)):
++                rc, report = gate.run_precheck(out, plant=plant)
++                require(rc == expected_rc and report["ready_for_external_submission"] is False,
++                        f"{ext}: unexpected handoff status")
++                require(report["gate1_xml_spec"]["passed"] is (plant == "P01"),
++                        f"{ext}: XML Plant check inconsistent")
++            print(f"{ext}: exported, strict XML and wrong-Plant block checked")
++    print("Public DWG vs DXF: Data, Meta and Coverage identical. No native PID or SPF claim.")
++
++
++if __name__ == "__main__":
++    require(os.name == "nt", "the full gate requires a Windows runner")
++    for suite in MINIMUM:
++        rust_cases(suite)
++    cli_cases(ROOT / "target/release/examples/pid_convert.exe")

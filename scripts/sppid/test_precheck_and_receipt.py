@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from pathlib import Path
 import sys
 
@@ -37,7 +38,7 @@ def main() -> int:
                 "message": "ok" if opened else "E_OPEN_REJECTED",
                 "seconds": 0.42,
             }})
-        (out_dir / "open-result.json").write_text(json.dumps({{"files": items}}), encoding="utf-8")
+        (out_dir / "open-result.json").write_text(json.dumps({{"mode": "controlled_vm", "files": items}}), encoding="utf-8")
         return 0
     if sub == "publish":
         items = []
@@ -52,7 +53,7 @@ def main() -> int:
                 shutil.copy2(src_data, out_dir / f"{{stem}}_Data.xml")
             shutil.copy2(src_meta, out_dir / f"{{stem}}_Meta.xml")
             items.append({{"file": p.name, "published": True, "seconds": 0.65}})
-        (out_dir / "publish-result.json").write_text(json.dumps({{"files": items}}), encoding="utf-8")
+        (out_dir / "publish-result.json").write_text(json.dumps({{"mode": "controlled_vm", "files": items}}), encoding="utf-8")
         return 0
     return 2
 
@@ -65,8 +66,13 @@ if __name__ == "__main__":
         cmd = runner_py.with_suffix(".cmd")
         cmd.write_text(f'@echo off\r\n"{sys.executable}" "{runner_py}" %*\r\n', encoding="utf-8")
         return cmd
-    runner_py.chmod(0o755)
-    return runner_py
+    wrapper = runner_py.with_suffix(".sh")
+    wrapper.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(runner_py))} "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    return wrapper
 
 
 def test_precheck_blocks_without_runner_unless_explicitly_allowed(

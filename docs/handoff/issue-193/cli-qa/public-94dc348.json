@@ -1,0 +1,205 @@
+{
+  "scope": "CLI-only, public fixtures, not Windows GUI or Smart P&ID acceptance",
+  "exe_sha256": "e0b6af21782ae2150dd8973743748437cfb064d4eaf61dc2fad32b2fad14de54",
+  "fixtures_sha256": {
+    "dwg": "9600772a386612548f22c93c51f41b2c4d7356dcacf8ba0ce29e05cb145a06fc",
+    "dxf": "60372c545843be004c820a364f06d891845ccf15c319795a6b63c170ac17a21e",
+    "alternate": "2e9752b049fbdf4d31fc0ef0d2e3aa20559412f28d9de5227d6c1fbb7d05511a"
+  },
+  "controls_passed": true,
+  "total": 20,
+  "failed": [
+    "existing-summary",
+    "existing-data",
+    "existing-meta",
+    "existing-coverage",
+    "existing-save-dwg",
+    "existing-index",
+    "summary-is-dir",
+    "summary-index-alias",
+    "same-name",
+    "summary-data-alias"
+  ],
+  "results": {
+    "single-dxf": {
+      "ok": true,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "single-dwg": {
+      "ok": true,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "alternate-dxf": {
+      "ok": true,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "save-dwg": {
+      "ok": true,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "index": {
+      "ok": true,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "different-names": {
+      "ok": true,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 2,
+      "reported_failed": 0,
+      "valid_output_sets": 2
+    },
+    "existing-summary": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": false,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "existing-data": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": false,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "existing-meta": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": false,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "existing-coverage": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": false,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "existing-save-dwg": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": false,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "existing-index": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": false,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "bad-dxf": {
+      "ok": true,
+      "exit": 1,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 0,
+      "reported_failed": 1,
+      "valid_output_sets": 0
+    },
+    "bad-dwg": {
+      "ok": true,
+      "exit": 1,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 0,
+      "reported_failed": 1,
+      "valid_output_sets": 0
+    },
+    "mixed-batch": {
+      "ok": true,
+      "exit": 1,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 1,
+      "valid_output_sets": 1
+    },
+    "occupied-out": {
+      "ok": true,
+      "exit": 1,
+      "input_unchanged": true,
+      "sentinel_unchanged": true,
+      "reported_converted": null,
+      "reported_failed": null,
+      "valid_output_sets": 0
+    },
+    "summary-is-dir": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": null,
+      "reported_failed": null,
+      "valid_output_sets": 1
+    },
+    "summary-index-alias": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "same-name": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 2,
+      "reported_failed": 0,
+      "valid_output_sets": 1
+    },
+    "summary-data-alias": {
+      "ok": false,
+      "exit": 0,
+      "input_unchanged": true,
+      "sentinel_unchanged": null,
+      "reported_converted": 1,
+      "reported_failed": 0,
+      "valid_output_sets": 0
+    }
+  }
+}

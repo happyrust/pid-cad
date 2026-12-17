@@ -1,0 +1,425 @@
+{
+  "base": "94dc348082b4fe8b071d06ed48bfbdaa44e40c56",
+  "scope": "synthetic public tests only",
+  "pairs": [
+    {
+      "case": "exploded_false",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": false,
+      "Coverage_equal": false,
+      "b_level_cad_entities": [
+        146,
+        144
+      ],
+      "b_level_pdf_primitives": [
+        138,
+        136
+      ],
+      "b_level_pdf_on_page": [
+        127,
+        125
+      ]
+    },
+    {
+      "case": "exploded_true",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": false,
+      "Coverage_equal": false,
+      "b_level_cad_entities": [
+        146,
+        144
+      ],
+      "b_level_pdf_primitives": [
+        138,
+        136
+      ],
+      "b_level_pdf_on_page": [
+        127,
+        125
+      ]
+    },
+    {
+      "case": "framed_false",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": false,
+      "Coverage_equal": false,
+      "b_level_cad_entities": [
+        134,
+        132
+      ],
+      "b_level_pdf_primitives": [
+        125,
+        123
+      ],
+      "b_level_pdf_on_page": [
+        115,
+        113
+      ]
+    },
+    {
+      "case": "framed_true",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": false,
+      "Coverage_equal": false,
+      "b_level_cad_entities": [
+        134,
+        132
+      ],
+      "b_level_pdf_primitives": [
+        125,
+        123
+      ],
+      "b_level_pdf_on_page": [
+        115,
+        113
+      ]
+    },
+    {
+      "case": "loading_false",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        128,
+        128
+      ],
+      "b_level_pdf_primitives": [
+        116,
+        116
+      ],
+      "b_level_pdf_on_page": [
+        109,
+        109
+      ]
+    },
+    {
+      "case": "loading_true",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        128,
+        128
+      ],
+      "b_level_pdf_primitives": [
+        116,
+        116
+      ],
+      "b_level_pdf_on_page": [
+        109,
+        109
+      ]
+    },
+    {
+      "case": "piped_false",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        139,
+        139
+      ],
+      "b_level_pdf_primitives": [
+        131,
+        131
+      ],
+      "b_level_pdf_on_page": [
+        120,
+        120
+      ]
+    },
+    {
+      "case": "piped_true",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        139,
+        139
+      ],
+      "b_level_pdf_primitives": [
+        131,
+        131
+      ],
+      "b_level_pdf_on_page": [
+        120,
+        120
+      ]
+    },
+    {
+      "case": "symbols_false",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        137,
+        137
+      ],
+      "b_level_pdf_primitives": [
+        129,
+        129
+      ],
+      "b_level_pdf_on_page": [
+        118,
+        118
+      ]
+    },
+    {
+      "case": "symbols_true",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        137,
+        137
+      ],
+      "b_level_pdf_primitives": [
+        129,
+        129
+      ],
+      "b_level_pdf_on_page": [
+        118,
+        118
+      ]
+    },
+    {
+      "case": "vent_false",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        124,
+        124
+      ],
+      "b_level_pdf_primitives": [
+        112,
+        112
+      ],
+      "b_level_pdf_on_page": [
+        105,
+        105
+      ]
+    },
+    {
+      "case": "vent_true",
+      "order": [
+        "DXF",
+        "DWG"
+      ],
+      "converter_exit": [
+        0,
+        0
+      ],
+      "xml_offline_check_exit": [
+        0,
+        0
+      ],
+      "Data_equal": true,
+      "Meta_equal": true,
+      ".pdf_equal": true,
+      "Coverage_equal": true,
+      "b_level_cad_entities": [
+        124,
+        124
+      ],
+      "b_level_pdf_primitives": [
+        112,
+        112
+      ],
+      "b_level_pdf_on_page": [
+        105,
+        105
+      ]
+    }
+  ],
+  "header_swap": [
+    {
+      "case": "framed_true",
+      "original_dxf_extent": "invalid sentinel (+1e20,-1e20)",
+      "original_dwg_extent": "(0,0)-(420,297)",
+      "pdf_sha256": {
+        "dxf": {
+          "ordinary": "762a429b0ea8cdc08dd97820fb28ef32900642834e47bfb8f02205cd9e8199d6",
+          "paired_extent": "69a3bfaecc46e2803e7034f0fe2d14b7d737b04d6bb2cf57f5a25baaa7ba5c6f"
+        },
+        "dwg": {
+          "ordinary": "69a3bfaecc46e2803e7034f0fe2d14b7d737b04d6bb2cf57f5a25baaa7ba5c6f",
+          "paired_extent": "762a429b0ea8cdc08dd97820fb28ef32900642834e47bfb8f02205cd9e8199d6"
+        }
+      }
+    },
+    {
+      "case": "exploded_true",
+      "original_dxf_extent": "invalid sentinel (+1e20,-1e20)",
+      "original_dwg_extent": "(0,0)-(420,297)",
+      "pdf_sha256": {
+        "dxf": {
+          "ordinary": "3a2ebd0404a48884f2ac4bbdd728ebc05c51d7aeacd3fc5bff63c55e99b2867d",
+          "paired_extent": "93b6cea7c68379b6df58f270e016d42256427d8951cb9a208faaf9626da4c534"
+        },
+        "dwg": {
+          "ordinary": "93b6cea7c68379b6df58f270e016d42256427d8951cb9a208faaf9626da4c534",
+          "paired_extent": "3a2ebd0404a48884f2ac4bbdd728ebc05c51d7aeacd3fc5bff63c55e99b2867d"
+        }
+      }
+    },
+    {
+      "case": "piped_true",
+      "original_dxf_extent": "invalid sentinel (+1e20,-1e20)",
+      "original_dwg_extent": "(0,0)-(420,297)",
+      "pdf_sha256": {
+        "dxf": {
+          "ordinary": "ebb31fbe7a0712588288478953fe1e9ecbc5faa4e89f12217bfe63c11fb21c07",
+          "paired_extent": "ebb31fbe7a0712588288478953fe1e9ecbc5faa4e89f12217bfe63c11fb21c07"
+        },
+        "dwg": {
+          "ordinary": "ebb31fbe7a0712588288478953fe1e9ecbc5faa4e89f12217bfe63c11fb21c07",
+          "paired_extent": "ebb31fbe7a0712588288478953fe1e9ecbc5faa4e89f12217bfe63c11fb21c07"
+        }
+      }
+    }
+  ]
+}
