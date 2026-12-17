@@ -15,6 +15,7 @@ fn inspect() {
     let name = std::env::args().nth(1).expect("path to drawing");
     let doc = io::load_file(Path::new(&name)).expect("cannot read CAD file");
     let table = TopologyTable::load(&doc);
+    let mut strokes = std::collections::BTreeMap::new();
     let mut records = std::collections::BTreeMap::new();
     for e in doc.entities() {
         let h = e.common().handle;
@@ -23,6 +24,23 @@ fn inspect() {
         };
         let geom = match e {
             EntityType::Insert(i) => {
+                let shape: Vec<_> = doc
+                    .entities_in_block(&i.block_name)
+                    .filter_map(|e| match e {
+                        EntityType::Point(_) => None,
+                        EntityType::Line(l) => Some(json!({
+                            "from": [l.start.x,l.start.y], "to": [l.end.x,l.end.y],
+                            "rgb":l.common.color.true_color_rgb(),
+                            "width": match l.common.line_weight {
+                                document::types::LineWeight::Value(v) => Some(v),
+                                _ => None,
+                            },
+                            "type":l.common.linetype.to_ascii_lowercase()
+                        })),
+                        _ => Some(Value::Null),
+                    })
+                    .collect();
+                strokes.insert(i.block_name.clone(), shape);
                 json!({"block":i.block_name,"at":[i.insert_point.x,i.insert_point.y,i.insert_point.z],"angle":i.rotation,"scale":[i.x_scale(),i.y_scale()],"ports":placed_ports(&doc,i)})
             }
             EntityType::Line(l) => {
@@ -34,7 +52,7 @@ fn inspect() {
     }
     println!(
         "INSPECT194={}",
-        json!({"units":doc.header.insertion_units,"table":table,"records":records})
+        json!({"units":doc.header.insertion_units,"table":table,"records":records,"strokes":strokes})
     );
 }
 fn main() {

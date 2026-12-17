@@ -241,7 +241,10 @@ impl OpenCADStudio {
         }
         if key.as_deref() == Some("公称直径")
             && super::pidpipe::inline_mm::diameter_conflict(
-                &self.tabs[i].scene.document, &self.pid_symbols, &changed, value,
+                &self.tabs[i].scene.document,
+                &self.pid_symbols,
+                &changed,
+                value,
             )
         {
             self.command_line.push_error_coded(

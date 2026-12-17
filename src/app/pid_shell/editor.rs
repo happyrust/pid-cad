@@ -2135,6 +2135,7 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         || sym.id.to_ascii_lowercase().contains(&q)
                         || block.to_ascii_lowercase().contains(&q)
                         || cat.label.to_ascii_lowercase().contains(&q)
+                        || app.pid_symbols.matches_alias(&block, &q)
                     {
                         matched.push((cat, sym, block));
                     }

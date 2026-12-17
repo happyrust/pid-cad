@@ -1,4 +1,4 @@
-//! Strict opt-in path for a horizontal, zero-rotation, equal-ended inline item.
+//! Fixed, opt-in equal-ended variants on a straight horizontal or vertical run.
 //! Never infer nominal diameter from geometry, or flow from segment direction.
 use super::*;
 use crate::pid::symbols::{InlineMm, PortDir, PortKind, SymbolLibrary};
@@ -75,7 +75,11 @@ fn same_entity(a: &EntityType, b: &EntityType) -> bool {
     let same = |v: &Vector3, w: &Vector3| near(v.x, w.x) && near(v.y, w.y) && near(v.z, w.z);
     match (a, b) {
         (EntityType::Line(a), EntityType::Line(b)) => {
-            same(&a.start, &b.start) && same(&a.end, &b.end)
+            same(&a.start, &b.start)
+                && same(&a.end, &b.end)
+                && a.common.color == b.common.color
+                && a.common.line_weight == b.common.line_weight
+                && a.common.linetype.eq_ignore_ascii_case(&b.common.linetype)
         }
         (EntityType::Point(a), EntityType::Point(b)) => same(&a.location, &b.location),
         _ => false,
@@ -90,12 +94,11 @@ pub(super) fn plan(
     sym: &super::super::pidpalette::ResolvedSymbol,
     spec: &InlineMm,
     point: DVec3,
-    pruned: usize,
 ) -> Result<Plan, &'static str> {
     if doc.header.insertion_units != 4 {
         return Err("INLINE_MM_REQUIRED");
     }
-    if pruned != 0 || !point.is_finite() || point.z != 0. {
+    if !point.is_finite() || point.z != 0. {
         return Err("INLINE_HOST");
     }
     let def = lib.symbol(&spec.block).ok_or("INLINE_SYMBOL")?;
@@ -104,7 +107,7 @@ pub(super) fn plan(
         || sym.type_code != TYPE_VALVE
         || lib.types_of(&spec.block).len() != 1
         || sym.scale != 1.
-        || spec.angle_deg != 0
+        || !spec.supported()
         || !spec.span_mm.is_finite()
         || spec.span_mm <= EPS
         || spec.nominal.trim().is_empty()
@@ -117,7 +120,7 @@ pub(super) fn plan(
     };
     if [a, b].iter().any(|p| {
         p.port_type != PortKind::Equal
-            || p.direction != PortDir::Bidir
+            || !matches!(p.direction, PortDir::Bidir | PortDir::Unknown)
             || p.name.trim().is_empty()
             || p.name.trim() != p.name
             || p.name.chars().any(char::is_control)
@@ -144,7 +147,7 @@ pub(super) fn plan(
     }) {
         return Err("INLINE_STROKES");
     }
-    let block = def.block_entities();
+    let block = spec.block_entities(def);
     if let Some(record) = doc.block_records.get(&sym.block) {
         let mut existing = doc.entities_in_block(&sym.block);
         if record.base_point != Vector3::ZERO
@@ -167,12 +170,14 @@ pub(super) fn plan(
     if same_handle.next().is_some() {
         return Err("INLINE_HOST");
     }
-    let [x0, y0] = seg.start.point;
-    let [x1, y1] = seg.end.point;
-    if !x0.is_finite()
-        || !x1.is_finite()
+    // Work in host coordinates, preserving the definition's order for POINTs.
+    let axis = usize::from(spec.angle_deg == 270);
+    let project = |p: Pt| [p[axis], p[1 - axis]];
+    let [x0, y0] = project(seg.start.point);
+    let [x1, y1] = project(seg.end.point);
+    if ![x0, y0, x1, y1].into_iter().all(f64::is_finite)
         || y0 != y1
-        || point.y != y0
+        || project([point.x, point.y])[1] != y0
         || !reciprocal(doc, table, seg, &seg.start)
         || !reciprocal(doc, table, seg, &seg.end)
     {
@@ -181,7 +186,19 @@ pub(super) fn plan(
     if point_is_endpoint(seg, point) {
         return Err("INLINE_TOO_CLOSE");
     }
-    let x = [point.x + a.at[0], point.x + b.at[0]];
+    // Quarter turns must stay exactly on axis, even on the origin. Otherwise
+    // a tiny sine/cosine residue makes a later split fail the axis check.
+    let ports = [a, b].map(|port| {
+        let offset = if spec.angle_deg == 0 {
+            port.at[0]
+        } else {
+            -port.at[0]
+        };
+        let mut at = [point.x, point.y];
+        at[axis] += offset;
+        at
+    });
+    let x = ports.map(|port| port[axis]);
     let (lo, hi) = (x[0].min(x[1]), x[0].max(x[1]));
     if !near(hi - lo, spec.span_mm) || lo <= x0.min(x1) + EPS || hi >= x0.max(x1) - EPS {
         return Err("INLINE_TOO_CLOSE");
@@ -193,8 +210,11 @@ pub(super) fn plan(
         if std::ptr::eq(seg, other) {
             continue;
         }
-        let [u, v] = other.start.point;
-        let [w, z] = other.end.point;
+        let [u, v] = project(other.start.point);
+        let [w, z] = project(other.end.point);
+        if ![u, v, w, z].into_iter().all(f64::is_finite) {
+            return Err("INLINE_HOST");
+        }
         if v.min(z) > y0 + EPS || v.max(z) < y0 - EPS || u.min(w) > hi + EPS || u.max(w) < lo - EPS
         {
             continue;
@@ -258,6 +278,53 @@ pub(super) fn plan(
         if let Some(EntityType::Insert(ins)) = doc.get_entity(h) {
             if let Some(peer) = lib.inline_mm(&ins.block_name) {
                 let meta = PidAuthor::load(doc, h).ok_or("INLINE_HOST")?;
+                if !peer.supported()
+                    || !near(ins.rotation.cos(), peer.rotation().cos())
+                    || !near(ins.rotation.sin(), peer.rotation().sin())
+                    || !near(ins.x_scale(), 1.)
+                    || !near(ins.y_scale(), 1.)
+                    || meta.ports != lib.symbol_ports(&peer.block).join(",")
+                    || fit.ports.len() != 2
+                {
+                    return Err("INLINE_HOST");
+                }
+                let mut seen = std::collections::HashSet::new();
+                for (name, handle) in &fit.ports {
+                    let handle = handle.as_deref().ok_or("INLINE_HOST")?;
+                    if !seen.insert(handle)
+                        || run.segments.iter().filter(|s| *s == handle).count() != 1
+                    {
+                        return Err("INLINE_HOST");
+                    }
+                    let mut segments = table.pipe_segments.iter().filter(|s| s.handle == handle);
+                    let host = segments.next().ok_or("INLINE_HOST")?;
+                    let id = parse_handle(handle).ok_or("INLINE_HOST")?;
+                    let Some(EntityType::Line(line)) = doc.get_entity(id) else {
+                        return Err("INLINE_HOST");
+                    };
+                    let author = PidAuthor::load(doc, id).ok_or("INLINE_HOST")?;
+                    let endpoint = format!("{}:{name}", fit.handle);
+                    let mut ends = [&host.start, &host.end]
+                        .into_iter()
+                        .filter(|end| end.peer.as_deref() == Some(endpoint.as_str()));
+                    let end = ends.next().ok_or("INLINE_HOST")?;
+                    if segments.next().is_some()
+                        || ends.next().is_some()
+                        || host.run_tag != run.tag
+                        || author.owner != run.handle
+                        || author.topology != ROLE_PIPE_SEGMENT
+                        || !xy(&line.start, host.start.point)
+                        || !xy(&line.end, host.end.point)
+                        || !reciprocal(doc, table, host, end)
+                    {
+                        return Err("INLINE_HOST");
+                    }
+                    if crate::pid::propagate::split_props(&author.props).0.get(DN)
+                        != Some(&peer.nominal)
+                    {
+                        return Err("INLINE_DIAMETER");
+                    }
+                }
                 if peer.nominal != spec.nominal
                     || meta.owner != run.handle
                     || crate::pid::propagate::split_props(&meta.props).0.get(DN)
@@ -282,8 +349,8 @@ pub(super) fn plan(
     };
     let props = json!({"公称直径":spec.nominal}).to_string();
     Ok(Plan {
-        first: [x[first], y0],
-        second: [x[second], y0],
+        first: ports[first],
+        second: ports[second],
         names: [
             def.ports[first].name.clone(),
             def.ports[second].name.clone(),
