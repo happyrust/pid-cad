@@ -1850,3 +1850,5 @@ fn a_read_only_session_has_no_writing_tool() {
         ["PidShell(Editor(Tool(Select)))"]
     );
 }
+
+mod drawing_isolation;

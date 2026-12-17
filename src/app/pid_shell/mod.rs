@@ -248,8 +248,19 @@ pub fn nav() -> impl Iterator<Item = PidScreen> {
         .filter(|screen| screen.is_implemented())
 }
 
+#[derive(Default, Clone)]
+pub(super) struct DrawingFilters {
+    symbol_query: String,
+    symbol_category: Option<String>,
+    review_facet: review::ReviewFacet,
+    outline_group: sppid_files::OutlineGroup,
+    outline_query: String,
+}
+
 #[derive(Default)]
 pub struct PidShell {
+    /// Retiring a drawing also invalidates callbacks already queued by its widgets.
+    input_generation: u64,
     current: Option<PidScreen>,
     pub theme: PidTheme,
     window: Option<(f32, f32)>,
@@ -284,6 +295,12 @@ pub struct PidShell {
 }
 
 impl PidShell {
+    fn retire_drawing_input(&mut self) {
+        self.input_generation = self.input_generation.wrapping_add(1);
+        self.editor.drop_drawing_draft();
+        self.review.drop_drawing_draft();
+    }
+
     pub fn current(&self) -> Option<PidScreen> {
         self.current
     }
@@ -305,6 +322,9 @@ impl PidShell {
             return false;
         }
         pid_fonts::ensure_loaded();
+        if self.current != Some(screen) {
+            self.retire_drawing_input();
+        }
         self.current = Some(screen);
         match screen.workspace() {
             PidWorkspace::Convert => self.last_convert_screen = Some(screen),
@@ -382,6 +402,12 @@ impl PidShell {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    DrawingInput {
+        tab: u64,
+        generation: u64,
+        screen: PidScreen,
+        action: Box<Message>,
+    },
     Show(PidScreen),
     SwitchWorkspace(PidWorkspace),
     ToggleNavRail,
@@ -421,7 +447,40 @@ pub fn bounds_id(screen: PidScreen) -> String {
 pub(in crate::app) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     let screen = app.pid_shell.current()?;
     let draw = screen.view_fn()?;
-    let content = crate::ui::wrap_bar::PosReport::owned(bounds_id(screen), draw(app));
+    let tab_id = app.tabs.get(app.active_tab).map(|tab| tab.id);
+    let generation = app.pid_shell.input_generation;
+    let drawing = draw(app).map(move |msg| {
+        let Some(tab) = tab_id else { return msg };
+        let AppMessage::PidShell(action) = msg else { return msg };
+        if matches!(
+            &action,
+            Message::Editor(editor::Message::FieldInput { .. }
+                | editor::Message::FieldSubmit
+                | editor::Message::SelectOutlineHandle(_)
+                | editor::Message::SetConnectorTarget { .. }
+                | editor::Message::SymbolQueryChanged(_)
+                | editor::Message::SelectSymbolCategory(_))
+                | Message::Review(review::Message::FieldInput { .. }
+                | review::Message::SelectQueueItem(_)
+                | review::Message::SetFacet(_)
+                | review::Message::ChangeSelectedClass(_)
+                | review::Message::AcceptSelected
+                | review::Message::RejectSelected
+                | review::Message::FieldSubmit
+                | review::Message::TitleBlockInput { .. }
+                | review::Message::TitleBlockSubmit)
+                | Message::SppidFiles(sppid_files::Message::PickXmlOverride
+                | sppid_files::Message::SetOutlineGroup(_)
+                | sppid_files::Message::OutlineQueryChanged(_)
+                | sppid_files::Message::SelectOutlineItem(_))
+        ) {
+            return AppMessage::PidShell(Message::DrawingInput {
+                tab, generation, screen, action: Box::new(action),
+            });
+        }
+        AppMessage::PidShell(action)
+    });
+    let content = crate::ui::wrap_bar::PosReport::owned(bounds_id(screen), drawing);
     let mut layers: Vec<Element<'_, AppMessage>> =
         vec![chrome::frame(app, screen, content.into())];
     if let Some(modal) = export_modal::view(app) {
@@ -491,8 +550,44 @@ impl OpenCADStudio {
         Task::none()
     }
 
+    pub(super) fn pid_active_drawing_changed(&mut self) {
+        let sh = &mut self.pid_shell;
+        sh.retire_drawing_input();
+        let tab = self.tabs.get(self.active_tab).filter(|t| !t.is_start);
+        let filters = tab.map(|t| t.pid_filters.clone()).unwrap_or_default();
+        sh.review.facet = filters.review_facet;
+        sh.editor.symbol_query = filters.symbol_query;
+        sh.editor.symbol_category = filters.symbol_category;
+        let browser = &mut sh.sppid_files;
+        browser.single.outline_group = filters.outline_group;
+        browser.single.outline_query = filters.outline_query;
+        browser.single.selected_handle = None;
+        // Keyboard switches and closing a tab need not pass through open_pid_file.
+        // Never carry a different drawing's XML or an override over that edge.
+        if browser.mode == sppid_files::SppidMode::SingleOrPair {
+            let path = tab.and_then(|t| t.current_path.as_ref());
+            if browser.single.pid_path.as_ref() != path {
+                browser.single.pid_path = path.filter(|p| browser.single.open_files.contains(p)).cloned();
+                browser.single.xml_path = None;
+                browser.single.status_notice = None;
+                if browser.single.pid_path.is_none() {
+                    browser.mode = sppid_files::SppidMode::Empty;
+                }
+            }
+        }
+    }
+
     pub(in crate::app) fn on_pid_shell(&mut self, message: Message) -> Task<AppMessage> {
         match message {
+            Message::DrawingInput { tab, generation, screen, action } => {
+                if self.tabs.get(self.active_tab).filter(|t| !t.is_start).map(|t| t.id) != Some(tab)
+                    || self.pid_shell.input_generation != generation
+                    || self.pid_shell.current() != Some(screen)
+                {
+                    return Task::none();
+                }
+                self.on_pid_shell(*action)
+            }
             Message::Show(screen) => {
                 if self.show_pid_screen(screen) {
                     if screen == PidScreen::Editor

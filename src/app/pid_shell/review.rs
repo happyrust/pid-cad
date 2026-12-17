@@ -116,6 +116,27 @@ pub struct State {
     tb_editing: Option<(String, String)>,
 }
 
+impl State {
+    pub(super) fn selection_changed(&mut self, selected: &[document::Handle]) {
+        if selected.is_empty() {
+            self.selected_queue_handle = None;
+        } else {
+            self.tb_editing = None;
+        }
+        if self.editing.as_ref().is_some_and(|(h, ..)| selected != [*h]) {
+            self.editing = None;
+        }
+    }
+
+    pub(super) fn drop_drawing_draft(&mut self) {
+        self.editing = None;
+        self.tb_editing = None;
+        self.selected_queue_handle = None;
+        self.last_reclass = None;
+        self.layer_menu_open = false;
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -298,7 +319,7 @@ fn filter_queue<'a>(items: &'a [QueueItem], facet: ReviewFacet) -> Vec<&'a Queue
 }
 
 pub(crate) fn select_duplicate_facet_and_first(app: &mut OpenCADStudio) {
-    app.pid_shell.review.facet = ReviewFacet::Duplicates;
+    set_facet(app, ReviewFacet::Duplicates);
     let tab = &app.tabs[app.active_tab];
     if tab.is_start {
         return;
@@ -307,6 +328,13 @@ pub(crate) fn select_duplicate_facet_and_first(app: &mut OpenCADStudio) {
     if let Some(first) = items.iter().find(|it| it.duplicated) {
         select_and_focus_handle(app, first.handle);
     }
+}
+
+fn set_facet(app: &mut OpenCADStudio, facet: ReviewFacet) {
+    if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+        tab.pid_filters.review_facet = facet;
+    }
+    app.pid_shell.review.facet = facet;
 }
 
 fn select_and_focus_handle(app: &mut OpenCADStudio, handle: document::Handle) {
@@ -369,7 +397,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SetFacet(f) => {
-            app.pid_shell.review.facet = f;
+            set_facet(app, f);
             Task::none()
         }
         Message::ToggleConfidenceTint => {

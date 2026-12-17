@@ -353,7 +353,10 @@ impl OpenCADStudio {
             self.apply_display_defaults(0);
         } else {
             self.tabs.remove(idx);
-            if self.active_tab >= self.tabs.len() {
+            // Moving a surviving tab to the left must keep its drawing active.
+            if idx < self.active_tab {
+                self.active_tab -= 1;
+            } else if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
         }

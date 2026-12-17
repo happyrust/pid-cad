@@ -234,6 +234,14 @@ pub struct State {
     pub history_open: bool,
 }
 
+impl State {
+    pub(super) fn drop_drawing_draft(&mut self) {
+        self.editing = None;
+        *self.paired.get_mut() = None;
+        self.history_open = false;
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -357,10 +365,16 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SymbolQueryChanged(q) => {
+            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+                tab.pid_filters.symbol_query = q.clone();
+            }
             app.pid_shell.editor.symbol_query = q;
             Task::none()
         }
         Message::SelectSymbolCategory(cat) => {
+            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+                tab.pid_filters.symbol_category = cat.clone();
+            }
             app.pid_shell.editor.symbol_category = cat;
             Task::none()
         }
@@ -611,11 +625,18 @@ pub(crate) fn symbol_is_lit(app: &OpenCADStudio, block: &str) -> bool {
 /// still the one object selected.
 pub(in crate::app) fn selection_refreshed(app: &mut OpenCADStudio) {
     *app.pid_shell.editor.paired.get_mut() = None;
-    let Some((handle, ..)) = &app.pid_shell.editor.editing else {
+    let Some(tab) = app.tabs.get(app.active_tab) else {
         return;
     };
-    let selected = app.tabs[app.active_tab].scene.selected_handles_in_order();
-    if selected.as_slice() != [*handle] {
+    let selected = tab.scene.selected_handles_in_order();
+    app.pid_shell.review.selection_changed(&selected);
+    if app
+        .pid_shell
+        .editor
+        .editing
+        .as_ref()
+        .is_some_and(|(h, ..)| selected.as_slice() != [*h])
+    {
         app.pid_shell.editor.editing = None;
     }
 }

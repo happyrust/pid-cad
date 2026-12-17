@@ -3107,6 +3107,11 @@ impl OpenCADStudio {
         self.install_native_edit_guard(i, &path, opened_fingerprint);
         self.tabs[i].scene.material_base_dir = path.parent().map(std::path::Path::to_path_buf);
         self.tabs[i].scene.document = doc;
+        if current_is_empty {
+            // This open replaces the document without changing the tab id.
+            self.tabs[i].pid_filters = Default::default();
+            self.pid_active_drawing_changed();
+        }
         self.tabs[i].ifccad_alpha_acknowledged = false;
         if let Some(session) = ifccad_session.as_ref().filter(|s| s.has_blocked_entities()) {
             for (id, reason) in session.blocked_entities() {
