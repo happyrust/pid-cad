@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -126,13 +127,30 @@ def build(report, views, evidence):
                 inline_mm=[spec for _, spec in variants])
 
 
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
+def checked_launch(exe, path, expected):
+    """Launch only an explicitly selected local process with the freshly rebuilt library."""
+    actual = path.read_bytes()
+    canonical = encode(expected)
+    if actual not in (canonical, canonical.replace(b"\n", b"\r\n")):
+        raise ValueError("palette differs from reviewed source")
+    env = dict(os.environ, OCS_PID_SYMBOLS=str(path.resolve(strict=True)))
+    return subprocess.run([str(exe.resolve(strict=True)), "--new-instance"], env=env, check=True).returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--reader", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--launch", type=Path, help="Recheck an existing private palette and start AutoPID")
     args = parser.parse_args()
+    if args.launch and not args.evidence:
+        parser.error("launch requires the local review file")
     out = args.out.resolve()
     try:
         if out.is_relative_to(Path(__file__).resolve().parents[2]):
@@ -153,9 +171,12 @@ def main():
                 view["view_sha256"] = digest(json.dumps(view["displayed"], sort_keys=True, ensure_ascii=False,
                                                       separators=(",", ":"), allow_nan=False).encode())
                 views[key] = view
+        if args.launch:
+            lib = build(report, views, args.evidence.read_bytes())
+            return checked_launch(args.launch, out / "palette.json", lib)
         out.mkdir(parents=True, exist_ok=False)
         def write(name, obj):
-            (out / name).write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+            (out / name).write_bytes(encode(obj))
         write("views.json", dict(archive_sha256=report["archive_sha256"], views=views))
         print(json.dumps({"target": report["summary"]["target_archive"],
                           "displayed": {k: len(v["displayed"]) for k, v in views.items()}}))

@@ -90,3 +90,38 @@ def test_unknown_source_or_capability_never_makes_a_palette(problem):
         decision["view_sha256"] = digest(json.dumps(view["displayed"], sort_keys=True, separators=(",", ":")).encode())
     with pytest.raises(ValueError):
         build(report, views, json.dumps(review).encode())
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_recheck_before_launch_is_local_and_refuses_drift(monkeypatch, tmp_path, newline):
+    import os
+    import subprocess
+    from native import checked_launch
+
+    report, views, review = inputs()
+    palette = build(report, views, json.dumps(review).encode())
+    path = tmp_path / "palette.json"
+    exe = tmp_path / "autopid.exe"
+    exe.touch()
+    calls = []
+    monkeypatch.setenv("OCS_PID_SYMBOLS", "unchanged")
+    def launch(cmd, **opts):
+        calls.append((cmd, opts))
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(subprocess, "run", launch)
+    with pytest.raises(FileNotFoundError):
+        checked_launch(exe, path, palette)
+    path.write_text(json.dumps(palette, ensure_ascii=False, indent=2), encoding="utf8", newline=newline)
+    review["decisions"][0]["evidence"] = "revised"
+    modified = build(report, views, json.dumps(review).encode())
+    with pytest.raises(ValueError, match="differs"):
+        checked_launch(exe, path, modified)
+    assert not calls
+    assert checked_launch(exe, path, palette) == 0
+    assert calls[0][0] == [str(exe.resolve()), "--new-instance"]
+    assert calls[0][1]["env"]["OCS_PID_SYMBOLS"] == str(path.resolve())
+    assert os.environ["OCS_PID_SYMBOLS"] == "unchanged"
+    path.write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError):
+        checked_launch(exe, path, palette)
+    assert len(calls) == 1
