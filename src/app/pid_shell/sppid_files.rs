@@ -234,7 +234,7 @@ fn open_pid_file(app: &mut OpenCADStudio, path: PathBuf) -> Task<AppMessage> {
         .unwrap_or("SPPID 图纸")
         .to_owned();
     let mode_badge = if xml.is_some() {
-        "已挂载 XML 增强".to_owned()
+        "发现同名 XML，关联待核验".to_owned()
     } else {
         "纯裸 .pid（放置边界推算）".to_owned()
     };
@@ -259,6 +259,9 @@ fn open_pid_file(app: &mut OpenCADStudio, path: PathBuf) -> Task<AppMessage> {
         status_notice: None,
     };
     if let Some(tab_idx) = app.tab_showing(&path) {
+        let filters = &app.tabs[tab_idx].pid_filters;
+        app.pid_shell.sppid_files.single.outline_group = filters.outline_group;
+        app.pid_shell.sppid_files.single.outline_query = filters.outline_query.clone();
         app.pid_shell.sppid_files.mode = SppidMode::SingleOrPair;
         let t = app.update(AppMessage::TabSwitch(tab_idx));
         if let Some((w, h)) = app.pid_shell.window() {
@@ -326,6 +329,11 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::PickXmlOverride => {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                let Some(tab) = app.tabs.get(app.active_tab).filter(|t| !t.is_start) else {
+                    return Task::none();
+                };
+                let tab = tab.id;
+                let generation = app.pid_shell.input_generation;
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -334,7 +342,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                             .await
                             .map(|h| h.path().to_path_buf())
                     },
-                    |p| send(Message::PickedXml(p)),
+                    move |p| AppMessage::PidShell(ShellMessage::DrawingInput {
+                        tab,
+                        generation,
+                        screen: PidScreen::SppidFiles,
+                        action: Box::new(ShellMessage::SppidFiles(Message::PickedXml(p))),
+                    }),
                 );
             }
             #[cfg(target_arch = "wasm32")]
@@ -364,7 +377,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::PickedXml(Some(xml)) => {
             app.pid_shell.sppid_files.single.xml_path = Some(xml.clone());
             app.pid_shell.sppid_files.single.status_notice = Some(format!(
-                "已挂载 XML：{}",
+                "已选择 XML，关联待核验：{}",
                 xml.file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Data.xml")
@@ -393,10 +406,16 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SetOutlineGroup(g) => {
+            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+                tab.pid_filters.outline_group = g.clone();
+            }
             app.pid_shell.sppid_files.single.outline_group = g;
             Task::none()
         }
         Message::OutlineQueryChanged(q) => {
+            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+                tab.pid_filters.outline_query = q.clone();
+            }
             app.pid_shell.sppid_files.single.outline_query = q;
             Task::none()
         }
@@ -797,17 +816,17 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             badge(
                 theme,
                 if has_xml {
-                    "已挂载 XML 增强 · 属性全量对齐"
+                    "有配套 XML 候选，关联待核验"
                 } else {
                     "纯 .pid 模式（按放置边界推算对象）"
                 },
-                if has_xml { ColorToken::Success } else { ColorToken::Amber },
-                if has_xml { ColorToken::SuccessSoft } else { ColorToken::AmberSoft },
+                ColorToken::Amber,
+                ColorToken::AmberSoft,
                 false,
             ),
             action_button(
                 theme,
-                "更换 XML",
+                if has_xml { "更换 XML" } else { "选择 XML" },
                 None,
                 ButtonTone::Secondary,
                 Some(send(Message::PickXmlOverride)),

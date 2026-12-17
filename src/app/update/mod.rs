@@ -740,6 +740,7 @@ impl OpenCADStudio {
         self.restore_dynamic_ucs_after_command();
         self.sync_block_visibility_display();
         if self.tabs.get(self.active_tab).map(|tab| tab.id) != before {
+            self.pid_active_drawing_changed();
             self.sync_underlay_tab();
         }
         if !pointer_motion {

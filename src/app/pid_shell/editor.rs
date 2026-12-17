@@ -234,6 +234,14 @@ pub struct State {
     pub history_open: bool,
 }
 
+impl State {
+    pub(super) fn drop_drawing_draft(&mut self) {
+        self.editing = None;
+        *self.paired.get_mut() = None;
+        self.history_open = false;
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -357,10 +365,16 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SymbolQueryChanged(q) => {
+            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+                tab.pid_filters.symbol_query = q.clone();
+            }
             app.pid_shell.editor.symbol_query = q;
             Task::none()
         }
         Message::SelectSymbolCategory(cat) => {
+            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
+                tab.pid_filters.symbol_category = cat.clone();
+            }
             app.pid_shell.editor.symbol_category = cat;
             Task::none()
         }

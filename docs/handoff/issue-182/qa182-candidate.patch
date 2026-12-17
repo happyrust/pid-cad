@@ -1,0 +1,292 @@
+--- a/src/app/tab_document.rs
++++ b/src/app/tab_document.rs
+@@ -146,6 +146,8 @@
+     /// Stable identity across tab insert/remove operations. Background work
+     /// must never target a tab by its transient vector index.
+     pub(super) id: u64,
++    /// UI state belongs to a live drawing, not a file name or a tab position.
++    pub(super) pid_filters: super::pid_shell::DrawingFilters,
+     pub(super) scene: Scene,
+     pub(super) table_grip: Option<super::visibility::TableGrip>,
+     pub(super) current_path: Option<PathBuf>,
+@@ -882,6 +884,7 @@
+         scene.populate_new_drawing_defaults();
+         Self {
+             id: NEXT_DOCUMENT_TAB_ID.fetch_add(1, Ordering::Relaxed),
++            pid_filters: Default::default(),
+             scene,
+             current_path: None,
+             #[cfg(not(target_arch = "wasm32"))]
+--- a/src/app/update/mod.rs
++++ b/src/app/update/mod.rs
+@@ -740,6 +740,7 @@
+         self.restore_dynamic_ucs_after_command();
+         self.sync_block_visibility_display();
+         if self.tabs.get(self.active_tab).map(|tab| tab.id) != before {
++            self.pid_active_drawing_changed();
+             self.sync_underlay_tab();
+         }
+         if !pointer_motion {
+--- a/src/app/pid_shell/mod.rs
++++ b/src/app/pid_shell/mod.rs
+@@ -248,8 +248,18 @@
+         .filter(|screen| screen.is_implemented())
+ }
+ 
++#[derive(Default, Clone)]
++pub(super) struct DrawingFilters {
++    symbol_query: String,
++    symbol_category: Option<String>,
++    outline_group: sppid_files::OutlineGroup,
++    outline_query: String,
++}
++
+ #[derive(Default)]
+ pub struct PidShell {
++    /// Retiring a drawing also invalidates callbacks already queued by its widgets.
++    input_generation: u64,
+     current: Option<PidScreen>,
+     pub theme: PidTheme,
+     window: Option<(f32, f32)>,
+@@ -382,6 +392,12 @@
+ 
+ #[derive(Debug, Clone)]
+ pub enum Message {
++    DrawingInput {
++        tab: u64,
++        generation: u64,
++        screen: PidScreen,
++        action: Box<Message>,
++    },
+     Show(PidScreen),
+     SwitchWorkspace(PidWorkspace),
+     ToggleNavRail,
+@@ -421,7 +437,34 @@
+ pub(in crate::app) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
+     let screen = app.pid_shell.current()?;
+     let draw = screen.view_fn()?;
+-    let content = crate::ui::wrap_bar::PosReport::owned(bounds_id(screen), draw(app));
++    let tab_id = app.tabs.get(app.active_tab).map(|tab| tab.id);
++    let generation = app.pid_shell.input_generation;
++    let drawing = draw(app).map(move |msg| {
++        let Some(tab) = tab_id else { return msg };
++        let AppMessage::PidShell(action) = msg else { return msg };
++        if matches!(
++            &action,
++            Message::Editor(editor::Message::FieldInput { .. }
++                | editor::Message::FieldSubmit
++                | editor::Message::SetConnectorTarget { .. }
++                | editor::Message::SymbolQueryChanged(_)
++                | editor::Message::SelectSymbolCategory(_))
++                | Message::Review(review::Message::FieldInput { .. }
++                | review::Message::FieldSubmit
++                | review::Message::TitleBlockInput { .. }
++                | review::Message::TitleBlockSubmit)
++                | Message::SppidFiles(sppid_files::Message::PickXmlOverride
++                | sppid_files::Message::SetOutlineGroup(_)
++                | sppid_files::Message::OutlineQueryChanged(_)
++                | sppid_files::Message::SelectOutlineItem(_))
++        ) {
++            return AppMessage::PidShell(Message::DrawingInput {
++                tab, generation, screen, action: Box::new(action),
++            });
++        }
++        AppMessage::PidShell(action)
++    });
++    let content = crate::ui::wrap_bar::PosReport::owned(bounds_id(screen), drawing);
+     let mut layers: Vec<Element<'_, AppMessage>> =
+         vec![chrome::frame(app, screen, content.into())];
+     if let Some(modal) = export_modal::view(app) {
+@@ -491,8 +534,45 @@
+         Task::none()
+     }
+ 
++    pub(super) fn pid_active_drawing_changed(&mut self) {
++        let sh = &mut self.pid_shell;
++        sh.input_generation = sh.input_generation.wrapping_add(1);
++        sh.editor.drop_drawing_draft();
++        sh.review.drop_drawing_draft();
++        let tab = self.tabs.get(self.active_tab).filter(|t| !t.is_start);
++        let filters = tab.map(|t| t.pid_filters.clone()).unwrap_or_default();
++        sh.editor.symbol_query = filters.symbol_query;
++        sh.editor.symbol_category = filters.symbol_category;
++        let browser = &mut sh.sppid_files;
++        browser.single.outline_group = filters.outline_group;
++        browser.single.outline_query = filters.outline_query;
++        browser.single.selected_handle = None;
++        // Keyboard switches and closing a tab need not pass through open_pid_file.
++        // Never carry a different drawing's XML or an override over that edge.
++        if browser.mode == sppid_files::SppidMode::SingleOrPair {
++            let path = tab.and_then(|t| t.current_path.as_ref());
++            if browser.single.pid_path.as_ref() != path {
++                browser.single.pid_path = path.filter(|p| browser.single.open_files.contains(p)).cloned();
++                browser.single.xml_path = None;
++                browser.single.status_notice = None;
++                if browser.single.pid_path.is_none() {
++                    browser.mode = sppid_files::SppidMode::Empty;
++                }
++            }
++        }
++    }
++
+     pub(in crate::app) fn on_pid_shell(&mut self, message: Message) -> Task<AppMessage> {
+         match message {
++            Message::DrawingInput { tab, generation, screen, action } => {
++                if self.tabs.get(self.active_tab).filter(|t| !t.is_start).map(|t| t.id) != Some(tab)
++                    || self.pid_shell.input_generation != generation
++                    || self.pid_shell.current() != Some(screen)
++                {
++                    return Task::none();
++                }
++                self.on_pid_shell(*action)
++            }
+             Message::Show(screen) => {
+                 if self.show_pid_screen(screen) {
+                     if screen == PidScreen::Editor
+--- a/src/app/pid_shell/editor.rs
++++ b/src/app/pid_shell/editor.rs
+@@ -232,6 +232,14 @@
+     /// Whether the inline modification history panel is currently open inside
+     /// the Inspector (#66).
+     pub history_open: bool,
++}
++
++impl State {
++    pub(super) fn drop_drawing_draft(&mut self) {
++        self.editing = None;
++        *self.paired.get_mut() = None;
++        self.history_open = false;
++    }
+ }
+ 
+ impl Default for State {
+@@ -357,10 +365,16 @@
+             Task::none()
+         }
+         Message::SymbolQueryChanged(q) => {
++            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
++                tab.pid_filters.symbol_query = q.clone();
++            }
+             app.pid_shell.editor.symbol_query = q;
+             Task::none()
+         }
+         Message::SelectSymbolCategory(cat) => {
++            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
++                tab.pid_filters.symbol_category = cat.clone();
++            }
+             app.pid_shell.editor.symbol_category = cat;
+             Task::none()
+         }
+--- a/src/app/pid_shell/review.rs
++++ b/src/app/pid_shell/review.rs
+@@ -114,6 +114,15 @@
+     pub last_reclass: Option<(String, String)>,
+     editing: Option<(document::Handle, String, String)>,
+     tb_editing: Option<(String, String)>,
++}
++
++impl State {
++    pub(super) fn drop_drawing_draft(&mut self) {
++        self.editing = None;
++        self.tb_editing = None;
++        self.selected_queue_handle = None;
++        self.last_reclass = None;
++    }
+ }
+ 
+ impl Default for State {
+--- a/src/app/pid_shell/sppid_files.rs
++++ b/src/app/pid_shell/sppid_files.rs
+@@ -234,7 +234,7 @@
+         .unwrap_or("SPPID 图纸")
+         .to_owned();
+     let mode_badge = if xml.is_some() {
+-        "已挂载 XML 增强".to_owned()
++        "发现同名 XML，关联待核验".to_owned()
+     } else {
+         "纯裸 .pid（放置边界推算）".to_owned()
+     };
+@@ -259,6 +259,9 @@
+         status_notice: None,
+     };
+     if let Some(tab_idx) = app.tab_showing(&path) {
++        let filters = &app.tabs[tab_idx].pid_filters;
++        app.pid_shell.sppid_files.single.outline_group = filters.outline_group;
++        app.pid_shell.sppid_files.single.outline_query = filters.outline_query.clone();
+         app.pid_shell.sppid_files.mode = SppidMode::SingleOrPair;
+         let t = app.update(AppMessage::TabSwitch(tab_idx));
+         if let Some((w, h)) = app.pid_shell.window() {
+@@ -326,6 +329,11 @@
+         Message::PickXmlOverride => {
+             #[cfg(not(target_arch = "wasm32"))]
+             {
++                let Some(tab) = app.tabs.get(app.active_tab).filter(|t| !t.is_start) else {
++                    return Task::none();
++                };
++                let tab = tab.id;
++                let generation = app.pid_shell.input_generation;
+                 return Task::perform(
+                     async {
+                         rfd::AsyncFileDialog::new()
+@@ -334,7 +342,12 @@
+                             .await
+                             .map(|h| h.path().to_path_buf())
+                     },
+-                    |p| send(Message::PickedXml(p)),
++                    move |p| AppMessage::PidShell(ShellMessage::DrawingInput {
++                        tab,
++                        generation,
++                        screen: PidScreen::SppidFiles,
++                        action: Box::new(ShellMessage::SppidFiles(Message::PickedXml(p))),
++                    }),
+                 );
+             }
+             #[cfg(target_arch = "wasm32")]
+@@ -364,7 +377,7 @@
+         Message::PickedXml(Some(xml)) => {
+             app.pid_shell.sppid_files.single.xml_path = Some(xml.clone());
+             app.pid_shell.sppid_files.single.status_notice = Some(format!(
+-                "已挂载 XML：{}",
++                "已选择 XML，关联待核验：{}",
+                 xml.file_name()
+                     .and_then(|s| s.to_str())
+                     .unwrap_or("Data.xml")
+@@ -393,10 +406,16 @@
+             Task::none()
+         }
+         Message::SetOutlineGroup(g) => {
++            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
++                tab.pid_filters.outline_group = g.clone();
++            }
+             app.pid_shell.sppid_files.single.outline_group = g;
+             Task::none()
+         }
+         Message::OutlineQueryChanged(q) => {
++            if let Some(tab) = app.tabs.get_mut(app.active_tab).filter(|t| !t.is_start) {
++                tab.pid_filters.outline_query = q.clone();
++            }
+             app.pid_shell.sppid_files.single.outline_query = q;
+             Task::none()
+         }
+@@ -797,17 +816,17 @@
+             badge(
+                 theme,
+                 if has_xml {
+-                    "已挂载 XML 增强 · 属性全量对齐"
++                    "有配套 XML 候选，关联待核验"
+                 } else {
+                     "纯 .pid 模式（按放置边界推算对象）"
+                 },
+-                if has_xml { ColorToken::Success } else { ColorToken::Amber },
+-                if has_xml { ColorToken::SuccessSoft } else { ColorToken::AmberSoft },
++                ColorToken::Amber,
++                ColorToken::AmberSoft,
+                 false,
+             ),
+             action_button(
+                 theme,
+-                "更换 XML",
++                if has_xml { "更换 XML" } else { "选择 XML" },
+                 None,
+                 ButtonTone::Secondary,
+                 Some(send(Message::PickXmlOverride)),

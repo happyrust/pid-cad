@@ -116,6 +116,15 @@ pub struct State {
     tb_editing: Option<(String, String)>,
 }
 
+impl State {
+    pub(super) fn drop_drawing_draft(&mut self) {
+        self.editing = None;
+        self.tb_editing = None;
+        self.selected_queue_handle = None;
+        self.last_reclass = None;
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
