@@ -2732,3 +2732,9 @@
 - **唯一失败项与本批无关**：`app::pid_shell::pid_backup_screen::pid_backup_screen_ui4_clear_cache_and_classic_panel_actions_respect_export_busy` 在 `pid_backup_screen.rs:391` 报 `no entry found for key`（界面绘制结果里找不到 `classic_panel` 按钮的位置）；在未含本批的导出线 `e9aeffcad` 上同样失败，属既有问题，待单独排查。
 - **仍未补跑**：全量库测试、9 个真实图纸测试、`fmtcheck` 与第 4 批合入后的量化审计（§67.3 导出线未完成项 1 仍有效）；第 4 批交接文件未写。
 - **推送**：经用户确认，只把 `fix/pid-export-geometry` 作为分支推到 `origin`，不合入 `main`；SPPID 真机验证仍待 `RES-06`。
+
+## #210 · 单图转换送测预检（2026-12-18）
+
+- Windows、Python 3.12.10、pytest 9.1.1，使用合成 PID 与 Data/Meta。基线为 `94dc34808`，交接源码取自 `ee2c7623d`。原 52 项身份测试在基线通过 1 项、失败 51 项。加入更新后的原有 7 项回归后，基线 7 过、52 败，应用交接改动后 59/59 通过。
+- 模拟执行、缺 PID、发布缺 Meta、发布结果为假四例，修复前均错误放行。修复后退出码依次为 2、1、1、1，均不可送测。受控模拟正例退出 0，允许静态检查的无运行器分支退出 0 时仍不可送测。
+- 另加 3 个实测会误放行的反例，覆盖 JSON 内重复模式、重复成功标志、输入 Meta 内文件名错配。修复前 3 败，修复后 3 过。隔离候选 `python -m pytest scripts/sppid` 共 258/258 通过，含 Windows PowerShell 的 dry-run 契约。全程没有向外部环境投递。首图独立验证归 #212–#215，不能用模拟回执签收工程图。

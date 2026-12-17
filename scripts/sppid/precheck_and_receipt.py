@@ -8,10 +8,14 @@ Subcommands:
    - Gate 2 (SPPID native `c1` open): invokes `<runner> open --in <bundle> --out <work/open> --timeout <sec>`
      and verifies `open-result.json` reports `opened == true` for every `.pid`.
    - Gate 3 (SPPID `d` re-publish reconciliation): invokes `<runner> publish --in <bundle> --out <work/publish> --timeout <sec>`
-     and reconciles re-published `<stem>_Data.xml` against our exported `<stem>_Data.xml` via `xml_diff`.
+     and requires one positive controlled-mode result per sheet, then reconciles re-published `<stem>_Data.xml` against our exported `<stem>_Data.xml` via `xml_diff`.
    - When no runner is configured (`--runner` omitted and `OCS_PID_SPPID_RUNNER` unset), records
      `sppid_c1_d_precheck_status = "unverified_no_sppid_runner"`, sets `ready_for_external_submission = False`,
      and exits with code `2` unless `--allow-unverified-sppid` is explicitly passed.
+
+   - A configured runner requires an explicit Plant and matching PID/Data/Meta triples.
+     Simulation exits 2 and never grants readiness; only a separately approved,
+     trusted runner can provide real evidence. A passing precheck is not a receipt.
 
 2. `evaluate-receipt`:
    - Verifies `receipt.json` against `submission-manifest.json` (`manifest_sha256`, slot completeness,
@@ -31,6 +35,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from typing import Any, Sequence
 
 HOST_PATH_LEAK_RE = re.compile(r"(?:[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+\\|/Users/|/home/)")
@@ -42,12 +47,107 @@ import xml_diff  # noqa: E402
 import xml_spec_check  # noqa: E402
 
 
-def _extract_runner_files(payload: Any) -> list[dict[str, Any]]:
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-    if isinstance(payload, dict) and isinstance(payload.get("files"), list):
-        return [x for x in payload["files"] if isinstance(x, dict)]
-    return []
+def _inputs(folder: Path) -> dict[str, str]:
+    """Bind the exact input set and contents across open and publish."""
+    found: dict[str, str] = {}
+    folded: set[str] = set()
+    for path in sorted(folder.iterdir()):
+        name = path.name
+        if not name.casefold().endswith((".pid", "_data.xml", "_meta.xml")):
+            continue
+        if name.casefold() in folded or not path.is_file() or path.is_symlink():
+            raise ValueError(f"invalid or ambiguous input: {name}")
+        folded.add(name.casefold())
+        if not name.endswith((".pid", "_Data.xml", "_Meta.xml")):
+            raise ValueError(f"noncanonical input name: {name}")
+        if path.stat().st_size == 0:
+            raise ValueError(f"empty input: {name}")
+        with path.open("rb") as stream:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        found[name] = digest.hexdigest()
+    return found
+
+
+def _xml_signature(root: ET.Element) -> str:
+    """Cover fields ignored by the object-level diff, including relation UIDs.
+
+    Compare top-level records as a multiset, not by their serialization order.
+    Do not silently allow a changed revision, file identifier, date or path.
+    Legitimate format-specific differences must be reviewed separately.
+    """
+    digest = hashlib.sha256(json.dumps(sorted(root.attrib.items())).encode("utf-8"))
+    records = [
+        hashlib.sha256(ET.canonicalize(ET.tostring(node, encoding="unicode")).encode("utf-8")).digest()
+        for node in root
+    ]
+    for record in sorted(records):
+        digest.update(record)
+    return digest.hexdigest()
+
+
+def _pair_identity(data: Path, meta: Path) -> tuple[str, ...]:
+    # A redacted bundle can legitimately have a different stem on disk.
+    # Compare XML identities, not a guessed correspondence to the file name.
+    d, m = ET.parse(data).getroot(), ET.parse(meta).getroot()
+    keys = ("Plant", "Project", "DocUID", "DocName", "Version")
+    fields = tuple(d.get(k, "") for k in keys)
+    if fields != tuple(m.get(k, "") for k in keys):
+        raise ValueError(f"{data.name}: Data / Meta document identity mismatch")
+    if not all(d.get(k, "").strip() for k in ("Plant", "DocUID", "DocName")):
+        raise ValueError(f"{data.name}: missing document identity")
+    files = m.findall("File/IObject")
+    if len(files) != 1 or files[0].get("Name") != d.get("DocName") + ".pid":
+        raise ValueError(f"{meta.name}: file identity does not match document")
+    return fields + (_xml_signature(d), _xml_signature(m))
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous runner receipt")
+    return fields
+
+
+def _run_step(
+    runner: str, stage: str, folder: Path, out: Path, timeout: int, pids: set[str]
+) -> tuple[str, list[str]]:
+    """One complete response per input PID; never infer success from copied XML."""
+    cmd = [runner, stage, "--in", str(folder), "--out", str(out), "--timeout", str(timeout)]
+    mode = "unknown"
+    errors: list[str] = []
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
+        )
+        if proc.returncode:
+            return mode, [f"runner {stage} exited with {proc.returncode}"]
+        payload = json.loads(
+            (out / f"{stage}-result.json").read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_unique_fields,
+        )
+        if not isinstance(payload, dict) or payload.get("mode") not in ("controlled_vm", "dry_run"):
+            return mode, [f"runner {stage}: unrecognised or absent mode"]
+        mode = payload["mode"]
+        rows = payload.get("files")
+        if not isinstance(rows, list) or len(rows) != len(pids):
+            return mode, [f"runner {stage}: incomplete or extra results"]
+        seen: set[str] = set()
+        flag = "opened" if stage == "open" else "published"
+        for row in rows:
+            name = row.get("file") if isinstance(row, dict) else None
+            if not isinstance(name, str) or name not in pids or name in seen:
+                errors.append(f"runner {stage}: unexpected or duplicate result")
+                continue
+            seen.add(name)
+            if row.get(flag) is not True:
+                errors.append(f"{name}: {flag} not confirmed")
+        if seen != pids:
+            errors.append(f"runner {stage}: not all inputs accounted for")
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        errors.append(f"runner {stage} error: {type(err).__name__}")
+    return mode, errors
 
 
 def run_precheck(
@@ -59,151 +159,123 @@ def run_precheck(
     allow_unverified_sppid: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     spec = xml_spec_check.load_spec()
-    data_files = sorted(bundle_dir.glob("*_Data.xml"))
-    pid_files = sorted(bundle_dir.glob("*.pid"))
+    runner = (runner_path or os.environ.get("OCS_PID_SPPID_RUNNER") or "").strip()
+    issues: list[str] = []
+    identity: dict[str, tuple[str, ...]] = {}
+    source: dict[str, str] = {}
+    stems: set[str] = set()
+    pids: set[str] = set()
 
-    gate1_errors: list[str] = []
-    if not data_files:
-        gate1_errors.append("no *_Data.xml files found in bundle_dir")
-    for df in data_files:
-        stem = df.name[:-9]
-        mf = bundle_dir / f"{stem}_Meta.xml"
-        vd = xml_spec_check.check_xml_bytes(
-            df.name, "data", df.read_bytes(), spec, strict=True, expected_plant=plant
-        )
-        gate1_errors.extend(v.format_line() for v in vd)
-        if not mf.is_file():
-            gate1_errors.append(f"{stem}: missing {mf.name}")
-        else:
-            vm = xml_spec_check.check_xml_bytes(
-                mf.name, "meta", mf.read_bytes(), spec, strict=True, expected_plant=plant
+    def validate_pair(root: Path, stem: str, errors: list[str]) -> tuple[str, ...]:
+        data, meta = root / f"{stem}_Data.xml", root / f"{stem}_Meta.xml"
+        for path, kind in ((data, "data"), (meta, "meta")):
+            vs = xml_spec_check.check_xml_bytes(
+                path.name, kind, path.read_bytes(), spec, strict=True, expected_plant=plant
             )
-            gate1_errors.extend(v.format_line() for v in vm)
+            errors.extend(v.format_line() for v in vs)
+        return _pair_identity(data, meta)
 
-    gate1_passed = len(data_files) > 0 and len(gate1_errors) == 0
-    gate1 = {
-        "sheets_checked": len(data_files),
-        "violations": len(gate1_errors),
-        "passed": gate1_passed,
-        "errors": gate1_errors[:50],
+    try:
+        source = _inputs(bundle_dir)
+        stems = {s[:-9] for s in source if s.endswith("_Data.xml")}
+        pids = {s for s in source if s.endswith(".pid")}
+        expected = {s + ext for s in stems for ext in ("_Data.xml", "_Meta.xml")}
+        if not stems or "" in stems or set(source) - pids != expected:
+            issues.append("incomplete or unmatched Data / Meta pairs")
+        # Keep explicitly static XML-only diagnostics, but never forward them.
+        if (runner or pids) and (not pids or {s + ".pid" for s in stems} != pids):
+            issues.append("at least one matching PID per XML pair is required")
+        if runner and (not plant or not plant.strip() or timeout_sec <= 0):
+            issues.append("controlled verification requires explicit Plant and positive timeout")
+        if not issues:
+            for stem in sorted(stems):
+                identity[stem] = validate_pair(bundle_dir, stem, issues)
+            if len({i[2].casefold() for i in identity.values()}) != len(stems):
+                issues.append("duplicate document identity in bundle")
+            if len({i[:2] for i in identity.values()}) != 1:
+                issues.append("multiple Plant / Project scopes in bundle")
+            if source != _inputs(bundle_dir):
+                issues.append("input changed during XML validation")
+    except (OSError, ValueError, ET.ParseError) as err:
+        issues.append(f"bundle validation failed: {type(err).__name__}: {err}")
+
+    state = "unverified_no_sppid_runner" if not runner else "not_run"
+    report: dict[str, Any] = {
+        "gate1_xml_spec": {
+            "sheets_checked": len(identity), "violations": len(issues),
+            "passed": not issues, "errors": issues[:50],
+        },
+        "gate2_sppid_open": {"status": state, "passed": None, "pid_count": len(pids)},
+        "gate3_sppid_publish_diff": {"status": state, "passed": None, "total_diffs": None},
+        "sppid_c1_d_precheck_status": state,
+        "ready_for_external_submission": False,
+        # Readiness for a subsequent submission is not evidence of acceptance.
+        "external_acceptance": "not_evaluated",
     }
-
-    eff_runner = (runner_path or os.environ.get("OCS_PID_SPPID_RUNNER") or "").strip()
-    if not eff_runner:
-        report = {
-            "gate1_xml_spec": gate1,
-            "gate2_sppid_open": {
-                "status": "unverified_no_sppid_runner",
-                "passed": None,
-                "pid_count": len(pid_files),
-            },
-            "gate3_sppid_publish_diff": {
-                "status": "unverified_no_sppid_runner",
-                "passed": None,
-                "total_diffs": None,
-            },
-            "sppid_c1_d_precheck_status": "unverified_no_sppid_runner",
-            "ready_for_external_submission": False,
-        }
-        if not gate1_passed:
-            return 1, report
+    if issues:
+        return 1, report
+    if not runner:
         return (0 if allow_unverified_sppid else 2), report
 
+    report["sppid_c1_d_precheck_status"] = "verified_failed"
     with tempfile.TemporaryDirectory(prefix="ocs_sppid_precheck_") as tmp_str:
-        tmp_root = Path(tmp_str)
-        open_out = tmp_root / "open"
-        pub_out = tmp_root / "publish"
-        open_out.mkdir(parents=True, exist_ok=True)
-        pub_out.mkdir(parents=True, exist_ok=True)
-
-        # Gate 2: <runner> open --in <bundle> --out <open_out> --timeout <sec>
-        open_cmd = [
-            eff_runner,
-            "open",
-            "--in",
-            str(bundle_dir),
-            "--out",
-            str(open_out),
-            "--timeout",
-            str(timeout_sec),
-        ]
-        open_proc = subprocess.run(open_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        open_res_file = open_out / "open-result.json"
-        open_errors: list[str] = []
-        opened_ok = 0
-        if open_proc.returncode != 0:
-            open_errors.append(f"runner open exited with {open_proc.returncode}: {open_proc.stderr.strip()}")
-        if not open_res_file.is_file():
-            open_errors.append("runner open produced no open-result.json")
-        else:
-            entries = _extract_runner_files(json.loads(open_res_file.read_text(encoding="utf-8")))
-            by_name = {str(e.get("file")): e for e in entries}
-            for pf in pid_files:
-                rec = by_name.get(pf.name)
-                if rec and rec.get("opened") is True:
-                    opened_ok += 1
+        for stage in ("open", "publish"):
+            key = "gate2_sppid_open" if stage == "open" else "gate3_sppid_publish_diff"
+            step = report[key]
+            out = Path(tmp_str) / stage
+            out.mkdir()
+            mode, errors = _run_step(runner, stage, bundle_dir, out, timeout_sec, pids)
+            step.update(status="executed", mode=mode, passed=False, errors=errors)
+            try:
+                if source != _inputs(bundle_dir):
+                    errors.append(f"input changed during {stage}")
+                if not errors and mode == "dry_run" and stage == "open":
+                    # Do not proceed to publish after a simulated open.
+                    step.update(status="unverified_dry_run", passed=None)
+                    report["sppid_c1_d_precheck_status"] = "unverified_dry_run"
+                    return 2, report
+                if mode != "controlled_vm":
+                    errors.append(f"runner {stage}: not a controlled VM result")
+                if errors:
+                    return 1, report
+                if stage == "open":
+                    step["opened_count"] = len(pids)
                 else:
-                    msg = rec.get("message", "missing entry") if rec else "missing entry"
-                    open_errors.append(f"{pf.name}: open failed ({msg})")
+                    published = _inputs(out)
+                    if set(published) != expected:
+                        errors.append("publish: missing or extra XML companions")
+                        return 1, report
+                    count = 0
+                    for stem in sorted(stems):
+                        actual = validate_pair(out, stem, errors)
+                        expected_id = identity[stem]
+                        if actual[-1] != expected_id[-1]:
+                            count += 1
+                            errors.append(f"{stem}: Meta identity, revision or metadata changed")
+                        name = f"{stem}_Data.xml"
+                        diffs = xml_diff.diff_data_docs(
+                            xml_diff.parse_data_xml(out / name),
+                            xml_diff.parse_data_xml(bundle_dir / name),
+                            strict_pipeline_uid=True,
+                        )
+                        if actual[:-1] != expected_id[:-1] and not diffs:
+                            count += 1
+                            errors.append(f"{stem}: Data container, identity or records changed")
+                        count += len(diffs)
+                        errors.extend(d.to_tsv() for d in diffs[:25])
+                    step["total_diffs"] = count
+                    if source != _inputs(bundle_dir) or published != _inputs(out):
+                        errors.append("input or output changed during reconciliation")
+            except (OSError, ValueError, ET.ParseError) as err:
+                errors.append(f"runner {stage}: {type(err).__name__}: {err}")
+            if errors:
+                step["errors"] = errors[:50]
+                return 1, report
+            step["passed"] = True
 
-        gate2_passed = len(open_errors) == 0 and opened_ok == len(pid_files)
-        gate2 = {
-            "status": "executed",
-            "pid_count": len(pid_files),
-            "opened_count": opened_ok,
-            "passed": gate2_passed,
-            "errors": open_errors,
-        }
-
-        # Gate 3: <runner> publish --in <bundle> --out <pub_out> --timeout <sec>
-        pub_cmd = [
-            eff_runner,
-            "publish",
-            "--in",
-            str(bundle_dir),
-            "--out",
-            str(pub_out),
-            "--timeout",
-            str(timeout_sec),
-        ]
-        pub_proc = subprocess.run(pub_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        pub_errors: list[str] = []
-        total_diffs = 0
-        if pub_proc.returncode != 0:
-            pub_errors.append(f"runner publish exited with {pub_proc.returncode}: {pub_proc.stderr.strip()}")
-        for pf in pid_files:
-            stem = pf.stem
-            our_data = bundle_dir / f"{stem}_Data.xml"
-            sppid_data = pub_out / f"{stem}_Data.xml"
-            if not sppid_data.is_file():
-                pub_errors.append(f"{stem}: runner publish produced no {sppid_data.name}")
-                continue
-            if our_data.is_file():
-                diffs = xml_diff.diff_data_docs(
-                    xml_diff.parse_data_xml(sppid_data),
-                    xml_diff.parse_data_xml(our_data),
-                )
-                total_diffs += len(diffs)
-                for d in diffs[:25]:
-                    pub_errors.append(d.to_tsv())
-
-        gate3_passed = len(pub_errors) == 0 and total_diffs == 0
-        gate3 = {
-            "status": "executed",
-            "total_diffs": total_diffs,
-            "passed": gate3_passed,
-            "errors": pub_errors[:50],
-        }
-
-    all_passed = gate1_passed and gate2_passed and gate3_passed
-    report = {
-        "gate1_xml_spec": gate1,
-        "gate2_sppid_open": gate2,
-        "gate3_sppid_publish_diff": gate3,
-        "sppid_c1_d_precheck_status": "verified_passed" if (gate2_passed and gate3_passed) else "verified_failed",
-        "ready_for_external_submission": all_passed,
-    }
-    return (0 if all_passed else 1), report
+    report["sppid_c1_d_precheck_status"] = "verified_passed"
+    report["ready_for_external_submission"] = True
+    return 0, report
 
 
 def _slot_status_lower(row: dict[str, Any] | None) -> str:
@@ -556,7 +628,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_pre = sub.add_parser("precheck", help="Run Gate 1 (XML) + Gate 2 (SPPID open) + Gate 3 (SPPID publish diff)")
     p_pre.add_argument("--bundle-dir", required=True, help="Directory holding .pid + _Data.xml + _Meta.xml")
-    p_pre.add_argument("--plant", default=None, help="Expected Plant attribute")
+    p_pre.add_argument("--plant", default=None, help="Expected Plant attribute (required with a runner)")
     p_pre.add_argument("--runner", default=None, help="Override OCS_PID_SPPID_RUNNER executable")
     p_pre.add_argument("--timeout", type=int, default=180, help="Per-step runner timeout in seconds")
     p_pre.add_argument(
