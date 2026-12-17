@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -216,14 +220,19 @@ def test_build_submission_round2_and_lx4_probes_and_evaluate_receipts(tmp_path: 
     assert ev_lx4["lx4_conclusions"]["plant_db_registration_required"] is True
 
 
-def test_sppid_runner_template_ps1_is_pure_ascii_and_passes_dry_run_precheck_contract(
-    tmp_path: Path,
-) -> None:
+def test_sppid_runner_template_ps1_is_pure_ascii() -> None:
     runner_ps1 = Path(__file__).resolve().parent / "sppid_runner_template.ps1"
     assert runner_ps1.is_file(), "sppid_runner_template.ps1 must exist"
     raw_bytes = runner_ps1.read_bytes()
     assert all(b < 128 for b in raw_bytes), "PowerShell runner template must be 100% ASCII"
 
+
+@pytest.mark.skipif(
+    os.name != "nt" or shutil.which("powershell") is None,
+    reason="requires Windows PowerShell and its .cmd wrapper",
+)
+def test_sppid_runner_template_ps1_dry_run_is_not_acceptance(tmp_path: Path) -> None:
+    runner_ps1 = Path(__file__).resolve().parent / "sppid_runner_template.ps1"
     bundle_dir = tmp_path / "bundle_check"
     _make_strict_vendor_sample(bundle_dir, stem="DRY-CHECK-01")
 
@@ -248,10 +257,11 @@ def test_sppid_runner_template_ps1_is_pure_ascii_and_passes_dry_run_precheck_con
             str(out_json),
         ]
     )
-    assert rc == 0
+    assert rc == 2
     rep = json.loads(out_json.read_text(encoding="utf-8"))
-    assert rep["ready_for_external_submission"] is True
-    assert rep["sppid_c1_d_precheck_status"] == "verified_passed"
+    assert rep["ready_for_external_submission"] is False
+    assert rep["sppid_c1_d_precheck_status"] == "unverified_dry_run"
+    assert rep["gate3_sppid_publish_diff"]["status"] == "not_run"
 
     # Also test `restore` subcommand directly
     restore_out = tmp_path / "restore_out"
