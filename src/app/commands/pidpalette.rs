@@ -580,6 +580,12 @@ impl OpenCADStudio {
     /// it). `SymbolDefinition` is the same source that definition is built from,
     /// so preview and placement cannot drift apart.
     fn start_pid_insert(&mut self, i: usize, symbol: ResolvedSymbol) -> Task<Message> {
+        // Palette clicks and PIDINSERT must not create an unbound standalone
+        // Insert for symbols that explicitly require a pipe host.
+        if self.pid_symbols.inline_mm(&symbol.block).is_some() {
+            return self.dispatch_pidpipe(&format!("PIDFITTING {}", symbol.block), i)
+                .unwrap_or_else(Task::none);
+        }
         let preview = self.pid_symbols.symbol(&symbol.block).map_or_else(Vec::new, |definition| {
             self.tabs[i].scene.wires_for_entities(&definition.block_entities())
         });

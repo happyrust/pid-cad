@@ -196,6 +196,9 @@ impl OpenCADStudio {
                 ),
             ));
         };
+        if self.pid_symbols.inline_mm(&symbol.block).is_some() {
+            return Err(refuse("INLINE_HOST_REQUIRED", "Use PIDFITTING on one verified pipe segment"));
+        }
         let points = parse_points(req)?;
 
         let i = self.active_tab;

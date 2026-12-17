@@ -411,6 +411,16 @@ pub struct SymbolTypeMapping {
     pub types: Vec<String>,
 }
 
+/// Opt-in, fixed 0° inline geometry contract. Not a catalog approval or flow rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineMm {
+    pub block: String,
+    pub nominal: String,
+    pub span_mm: f64,
+    pub angle_deg: i16,
+}
+
 /// JSON 顶层形状。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SymbolLibraryWire {
@@ -419,6 +429,8 @@ struct SymbolLibraryWire {
     categories: Vec<SymbolCategory>,
     #[serde(default)]
     symbol_type_map: Vec<SymbolTypeMapping>,
+    #[serde(default)]
+    inline_mm: Vec<InlineMm>,
 }
 
 /// 符号库：分类 + 符号定义 + 双向映射 + 当前图例标准。
@@ -429,6 +441,7 @@ pub struct SymbolLibrary {
     symbols: HashMap<String, SymbolDefinition>,
     type_to_symbols: HashMap<String, Vec<String>>,
     symbol_to_types: HashMap<String, Vec<String>>,
+    inline_mm: HashMap<String, InlineMm>,
 }
 
 /// 块名约定：`PID_SYM_<category>_<symbol>`。
@@ -533,7 +546,21 @@ impl SymbolLibrary {
             }
         }
 
+        let mut inline_mm = HashMap::new();
+        for profile in wire.inline_mm {
+            let key = profile.block.clone();
+            let definition = symbols.get(&key)
+                .ok_or_else(|| PidError::UnknownSymbol { block_name: key.clone() })?;
+            if symbols.values().filter(|s| s.id == definition.id).count() != 1
+                || symbols.values().any(|s| s.id.eq_ignore_ascii_case(&key))
+                || symbols.keys().any(|k| k.eq_ignore_ascii_case(&definition.id))
+                || inline_mm.insert(key.clone(), profile).is_some()
+            {
+                return Err(PidError::DuplicateSymbol { block_name: key });
+            }
+        }
         Ok(Self {
+            inline_mm,
             standard: wire.standard,
             categories: wire.categories,
             symbols,
@@ -582,6 +609,14 @@ impl SymbolLibrary {
     /// 块名 → 符号定义。
     pub fn symbol(&self, block: &str) -> Option<&SymbolDefinition> {
         self.symbols.get(block)
+    }
+
+    pub(crate) fn has_inline_mm(&self) -> bool {
+        !self.inline_mm.is_empty()
+    }
+
+    pub(crate) fn inline_mm(&self, block: &str) -> Option<&InlineMm> {
+        self.inline_mm.get(block)
     }
 
     /// 库里所有块名，按分类 / 数组顺序。
@@ -636,6 +671,11 @@ impl SymbolLibrary {
             });
         }
         let name = block_name(category_id, &symbol.id);
+        // Editing a custom item must not inherit or shadow a fixed port profile.
+        if self.inline_mm.keys().any(|key| key.eq_ignore_ascii_case(&symbol.id)
+            || self.symbol(key).is_some_and(|s| s.id == symbol.id || s.id.eq_ignore_ascii_case(&name))) {
+            return Err(PidError::DuplicateSymbol { block_name: name });
+        }
         if symbol.geometry.is_empty() {
             return Err(PidError::EmptyGeometry { block_name: name });
         }
@@ -810,6 +850,12 @@ pub fn insert_symbol(
         return Err(PidError::UnmappedType {
             block_name: block.to_string(),
             type_code: type_code.to_string(),
+        });
+    }
+    if library.inline_mm(block).is_some() {
+        return Err(PidError::InvalidGeometry {
+            block_name: block.to_string(),
+            reason: "INLINE_HOST_REQUIRED: use PIDFITTING".to_string(),
         });
     }
     if !scene.document.block_records.contains(block) {
