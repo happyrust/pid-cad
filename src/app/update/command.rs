@@ -343,6 +343,13 @@ impl OpenCADStudio {
         if let Some(closing_id) = closing_tab_id {
             self.end_collab_if_drawing_closed(closing_id);
         }
+        if let Some(path) = self.tabs[idx].current_path.as_ref() {
+            self.pid_shell
+                .sppid_files
+                .single
+                .open_files
+                .retain(|p| p != path);
+        }
         // Only-tab case: when the lone non-start tab closes, fall
         // back to the Start tab if it exists; otherwise spawn a
         // fresh blank drawing (legacy behaviour).

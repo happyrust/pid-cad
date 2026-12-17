@@ -3110,6 +3110,8 @@ impl OpenCADStudio {
         if current_is_empty {
             // This open replaces the document without changing the tab id.
             self.tabs[i].pid_filters = Default::default();
+            self.tabs[i].pid_xml_override = None;
+            self.tabs[i].pid_save_failure = None;
             self.pid_active_drawing_changed();
         }
         self.tabs[i].ifccad_alpha_acknowledged = false;
@@ -4633,6 +4635,7 @@ impl OpenCADStudio {
             && destination_is_current
             && self.tabs[i].edit_lock_conflict
         {
+            self.tabs[i].pid_save_failure = Some("保存失败，文件被占用，请关闭占用程序后重试");
             let error = "Drawing edit lock is held by another editor.".to_string();
             self.command_line.push_error_once(
                 crate::tf!(
@@ -4990,6 +4993,17 @@ impl OpenCADStudio {
             if let Some(physical) = outcome.physical_path.as_deref() {
                 outcome.result = crate::io::verify_save_destination(&outcome.path, physical);
             }
+        }
+        if outcome.purpose != crate::app::SavePurpose::Autosave {
+            self.tabs[i].pid_save_failure = outcome.result.as_ref().err().map(|error| {
+                if error.externally_modified {
+                    "保存失败，文件已被外部修改，请另存副本"
+                } else if error.file_in_use {
+                    "保存失败，文件被占用，请关闭占用程序后重试"
+                } else {
+                    "保存失败，请检查目标路径及写入权限后重试"
+                }
+            });
         }
         if let Err(error) = &outcome.result {
             if error.externally_modified && outcome.purpose != crate::app::SavePurpose::Autosave {

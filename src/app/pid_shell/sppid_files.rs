@@ -68,8 +68,6 @@ pub struct SingleBrowseState {
     pub open_files: Vec<PathBuf>,
     pub outline_group: OutlineGroup,
     pub outline_query: String,
-    pub selected_handle: Option<document::Handle>,
-    pub status_notice: Option<String>,
 }
 
 impl Default for OutlineGroup {
@@ -86,7 +84,7 @@ pub struct State {
     pub path_input: String,
     pub error: Option<String>,
     /// 打开 `.pid` 文件待 `FileOpened` 完成后落到 `SingleOrPair` 或升格进 `Review`。
-    pub pending_open_pid: Option<PathBuf>,
+    pub pending_open_pid: Option<u64>,
     pub pending_promote_to_review: bool,
 }
 
@@ -245,32 +243,52 @@ fn open_pid_file(app: &mut OpenCADStudio, path: PathBuf) -> Task<AppMessage> {
         mode_badge,
         false,
     );
-    let mut open_files = std::mem::take(&mut app.pid_shell.sppid_files.single.open_files);
-    if !open_files.contains(&path) {
-        open_files.push(path.clone());
+    let files = &mut app.pid_shell.sppid_files.single.open_files;
+    if !files.contains(&path) {
+        files.push(path.clone());
     }
-    app.pid_shell.sppid_files.single = SingleBrowseState {
-        pid_path: Some(path.clone()),
-        xml_path: xml,
-        open_files,
-        outline_group: OutlineGroup::All,
-        outline_query: String::new(),
-        selected_handle: None,
-        status_notice: None,
-    };
-    if let Some(tab_idx) = app.tab_showing(&path) {
-        let filters = &app.tabs[tab_idx].pid_filters;
-        app.pid_shell.sppid_files.single.outline_group = filters.outline_group;
-        app.pid_shell.sppid_files.single.outline_query = filters.outline_query.clone();
-        app.pid_shell.sppid_files.mode = SppidMode::SingleOrPair;
-        let t = app.update(AppMessage::TabSwitch(tab_idx));
-        if let Some((w, h)) = app.pid_shell.window() {
-            let _ = app.update(AppMessage::WindowResized(w, h));
+    if let Some(idx) = app.tab_showing(&path) {
+        let task = app.update(AppMessage::TabSwitch(idx));
+        if app.active_tab == idx {
+            app.sync_sppid_drawing();
+            if let Some((w, h)) = app.pid_shell.window() {
+                return Task::batch([task, app.update(AppMessage::WindowResized(w, h))]);
+            }
         }
-        return t;
+        return task;
     }
-    app.pid_shell.sppid_files.pending_open_pid = Some(path.clone());
-    app.update(AppMessage::OpenRecent(path))
+    if !path.is_file() {
+        app.pid_shell.sppid_files.error = Some("图纸不存在，请重新选择文件。".into());
+        return Task::none();
+    }
+    // Keep the last successful drawing visible until FileOpened accepts this request.
+    let task = app.update(AppMessage::OpenRecent(path.clone()));
+    app.pid_shell.sppid_files.pending_open_pid = app
+        .opening
+        .as_ref()
+        .filter(|opening| opening.source_path.as_ref() == Some(&path))
+        .map(|opening| opening.id);
+    task
+}
+
+impl OpenCADStudio {
+    pub(in crate::app) fn sync_sppid_drawing(&mut self) {
+        let browser = &mut self.pid_shell.sppid_files;
+        let tab = self.tabs.get(self.active_tab).filter(|t| !t.is_start);
+        let path = tab
+            .and_then(|t| t.current_path.as_ref())
+            .filter(|p| browser.single.open_files.contains(p));
+        browser.single.pid_path = path.cloned();
+        browser.single.xml_path = path.and_then(|p| {
+            tab.and_then(|t| t.pid_xml_override.clone())
+                .or_else(|| detect_paired_xml(p))
+        });
+        browser.mode = if path.is_some() {
+            SppidMode::SingleOrPair
+        } else {
+            SppidMode::Empty
+        };
+    }
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
@@ -342,12 +360,14 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                             .await
                             .map(|h| h.path().to_path_buf())
                     },
-                    move |p| AppMessage::PidShell(ShellMessage::DrawingInput {
-                        tab,
-                        generation,
-                        screen: PidScreen::SppidFiles,
-                        action: Box::new(ShellMessage::SppidFiles(Message::PickedXml(p))),
-                    }),
+                    move |p| {
+                        AppMessage::PidShell(ShellMessage::DrawingInput {
+                            tab,
+                            generation,
+                            screen: PidScreen::SppidFiles,
+                            action: Box::new(ShellMessage::SppidFiles(Message::PickedXml(p))),
+                        })
+                    },
                 );
             }
             #[cfg(target_arch = "wasm32")]
@@ -375,13 +395,15 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::PickedZip(None) => Task::none(),
         #[cfg(not(target_arch = "wasm32"))]
         Message::PickedXml(Some(xml)) => {
-            app.pid_shell.sppid_files.single.xml_path = Some(xml.clone());
-            app.pid_shell.sppid_files.single.status_notice = Some(format!(
-                "已选择 XML，关联待核验：{}",
-                xml.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Data.xml")
-            ));
+            if is_single_canvas_active(app) {
+                let tab = &mut app.tabs[app.active_tab];
+                if tab.current_path.is_some()
+                    && tab.current_path == app.pid_shell.sppid_files.single.pid_path
+                {
+                    tab.pid_xml_override = Some(xml.clone());
+                    app.pid_shell.sppid_files.single.xml_path = Some(xml);
+                }
+            }
             Task::none()
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -398,6 +420,9 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             open_dropped_or_path(app, PathBuf::from(raw))
         }
         Message::BackToEmpty => {
+            app.pid_shell.retire_drawing_input();
+            app.pid_shell.sppid_files.single.pid_path = None;
+            app.pid_shell.sppid_files.single.xml_path = None;
             app.pid_shell.sppid_files.mode = SppidMode::Empty;
             app.pid_shell.sppid_files.error = None;
             if let Some((w, h)) = app.pid_shell.window() {
@@ -420,7 +445,6 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SelectOutlineItem(h) => {
-            app.pid_shell.sppid_files.single.selected_handle = Some(h);
             let i = app.active_tab;
             if i < app.tabs.len() && !app.tabs[i].is_start {
                 app.tabs[i].scene.deselect_all();
@@ -510,7 +534,7 @@ fn collect_outline(doc: &document::Document) -> Vec<OutlineItem> {
             let src = match sym.tag_source {
                 Some(pid_identity::TagSource::File) => "图纸文件".to_owned(),
                 Some(pid_identity::TagSource::Database) => "备份数据库".to_owned(),
-                Some(pid_identity::TagSource::Published) => "_Data.xml".to_owned(),
+                Some(pid_identity::TagSource::Published) => "发布文件".to_owned(),
                 Some(pid_identity::TagSource::Other(s)) => s.to_owned(),
                 None => "-".to_owned(),
             };
@@ -816,7 +840,11 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             badge(
                 theme,
                 if has_xml {
-                    "有配套 XML 候选，关联待核验"
+                    if tab.pid_xml_override.is_some() {
+                        "已选择 XML，关联待核验"
+                    } else {
+                        "发现同名 XML，关联待核验"
+                    }
                 } else {
                     "纯 .pid 模式（按放置边界推算对象）"
                 },
@@ -920,12 +948,7 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding(12)
     .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
-    let sel_h = tab
-        .scene
-        .selected_handles_in_order()
-        .first()
-        .copied()
-        .or(sp.single.selected_handle);
+    let sel_h = tab.scene.selected_handles_in_order().first().copied();
     let mut outline_rows = column![].spacing(6).padding(10);
     for it in filtered.iter().take(200) {
         let is_sel = sel_h == Some(it.handle);

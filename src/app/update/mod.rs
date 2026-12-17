@@ -2501,15 +2501,8 @@ impl OpenCADStudio {
                 if from_batch_review {
                     self.pid_shell.batch_convert.pending_open_for_review = None;
                 }
-                let from_sppid_single = self
-                    .pid_shell
-                    .sppid_files
-                    .pending_open_pid
-                    .as_ref()
-                    .is_some_and(|p| p == &path);
-                if from_sppid_single {
-                    self.pid_shell.sppid_files.pending_open_pid = None;
-                }
+                let from_sppid_single =
+                    self.pid_shell.sppid_files.pending_open_pid.take() == Some(open_id);
                 #[cfg(target_arch = "wasm32")]
                 let loaded_name = name.clone();
                 let opened = path.clone();
@@ -2533,8 +2526,7 @@ impl OpenCADStudio {
                 } else if from_backup {
                     let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::Editor);
                 } else if from_sppid_single {
-                    self.pid_shell.sppid_files.mode =
-                        crate::app::pid_shell::sppid_files::SppidMode::SingleOrPair;
+                    self.sync_sppid_drawing();
                     let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::SppidFiles);
                 }
                 // PIDLOCATE opened this drawing to select a tag on it.

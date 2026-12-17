@@ -451,38 +451,46 @@ pub(in crate::app) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage
     let generation = app.pid_shell.input_generation;
     let drawing = draw(app).map(move |msg| {
         let Some(tab) = tab_id else { return msg };
-        let AppMessage::PidShell(action) = msg else { return msg };
+        let AppMessage::PidShell(action) = msg else {
+            return msg;
+        };
         if matches!(
             &action,
-            Message::Editor(editor::Message::FieldInput { .. }
-                | editor::Message::FieldSubmit
-                | editor::Message::SelectOutlineHandle(_)
-                | editor::Message::SetConnectorTarget { .. }
-                | editor::Message::SymbolQueryChanged(_)
-                | editor::Message::SelectSymbolCategory(_))
-                | Message::Review(review::Message::FieldInput { .. }
-                | review::Message::SelectQueueItem(_)
-                | review::Message::SetFacet(_)
-                | review::Message::ChangeSelectedClass(_)
-                | review::Message::AcceptSelected
-                | review::Message::RejectSelected
-                | review::Message::FieldSubmit
-                | review::Message::TitleBlockInput { .. }
-                | review::Message::TitleBlockSubmit)
-                | Message::SppidFiles(sppid_files::Message::PickXmlOverride
-                | sppid_files::Message::SetOutlineGroup(_)
-                | sppid_files::Message::OutlineQueryChanged(_)
-                | sppid_files::Message::SelectOutlineItem(_))
+            Message::Editor(
+                editor::Message::FieldInput { .. }
+                    | editor::Message::FieldSubmit
+                    | editor::Message::SelectOutlineHandle(_)
+                    | editor::Message::SetConnectorTarget { .. }
+                    | editor::Message::SymbolQueryChanged(_)
+                    | editor::Message::SelectSymbolCategory(_)
+            ) | Message::Review(
+                review::Message::FieldInput { .. }
+                    | review::Message::SelectQueueItem(_)
+                    | review::Message::SetFacet(_)
+                    | review::Message::ChangeSelectedClass(_)
+                    | review::Message::AcceptSelected
+                    | review::Message::RejectSelected
+                    | review::Message::FieldSubmit
+                    | review::Message::TitleBlockInput { .. }
+                    | review::Message::TitleBlockSubmit
+            ) | Message::SppidFiles(
+                sppid_files::Message::PickXmlOverride
+                    | sppid_files::Message::SetOutlineGroup(_)
+                    | sppid_files::Message::OutlineQueryChanged(_)
+                    | sppid_files::Message::SelectOutlineItem(_)
+            )
         ) {
             return AppMessage::PidShell(Message::DrawingInput {
-                tab, generation, screen, action: Box::new(action),
+                tab,
+                generation,
+                screen,
+                action: Box::new(action),
             });
         }
         AppMessage::PidShell(action)
     });
     let content = crate::ui::wrap_bar::PosReport::owned(bounds_id(screen), drawing);
-    let mut layers: Vec<Element<'_, AppMessage>> =
-        vec![chrome::frame(app, screen, content.into())];
+    let mut layers: Vec<Element<'_, AppMessage>> = vec![chrome::frame(app, screen, content.into())];
     if let Some(modal) = export_modal::view(app) {
         layers.push(modal);
     }
@@ -561,26 +569,25 @@ impl OpenCADStudio {
         let browser = &mut sh.sppid_files;
         browser.single.outline_group = filters.outline_group;
         browser.single.outline_query = filters.outline_query;
-        browser.single.selected_handle = None;
-        // Keyboard switches and closing a tab need not pass through open_pid_file.
-        // Never carry a different drawing's XML or an override over that edge.
         if browser.mode == sppid_files::SppidMode::SingleOrPair {
-            let path = tab.and_then(|t| t.current_path.as_ref());
-            if browser.single.pid_path.as_ref() != path {
-                browser.single.pid_path = path.filter(|p| browser.single.open_files.contains(p)).cloned();
-                browser.single.xml_path = None;
-                browser.single.status_notice = None;
-                if browser.single.pid_path.is_none() {
-                    browser.mode = sppid_files::SppidMode::Empty;
-                }
-            }
+            self.sync_sppid_drawing();
         }
     }
 
     pub(in crate::app) fn on_pid_shell(&mut self, message: Message) -> Task<AppMessage> {
         match message {
-            Message::DrawingInput { tab, generation, screen, action } => {
-                if self.tabs.get(self.active_tab).filter(|t| !t.is_start).map(|t| t.id) != Some(tab)
+            Message::DrawingInput {
+                tab,
+                generation,
+                screen,
+                action,
+            } => {
+                if self
+                    .tabs
+                    .get(self.active_tab)
+                    .filter(|t| !t.is_start)
+                    .map(|t| t.id)
+                    != Some(tab)
                     || self.pid_shell.input_generation != generation
                     || self.pid_shell.current() != Some(screen)
                 {

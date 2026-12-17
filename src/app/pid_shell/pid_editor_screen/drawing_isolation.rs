@@ -330,3 +330,142 @@ fn keyboard_and_pointer_restore_drawing_filters_view_and_selection() {
     }
     assert_eq!(editor::inspected(&app), Inspected::Nothing);
 }
+
+#[test]
+fn delayed_xml_does_not_retarget_on_keyboard_switch_close_or_reopen() {
+    use sppid_files::{Message as S, OutlineGroup as G};
+    let _one = crate::headless_ui_lock();
+    let tmp = Scratch::new();
+    let a = tmp.0.join("A.pid");
+    let b = tmp.0.join("B.pid");
+    let ax = tmp.0.join("A_Data.xml");
+    let bx = tmp.0.join("B_Data.xml");
+    let custom = tmp.0.join("override.xml");
+    for file in [&a, &b, &ax, &bx, &custom] {
+        fs::write(file, b"").unwrap();
+    }
+    let mut app = launched(false);
+    let ai = app.active_tab;
+    let aid = app.tabs[ai].id;
+    app.tabs[ai].current_path = Some(a.clone());
+    let bid = new_tab(&mut app);
+    let bi = app.active_tab;
+    app.tabs[bi].current_path = Some(b.clone());
+    assert!(app.show_pid_screen(PidScreen::SppidFiles));
+    let send = |app: &mut OpenCADStudio, msg| give(app, Message::SppidFiles(msg));
+    send(&mut app, S::PickedPidFiles(vec![a.clone(), b.clone()]));
+    assert_eq!(app.tabs[app.active_tab].id, aid);
+    assert_eq!(
+        app.pid_shell.sppid_files.single.xml_path.as_ref(),
+        Some(&ax)
+    );
+    assert!(says(&app, "发现同名 XML，关联待核验"));
+    assert!(!says(&app, "已挂载 XML 增强 · 属性全量对齐"));
+    send(&mut app, S::SetOutlineGroup(G::Valve));
+    send(&mut app, S::OutlineQueryChanged("A-01".into()));
+    send(&mut app, S::PickedXml(Some(custom.clone())));
+    assert!(says(&app, "已选择 XML，关联待核验"));
+    let callback = delayed(
+        &app,
+        Message::SppidFiles(S::PickedXml(Some(tmp.0.join("stale.xml")))),
+    );
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+TAB".into()));
+    assert_eq!(app.tabs[app.active_tab].id, bid);
+    give(&mut app, callback.clone());
+    assert_eq!(
+        app.pid_shell.sppid_files.single.xml_path.as_ref(),
+        Some(&bx)
+    );
+    assert_eq!(app.pid_shell.sppid_files.single.outline_query, "");
+    send(&mut app, S::SetOutlineGroup(G::Equipment));
+    send(&mut app, S::OutlineQueryChanged("B-02".into()));
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+SHIFT+TAB".into()));
+    give(&mut app, callback.clone());
+    let single = &app.pid_shell.sppid_files.single;
+    assert_eq!(single.xml_path.as_ref(), Some(&custom));
+    assert_eq!(single.outline_group, G::Valve);
+    assert_eq!(single.outline_query, "A-01");
+    let _ = app.update(AppMessage::TabClose(aid));
+    give(&mut app, callback.clone());
+    assert_eq!(app.tabs[app.active_tab].id, bid);
+    assert_eq!(app.pid_shell.sppid_files.single.open_files, vec![b]);
+    assert_eq!(
+        app.pid_shell.sppid_files.single.xml_path.as_ref(),
+        Some(&bx)
+    );
+    assert_eq!(app.pid_shell.sppid_files.single.outline_query, "B-02");
+    new_tab(&mut app);
+    let i = app.active_tab;
+    app.tabs[i].current_path = Some(a.clone());
+    send(&mut app, S::PickedPidFiles(vec![a]));
+    give(&mut app, callback);
+    assert_eq!(
+        app.pid_shell.sppid_files.single.xml_path.as_ref(),
+        Some(&ax)
+    );
+    assert_eq!(app.pid_shell.sppid_files.single.outline_group, G::All);
+    assert!(app.pid_shell.sppid_files.single.outline_query.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_save_is_visible_only_on_its_tab_and_retry_clears_it() {
+    let _one = crate::headless_ui_lock();
+    let tmp = Scratch::new();
+    let dest = tmp.0.join("locked.dxf");
+    let mut owner = launched(false);
+    vessel(&mut owner, "V-8101");
+    let saved = request(&mut owner, json!({"op":"save","path":dest}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let original = fs::read(&dest).unwrap();
+    let mut app = launched(false);
+    let _ = request(&mut app, json!({"op":"open","path":dest}));
+    let i = app.active_tab;
+    let a = app.tabs[i].id;
+    assert_eq!(app.tabs[i].current_path.as_ref(), Some(&dest));
+    assert!(app.tabs[i].edit_lock_conflict);
+    let h = last_symbol(&app);
+    select(&mut app, h);
+    give(
+        &mut app,
+        Message::Editor(editor::Message::FieldInput {
+            handle: h,
+            field: "pid_props_设计压力".into(),
+            text: "1.8MPa".into(),
+        }),
+    );
+    give(&mut app, Message::Editor(editor::Message::FieldSubmit));
+    assert!(app.tabs[i].dirty);
+    let result = app.update(AppMessage::SaveFile);
+    app.drive_headless_task(result).unwrap();
+    assert!(app.tabs[i].dirty);
+    assert_eq!(fs::read(&dest).unwrap(), original);
+    assert_eq!(app.active_modal, Some(crate::app::ModalKind::FileInUse));
+    let reason = app.tabs[i]
+        .pid_save_failure
+        .expect("the hidden command line is insufficient");
+    assert!(reason.contains("保存失败"));
+    assert!(says(&app, reason));
+    let _ = app.update(AppMessage::CloseModal);
+    new_tab(&mut app);
+    assert!(!says(&app, reason));
+    front(&mut app, a);
+    let result = app.update(AppMessage::SaveFile);
+    app.drive_headless_task(result).unwrap();
+    assert_eq!(app.active_modal, Some(crate::app::ModalKind::FileInUse));
+    drop(owner);
+    let result = app.update(AppMessage::SaveFileInUseRetry);
+    app.drive_headless_task(result).unwrap();
+    assert!(!app.tabs[i].dirty);
+    assert!(app.tabs[i].pid_save_failure.is_none());
+    assert!(!says(&app, reason));
+    assert_ne!(fs::read(&dest).unwrap(), original);
+    drop(app);
+    let mut cold = launched(false);
+    cold.open_drawing_headless(&dest).unwrap();
+    let h = last_symbol(&cold);
+    select(&mut cold, h);
+    assert!(
+        matches!(editor::inspected(&cold),Inspected::Object(o) if o.tag=="V-8101" && o.fields.contains(&("设计压力".to_owned(),"1.8MPa".to_owned())))
+    );
+}

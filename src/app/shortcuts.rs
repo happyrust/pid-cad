@@ -455,7 +455,8 @@ impl OpenCADStudio {
                 } else {
                     count - 1
                 };
-                let browse = self.pid_shell.current() == Some(super::pid_shell::PidScreen::SppidFiles)
+                let browse = self.pid_shell.current()
+                    == Some(super::pid_shell::PidScreen::SppidFiles)
                     && super::pid_shell::sppid_files::is_single_canvas_active(self);
                 let mut next = self.active_tab;
                 for _ in 0..count {

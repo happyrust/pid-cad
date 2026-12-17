@@ -123,7 +123,11 @@ impl State {
         } else {
             self.tb_editing = None;
         }
-        if self.editing.as_ref().is_some_and(|(h, ..)| selected != [*h]) {
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|(h, ..)| selected != [*h])
+        {
             self.editing = None;
         }
     }

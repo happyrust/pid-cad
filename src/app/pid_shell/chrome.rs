@@ -1062,6 +1062,16 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
     let mut line = row![preflight_btn, Space::new().width(Fill)]
         .spacing(8)
         .align_y(alignment::Vertical::Center);
+    if matches!(screen, PidScreen::Editor | PidScreen::Review) {
+        if let Some(reason) = app.tabs[app.active_tab].pid_save_failure {
+            line = line.push(
+                text(reason)
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(ColorToken::Danger.color(theme)),
+            );
+        }
+    }
     for (index, status) in status_parts(app, screen).into_iter().enumerate() {
         if index > 0 {
             line = line.push(said("·".to_owned()));
