@@ -324,39 +324,53 @@ fn extract_sheet_connectors(
             // precedence on a re-opened native drawing.
             let record = native.then(|| topo.connector_by_handle(h)).flatten();
             let target_raw = if let Some(record) = record {
-                record.peer_drawing.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-            } else { pmap
-                .get("IOffpageConnector.ToFromText")
-                .or_else(|| pmap.get("ToFromText"))
-                .or_else(|| pmap.get("_to_from_text"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    let t = auth.tag.trim();
-                    if !native && t.to_ascii_uppercase().starts_with("DWG-") {
-                        Some(t.to_string())
-                    } else {
-                        None
-                    }
-                }) };
+                record
+                    .peer_drawing
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                pmap.get("IOffpageConnector.ToFromText")
+                    .or_else(|| pmap.get("ToFromText"))
+                    .or_else(|| pmap.get("_to_from_text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let t = auth.tag.trim();
+                        if !native && t.to_ascii_uppercase().starts_with("DWG-") {
+                            Some(t.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            };
 
-            let mut line_label = None;
-            let mut best_d = 40.0_f64;
-            for seg in &topo.pipe_segments {
-                let d0 = (seg.start.point[0] - x).hypot(seg.start.point[1] - y);
-                let d1 = (seg.end.point[0] - x).hypot(seg.end.point[1] - y);
-                let d = d0.min(d1);
-                if d <= best_d {
-                    if let Some(lt) = run_to_line.get(&seg.run_tag).filter(|s| !s.is_empty()) {
-                        best_d = d;
-                        line_label = Some(lt.clone());
+            let mut line_label = topo
+                .connector_by_handle(h)
+                .map(|c| c.line_tag.trim())
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned);
+            // A promoted connector with no unique host must stay unresolved.
+            let converted = pmap.get("_source").and_then(Value::as_str) == Some("convert:dxf");
+            if line_label.is_none() && !converted {
+                let mut best_d = 40.0_f64;
+                for seg in &topo.pipe_segments {
+                    let d0 = (seg.start.point[0] - x).hypot(seg.start.point[1] - y);
+                    let d1 = (seg.end.point[0] - x).hypot(seg.end.point[1] - y);
+                    let d = d0.min(d1);
+                    if d <= best_d {
+                        if let Some(lt) = run_to_line.get(&seg.run_tag).filter(|s| !s.is_empty()) {
+                            best_d = d;
+                            line_label = Some(lt.clone());
+                        }
                     }
                 }
-            }
-            if line_label.is_none() {
-                line_label = nearest_rec_line_label(rec, (x, y));
+                if line_label.is_none() {
+                    line_label = nearest_rec_line_label(rec, (x, y));
+                }
             }
 
             let expanded_targets = target_raw

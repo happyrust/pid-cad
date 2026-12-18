@@ -275,6 +275,17 @@ fn expand_target_dwg_codes(raw: &str) -> Vec<String> {
 pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetOpcReport {
     let mut dwg_to_sheets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut sheet_dwg_code: Vec<String> = Vec::with_capacity(sheets.len());
+    // Filename matches can help locate a drawing but cannot establish a link.
+    let confirmed: Vec<bool> = sheets
+        .iter()
+        .map(|sheet| {
+            sheet
+                .title_block
+                .drawing_number
+                .as_deref()
+                .is_some_and(|s| !norm_dwg_code(s).is_empty())
+        })
+        .collect();
 
     for (si, sh) in sheets.iter().enumerate() {
         let code = sh
@@ -322,42 +333,58 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
     let total_offpage_connectors = flat.len();
     let with_target_dwg = total_offpage_connectors.saturating_sub(without_target_dwg);
 
-    // Build candidate reciprocal pairs: i < j where i targets j's sheet AND j targets i's sheet.
-    let mut cand_pairs: Vec<(u8, usize, usize)> = Vec::new();
-    for i in 0..flat.len() {
-        if flat[i].targets.is_empty() {
+    // A drawing reference is not a connection. Match only a unique mutual
+    // best choice, as in the open-drawing audit. Never use file order as evidence.
+    let target_sheets: Vec<BTreeSet<usize>> = flat
+        .iter()
+        .map(|opc| {
+            opc.targets
+                .iter()
+                .filter_map(|code| dwg_to_sheets.get(code))
+                .flatten()
+                .copied()
+                .filter(|&index| index != opc.sheet_idx)
+                .collect()
+        })
+        .collect();
+    let mut best: Vec<Option<(u8, Option<usize>)>> = vec![None; flat.len()];
+    let mut consider = |i: usize, peer: usize, rank: u8| {
+        best[i] = match best[i] {
+            Some((old, _)) if rank == old => Some((rank, None)),
+            Some(current) if rank > current.0 => Some(current),
+            _ => Some((rank, Some(peer))),
+        };
+    };
+    for (i, a) in flat.iter().enumerate() {
+        if target_sheets[i].len() != 1 {
             continue;
         }
-        let code_i = &sheet_dwg_code[flat[i].sheet_idx];
-        if code_i.is_empty() {
-            continue;
-        }
-        for j in (i + 1)..flat.len() {
-            if flat[i].sheet_idx == flat[j].sheet_idx || flat[j].targets.is_empty() {
+        for (j, b) in flat.iter().enumerate().skip(i + 1) {
+            if target_sheets[j].len() != 1
+                || !target_sheets[i].contains(&b.sheet_idx)
+                || !target_sheets[j].contains(&a.sheet_idx)
+            {
                 continue;
             }
-            let code_j = &sheet_dwg_code[flat[j].sheet_idx];
-            if code_j.is_empty() {
+            if !confirmed[a.sheet_idx] || !confirmed[b.sheet_idx] {
                 continue;
             }
-            let i_to_j = flat[i].targets.iter().any(|t| t == code_j);
-            let j_to_i = flat[j].targets.iter().any(|t| t == code_i);
-            if i_to_j && j_to_i {
-                let rank = match (&flat[i].line_label, &flat[j].line_label) {
-                    (Some(la), Some(lb)) if !la.is_empty() && la == lb => 0,
-                    (None, None) => 1,
-                    _ => 2,
-                };
-                cand_pairs.push((rank, i, j));
+            if matches!((&a.line_label, &b.line_label),
+                (Some(x), Some(y)) if !x.trim().is_empty() && x.trim()==y.trim())
+            {
+                consider(i, j, 0);
+                consider(j, i, 0);
             }
         }
     }
-    cand_pairs.sort_by_key(|&(rank, i, j)| (rank, i, j));
 
     let mut paired_mask = vec![false; flat.len()];
     let mut pairs = Vec::new();
-    for (_, i, j) in cand_pairs {
-        if paired_mask[i] || paired_mask[j] {
+    for (i, choice) in best.iter().enumerate() {
+        let Some((_, Some(j))) = *choice else {
+            continue;
+        };
+        if i >= j || !matches!(best[j], Some((_, Some(back))) if back == i) {
             continue;
         }
         paired_mask[i] = true;
@@ -382,12 +409,7 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
         if paired_mask[idx] || opc.targets.is_empty() {
             continue;
         }
-        let in_batch = opc.targets.iter().any(|t| {
-            dwg_to_sheets
-                .get(t)
-                .is_some_and(|owners| owners.iter().any(|&si| si != opc.sheet_idx))
-        });
-        if in_batch {
+        if !target_sheets[idx].is_empty() {
             one_way_in_batch += 1;
         } else {
             external_target_dwg += 1;
