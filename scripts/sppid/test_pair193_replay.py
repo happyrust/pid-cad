@@ -247,3 +247,14 @@ def test_signal_domain_missing_end_and_unproved_direction():
     graph["edges"][2] = ("SignalEnd1Conn", "b", "c")
     with pytest.raises(audit.AuditError, match="duplicate signal"):
         audit.signal_review(graph)
+
+
+def test_signal_orphan_and_reused_port():
+    data = {"kinds": {"a": "PIDSignalPort", "b": "PIDSignalPort",
+                      "s": "PIDSignalConnector", "t": "PIDSignalConnector",
+                      "i": "PIDInstrument", "j": "PIDControlSystemFunction"},
+            "edges": [("SignalPortComposition", "a", "i"), ("SignalPortComposition", "b", "j"),
+                      ("SignalEnd1Conn", "a", "s"), ("SignalEnd2Conn", "a", "t")]}
+    result = audit.signal_review(data)
+    assert ["signal_port_usage", "b", 0] in result
+    assert ["signal_port_usage", "a", 2] in result

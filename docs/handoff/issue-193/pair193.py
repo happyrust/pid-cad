@@ -221,13 +221,53 @@ def reference_diff(data, ref):
             "same_drawing_not_asserted": True, "rows": out}
 
 
+def signal_review(data):
+    """Reject invalid signal domains and keep unresolved engineering evidence visible."""
+    kinds = data["kinds"]
+    owners, ends = {}, defaultdict(dict)
+    notes = []
+    for key, a, b in data["edges"]:
+        if key == "SignalPortComposition":
+            require(kinds.get(a) == "PIDSignalPort" and kinds.get(b) in
+                    {"PIDInstrument", "PIDControlSystemFunction", "PIDInlineInstrument",
+                     "PIDNozzle", "PIDSignalBranchPoint"}, "cross-domain signal port owner")
+            require(a not in owners, "duplicate signal owner")
+            owners[a] = b
+        if key in ("SignalEnd1Conn", "SignalEnd2Conn"):
+            require(kinds.get(a) in {"PIDSignalPort", "PIDSignalBranchPoint"} and
+                    kinds.get(b) == "PIDSignalConnector", "cross-domain signal endpoint")
+            require(key not in ends[b], "duplicate signal endpoint")
+            ends[b][key] = a
+    used = Counter()
+    for uid, kind in sorted(kinds.items()):
+        if kind != "PIDSignalConnector":
+            continue
+        pair = list(ends[uid].values())
+        require(len(set(pair)) == len(pair), "same signal endpoint")
+        for port in pair:
+            if kinds[port] == "PIDSignalPort":
+                used[port] += 1
+                if port not in owners:
+                    notes.append(["signal_port_missing_owner", uid, port])
+        if len(pair) != 2:
+            notes.append(["signal_missing_end", uid, len(pair)])
+        elif owners.get(pair[0], pair[0]) == owners.get(pair[1], pair[1]):
+            notes.append(["signal_same_owner", uid])
+        else:
+            notes.append(["confirm_signal_direction_and_loop", uid])
+    for port in sorted(owners):
+        if used[port] != 1:
+            notes.append(["signal_port_usage", port, used[port]])
+    return notes
+
+
 def topology(data, receiver=None):
     """Current candidate profile only; do not translate reference relationships."""
     kinds = data["kinds"]
     require(data["profile"] == "current", "cannot infer candidate topology from reference dialect")
     endpoints, ports, pipes, nozzles = defaultdict(dict), {}, {}, {}
     process_points = {}
-    review = []
+    review = signal_review(data)
     for key, a, b in data["edges"]:
         x, y = kinds[a], kinds[b]
         match = re.fullmatch(r"(Piping|Signal)End([12])Conn", key)
