@@ -583,9 +583,9 @@ fn running(app: &OpenCADStudio) -> Option<Option<String>> {
 
 /// The block the running command is placing, when it is a placement.
 fn placing(app: &OpenCADStudio) -> Option<String> {
-    running(app)
-        .flatten()?
-        .strip_prefix("PIDINSERT ")
+    let line = running(app).flatten()?;
+    line.strip_prefix("PIDINSERT ")
+        .or_else(|| line.strip_prefix("PIDFITTING "))
         .map(str::to_owned)
 }
 
@@ -2156,6 +2156,7 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         || sym.id.to_ascii_lowercase().contains(&q)
                         || block.to_ascii_lowercase().contains(&q)
                         || cat.label.to_ascii_lowercase().contains(&q)
+                        || app.pid_symbols.matches_alias(&block, &q)
                     {
                         matched.push((cat, sym, block));
                     }

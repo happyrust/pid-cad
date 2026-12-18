@@ -423,6 +423,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 || sym.id.to_ascii_lowercase().contains(&q)
                 || blk.to_ascii_lowercase().contains(&q)
                 || cat.label.to_ascii_lowercase().contains(&q)
+                || app.pid_symbols.matches_alias(&blk, &q)
             {
                 flat_items.push((cat, sym, blk));
             }

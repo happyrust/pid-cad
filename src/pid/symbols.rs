@@ -226,6 +226,8 @@ pub enum PortDir {
     Out,
     /// 双向。
     Bidir,
+    /// 原生资料未指明流向。
+    Unknown,
 }
 
 /// 一个端口定义。元数据只活在定义里，不进块几何。
@@ -411,6 +413,141 @@ pub struct SymbolTypeMapping {
     pub types: Vec<String>,
 }
 
+/// A block identifies one immutable placement variant. Never infer flow from its angle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineMm {
+    pub block: String,
+    pub nominal: String,
+    pub span_mm: f64,
+    pub angle_deg: i16,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub strokes: Vec<InlineStroke>,
+    #[serde(default)]
+    pub source: Option<InlineSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineStroke {
+    rgb: [u8; 3],
+    width: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineSource {
+    archive_sha256: String,
+    symbol_sha256: String,
+    view: u32,
+    evidence_sha256: String,
+    definition_sha256: String,
+}
+
+impl InlineMm {
+    pub(crate) fn supported(&self) -> bool {
+        matches!(
+            (
+                self.family.as_deref(),
+                self.angle_deg,
+                self.nominal.as_str()
+            ),
+            (None, 0, "2\"")
+                | (Some("G1"), 0 | 180, "1/2\"")
+                | (Some("G2"), 0, "2\"")
+                | (Some("G1" | "G2"), 270, "3/4\"")
+        )
+    }
+
+    pub(crate) fn block_entities(&self, def: &SymbolDefinition) -> Vec<EntityType> {
+        let mut block = def.block_entities();
+        for (entity, stroke) in block.iter_mut().zip(&self.strokes) {
+            let [r, g, b] = stroke.rgb;
+            let common = entity.common_mut();
+            common.color = document::types::Color::from_rgb(r, g, b);
+            common.line_weight = document::types::LineWeight::Value(stroke.width);
+            common.linetype = "Continuous".into();
+        }
+        block
+    }
+
+    fn valid_source(&self, def: &SymbolDefinition, standard: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(source) = &self.source else {
+            return self.strokes.is_empty()
+                && standard == "QA194_SYNTHETIC_ONLY"
+                && cfg!(debug_assertions);
+        };
+        let hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let Some(family @ ("G1" | "G2")) = self.family.as_deref() else {
+            return false;
+        };
+        const DWG_WIDTHS: &[i16] = &[
+            0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140,
+            158, 200, 211,
+        ];
+        if !self.supported()
+            || standard != "ANSI_SI_REVIEWED"
+            || def.default_scale != 1.
+            || def.ports.len() != 2
+            || !source.archive_sha256.starts_with("87459747a657")
+            || !hash(&source.archive_sha256)
+            || !hash(&source.symbol_sha256)
+            || !hash(&source.evidence_sha256)
+            || source.view == 0
+            || self.strokes.len() != def.geometry.len()
+            || !self.strokes.iter().all(|p| DWG_WIDTHS.contains(&p.width))
+        {
+            return false;
+        }
+        // Bind the reviewed source, ordered coordinates, drawing style and placement
+        // variant together. Use a fixed byte order across the Python/Rust boundary.
+        let mut h = Sha256::new();
+        for field in [
+            source.archive_sha256.as_str(),
+            &source.symbol_sha256,
+            &source.evidence_sha256,
+            &self.block,
+            family,
+            &self.nominal,
+            &def.label,
+        ] {
+            h.update(field.as_bytes());
+            h.update([0]);
+        }
+        h.update(source.view.to_le_bytes());
+        h.update(self.angle_deg.to_le_bytes());
+        h.update(self.span_mm.to_le_bytes());
+        for (shape, style) in def.geometry.iter().zip(&self.strokes) {
+            let Geometry::Line { from, to } = shape else {
+                return false;
+            };
+            for n in from.iter().chain(to) {
+                h.update(n.to_le_bytes());
+            }
+            h.update(style.rgb);
+            h.update(style.width.to_le_bytes());
+        }
+        for p in &def.ports {
+            if p.direction != PortDir::Unknown || p.port_type != PortKind::Equal {
+                return false;
+            }
+            h.update(p.name.as_bytes());
+            h.update([0]);
+            for n in p.at {
+                h.update(n.to_le_bytes());
+            }
+        }
+        format!("{:x}", h.finalize()) == source.definition_sha256
+    }
+
+    pub(crate) fn rotation(&self) -> f64 {
+        f64::from(self.angle_deg).to_radians()
+    }
+}
+
 /// JSON 顶层形状。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SymbolLibraryWire {
@@ -419,6 +556,8 @@ struct SymbolLibraryWire {
     categories: Vec<SymbolCategory>,
     #[serde(default)]
     symbol_type_map: Vec<SymbolTypeMapping>,
+    #[serde(default)]
+    inline_mm: Vec<InlineMm>,
 }
 
 /// 符号库：分类 + 符号定义 + 双向映射 + 当前图例标准。
@@ -429,6 +568,7 @@ pub struct SymbolLibrary {
     symbols: HashMap<String, SymbolDefinition>,
     type_to_symbols: HashMap<String, Vec<String>>,
     symbol_to_types: HashMap<String, Vec<String>>,
+    inline_mm: HashMap<String, InlineMm>,
 }
 
 /// 块名约定：`PID_SYM_<category>_<symbol>`。
@@ -533,7 +673,38 @@ impl SymbolLibrary {
             }
         }
 
+        let mut inline_mm = HashMap::new();
+        let reviewed = wire.standard == "ANSI_SI_REVIEWED";
+        if reviewed && (wire.inline_mm.is_empty() || wire.inline_mm.len() != symbols.len()) {
+            return Err(PidError::InvalidJson("incomplete reviewed profiles".into()));
+        }
+        for profile in wire.inline_mm {
+            let key = profile.block.clone();
+            let definition = symbols.get(&key).ok_or_else(|| PidError::UnknownSymbol {
+                block_name: key.clone(),
+            })?;
+            if !profile.valid_source(definition, &wire.standard) {
+                return Err(PidError::InvalidGeometry {
+                    block_name: key,
+                    reason: "缺少可核对的图形或连接点来源".into(),
+                });
+            }
+            if symbols
+                .values()
+                .filter(|s| s.id.eq_ignore_ascii_case(&definition.id))
+                .count()
+                != 1
+                || symbols.values().any(|s| s.id.eq_ignore_ascii_case(&key))
+                || symbols
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(&definition.id))
+                || inline_mm.insert(key.clone(), profile).is_some()
+            {
+                return Err(PidError::DuplicateSymbol { block_name: key });
+            }
+        }
         Ok(Self {
+            inline_mm,
             standard: wire.standard,
             categories: wire.categories,
             symbols,
@@ -582,6 +753,28 @@ impl SymbolLibrary {
     /// 块名 → 符号定义。
     pub fn symbol(&self, block: &str) -> Option<&SymbolDefinition> {
         self.symbols.get(block)
+    }
+
+    pub(crate) fn matches_alias(&self, block: &str, query: &str) -> bool {
+        self.inline_mm(block).is_some_and(|profile| {
+            profile.family.as_deref().is_some_and(|family| {
+                let number = family.trim_start_matches('G');
+                format!(
+                    "globe valve type {number} {family} {}° {}",
+                    profile.angle_deg, profile.nominal
+                )
+                .to_ascii_lowercase()
+                .contains(query)
+            })
+        })
+    }
+
+    pub(crate) fn has_inline_mm(&self) -> bool {
+        !self.inline_mm.is_empty()
+    }
+
+    pub(crate) fn inline_mm(&self, block: &str) -> Option<&InlineMm> {
+        self.inline_mm.get(block)
     }
 
     /// 库里所有块名，按分类 / 数组顺序。
@@ -636,6 +829,16 @@ impl SymbolLibrary {
             });
         }
         let name = block_name(category_id, &symbol.id);
+        // Editing a custom item must not inherit or shadow a fixed port profile.
+        if self.inline_mm.keys().any(|key| {
+            key.eq_ignore_ascii_case(&symbol.id)
+                || key.eq_ignore_ascii_case(&name)
+                || self.symbol(key).is_some_and(|s| {
+                    s.id.eq_ignore_ascii_case(&symbol.id) || s.id.eq_ignore_ascii_case(&name)
+                })
+        }) {
+            return Err(PidError::DuplicateSymbol { block_name: name });
+        }
         if symbol.geometry.is_empty() {
             return Err(PidError::EmptyGeometry { block_name: name });
         }
@@ -701,6 +904,10 @@ impl SymbolLibrary {
         for category in &self.categories {
             for symbol in &category.symbols {
                 let name = block_name(&category.id, &symbol.id);
+                // A fixed fitting is defined only after the host and its existing block pass.
+                if self.inline_mm(&name).is_some() {
+                    continue;
+                }
                 scene.define_block_raw(&name, Vector3::ZERO, symbol.block_entities());
                 names.push(name);
             }
@@ -812,6 +1019,12 @@ pub fn insert_symbol(
             type_code: type_code.to_string(),
         });
     }
+    if library.inline_mm(block).is_some() {
+        return Err(PidError::InvalidGeometry {
+            block_name: block.to_string(),
+            reason: "INLINE_HOST_REQUIRED: use PIDFITTING".to_string(),
+        });
+    }
     if !scene.document.block_records.contains(block) {
         library.instantiate(scene);
     }
@@ -842,6 +1055,57 @@ pub fn insert_symbol(
 mod tests {
     use super::*;
     use document::xdata::XDataValue;
+
+    #[test]
+    fn inline_mm_requires_matching_family_orientation_and_nominal_size() {
+        let mut spec = InlineMm {
+            block: "PID_SYM_valve_fixture".into(),
+            nominal: String::new(),
+            span_mm: 5.,
+            family: None,
+            angle_deg: 0,
+            strokes: vec![],
+            source: None,
+        };
+        let mut admitted = Vec::new();
+        for family in ["G1", "G2", "unknown"] {
+            for angle in [0, 90, 180, 270] {
+                for size in ["1/2", "3/4", "2", "3"] {
+                    spec.family = Some(family.to_owned());
+                    spec.angle_deg = angle;
+                    spec.nominal = format!("{size}\"");
+                    if spec.supported() {
+                        admitted.push((family, angle, size));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            admitted,
+            [
+                ("G1", 0, "1/2"),
+                ("G1", 180, "1/2"),
+                ("G1", 270, "3/4"),
+                ("G2", 0, "2"),
+                ("G2", 270, "3/4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_mm_requires_evidence_and_never_replaces_builtin() {
+        let default = SymbolLibrary::builtin();
+        let mut raw: serde_json::Value = serde_json::from_str(DEFAULT_SYMBOLS_JSON).unwrap();
+        raw["standard"] = serde_json::json!("ANSI_SI_REVIEWED");
+        assert!(SymbolLibrary::load(&raw.to_string()).is_err());
+        raw["standard"] = serde_json::json!("another");
+        raw["inline_mm"] = serde_json::json!([{
+            "block": GATE, "nominal": "2", "span_mm": 28, "angle_deg": 0, "family":"G2"
+        }]);
+        assert!(SymbolLibrary::load(&raw.to_string()).is_err());
+        assert_eq!(default.block_names().len(), 7);
+        assert!(!default.has_inline_mm());
+    }
 
     const VESSEL: &str = "PID_SYM_equipment_vessel";
     const PUMP: &str = "PID_SYM_equipment_pump";
