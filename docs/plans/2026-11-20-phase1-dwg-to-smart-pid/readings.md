@@ -2732,3 +2732,9 @@
 - **唯一失败项与本批无关**：`app::pid_shell::pid_backup_screen::pid_backup_screen_ui4_clear_cache_and_classic_panel_actions_respect_export_busy` 在 `pid_backup_screen.rs:391` 报 `no entry found for key`（界面绘制结果里找不到 `classic_panel` 按钮的位置）；在未含本批的导出线 `e9aeffcad` 上同样失败，属既有问题，待单独排查。
 - **仍未补跑**：全量库测试、9 个真实图纸测试、`fmtcheck` 与第 4 批合入后的量化审计（§67.3 导出线未完成项 1 仍有效）；第 4 批交接文件未写。
 - **推送**：经用户确认，只把 `fix/pid-export-geometry` 作为分支推到 `origin`，不合入 `main`；SPPID 真机验证仍待 `RES-06`。
+
+## 2026-12-18 · [#240 原始 DWG 全图集验证](https://github.com/happyrust/pid-cad/issues/240) · 仅盘点
+
+- 计划基线 main@077c14d62，独立分支 codex/phase1-full-set-validation。[专项计划](08-phase1-full-set-validation.md) 归入 #106，在 #195 独立追踪，等待 #193 实图通过和 #215 扩图结论。
+- 只读枚举与 SHA-256 清单共 475 项。原始 DWG 4 份，原始 PDF 1 份共 3 页。手绘 PID 94 份，配齐 94 对 Data / Meta XML。对照 DXF、PDF 各 94 份，与 PID 同名 84 组，另 10 组待核。4 个同名 DXF 为空。90 个非空对照 DXF 不能充当原图分母。
+- 尚未拆幅、转换、跑产品门禁或送测。执行时补候选版本、逐幅覆盖、先红后绿、首图无回退及六项检查读数。私有清单保留在授权环境。

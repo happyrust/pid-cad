@@ -9,6 +9,8 @@
 
 ---
 
+**2026-12-18 增补**　[#240 原始 DWG 全图集验证](https://github.com/happyrust/pid-cad/issues/240) 独立挂在 [#106](https://github.com/happyrust/pid-cad/issues/106)，列入 [#195](https://github.com/happyrust/pid-cad/issues/195)。计划基线 main@077c14d62，初盘 4 个原始 DWG、1 个原始 PDF 和 94 组手绘对照。待 #193 首图通过及 #215 明确允许扩图后，按[专项计划](08-phase1-full-set-validation.md)执行。
+
 ## 目录
 
 - [A. 阶段 0 基线与语料](#a-阶段-0-基线与语料)
