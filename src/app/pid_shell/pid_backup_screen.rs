@@ -318,6 +318,12 @@ fn pid_backup_screen_ui4_package_header_renders_oracle_sql_server_and_loose_pid_
 #[test]
 fn pid_backup_screen_ui4_clear_cache_and_classic_panel_actions_respect_export_busy() {
     let _one = crate::headless_ui_lock();
+    for theme in [PidTheme::Light, PidTheme::Dark] {
+        check_busy_actions(theme);
+    }
+}
+
+fn check_busy_actions(theme: PidTheme) {
     let scratch = temp_scratch("ui4-actions");
     let cache_dir = scratch.join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
@@ -335,6 +341,10 @@ fn pid_backup_screen_ui4_clear_cache_and_classic_panel_actions_respect_export_bu
     std::fs::write(&dummy_pid, b"not-polled").unwrap();
 
     let mut app = app_on_backup();
+    if app.pid_shell.theme != theme {
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    }
+    assert_eq!(app.pid_shell.theme, theme);
     pid_backup_browser::set_cache_folder(&mut app.pid_backup_browser, Some(cache_dir.clone()));
     app.pid_backup_browser.load = LoadState::Ready(Arc::new(BackupIndex {
         source: pkg_dir.clone(),
@@ -371,9 +381,30 @@ fn pid_backup_screen_ui4_clear_cache_and_classic_panel_actions_respect_export_bu
         .expect("pdf export starts");
     assert!(app.pid_backup_pdf.is_running());
 
-    let _ = app.update(AppMessage::PidShell(Message::Backup(
-        BackupMessage::ClearCache,
-    )));
+    let bounds = drawn(&app);
+    let mut right = 0.0;
+    for key in [
+        "switch_zip",
+        "switch_folder",
+        "clear_cache",
+        "classic_panel",
+    ] {
+        let rect = bounds[&format!("{SCREEN_BOUNDS_PREFIX}{key}")];
+        assert!(
+            rect.width > 0.0
+                && rect.height > 0.0
+                && rect.x >= right
+                && rect.x + rect.width <= WINDOW.width
+                && rect.y >= 0.0
+                && rect.y + rect.height <= WINDOW.height,
+            "{theme:?} busy header {key}: {rect:?}"
+        );
+        right = rect.x + rect.width;
+    }
+    click_at(
+        &mut app,
+        bounds[&format!("{SCREEN_BOUNDS_PREFIX}clear_cache")].center(),
+    );
     assert!(
         app.pid_shell
             .backup
