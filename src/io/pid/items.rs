@@ -73,7 +73,23 @@ impl SheetItems {
     /// with no item on any symbol, and the log says why.
     pub(super) fn read(path: &Path) -> Self {
         match load_publish_from_pid(path) {
-            Ok(drawing) => Self::of(&drawing.items, &drawing.representations),
+            Ok(drawing) => {
+                let mut items = Self::of(&drawing.items, &drawing.representations);
+                // The native publish reader builds names from smart labels.
+                // A generated drawing can also state ItemTag on its own symbol row.
+                if !items.by_graphic.is_empty() {
+                    if let Ok(pkg) = pid_parse::PidPackage::from_path(path) {
+                        if let Some(stream) = pkg.get_stream("/Unclustered Dynamic Attributes") {
+                            items.fill_stated_tags(
+                                &drawing.drawing_uid,
+                                &drawing.representations,
+                                &stream.data,
+                            );
+                        }
+                    }
+                }
+                items
+            }
             Err(error) => {
                 let why = match &error {
                     PidLoadError::NoDrawing => "it states no drawing number".to_string(),
@@ -84,6 +100,67 @@ impl SheetItems {
                     path.display()
                 );
                 Self::default()
+            }
+        }
+    }
+
+    fn fill_stated_tags(
+        &mut self,
+        drawing: &str,
+        representations: &[PidPublishRepresentation],
+        bytes: &[u8],
+    ) {
+        use pid_parse::parsers::{
+            attribute_rows::decode_attribute_row,
+            sheet_records::{parse_live_psm_header, SheetChain},
+        };
+        let expected: HashMap<_, _> = representations
+            .iter()
+            .map(|r| (r.graphic_oid, r.uid.as_str()))
+            .collect();
+        let mut tags: HashMap<u32, Option<String>> = HashMap::new();
+        for at in SheetChain::walk(bytes).starts {
+            let Some(header) = parse_live_psm_header(bytes, at) else {
+                continue;
+            };
+            if header.type_code != 0x89 {
+                continue;
+            }
+            let Some(row) = bytes
+                .get(
+                    header.body_start
+                        ..header
+                            .body_start
+                            .saturating_add(header.bytes_to_follow as usize),
+                )
+                .and_then(decode_attribute_row)
+            else {
+                continue;
+            };
+            if row.class != "P&IDAttributes" || row.text("DrawingItemType") != Some("Symbol") {
+                continue;
+            }
+            let Some(item) = self.by_graphic.get(&row.described) else {
+                continue;
+            };
+            let trusted = row.text("DrawingNo") == Some(drawing)
+                && row.text("ModelID") == Some(item.uid.as_str())
+                && row.text("DrawingID") == expected.get(&row.described).copied()
+                && row.text("ModelItemType") == Some(item.item_type.as_str());
+            let tag = row
+                .text("ItemTag")
+                .map(str::trim)
+                .filter(|v| trusted && !v.is_empty())
+                .map(str::to_owned);
+            tags.entry(row.described)
+                .and_modify(|v| *v = None)
+                .or_insert(tag);
+        }
+        for (oid, tag) in tags {
+            if let Some(item) = self.by_graphic.get_mut(&oid) {
+                if item.name.is_none() {
+                    item.name = tag;
+                }
             }
         }
     }

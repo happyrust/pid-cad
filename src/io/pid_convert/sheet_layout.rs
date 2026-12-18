@@ -917,6 +917,7 @@ impl Lettering {
 #[derive(Debug, Clone)]
 pub(super) struct PlacedLabel {
     pub spec: AddedTextSpec,
+    pub owner: Option<u32>,
     /// 照着写的那处原图文字；原图里没找到对应的字时为空。
     pub handle: Option<u64>,
     /// 原图里的位置：照着写的是那处字所在的点，否则是识别给的定位点。图纸单位。
@@ -938,7 +939,8 @@ pub(super) struct LabelWriter<'a> {
     /// 已经有符号照原图的字写过的位号。
     said: BTreeSet<String>,
     /// 原图里没有自己的字的位号和符号的定位点，等符号都过完再定写不写。
-    unlettered: Vec<(String, (f64, f64))>,
+    unlettered: Vec<(String, (f64, f64), Option<u32>)>,
+    owner: Option<u32>,
 }
 
 impl<'a> LabelWriter<'a> {
@@ -957,6 +959,7 @@ impl<'a> LabelWriter<'a> {
             labels: Vec::new(),
             said: BTreeSet::new(),
             unlettered: Vec::new(),
+            owner: None,
         }
     }
 
@@ -1001,6 +1004,7 @@ impl<'a> LabelWriter<'a> {
             .chain(letter.more.iter().map(|(text, at)| (text, *at)));
         for (text, at) in lines {
             self.labels.push(PlacedLabel {
+                owner: self.owner,
                 spec: AddedTextSpec {
                     preferred_oid: None,
                     text: text.clone(),
@@ -1052,6 +1056,18 @@ impl<'a> LabelWriter<'a> {
         (self.labels.len() - before, left_out)
     }
 
+    pub(super) fn owned_symbol_label(
+        &mut self,
+        oid: u32,
+        handles: &[u64],
+        label: Option<&str>,
+        at: (f64, f64),
+    ) {
+        self.owner = Some(oid);
+        self.symbol_label(handles, label, at);
+        self.owner = None;
+    }
+
     /// 一个符号的位号（或去向）文字。`handles` 是原图里属于它的实体：识别时配给它的位号文字，
     /// 和画它的那些实体（圆圈仪表的位号就写在圈里）；不是文字的不管。`at` 是符号的定位点。
     /// 原图里有这些字就照原图一处一处写；没有的按内容就近找；还找不到的留到 [`Self::finish`] 再定。
@@ -1077,7 +1093,7 @@ impl<'a> LabelWriter<'a> {
             self.said.insert(label.to_string());
             return;
         }
-        self.unlettered.push((label.to_string(), at));
+        self.unlettered.push((label.to_string(), at, self.owner));
     }
 
     /// 一条管线的线号，`at` 是识别时取的位置。原图上一处线号可以管好几段管线，这处字只写一次：
@@ -1091,6 +1107,7 @@ impl<'a> LabelWriter<'a> {
             return;
         }
         self.labels.push(PlacedLabel {
+            owner: self.owner,
             spec: AddedTextSpec {
                 preferred_oid: None,
                 text: text.to_string(),
@@ -1108,12 +1125,14 @@ impl<'a> LabelWriter<'a> {
     /// 写完。原图里没有自己的字的位号在这里定：阀门的位号是从旁边的仪表圆圈借来的，
     /// 圆圈的字已经照原图写了，就不再另写；哪个符号的字都没写过这个位号，才写在符号上方。
     pub(super) fn finish(mut self) -> Vec<PlacedLabel> {
-        for (label, at) in std::mem::take(&mut self.unlettered) {
+        for (label, at, owner) in std::mem::take(&mut self.unlettered) {
+            self.owner = owner;
             if self.said.contains(&label) {
                 continue;
             }
             let above = self.layout.map(at);
             self.labels.push(PlacedLabel {
+                owner: self.owner,
                 spec: AddedTextSpec {
                     preferred_oid: None,
                     text: label,

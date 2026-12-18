@@ -598,6 +598,26 @@ pub fn apply_increments_to_seed(
     increments: &PidWriteIncrements,
     sym_library_dir: Option<&Path>,
 ) -> Result<PidWriteStats, String> {
+    apply_with_labels(seed, increments, sym_library_dir, &[])
+}
+
+pub(crate) fn apply_with_labels(
+    seed: &mut PidPackage,
+    increments: &PidWriteIncrements,
+    sym_library_dir: Option<&Path>,
+    owners: &[Option<u32>],
+) -> Result<PidWriteStats, String> {
+    if !owners.is_empty() && owners.len() != increments.texts.len() {
+        return Err("label count does not match text count".into());
+    }
+    let symbols: BTreeSet<_> = increments
+        .symbols
+        .iter()
+        .filter_map(|sym| sym.preferred_oid)
+        .collect();
+    if owners.iter().flatten().any(|oid| !symbols.contains(oid)) {
+        return Err("label owner is not a symbol on this sheet".into());
+    }
     if let Some(ref duid) = increments.doc_uid {
         let plant = increments.plant_name.as_deref().unwrap_or("P01");
         stamp_seed_drawing_identity(seed, duid, plant, increments.template_name.as_deref())?;
@@ -732,7 +752,8 @@ pub fn apply_increments_to_seed(
         stats.polyline_oids.push(oid);
     }
 
-    for tx in &increments.texts {
+    let mut label_links = Vec::new();
+    for (i, tx) in increments.texts.iter().enumerate() {
         let oid = pool.alloc_oid(tx.preferred_oid)?;
         // 样式表读得出来，文字就引用段落样式；读不出来或者样式那一段满了，用调用方给的编号
         let style_index = match (text_styles.as_mut(), style_segment) {
@@ -743,12 +764,22 @@ pub fn apply_increments_to_seed(
                 .unwrap_or(tx.style_index),
             _ => tx.style_index,
         };
+        let mut parent = owner;
+        let listed = if let Some(symbol) = owners.get(i).copied().flatten() {
+            parent = pool.alloc_oid(None)?;
+            label_links.push((parent, symbol, oid));
+            parent
+        } else {
+            oid
+        };
+        // The sheet lists a label group as the top-level object. Its text
+        // participates in the display order through the parent reference.
         if let Some(table) = sheet_table.as_mut() {
-            table.add(oid, text_extent(tx, normal_height_mm), EntryPen::Word(0));
+            table.add(listed, text_extent(tx, normal_height_mm), EntryPen::Word(0));
         }
-        let rec = encode_igtextbox_record(
+        let mut rec = encode_igtextbox_record(
             oid,
-            owner,
+            parent,
             labels_layer,
             style_index,
             &tx.text,
@@ -761,6 +792,9 @@ pub fn apply_increments_to_seed(
                 anchor: tx.anchor,
             },
         )?;
+        if parent != owner {
+            rec[18..20].copy_from_slice(&0x10u16.to_le_bytes());
+        }
         sheet_appended.extend_from_slice(&rec);
         *layer_deltas.entry(labels_layer).or_default() += 1;
         stats.text_oids.push(oid);
@@ -858,6 +892,7 @@ pub fn apply_increments_to_seed(
         }
     }
 
+    let mut attr_rows = BTreeMap::new();
     for attr in &increments.attributes {
         if !pool.is_used(attr.described_graphic_oid) {
             return Err(format!(
@@ -870,8 +905,40 @@ pub fn apply_increments_to_seed(
         let mut fields = vec![
             ("ModelID", attr.model_uid.as_str()),
             ("DrawingID", attr.representation_uid.as_str()),
-            ("ModelItemType", attr.sppid_class.as_str()),
-            ("DrawingNo", attr.drawing_no.as_str()),
+            (
+                "DrawingItemType",
+                if matches!(
+                    attr.sppid_class.as_str(),
+                    "PIDPipingConnector" | "PIDSignalConnector"
+                ) {
+                    "Connector"
+                } else {
+                    "Symbol"
+                },
+            ),
+            (
+                "ModelItemType",
+                match attr.sppid_class.as_str() {
+                    "PIDPipingComponent" => "PipingComp",
+                    "PIDHeatTransferEquipment" => "Exchanger",
+                    "PIDMechanicalEquipment" => "Mechanical",
+                    "PIDProcessEquipment" => "EquipmentOther",
+                    "PIDNote" => "Note",
+                    "PIDBranchPoint" => "OPC",
+                    "PIDProcessVessel" => "Vessel",
+                    "PIDNozzle" => "Nozzle",
+                    "PIDPipingConnector" => "PipeRun",
+                    "PIDSignalConnector" => "SignalRun",
+                    "PIDInstrument" | "PIDInlineInstrument" | "PIDControlSystemFunction" => {
+                        "Instrument"
+                    }
+                    _ => attr.sppid_class.as_str(),
+                },
+            ),
+            (
+                "DrawingNo",
+                increments.doc_uid.as_deref().unwrap_or(&attr.drawing_no),
+            ),
         ];
         if let Some(ref tag) = attr.item_tag {
             if !tag.is_empty() {
@@ -891,8 +958,16 @@ pub fn apply_increments_to_seed(
             .push((row_oid, 190));
         incoming_forms.insert(attr.described_graphic_oid, 3);
         stats.attribute_row_oids.push(row_oid);
+        attr_rows.insert(attr.described_graphic_oid, row_oid);
     }
 
+    for (label, symbol, text) in label_links {
+        let row = *attr_rows
+            .get(&symbol)
+            .ok_or("symbol label is missing its attribute row")?;
+        let record = super::records::encode_label_record(label, owner, symbol, row, text);
+        sheet_appended.extend_from_slice(&record);
+    }
     if !sheet_appended.is_empty() {
         let new_sheet = append_to_chain_stream(
             seed.get_stream(&sheet_path).map(|s| s.data.as_slice()),
@@ -1408,6 +1483,21 @@ mod tests {
             Some("AABBCCDDEEFF00112233445566778899")
         );
         assert_eq!(row.text("ItemTag"), Some("BV0201501B"));
+        assert_eq!(row.text("DrawingItemType"), Some("Symbol"));
+        assert_eq!(row.text("ModelItemType"), Some("PipingComp"));
+        assert_eq!(row.text("DrawingNo"), inc.doc_uid.as_deref());
+        let raw = std::io::Cursor::new(&out_bytes);
+        let published =
+            pid_parse::publish::pid_load::load_publish_from_reader(raw, "SYNTH-01").unwrap();
+        assert!(published
+            .items
+            .iter()
+            .any(|i| i.class == Some("PIDPipingComponent")
+                && i.uid == "AABBCCDDEEFF00112233445566778899"));
+        assert!(published
+            .representations
+            .iter()
+            .any(|r| r.graphic_oid == 153 && r.uid == "99887766554433221100FFEEDDCCBBAA"));
     }
 
     #[test]

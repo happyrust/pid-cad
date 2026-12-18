@@ -2026,8 +2026,7 @@ pub fn save_author_document_to_dual(
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec,
-        PidWriteIncrements, SeedOidPool,
+        AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
@@ -2382,7 +2381,7 @@ pub fn save_author_document_to_dual(
                 scale: pose.scale,
                 style_ref: line_style_id,
             });
-            labels.symbol_label(&sd.lettered, sd.label.as_deref(), sd.at);
+            labels.owned_symbol_label(sd.graphic_oid, &sd.lettered, sd.label.as_deref(), sd.at);
             if let Some(item) = item_by_goid.get(&sd.graphic_oid) {
                 let rep_uid = rep_uid_map
                     .get(&(item.uid.clone(), sd.graphic_oid))
@@ -2465,7 +2464,12 @@ pub fn save_author_document_to_dual(
         inc.texts
             .extend(placed_labels.iter().map(|label| label.spec.clone()));
 
-        apply_increments_to_seed(seed_pkg, &inc, sym_dir.as_deref())?;
+        crate::io::pid_write::index::apply_with_labels(
+            seed_pkg,
+            &inc,
+            sym_dir.as_deref(),
+            &placed_labels.iter().map(|l| l.owner).collect::<Vec<_>>(),
+        )?;
         let raw_pid = PidWriter::write_to_bytes(seed_pkg, &WritePlan::default())
             .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
 

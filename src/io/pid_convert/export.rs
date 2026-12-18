@@ -1459,8 +1459,8 @@ pub fn convert_document_to_dual(
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec,
-        AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
+        AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec, AddedSymbolSpec, PidWriteIncrements,
+        SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
@@ -1556,7 +1556,8 @@ pub fn convert_document_to_dual(
             .chain(&sym.member_handles)
             .copied()
             .collect();
-        labels.symbol_label(
+        labels.owned_symbol_label(
+            ps.graphic_oid,
             &lettered,
             sym.tag.as_deref().or(sym.to_from_text.as_deref()),
             sym.at,
@@ -1693,7 +1694,12 @@ pub fn convert_document_to_dual(
     inc.texts
         .extend(labels.iter().map(|label| label.spec.clone()));
 
-    apply_increments_to_seed(&mut seed_pkg, &inc, sym_dir.as_deref())?;
+    crate::io::pid_write::index::apply_with_labels(
+        &mut seed_pkg,
+        &inc,
+        sym_dir.as_deref(),
+        &labels.iter().map(|l| l.owner).collect::<Vec<_>>(),
+    )?;
 
     let pid_bytes = PidWriter::write_to_bytes(&seed_pkg, &WritePlan::default())
         .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
