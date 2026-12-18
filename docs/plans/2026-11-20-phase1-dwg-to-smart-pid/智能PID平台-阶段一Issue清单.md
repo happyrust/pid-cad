@@ -9,7 +9,7 @@
 
 ---
 
-**2026-12-18 增补**　[#240 原始 DWG 全图集验证](https://github.com/happyrust/pid-cad/issues/240) 独立挂在 [#106](https://github.com/happyrust/pid-cad/issues/106)，列入 [#195](https://github.com/happyrust/pid-cad/issues/195)。计划基线 main@077c14d62，初盘 4 个原始 DWG、1 个原始 PDF 和 94 组手绘对照。按 #193 已通过项并行扩测，同级 SPPID 备份辅助核验导出。首轮3 份文件级检查通过且双轮一致，1 份因单图对象编号耗尽失败，详见[专项计划](08-phase1-full-set-validation.md)。
+**2026-12-18 增补**　[#240 原始 DWG 全图集验证](https://github.com/happyrust/pid-cad/issues/240) 独立挂在 [#106](https://github.com/happyrust/pid-cad/issues/106)，列入 [#195](https://github.com/happyrust/pid-cad/issues/195)。计划基线 main@077c14d62，初盘 4 个原始 DWG、1 个原始 PDF 和 94 组手绘对照。按 #193 已通过项并行扩测，同级 SPPID 备份辅助核验导出。分幅 104 个候选图幅，90 个满足文件检查，14 个有差异、跳过或失败，整文件 OID 问题与工程核对仍待处理，详见[专项计划](08-phase1-full-set-validation.md)。
 
 ## 目录
 
