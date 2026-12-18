@@ -224,7 +224,10 @@ pub use class_map::{
     BlockOverrideRule, BlockResolution, IgnoreReason, LegendClassMap, LegendMapRules, MappedBlock,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use delivery::check_sheet_names;
+pub use delivery::{
+    check_sheet_names, export_preview_bundle, export_selected_document, preflight_conversion_files,
+    save_authored_files, write_new_output, SheetReceipt,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::{
     convert_document_to_dual, convert_path_to_dir, export_author_document_to_dir,

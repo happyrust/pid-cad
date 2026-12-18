@@ -767,25 +767,17 @@ impl OpenCADStudio {
 
         let _ = crate::io::pid_convert::sync_author_after_edit(&mut self.tabs[i].scene.document);
         let fallback_seed = seed_opt
-            .or_else(|| std::env::var("OCS_PID_SEED_ZIP").ok())
+            .or_else(|| {
+                std::env::var("OCS_PID_SEED_ZIP")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| self.pid_source(i).map(|p| p.to_string_lossy().into_owned()));
         let doc_stem = target_pid
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let out_dir = target_pid
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        if let Err(err) = std::fs::create_dir_all(&out_dir) {
-            self.command_line.push_error(&format!(
-                "PIDSAVEPID: 无法创建目录 {}: {err}",
-                out_dir.display()
-            ));
-            return Some(Task::none());
-        }
-
         let opts = crate::io::pid_convert::ConvertOptions {
             seed_pid_path: fallback_seed,
             sym_library_dir: symdir_opt.or_else(|| std::env::var("OCS_PID_SYM_DIR").ok()),
@@ -812,17 +804,15 @@ impl OpenCADStudio {
             );
             return Some(Task::none());
         };
-        if let Err(err) = std::fs::write(&target_pid, pid_bytes) {
+        if let Err(err) = crate::io::pid_convert::save_authored_files(
+            &dual,
+            &target_pid,
+            self.pid_source(i).as_deref(),
+        ) {
             self.command_line
-                .push_error(&format!("PIDSAVEPID: 写入 .pid 失败：{err}"));
+                .push_error(&format!("PIDSAVEPID: 保存失败：{err}"));
             return Some(Task::none());
         }
-        let data_xml_path = out_dir.join(format!("{doc_stem}_Data.xml"));
-        let meta_xml_path = out_dir.join(format!("{doc_stem}_Meta.xml"));
-        let cov_path = out_dir.join(format!("{doc_stem}_Coverage.json"));
-        let _ = std::fs::write(&data_xml_path, &dual.publish.data_xml);
-        let _ = std::fs::write(&meta_xml_path, &dual.publish.meta_xml);
-        let _ = std::fs::write(&cov_path, &dual.publish.coverage_json);
 
         if self.tabs[i].current_path.as_deref() == Some(target_pid.as_path()) {
             self.tabs[i].dirty = false;
@@ -7627,6 +7617,83 @@ mod tests {
         assert!(xml_text.contains("GV-0201999"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue221_in_place_failure_preserves_all_files_and_dirty_state() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ocs221-save-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("SOURCE.pid");
+        let data = dir.join("SOURCE_Data.xml");
+        let meta = dir.join("SOURCE_Meta.xml");
+        let cov = dir.join("SOURCE_Coverage.json");
+        let original = make_synthetic_seed_pid_bytes();
+        fs::write(&source, &original).unwrap();
+        fs::write(&data, b"old data").unwrap();
+        fs::create_dir(&meta).unwrap();
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let _ = app.run_command_line("PIDPROMOTE");
+        let tab = app.active_tab;
+        app.tabs[tab].current_path = Some(source.clone());
+        app.tabs[tab].dirty = true;
+        let _ = app.run_command_line("PIDSAVEPID");
+        assert!(app.tabs[tab].dirty);
+        assert!(fs::read(&source).unwrap() == original);
+        assert_eq!(fs::read(&data).unwrap(), b"old data");
+        assert!(meta.is_dir() && !cov.exists());
+        fs::remove_dir(&meta).unwrap();
+        fs::write(&meta, b"old meta").unwrap();
+        fs::write(&cov, b"old coverage").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&meta)
+                .unwrap();
+            let _ = app.run_command_line("PIDSAVEPID");
+            assert!(app.tabs[tab].dirty);
+            assert!(fs::read(&source).unwrap() == original);
+            assert_eq!(fs::read(&data).unwrap(), b"old data");
+            assert_eq!(fs::read(&meta).unwrap(), b"old meta");
+            assert_eq!(fs::read(&cov).unwrap(), b"old coverage");
+        }
+        let _ = app.run_command_line("PIDSAVEPID");
+        assert!(!app.tabs[tab].dirty);
+        assert!(fs::read(&source).unwrap() != original);
+        let bytes = [&source, &data, &meta, &cov].map(|p| fs::read(p).unwrap());
+        crate::io::pid_convert::verify_published_xml_pair("SOURCE", "P01", &bytes[1], &bytes[2])
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes[3]).unwrap();
+        let copy = dir.join("COPY.pid");
+        fs::write(&copy, b"existing").unwrap();
+        let _ = app.run_command_line(&format!("PIDSAVEPID \"{}\"", copy.display()));
+        assert_eq!(fs::read(&copy).unwrap(), b"existing");
+        assert!(!dir.join("COPY_Data.xml").exists());
+        assert!([&source, &data, &meta, &cov].map(|p| fs::read(p).unwrap()) == bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue221_package_does_not_clear_previous_delivery() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("ocs221-pkg-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("drawings");
+        fs::create_dir(&dir).unwrap();
+        let existing = dir.join("saved.pid");
+        fs::write(&existing, b"keep me").unwrap();
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let _ = app.run_command_line(&format!("PIDPACKAGE \"{}\" ALLTABS VERIFY", root.display()));
+        assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

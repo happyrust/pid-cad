@@ -1,6 +1,32 @@
-//! Naming and delivery of drawing exports.
-use std::collections::BTreeMap;
+//! Publish one drawing at a time. All generation and verification happen in a
+//! private directory on the destination volume before any final name is used.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use document::Document;
+use sha2::{Digest, Sha256};
+
+use super::export::{
+    collect_input_drawings, convert_document_to_dual, verify_dual_bundle,
+    verify_published_xml_pair, ConvertOptions, ConvertSheetReport, DualConvertBundle,
+};
+use super::promote::save_author_document_to_dual;
+use crate::io::pid_publish::ExportBundle;
+
+#[derive(Debug)]
+pub struct SheetReceipt {
+    pub report: ConvertSheetReport,
+    pub files: Vec<PathBuf>,
+    /// Same order as `files`.
+    pub sha256: Vec<String>,
+    pub pid_written: bool,
+    pub pdf_written: bool,
+    pub strict_checked: bool,
+    pub plot_checked: bool,
+}
 
 fn check_stem(stem: &str) -> Result<(), String> {
     let base = stem
@@ -49,9 +75,395 @@ pub fn check_sheet_names(files: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn require_unused(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("无法检查输出路径 {}：{err}", path.display())),
+        Ok(_) => Err(format!("输出目标已存在，拒绝覆盖：{}", path.display())),
+    }
+}
+
+pub(super) fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn ensure_directory(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("无法创建输出目录 {}：{e}", path.display()))
+}
+
+/// Reject aliases between auxiliary CLI files (e.g. summary/index) and the
+/// drawing set before any action such as --save-dwg is performed.
+pub fn preflight_conversion_files(
+    input: &Path,
+    save_dwg: Option<&Path>,
+    out_dir: Option<&Path>,
+    opts: &ConvertOptions,
+    auxiliary: &[&Path],
+) -> Result<(), String> {
+    if opts.verify_plot_pdf && !opts.wants_dual_pid() {
+        return Err("出图校验需要指定 .pid 种子模板。".to_string());
+    }
+    let mut paths = BTreeSet::new();
+    let mut register = |path: &Path| -> Result<(), String> {
+        require_unused(path)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("无效路径：{}", path.display()))?;
+        let parent = parent_dir(path);
+        ensure_directory(parent)?;
+        let canonical = parent
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
+        if !paths.insert(canonical.join(name).to_string_lossy().to_lowercase()) {
+            return Err(format!("多个输出指向同一文件：{}", path.display()));
+        }
+        Ok(())
+    };
+    if let Some(dir) = out_dir {
+        let mut files = Vec::new();
+        if let Some(dwg) = save_dwg {
+            files.push(dwg.to_path_buf());
+        } else {
+            collect_input_drawings(input, &mut files)?;
+        }
+        check_sheet_names(&files)?;
+        for file in files {
+            for name in output_names(
+                sheet_stem(&file)?,
+                true,
+                opts.wants_dual_pid(),
+                opts.verify_plot_pdf,
+            ) {
+                register(&dir.join(name))?;
+            }
+        }
+    }
+    for path in save_dwg.into_iter().chain(auxiliary.iter().copied()) {
+        register(path)?;
+    }
+    Ok(())
+}
+
+pub(super) struct Stage(pub(super) PathBuf);
+
+impl Stage {
+    pub(super) fn new(dir: &Path) -> Result<Self, String> {
+        ensure_directory(dir)?;
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).map_err(|e| format!("无法生成暂存目录名：{e}"))?;
+        let path = dir.join(format!(".pid-stage-{:032x}", u128::from_le_bytes(entropy)));
+        fs::create_dir(&path).map_err(|e| format!("无法创建暂存目录 {}：{e}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        fs::File::create_new(self.0.join(name))
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+            .map_err(|e| format!("写入 {name} 失败：{e}"))
+    }
+
+    fn publish(&self, targets: &[PathBuf]) -> Result<(), String> {
+        self.publish_relative(targets, None)
+    }
+
+    pub(super) fn publish_relative(
+        &self,
+        targets: &[PathBuf],
+        root: Option<&Path>,
+    ) -> Result<(), String> {
+        for (i, target) in targets.iter().enumerate() {
+            let name = match root {
+                Some(root) => target.strip_prefix(root).expect("staged package path"),
+                None => Path::new(target.file_name().expect("validated output name")),
+            };
+            let src = self.0.join(name);
+            // The same no-clobber primitive as Save As. A destination can
+            // appear between the initial check and this operation.
+            if let Err(e) = crate::io::replace_save_file(&src, target, true) {
+                let mut err = format!("发布 {} 失败：{e}", target.display());
+                for published in targets[..i].iter().rev() {
+                    if let Err(e) = fs::remove_file(published) {
+                        err.push_str(&format!("，回滚 {} 失败：{e}", published.display()));
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// For independent CLI outputs such as a summary or drawing index. Preserve
+/// the extension so the format-selecting writer sees its real destination.
+pub fn write_new_output(
+    path: &Path,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    require_unused(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("无效路径：{}", path.display()))?;
+    let stage = Stage::new(parent_dir(path))?;
+    write(&stage.0.join(name))?;
+    stage.publish(&[path.to_owned()])
+}
+
+/// Current-tab saves can replace only the known set. Move originals aside
+/// on this volume and restore them on any placement failure. A failed
+/// restore must leave the backup available, outside the stage's Drop guard.
+fn save_current(stage: &Stage, targets: &[PathBuf]) -> Result<(), String> {
+    let mut originals = Vec::new();
+    for target in targets {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.is_file() && !meta.permissions().readonly() => originals.push(target),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(format!("无法安全更新 {}，原文件未修改。", target.display())),
+        }
+    }
+    let backup = Stage::new(parent_dir(&targets[0]))?;
+    let mut moved = Vec::new();
+    let result = (|| {
+        for path in originals {
+            let saved = backup.0.join(path.file_name().expect("current file"));
+            crate::io::replace_save_file(path, &saved, true)
+                .map_err(|e| format!("无法备份 {}：{e}", path.display()))?;
+            moved.push((path, saved));
+        }
+        stage.publish(targets)
+    })();
+    if let Err(mut err) = result {
+        let mut retained = false;
+        for (path, saved) in moved.into_iter().rev() {
+            if let Err(e) = crate::io::replace_save_file(&saved, path, true) {
+                err.push_str(&format!("，恢复失败，备份保留在 {}：{e}", saved.display()));
+                retained = true;
+            }
+        }
+        if retained {
+            std::mem::forget(backup);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Stage the selected PID plus all three companion files as one unit.
+/// Only a save to the current tab's own PID may update an existing set.
+pub fn save_authored_files(
+    dual: &DualConvertBundle,
+    target: &Path,
+    current: Option<&Path>,
+) -> Result<(), String> {
+    let stem = sheet_stem(target)?;
+    if !target
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("pid"))
+    {
+        return Err("目标文件的扩展名须为 .pid。".to_owned());
+    }
+    let pid = dual.pid_bytes.as_ref().ok_or("缺少智能图纸或种子模板。")?;
+    let dir = parent_dir(target);
+    let targets = [
+        target.to_path_buf(),
+        dir.join(format!("{stem}_Data.xml")),
+        dir.join(format!("{stem}_Meta.xml")),
+        dir.join(format!("{stem}_Coverage.json")),
+    ];
+    let updating = current == Some(target);
+    if !updating {
+        for path in &targets {
+            require_unused(path)?;
+        }
+    }
+    verify_published_xml_pair(
+        stem,
+        &dual.report.plant,
+        &dual.publish.data_xml,
+        &dual.publish.meta_xml,
+    )?;
+    if !dual
+        .report
+        .pid_verification
+        .as_ref()
+        .is_some_and(|v| v.is_cross_file_and_a_valid())
+    {
+        return Err("智能图纸重读校验失败。".to_owned());
+    }
+    let stage = Stage::new(dir)?;
+    stage.write(
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("文件名无效")?,
+        pid,
+    )?;
+    write_xml_pair(&stage, stem, &dual.publish)?;
+    stage.write(
+        &format!("{stem}_Coverage.json"),
+        dual.publish.coverage_json.as_bytes(),
+    )?;
+    if updating {
+        save_current(&stage, &targets)
+    } else {
+        stage.publish(&targets)
+    }
+}
+
+fn output_names(stem: &str, xml: bool, pid: bool, pdf: bool) -> Vec<String> {
+    let mut names = Vec::with_capacity(5);
+    if xml {
+        names.extend([format!("{stem}_Data.xml"), format!("{stem}_Meta.xml")]);
+    }
+    if pid {
+        names.push(format!("{stem}.pid"));
+    }
+    if pdf {
+        names.push(format!("{stem}.pidplot.pdf"));
+    }
+    names.push(format!("{stem}_Coverage.json"));
+    names
+}
+
+fn checked_targets(out_dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
+    names
+        .iter()
+        .map(|name| {
+            let path = out_dir.join(name);
+            require_unused(&path)?;
+            Ok(path)
+        })
+        .collect()
+}
+
+fn write_xml_pair(stage: &Stage, stem: &str, bundle: &ExportBundle) -> Result<(), String> {
+    stage.write(&format!("{stem}_Data.xml"), &bundle.data_xml)?;
+    stage.write(&format!("{stem}_Meta.xml"), &bundle.meta_xml)
+}
+
+pub fn export_preview_bundle(
+    bundle: &ExportBundle,
+    stem: &str,
+    out_dir: &Path,
+    plant: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    check_stem(stem)?;
+    let targets = checked_targets(out_dir, &output_names(stem, true, false, false))?;
+    verify_published_xml_pair(stem, plant, &bundle.data_xml, &bundle.meta_xml)?;
+    let stage = Stage::new(out_dir)?;
+    write_xml_pair(&stage, stem, bundle)?;
+    stage.write(
+        &format!("{stem}_Coverage.json"),
+        format!("{}\n", bundle.coverage_json).as_bytes(),
+    )?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消批量转换".to_string());
+    }
+    stage.publish(&targets)
+}
+
+pub fn export_selected_document(
+    doc: &Document,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    authored: bool,
+    write_xml: bool,
+    verify_ab: bool,
+) -> Result<SheetReceipt, String> {
+    check_stem(stem)?;
+    if !opts.wants_dual_pid() && (opts.verify_plot_pdf || !write_xml) {
+        return Err("请勾选 XML 或选择种子模板导出 .pid，出图需要 .pid。".to_string());
+    }
+    let dual = if authored {
+        save_author_document_to_dual(doc, stem, opts)?
+    } else {
+        convert_document_to_dual(doc, stem, opts)?
+    };
+    publish_sheet(dual, stem, out_dir, opts, write_xml, verify_ab)
+}
+
+pub(super) fn publish_sheet(
+    mut dual: DualConvertBundle,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    write_xml: bool,
+    verify_ab: bool,
+) -> Result<SheetReceipt, String> {
+    check_stem(stem)?;
+    let pid_written = dual.pid_bytes.is_some();
+    let pdf_written = opts.verify_plot_pdf;
+    if !pid_written && (opts.wants_dual_pid() || pdf_written || !write_xml) {
+        return Err("未生成所需的 .pid，无法完成本次导出。".to_owned());
+    }
+    let names = output_names(stem, write_xml, pid_written, pdf_written);
+    let files = checked_targets(out_dir, &names)?;
+    let bundle = &dual.publish;
+    verify_published_xml_pair(stem, &opts.plant, &bundle.data_xml, &bundle.meta_xml)?;
+    let stage = Stage::new(out_dir)?;
+    if write_xml {
+        write_xml_pair(&stage, stem, bundle)?;
+    }
+    let plot_checked = pid_written && (pdf_written || verify_ab);
+    if let Some(raw) = &dual.pid_bytes {
+        stage.write(&format!("{stem}.pid"), raw)?;
+        if plot_checked {
+            let result = verify_dual_bundle(
+                &dual.report.doc_uid,
+                &bundle.data_xml,
+                raw,
+                Some(&stage.0),
+                stem,
+            )
+            .map_err(|e| format!("出图校验失败：{e}"))?;
+            if !result.is_cross_file_and_a_valid() || !result.is_b_plot_valid() {
+                return Err(format!("{stem} 出图校验失败：{result:?}"));
+            }
+            dual.report.pid_verification = Some(result);
+        } else if !dual
+            .report
+            .pid_verification
+            .as_ref()
+            .is_some_and(|r| r.is_cross_file_and_a_valid())
+        {
+            return Err(format!("{stem} 的 .pid 重读校验失败。"));
+        }
+    }
+    let mut coverage = serde_json::to_vec_pretty(&dual.report).map_err(|e| e.to_string())?;
+    coverage.push(b'\n');
+    stage.write(&format!("{stem}_Coverage.json"), &coverage)?;
+    let mut sha256 = Vec::with_capacity(names.len());
+    for name in &names {
+        let bytes =
+            fs::read(stage.0.join(name)).map_err(|e| format!("读取暂存文件 {name} 失败：{e}"))?;
+        sha256.push(format!("{:x}", Sha256::digest(&bytes)));
+    }
+    stage.publish(&files)?;
+    Ok(SheetReceipt {
+        report: dual.report,
+        files,
+        sha256,
+        pid_written,
+        pdf_written,
+        strict_checked: true,
+        plot_checked,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn reject_cross_directory_duplicate_case_and_format_before_writing() {
         for second in ["other/SHEET.dxf", "in/SHEET.dwg", "in/sheet.dxf"] {
@@ -73,5 +485,77 @@ mod tests {
         ] {
             assert!(check_stem(stem).is_err());
         }
+    }
+    #[test]
+    fn conflicting_auxiliary_files_and_occupied_targets_are_rejected() {
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let dir = &root.0;
+        let source = dir.join("SHEET.dxf");
+        fs::write(&source, b"input").unwrap();
+        let opts = ConvertOptions::default();
+        let check =
+            |files: &[&Path]| preflight_conversion_files(&source, None, Some(dir), &opts, files);
+        let summary = dir.join("summary.json");
+        assert!(check(&[&summary, &dir.join("./SUMMARY.json")]).is_err());
+        assert!(check(&[&dir.join("SHEET_Data.xml")]).is_err());
+        assert!(check(&[&source]).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"input");
+        assert!(check(&[&summary]).is_ok());
+        fs::create_dir(&summary).unwrap();
+        assert!(check(&[&summary]).is_err());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn issue221_rollback_restores_replaced_files_after_late_error() {
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let files = [root.0.join("a.pid"), root.0.join("a_Meta.xml")];
+        for path in &files {
+            fs::write(path, b"old").unwrap();
+        }
+        {
+            let partial = Stage::new(&root.0).unwrap();
+            partial.write("a.pid", b"new").unwrap();
+            // No staged Meta. Its placement fails after the PID has moved.
+            assert!(save_current(&partial, &files).is_err());
+        }
+        for path in &files {
+            assert_eq!(fs::read(path).unwrap(), b"old");
+        }
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn late_conflict_rolls_back_only_new_files_and_owns_no_old_files() {
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let dir = &root.0;
+        let targets = checked_targets(dir, &output_names("A", true, false, false)).unwrap();
+        {
+            let stage = Stage::new(dir).unwrap();
+            for path in &targets {
+                fs::write(stage.0.join(path.file_name().unwrap()), b"new").unwrap();
+            }
+            fs::write(&targets[1], b"other writer").unwrap();
+            assert!(stage.publish(&targets).is_err());
+        }
+        assert!(!targets[0].exists());
+        assert!(!targets[2].exists());
+        assert_eq!(fs::read(&targets[1]).unwrap(), b"other writer");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_auxiliary_writer_leaves_no_file_and_cannot_replace_an_existing_one() {
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let output = root.0.join("summary.json");
+        assert!(write_new_output(&output, |tmp| {
+            fs::write(tmp, b"partial").unwrap();
+            Err("injected error".to_string())
+        })
+        .is_err());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+        fs::write(&output, b"old").unwrap();
+        assert!(write_new_output(&output, |_| panic!("occupied output")).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"old");
     }
 }

@@ -590,6 +590,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     bc.recent_batches.retain(|r| r.files != rec.files);
                     bc.recent_batches.insert(0, rec);
                     bc.recent_batches.truncate(6);
+                    for row in &rows {
+                        if let Some(err) = &row.error {
+                            app.command_line
+                                .push_error(&format!("{} · {err}", row.path.display()));
+                        }
+                    }
                     bc.results = rows;
                     bc.facet = BatchFacet::All;
                     app.command_line
@@ -849,18 +855,26 @@ fn run_batch_recognition(
         let (fallback_count, pipe_runs, strict_ok, err_msg) =
             match convert_document_to_publish(&doc, &stem, &opts) {
                 Ok((bundle, report)) => {
-                    if let Some(ref dir) = out_dir {
-                        let _ = std::fs::write(dir.join(format!("{stem}_Data.xml")), &bundle.data_xml);
-                        let _ = std::fs::write(dir.join(format!("{stem}_Meta.xml")), &bundle.meta_xml);
-                        let _ = std::fs::write(
-                            dir.join(format!("{stem}_Coverage.json")),
-                            format!("{}\n", bundle.coverage_json),
-                        );
-                    }
+                    let checked = if let Some(ref dir) = out_dir {
+                        crate::io::pid_convert::export_preview_bundle(
+                            &bundle,
+                            &stem,
+                            dir,
+                            &opts.plant,
+                            &std::sync::atomic::AtomicBool::new(false),
+                        )
+                    } else {
+                        crate::io::pid_convert::verify_published_xml_pair(
+                            &stem,
+                            &opts.plant,
+                            &bundle.data_xml,
+                            &bundle.meta_xml,
+                        )
+                    };
                     let fb = report.variant_resolution.class_default_fallback
                         + report.variant_resolution.unmapped_class_variant;
                     let runs = report.piping_synthesis.piping_connectors;
-                    (fb, runs, true, None)
+                    (fb, runs, checked.is_ok(), checked.err())
                 }
                 Err(e) => (0, rec.pipe_segments.len(), false, Some(e)),
             };
