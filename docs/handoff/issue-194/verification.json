@@ -1,0 +1,33 @@
+{
+  "separate_diameter_controls": [
+    "parent edit False PIDSETPROP: 属性 公称直径 没有设置。",
+    "segment edit False PIDSETPROP: 属性 公称直径 没有设置。",
+    "Inherited line, segment, owner and fitting are unchanged",
+    "Manual run override retained; unrelated run still editable"
+  ],
+  "public_commit": "94dc348082b4fe8b071d06ed48bfbdaa44e40c56",
+  "candidate": "isolated R2, not merged",
+  "native_catalog_count_added": 0,
+  "profiles": "opt-in, synthetic test line and two points only; 0 degrees; millimeter host with identical 2-inch specification",
+  "compiler": "rustc 1.100.1, public dependency cache; command surface --serve on Linux x86_64",
+  "application_and_reader_sha256": {
+    "candidate": "0499474dc14571d46691fa03d3d8a40b34973f80900824caba869fb1eef1e4d4",
+    "old_application": "b052ca98f4c71954e8b819a1590389dc3f513bcbeb7bc282512112436e635a86",
+    "old_reader": "fa6b81fd0330619521a2b05d3642aee91bfefb91801c90e8f9831444b78cdcac"
+  },
+  "positive_scenarios": 14,
+  "negative_scenarios": 44,
+  "unchanged_baseline_comparisons": 2,
+  "cross_read": [
+    "verified 7 format DXF only files 14 endpoints 36",
+    "verified 7 format DXF + DWG files 28 endpoints 72"
+  ],
+  "source_patch": "96320d3ffaced4fd7c9415c759a4f5db9f2bfa45aa2793e057f7f24519687115",
+  "gaps": [
+    "real native item absent",
+    "no Windows GUI validation",
+    "no approval of diameter outside active test profile",
+    "no other item approved",
+    "not a deployment or default switch"
+  ]
+}

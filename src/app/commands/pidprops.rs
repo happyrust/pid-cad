@@ -239,6 +239,20 @@ impl OpenCADStudio {
         if changed.is_empty() {
             return true;
         }
+        if key.as_deref() == Some("公称直径")
+            && super::pidpipe::inline_mm::diameter_conflict(
+                &self.tabs[i].scene.document,
+                &self.pid_symbols,
+                &changed,
+                value,
+            )
+        {
+            self.command_line.push_error_coded(
+                "INLINE_DIAMETER_LOCKED",
+                "管段上已有定规格阀门，不能单独改变公称直径。",
+            );
+            return false;
+        }
         self.push_undo_snapshot(i, "PIDPROP");
         let document = &mut self.tabs[i].scene.document;
         for (handle, mut author) in changed.iter().cloned() {

@@ -17,6 +17,7 @@
 //! 建实体、写 `PID_AUTHOR`、维护 `PID_AUTHOR_TOPOLOGY` 都需要 `&mut Document`，
 //! 而 `CadCommand` 没有文档访问权。
 
+pub(super) mod inline_mm;
 use super::pidpalette::{resolve_symbol_for_batch, sync_pid_tag_attribute};
 use super::*;
 use crate::command::{CadCommand, CmdResult, InputKind};
@@ -202,6 +203,7 @@ pub struct PidFittingCommand {
     /// 符号类型映射的原始类型编码（`VALVE_GATE`），仅作记录。
     #[cfg_attr(not(test), allow(dead_code))]
     type_code: String,
+    preview: Vec<crate::scene::WireModel>,
     /// 拾取到的落点。
     point: Option<DVec3>,
 }
@@ -213,6 +215,7 @@ impl PidFittingCommand {
             block,
             symbol_id,
             type_code,
+            preview: Vec::new(),
             point: None,
         }
     }
@@ -225,8 +228,22 @@ impl PidFittingCommand {
 }
 
 impl CadCommand for PidFittingCommand {
+    fn on_preview_wires(&mut self, pt: DVec3) -> Vec<crate::scene::WireModel> {
+        if !pt.is_finite() {
+            return Vec::new();
+        }
+        self.preview
+            .iter()
+            .map(|wire| wire.mapped(|p| p + pt))
+            .collect()
+    }
+
     fn name(&self) -> &'static str {
         "PIDFITTING"
+    }
+
+    fn tool_line(&self) -> Option<String> {
+        Some(format!("PIDFITTING {}", self.block))
     }
 
     fn prompt(&self) -> String {
@@ -572,9 +589,24 @@ impl OpenCADStudio {
         }
         let point = DVec3::new(request.point[0], request.point[1], request.point[2]);
         let mut table = TopologyTable::load(&self.tabs[i].scene.document);
-        table.prune(&self.tabs[i].scene.document);
-
+        let pruned = table.prune(&self.tabs[i].scene.document);
+        let profile = self.pid_symbols.inline_mm(&request.block);
+        if profile.is_some() && (self.read_only || self.collab.readonly) {
+            self.command_line
+                .push_error_coded("INLINE_READ_ONLY", "只读图纸无法放置阀门。");
+            return None;
+        }
+        if profile.is_some() && pruned != 0 {
+            self.command_line
+                .push_error_coded("INLINE_HOST", "管路记录不完整，未修改图纸。");
+            return None;
+        }
         let Some(hit) = find_segment_at(&table, point) else {
+            if profile.is_some() {
+                self.command_line
+                    .push_error_coded("INLINE_NO_HOST", "PIDFITTING: 未命中可用管段。");
+                return None;
+            }
             return Some("PIDFITTING: 落点不在任何管段上。".to_string());
         };
         let Some(segment) = table.segment_by_handle(hit.segment).cloned() else {
@@ -583,14 +615,41 @@ impl OpenCADStudio {
         let run_tag = segment.run_tag.clone();
 
         // 管件实体：符号块必须先定义。
-        let Some(symbol) = resolve_symbol_for_batch(&self.pid_symbols, &request.symbol) else {
+        let lookup = if profile.is_some() {
+            &request.block
+        } else {
+            &request.symbol
+        };
+        let Some(symbol) = resolve_symbol_for_batch(&self.pid_symbols, lookup) else {
             return Some(format!("PIDFITTING: 未知符号 \"{}\"", request.symbol));
         };
-        if !self.tabs[i]
-            .scene
-            .document
-            .block_records
-            .contains(&symbol.block)
+        // Exact geometry is decided without touching the drawing or undo stack.
+        let exact = if let Some(spec) = profile {
+            match inline_mm::plan(
+                &self.tabs[i].scene.document,
+                &self.pid_symbols,
+                &table,
+                &segment,
+                &symbol,
+                spec,
+                point,
+            ) {
+                Ok(plan) => Some(plan),
+                Err(code) => {
+                    self.command_line
+                        .push_error_coded(code, &format!("PIDFITTING: {code}，未修改图纸。"));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        if exact.is_none()
+            && !self.tabs[i]
+                .scene
+                .document
+                .block_records
+                .contains(&symbol.block)
         {
             self.pid_symbols.instantiate(&mut self.tabs[i].scene);
         }
@@ -603,20 +662,32 @@ impl OpenCADStudio {
                 .next(&symbol.author_type, &std::collections::BTreeMap::new())
                 .unwrap_or_else(|_| TagView::empty())
         } else {
-            TagView::new(
-                run_tag.clone(),
-                "auto",
-                "ok",
-            )
+            TagView::new(run_tag.clone(), "auto", "ok")
         };
 
+        let rotation = profile.map_or(0., |spec| spec.rotation());
         self.push_undo_snapshot(i, "PIDFITTING");
+        if let Some(plan) = exact.as_ref() {
+            if !self.tabs[i]
+                .scene
+                .document
+                .block_records
+                .contains(&symbol.block)
+            {
+                self.tabs[i].scene.define_block_raw(
+                    &symbol.block,
+                    document::types::Vector3::ZERO,
+                    plan.block.clone(),
+                );
+            }
+        }
         let fitting_entity = document::EntityType::Insert(
             document::entities::Insert::new(
                 symbol.block.clone(),
                 document::types::Vector3::new(point.x, point.y, point.z),
             )
-            .with_uniform_scale(symbol.scale),
+            .with_uniform_scale(symbol.scale)
+            .with_rotation(rotation),
         );
         let fitting_handle = self.tabs[i].scene.add_entity(fitting_entity);
 
@@ -638,7 +709,9 @@ impl OpenCADStudio {
                 .map(|run| run.handle.clone())
                 .unwrap_or_default(),
             topology: ROLE_FITTING.to_string(),
-            props: "{}".to_string(),
+            props: exact
+                .as_ref()
+                .map_or_else(|| "{}".to_string(), |p| p.props.clone()),
             ..PidAuthor::default()
         }
         .store(&mut self.tabs[i].scene.document, fitting_handle);
@@ -646,7 +719,7 @@ impl OpenCADStudio {
         // 拆分：原管段 handle 作为第一段，新建实体作为第二段。
         let mut fitting_ports: std::collections::BTreeMap<String, Option<String>> =
             std::collections::BTreeMap::new();
-        let at_endpoint = point_is_endpoint(&segment, point);
+        let at_endpoint = exact.is_none() && point_is_endpoint(&segment, point);
         if at_endpoint {
             // 端点插管件不拆分（`VAL-PIPE-018`）：只绑一个端口。
             let segment_handle = parse_handle(&segment.handle).unwrap_or(document::Handle::NULL);
@@ -664,13 +737,22 @@ impl OpenCADStudio {
             // 阀门两侧的内侧端点收在**端口坐标**上，不是落点本身：
             // `VAL-PIPE-016` 要求 `end_A.x < start_B.x`，中间那段宽度就是
             // 阀门外形（闸阀两个端口各在 ±14）。
-            let (inner_a, inner_b) = fitting_port_points(
-                &self.pid_symbols,
-                &symbol.block,
-                symbol.scale,
-                point,
-                segment.start.point,
-            );
+            let (inner_a, inner_b, names) = if let Some(plan) = exact.as_ref() {
+                (
+                    plan.first,
+                    plan.second,
+                    [plan.names[0].as_str(), plan.names[1].as_str()],
+                )
+            } else {
+                let (a, b) = fitting_port_points(
+                    &self.pid_symbols,
+                    &symbol.block,
+                    symbol.scale,
+                    point,
+                    segment.start.point,
+                );
+                (a, b, VALVE_PORT_NAMES)
+            };
 
             let second = self.tabs[i].scene.add_entity(document::EntityType::Line(
                 document::entities::Line::from_points(
@@ -695,18 +777,18 @@ impl OpenCADStudio {
             }
             .store(&mut self.tabs[i].scene.document, second);
 
-            fitting_ports.insert(VALVE_PORT_NAMES[0].to_string(), Some(handle_text(first_handle)));
-            fitting_ports.insert(VALVE_PORT_NAMES[1].to_string(), Some(handle_text(second)));
+            fitting_ports.insert(names[0].to_string(), Some(handle_text(first_handle)));
+            fitting_ports.insert(names[1].to_string(), Some(handle_text(second)));
 
             // 第一段：起点不动，终点收在端口 1 上并指向它。
             if let Some(first) = table.segment_by_handle_mut(first_handle) {
-                first.end = SegmentEnd::joined(inner_a, fitting_handle, VALVE_PORT_NAMES[0]);
+                first.end = SegmentEnd::joined(inner_a, fitting_handle, names[0]);
             }
             // 第二段：起点指向端口 2，终点保持原管段终点。
             table.append_segment(
                 &run_tag,
                 second,
-                SegmentEnd::joined(inner_b, fitting_handle, VALVE_PORT_NAMES[1]),
+                SegmentEnd::joined(inner_b, fitting_handle, names[1]),
                 segment.end.clone(),
             );
             hand_over_far_end(&mut table, &segment, second);
@@ -1167,13 +1249,28 @@ impl OpenCADStudio {
                 );
                 return Some(Task::none());
             };
-            let symbol_id = symbol
-                .block
-                .strip_prefix(crate::pid::symbols::BLOCK_PREFIX)
-                .and_then(|rest| rest.split_once('_'))
-                .map(|(_, id)| id.to_string())
-                .unwrap_or_else(|| name.to_string());
-            let command = PidFittingCommand::new(symbol.block, symbol_id, symbol.type_code);
+            if self.pid_symbols.inline_mm(&symbol.block).is_some() && words.next().is_some() {
+                self.command_line
+                    .push_error_coded("INLINE_ARGUMENT", "PIDFITTING: 不接受额外参数。");
+                return Some(Task::none());
+            }
+            let symbol_id = self.pid_symbols.symbol(&symbol.block)?.id.clone();
+            let mut command = PidFittingCommand::new(symbol.block, symbol_id, symbol.type_code);
+            if let Some(spec) = self.pid_symbols.inline_mm(&command.block) {
+                if self.read_only || self.collab.readonly {
+                    self.command_line
+                        .push_error_coded("INLINE_READ_ONLY", "只读图纸无法放置阀门。");
+                    return Some(Task::none());
+                }
+                let def = self.pid_symbols.symbol(&command.block)?;
+                let rotation = glam::DQuat::from_rotation_z(spec.rotation());
+                command.preview = self.tabs[i]
+                    .scene
+                    .wires_for_entities(&spec.block_entities(def))
+                    .iter()
+                    .map(|wire| wire.mapped(|p| rotation * p))
+                    .collect();
+            }
             let prompt = command.prompt();
             self.reset_command_start_state(i);
             self.command_line.push_info(&prompt);
