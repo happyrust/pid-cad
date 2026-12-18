@@ -1093,6 +1093,45 @@ impl<'a> LabelWriter<'a> {
             self.said.insert(label.to_string());
             return;
         }
+        // An actuator may borrow the two rows in an adjacent bubble. Only
+        // suppress the synthetic tag when exactly one local pair explains it.
+        if let Some((prefix, number)) = label.split_once('-') {
+            let mut pairs = Vec::new();
+            for upper in lettering.letters.iter().filter(|l| {
+                l.value == prefix
+                    && self.legible(l)
+                    && l.within.is_none()
+                    && !self.lettered.contains(&l.handle)
+            }) {
+                let h = upper.height;
+                if h <= 0.
+                    || (upper.at.0 - at.0).hypot(upper.at.1 - at.1) > 6. * h
+                    || upper.rotation.abs() > 0.02
+                {
+                    continue;
+                }
+                for lower in lettering.letters.iter().filter(|l| {
+                    l.value == number
+                        && self.legible(l)
+                        && l.within.is_none()
+                        && !self.lettered.contains(&l.handle)
+                }) {
+                    if (upper.at.0 - lower.at.0).abs() <= 2. * h
+                        && (0.6 * h..=2.5 * h).contains(&(upper.at.1 - lower.at.1))
+                        && lower.rotation.abs() <= 0.02
+                        && (lower.height - h).abs() <= 0.3 * h
+                    {
+                        pairs.push((upper, lower));
+                    }
+                }
+            }
+            if let [(upper, lower)] = pairs.as_slice() {
+                self.as_drawn(upper);
+                self.as_drawn(lower);
+                self.said.insert(label.to_owned());
+                return;
+            }
+        }
         self.unlettered.push((label.to_string(), at, self.owner));
     }
 
@@ -1886,6 +1925,33 @@ pub(super) mod tests {
     /// 位号照原图的字写：两行拼成的位号一行一处，各在原图的位置上；两个符号共用的字只写一次；
     /// 位号是借来的、那处字已经写过的不另写；原图里哪儿都没有的位号写在符号上方。
     /// 线号按内容找原图里最近的那处字，一处字管几段管线也只写一次。
+    #[test]
+    fn split_tag_next_to_an_actuator_does_not_create_a_second_overlapping_label() {
+        use document::entities::Text;
+        use document::types::Vector3;
+        let mut doc = Document::new();
+        for (label, x, y) in [("ESDV", 54., 54.), ("102A", 54., 51.5), ("102A", 90., 51.)] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(label, Vector3::new(x, y, 0.)).with_height(2.),
+            ))
+            .unwrap();
+        }
+        let lettering = Lettering::of(&doc);
+        let paper = SourcePaper::of(&doc);
+        let layout = SheetLayout::new(&paper, (420., 297.));
+        let mut writer = LabelWriter::new(&lettering, &layout, (420., 297.), 1);
+        writer.symbol_label(&[], Some("ESDV-102A"), (60., 54.));
+        let actual = writer.finish();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|s| s.spec.text.as_str())
+                .collect::<Vec<_>>(),
+            ["ESDV", "102A"]
+        );
+        assert!(actual.iter().all(|s| s.handle.is_some()));
+    }
+
     #[test]
     fn labels_are_written_where_and_as_the_drawing_letters_them() {
         use document::entities::Text;
