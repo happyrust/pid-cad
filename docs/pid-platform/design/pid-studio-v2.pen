@@ -7980,7 +7980,7 @@
                               "id": "s02_080t",
                               "name": "Text",
                               "fill": "$text-secondary",
-                              "content": "210 符号 · 18 管口 · 8 待定",
+                              "content": "210 符号 · 18 管口",
                               "fontFamily": "$font-mono",
                               "fontSize": 12,
                               "fontWeight": "normal"
@@ -8680,6 +8680,13 @@
         "v2cN1T": {
           "fill": "$text-primary",
           "fontWeight": "600"
+        },
+        "v2c_preflight_dot": {
+          "fill": "$amber"
+        },
+        "v2c_preflight_text": {
+          "content": "8 张图纸待处理",
+          "fill": "$amber"
         }
       },
       "reusable": true
@@ -10461,7 +10468,7 @@
                           "id": "s03_051t",
                           "name": "K",
                           "fill": "$text-muted",
-                          "content": "A 采纳 · R 退回图形 · N 下一项",
+                          "content": "A 采纳 · R 驳回 · D 消重 · N 下一条",
                           "fontFamily": "$font-mono",
                           "fontSize": 10,
                           "fontWeight": "normal"
@@ -10746,7 +10753,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 0,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid-major"
                     },
@@ -10756,7 +10763,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 40,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10766,7 +10773,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 80,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10776,7 +10783,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 120,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10786,7 +10793,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 160,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10796,7 +10803,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 200,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid-major"
                     },
@@ -10806,7 +10813,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 240,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10816,7 +10823,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 280,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10826,7 +10833,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 320,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10836,7 +10843,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 360,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10846,7 +10853,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 400,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid-major"
                     },
@@ -10856,7 +10863,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 440,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10866,7 +10873,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 480,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10876,7 +10883,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 520,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10886,7 +10893,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 560,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10896,7 +10903,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 600,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid-major"
                     },
@@ -10906,7 +10913,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 640,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10916,7 +10923,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 680,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10926,7 +10933,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 720,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10936,7 +10943,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 760,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -10946,7 +10953,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 800,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid-major"
                     },
@@ -10956,7 +10963,7 @@
                       "name": "Grid H",
                       "x": 0,
                       "y": 840,
-                      "width": 1040,
+                      "width": 1020,
                       "height": 1,
                       "fill": "$canvas-grid"
                     },
@@ -11900,6 +11907,30 @@
                             },
                             {
                               "type": "frame",
+                              "id": "s03_locate",
+                              "name": "Locate Selection",
+                              "padding": [
+                                4,
+                                9
+                              ],
+                              "cornerRadius": "$radius-sm",
+                              "stroke": "$border",
+                              "strokeWidth": 1,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s03_locate_text",
+                                  "name": "Locate",
+                                  "fill": "$accent",
+                                  "content": "定位",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
                               "id": "s03_057g",
                               "name": "Badge 78%",
                               "fill": "$amber-soft",
@@ -11936,7 +11967,7 @@
                             {
                               "type": "frame",
                               "id": "s03_062b",
-                              "name": "Button 采纳 (A)",
+                              "name": "Button 采纳确认 (A)",
                               "fill": "$bg-panel",
                               "cornerRadius": "$radius-sm",
                               "stroke": "$border-strong",
@@ -11963,7 +11994,7 @@
                                   "id": "s03_061t",
                                   "name": "Label",
                                   "fill": "$text-primary",
-                                  "content": "采纳 (A)",
+                                  "content": "采纳确认 (A)",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 11.5,
                                   "fontWeight": "500"
@@ -11973,7 +12004,7 @@
                             {
                               "type": "frame",
                               "id": "s03_065b",
-                              "name": "Button 退回图形 (R)",
+                              "name": "Button 驳回 (R)",
                               "fill": "$bg-panel",
                               "cornerRadius": "$radius-sm",
                               "stroke": "$border",
@@ -12000,7 +12031,7 @@
                                   "id": "s03_064t",
                                   "name": "Label",
                                   "fill": "$text-secondary",
-                                  "content": "退回图形 (R)",
+                                  "content": "驳回 (R)",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 11.5,
                                   "fontWeight": "500"
@@ -12040,7 +12071,7 @@
                               "id": "s03_068t",
                               "name": "T",
                               "fill": "$accent",
-                              "content": "改类后一键应用到本批同类块 (12 处)",
+                              "content": "改类后应用到本图同类块（12 处）",
                               "fontFamily": "$font-ui",
                               "fontSize": 11,
                               "fontWeight": "500"
@@ -12076,9 +12107,9 @@
                             {
                               "type": "text",
                               "id": "s03_071t",
-                              "name": "T",
+                              "name": "Editable Properties",
                               "fill": "$text-primary",
-                              "content": "对象属性",
+                              "content": "P&ID 属性",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "600"
@@ -12544,7 +12575,7 @@
                     {
                       "type": "frame",
                       "id": "s03_116ig2",
-                      "name": "Collapsed Evidence Row",
+                      "name": "Recognition Evidence Header",
                       "width": "fill_container",
                       "stroke": "$border",
                       "strokeWidth": {
@@ -12563,16 +12594,51 @@
                           "name": "Chev",
                           "width": 14,
                           "height": 14,
-                          "icon": "chevron-right",
+                          "icon": "chevron-down",
                           "library": "lucide",
                           "fill": "$text-secondary"
                         },
                         {
                           "type": "text",
                           "id": "s03_118t",
-                          "name": "T",
+                          "name": "Read-only Evidence",
                           "fill": "$text-secondary",
-                          "content": "来源证据（VLV_BALL_ISO · 0x4A2F）",
+                          "content": "识别来源与依据（只读）",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 12,
+                          "fontWeight": "600"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "s03_source",
+                      "name": "Evidence Details",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "padding": [
+                        10,
+                        14
+                      ],
+                      "gap": 7,
+                      "fill": "$bg-raised",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "s03_evidence_block",
+                          "name": "Block and handle",
+                          "fill": "$text-secondary",
+                          "content": "原图块  VLV_BALL_ISO  ·  0x4A2F",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "s03_evidence_reason",
+                          "name": "Recognition reason",
+                          "fill": "$text-secondary",
+                          "content": "球阀图例匹配 · 置信度 78%",
                           "fontFamily": "$font-ui",
                           "fontSize": 12,
                           "fontWeight": "normal"
@@ -15434,7 +15500,7 @@
                   "type": "frame",
                   "id": "s05_002dc",
                   "name": "Dialog Card",
-                  "width": 520,
+                  "width": 640,
                   "fill": "$bg-panel",
                   "cornerRadius": "$radius-md",
                   "stroke": "$border-strong",
@@ -15472,7 +15538,7 @@
                           "id": "s05_004t",
                           "name": "Title",
                           "fill": "$text-primary",
-                          "content": "导出 .pid + 数据包（单图）",
+                          "content": "预检并导出 .pid + XML",
                           "fontFamily": "$font-ui",
                           "fontSize": 15,
                           "fontWeight": "600"
@@ -15513,7 +15579,7 @@
                       "width": "fill_container",
                       "layout": "vertical",
                       "padding": 20,
-                      "gap": 16,
+                      "gap": 12,
                       "children": [
                         {
                           "type": "frame",
@@ -15544,7 +15610,7 @@
                               "id": "s05_011t",
                               "name": "Msg",
                               "fill": "$danger",
-                              "content": "发现 1 处位号重复：XV-1013（阻断导出）",
+                              "content": "发现 3 处位号冲突 · 首处 XV-1013",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "600"
@@ -15590,6 +15656,143 @@
                                   "fontFamily": "$font-ui",
                                   "fontSize": 11,
                                   "fontWeight": "600"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "s05_checks",
+                          "name": "Delivery Preflight",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "padding": [
+                            12,
+                            14
+                          ],
+                          "gap": 8,
+                          "cornerRadius": "$radius-sm",
+                          "fill": "$bg-raised",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "s05_heading",
+                              "name": "Preflight title",
+                              "fill": "$text-primary",
+                              "content": "送测前预检",
+                              "fontFamily": "$font-ui",
+                              "fontSize": 12,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05_gate1",
+                              "name": "Gate 1",
+                              "width": "fill_container",
+                              "alignItems": "center",
+                              "gap": 10,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05_check1",
+                                  "name": "Check",
+                                  "fill": "$text-secondary",
+                                  "content": "① XML 样本对照",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05_flex1",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s05_result1",
+                                  "name": "Result",
+                                  "fill": "$danger",
+                                  "content": "未执行 · 位号冲突",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05_gate2",
+                              "name": "Gate 2",
+                              "width": "fill_container",
+                              "alignItems": "center",
+                              "gap": 10,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05_check2",
+                                  "name": "Check",
+                                  "fill": "$text-secondary",
+                                  "content": "② 打开智能图纸",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05_flex2",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s05_result2",
+                                  "name": "Result",
+                                  "fill": "$amber",
+                                  "content": "SPPID 未验证",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05_gate3",
+                              "name": "Gate 3",
+                              "width": "fill_container",
+                              "alignItems": "center",
+                              "gap": 10,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05_check3",
+                                  "name": "Check",
+                                  "fill": "$text-secondary",
+                                  "content": "③ 发布结果比对",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05_flex3",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s05_result3",
+                                  "name": "Result",
+                                  "fill": "$amber",
+                                  "content": "SPPID 未验证",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
                                 }
                               ]
                             }
@@ -15649,7 +15852,7 @@
                                 {
                                   "type": "frame",
                                   "id": "s05_023b",
-                                  "name": "Button 选择",
+                                  "name": "Button 浏览目录",
                                   "fill": "$bg-panel",
                                   "cornerRadius": "$radius-sm",
                                   "stroke": "$border",
@@ -15676,7 +15879,7 @@
                                       "id": "s05_022t",
                                       "name": "Label",
                                       "fill": "$text-secondary",
-                                      "content": "选择",
+                                      "content": "浏览目录",
                                       "fontFamily": "$font-ui",
                                       "fontSize": 11,
                                       "fontWeight": "500"
@@ -15689,28 +15892,255 @@
                         },
                         {
                           "type": "frame",
-                          "id": "s05_024ci",
-                          "name": "Check 同时导出对照 PDF 图纸",
+                          "id": "s05_seed_028pr",
+                          "name": "Seed Template",
                           "width": "fill_container",
                           "gap": 8,
                           "alignItems": "center",
                           "children": [
                             {
-                              "type": "icon",
-                              "id": "s05_025i",
-                              "name": "Box",
-                              "width": 14,
-                              "height": 14,
-                              "icon": "check-square",
-                              "library": "lucide",
-                              "fill": "$accent"
+                              "type": "frame",
+                              "id": "s05_seed_029lb",
+                              "name": "Label Col",
+                              "width": 78,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05_seed_030t",
+                                  "name": "L",
+                                  "fill": "$text-secondary",
+                                  "content": "种子模板",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 11.5,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05_seed_034vl",
+                              "name": "Value Box",
+                              "width": "fill_container",
+                              "fill": "$bg-input",
+                              "cornerRadius": "$radius-sm",
+                              "stroke": "$border-control",
+                              "strokeWidth": 1,
+                              "padding": [
+                                5,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05_seed_031t",
+                                  "name": "V",
+                                  "fill": "$text-primary",
+                                  "content": "A1.pid",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 11.5,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05_seed_032p",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "icon",
+                                  "id": "s05_seed_033i",
+                                  "name": "Drop",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "chevron-down",
+                                  "library": "lucide",
+                                  "fill": "$text-secondary"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "s05_024ci",
+                          "name": "Output Options",
+                          "width": "fill_container",
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "s05_options0",
+                              "name": "Options row 1",
+                              "width": "fill_container",
+                              "gap": 12,
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "s05_option0",
+                                  "name": "Check 写出智能图纸文件（.pid）",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05_option0_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05_option0_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "写出智能图纸文件（.pid）",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05_option1",
+                                  "name": "Check 写出配套属性与结构 XML",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05_option1_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05_option1_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "写出配套属性与结构 XML",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05_options1",
+                              "name": "Options row 2",
+                              "width": "fill_container",
+                              "gap": 12,
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "s05_option2",
+                                  "name": "Check 同步导出对照 PDF",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05_option2_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05_option2_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "同步导出对照 PDF",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05_option3",
+                                  "name": "Check 写出后自动执行重读与出图校验",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05_option3_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05_option3_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "写出后自动执行重读与出图校验",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ],
+                          "layout": "vertical",
+                          "fill": "$bg-raised",
+                          "cornerRadius": "$radius-sm",
+                          "padding": [
+                            10,
+                            12
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "s05_coverage",
+                          "name": "Coverage Summary",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "gap": 6,
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "s05_counts",
+                              "name": "Coverage counts",
+                              "fill": "$text-primary",
+                              "content": "覆盖报告 · 已写 0 个符号 · 未写 184 个符号",
+                              "fontFamily": "$font-ui",
+                              "fontSize": 12,
+                              "fontWeight": "600"
                             },
                             {
                               "type": "text",
-                              "id": "s05_026t",
-                              "name": "L",
-                              "fill": "$text-primary",
-                              "content": "同时导出对照 PDF 图纸",
+                              "id": "s05_reason",
+                              "name": "Missing outputs",
+                              "fill": "$text-secondary",
+                              "content": "未写原因 · 位号重复，修复后重新预检",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "normal"
@@ -15745,7 +16175,7 @@
                         {
                           "type": "frame",
                           "id": "s05_030b",
-                          "name": "Button 取消",
+                          "name": "Button 关闭",
                           "fill": "$bg-panel",
                           "cornerRadius": "$radius-sm",
                           "stroke": "$border",
@@ -15762,7 +16192,7 @@
                               "id": "s05_029t",
                               "name": "Label",
                               "fill": "$text-secondary",
-                              "content": "取消",
+                              "content": "关闭",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "500"
@@ -15772,7 +16202,7 @@
                         {
                           "type": "frame",
                           "id": "s05_033b",
-                          "name": "Button 开始导出",
+                          "name": "Button 开始导出（已阻断）",
                           "fill": "$bg-raised",
                           "cornerRadius": "$radius-sm",
                           "stroke": "$border",
@@ -15799,7 +16229,7 @@
                               "id": "s05_032t",
                               "name": "Label",
                               "fill": "$text-muted",
-                              "content": "开始导出",
+                              "content": "开始导出（已阻断）",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "500"
@@ -15869,7 +16299,7 @@
                   "type": "frame",
                   "id": "s05b_002dc",
                   "name": "Dialog Card",
-                  "width": 580,
+                  "width": 640,
                   "fill": "$bg-panel",
                   "cornerRadius": "$radius-md",
                   "stroke": "$border-strong",
@@ -15948,7 +16378,7 @@
                       "width": "fill_container",
                       "layout": "vertical",
                       "padding": 20,
-                      "gap": 14,
+                      "gap": 12,
                       "children": [
                         {
                           "type": "frame",
@@ -15979,10 +16409,147 @@
                               "id": "s05b_011t",
                               "name": "Msg",
                               "fill": "$amber",
-                              "content": "82 张已通过预检 · 6 张待复核 · 2 张冲突阻断",
+                              "content": "82 张可导出 · 6 张待复核 · 2 张冲突阻断",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "600"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "s05b_checks",
+                          "name": "Delivery Preflight",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "padding": [
+                            12,
+                            14
+                          ],
+                          "gap": 8,
+                          "cornerRadius": "$radius-sm",
+                          "fill": "$bg-raised",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "s05b_heading",
+                              "name": "Preflight title",
+                              "fill": "$text-primary",
+                              "content": "送测前预检",
+                              "fontFamily": "$font-ui",
+                              "fontSize": 12,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05b_gate1",
+                              "name": "Gate 1",
+                              "width": "fill_container",
+                              "alignItems": "center",
+                              "gap": 10,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05b_check1",
+                                  "name": "Check",
+                                  "fill": "$text-secondary",
+                                  "content": "① XML 样本对照",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_flex1",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s05b_result1",
+                                  "name": "Result",
+                                  "fill": "$text-secondary",
+                                  "content": "未执行 · 等待导出 XML",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05b_gate2",
+                              "name": "Gate 2",
+                              "width": "fill_container",
+                              "alignItems": "center",
+                              "gap": 10,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05b_check2",
+                                  "name": "Check",
+                                  "fill": "$text-secondary",
+                                  "content": "② 打开智能图纸",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_flex2",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s05b_result2",
+                                  "name": "Result",
+                                  "fill": "$amber",
+                                  "content": "SPPID 未验证",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05b_gate3",
+                              "name": "Gate 3",
+                              "width": "fill_container",
+                              "alignItems": "center",
+                              "gap": 10,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "s05b_check3",
+                                  "name": "Check",
+                                  "fill": "$text-secondary",
+                                  "content": "③ 发布结果比对",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_flex3",
+                                  "name": "Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s05b_result3",
+                                  "name": "Result",
+                                  "fill": "$amber",
+                                  "content": "SPPID 未验证",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
                             }
                           ]
                         },
@@ -16034,7 +16601,7 @@
                                   "id": "s05b_016t",
                                   "name": "S",
                                   "fill": "$text-secondary",
-                                  "content": "自动跳过剩余 8 张待复核/冲突图纸，不耽误先行交付",
+                                  "content": "导出后保留其余 8 张图纸，等待复核",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 11,
                                   "fontWeight": "normal"
@@ -16081,7 +16648,7 @@
                                   "id": "s05b_020t",
                                   "name": "T",
                                   "fill": "$text-primary",
-                                  "content": "暂不导出，逐张巡检剩余 8 张异常图",
+                                  "content": "返回核对剩余异常图",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 12.5,
                                   "fontWeight": "600"
@@ -16165,7 +16732,7 @@
                         {
                           "type": "frame",
                           "id": "s05b_028pr",
-                          "name": "Prop 种子图框",
+                          "name": "Seed Template",
                           "width": "fill_container",
                           "gap": 8,
                           "alignItems": "center",
@@ -16181,7 +16748,7 @@
                                   "id": "s05b_030t",
                                   "name": "L",
                                   "fill": "$text-secondary",
-                                  "content": "种子图框",
+                                  "content": "种子模板",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 11.5,
                                   "fontWeight": "normal"
@@ -16208,7 +16775,7 @@
                                   "id": "s05b_031t",
                                   "name": "V",
                                   "fill": "$text-primary",
-                                  "content": "A1 企业标准图框（2026 版）",
+                                  "content": "A1.pid",
                                   "fontFamily": "$font-mono",
                                   "fontSize": 11.5,
                                   "fontWeight": "normal"
@@ -16237,27 +16804,182 @@
                         {
                           "type": "frame",
                           "id": "s05b_035ci",
-                          "name": "Check 同时导出逐图对照 PDF 与批次导出清单",
+                          "name": "Output Options",
                           "width": "fill_container",
                           "gap": 8,
                           "alignItems": "center",
                           "children": [
                             {
-                              "type": "icon",
-                              "id": "s05b_036i",
-                              "name": "Box",
-                              "width": 14,
-                              "height": 14,
-                              "icon": "check-square",
-                              "library": "lucide",
-                              "fill": "$accent"
+                              "type": "frame",
+                              "id": "s05b_options0",
+                              "name": "Options row 1",
+                              "width": "fill_container",
+                              "gap": 12,
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_option0",
+                                  "name": "Check 写出智能图纸文件（.pid）",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05b_option0_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05b_option0_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "写出智能图纸文件（.pid）",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_option1",
+                                  "name": "Check 写出配套属性与结构 XML",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05b_option1_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05b_option1_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "写出配套属性与结构 XML",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s05b_options1",
+                              "name": "Options row 2",
+                              "width": "fill_container",
+                              "gap": 12,
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_option2",
+                                  "name": "Check 同步导出对照 PDF",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05b_option2_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05b_option2_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "同步导出对照 PDF",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "s05b_option3",
+                                  "name": "Check 写出后自动执行重读与出图校验",
+                                  "width": "fill_container",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "s05b_option3_check",
+                                      "name": "Box",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "check-square",
+                                      "library": "lucide",
+                                      "fill": "$accent"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "s05b_option3_label",
+                                      "name": "L",
+                                      "fill": "$text-primary",
+                                      "content": "写出后自动执行重读与出图校验",
+                                      "fontFamily": "$font-ui",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ],
+                          "layout": "vertical",
+                          "fill": "$bg-raised",
+                          "cornerRadius": "$radius-sm",
+                          "padding": [
+                            10,
+                            12
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "s05b_coverage",
+                          "name": "Coverage Summary",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "gap": 6,
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "s05b_counts",
+                              "name": "Coverage counts",
+                              "fill": "$text-primary",
+                              "content": "覆盖报告 · 已写 0 张 · 未写 90 张",
+                              "fontFamily": "$font-ui",
+                              "fontSize": 12,
+                              "fontWeight": "600"
                             },
                             {
                               "type": "text",
-                              "id": "s05b_037t",
-                              "name": "L",
-                              "fill": "$text-primary",
-                              "content": "同时导出逐图对照 PDF 与批次导出清单",
+                              "id": "s05b_reason",
+                              "name": "Missing outputs",
+                              "fill": "$text-secondary",
+                              "content": "未写原因 · 82 张等待导出，6 张待复核，2 张位号冲突",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "normal"
@@ -16292,7 +17014,7 @@
                         {
                           "type": "frame",
                           "id": "s05b_041b",
-                          "name": "Button 取消",
+                          "name": "Button 关闭",
                           "fill": "$bg-panel",
                           "cornerRadius": "$radius-sm",
                           "stroke": "$border",
@@ -16309,7 +17031,7 @@
                               "id": "s05b_040t",
                               "name": "Label",
                               "fill": "$text-secondary",
-                              "content": "取消",
+                              "content": "关闭",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "500"
@@ -16319,7 +17041,7 @@
                         {
                           "type": "frame",
                           "id": "s05b_044b",
-                          "name": "Button 导出已通过图纸 (82)",
+                          "name": "Button 仅导出已通过的 82 张图纸",
                           "fill": "$accent",
                           "cornerRadius": "$radius-sm",
                           "stroke": "$accent",
@@ -16346,7 +17068,7 @@
                               "id": "s05b_043t",
                               "name": "Label",
                               "fill": "$text-on-accent",
-                              "content": "导出已通过图纸 (82)",
+                              "content": "仅导出已通过的 82 张图纸",
                               "fontFamily": "$font-ui",
                               "fontSize": 12,
                               "fontWeight": "600"
@@ -16364,6 +17086,13 @@
         "v2cN1T": {
           "fill": "$text-primary",
           "fontWeight": "600"
+        },
+        "v2c_preflight_dot": {
+          "fill": "$amber"
+        },
+        "v2c_preflight_text": {
+          "content": "8 张图纸待处理",
+          "fill": "$amber"
         }
       }
     },
@@ -16543,7 +17272,7 @@
                             {
                               "type": "frame",
                               "id": "s06_016b",
-                              "name": "Button 选择文件 / 备份包",
+                              "name": "Button 选择 .pid 文件",
                               "fill": "$accent",
                               "cornerRadius": "$radius-sm",
                               "stroke": "$accent",
@@ -16570,7 +17299,7 @@
                                   "id": "s06_015t",
                                   "name": "Label",
                                   "fill": "$text-on-accent",
-                                  "content": "选择文件 / 备份包",
+                                  "content": "选择 .pid 文件",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 12,
                                   "fontWeight": "600"
@@ -16608,6 +17337,43 @@
                                   "name": "Label",
                                   "fill": "$text-primary",
                                   "content": "选择文件夹",
+                                  "fontFamily": "$font-ui",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s06_zip",
+                              "name": "Button 选择 .zip 备份包",
+                              "fill": "$bg-panel",
+                              "cornerRadius": "$radius-sm",
+                              "stroke": "$border-strong",
+                              "strokeWidth": 1,
+                              "gap": 6,
+                              "padding": [
+                                7,
+                                14
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "s06_zip_icon",
+                                  "name": "Icon",
+                                  "width": 13,
+                                  "height": 13,
+                                  "icon": "archive",
+                                  "library": "lucide",
+                                  "fill": "$text-primary"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s06_zip_label",
+                                  "name": "Label",
+                                  "fill": "$text-primary",
+                                  "content": "选择 .zip 备份包",
                                   "fontFamily": "$font-ui",
                                   "fontSize": 12,
                                   "fontWeight": "500"
