@@ -360,6 +360,25 @@ def binary_probe(path, data, probe, env):
             "geometry": sorted(raw["graphics"], key=compact), "uda": sorted(raw["attrs"], key=compact)}
 
 
+def verify_endpoint_coverage(data, attribution):
+    """Check published end relations independently of the converter's geometry."""
+    groups = {"PIDPipingPort": "snapped_to_port", "PIDBranchPoint": "snapped_to_offpage",
+              "PIDPipingBranchPoint": "snapped_to_tee"}
+    fields = (*groups.values(), "touching_equipment_shell", "open_free_end")
+    require(isinstance(attribution, dict) and
+            all(type(attribution.get(key)) is int and attribution[key] >= 0 for key in fields),
+            "invalid endpoint coverage")
+    expected = Counter()
+    for key, source, target in data["edges"]:
+        if key in ("PipingEnd1Conn", "PipingEnd2Conn"):
+            group = groups.get(data["kinds"].get(source))
+            require(group and data["kinds"].get(target) == "PIDPipingConnector", "invalid endpoint relation")
+            expected[group] += 1
+    require(all(attribution[key] == expected[key] for key in groups.values()), "endpoint coverage differs from XML")
+    require(sum(attribution[key] for key in fields) == 2 * sum(
+        kind == "PIDPipingConnector" for kind in data["kinds"].values()), "endpoint total differs from XML")
+
+
 def verify_counts(data, cv, sm, pdf):
     require(compact(sm["sheets"]) == compact([cv]) and sm.get("errors") == [], "batch summary/coverage")
     for key, expected in {"files_converted": 1, "files_failed": 0, "pid_files_written": 1, "pdf_files_plotted": 1}.items():
@@ -376,6 +395,7 @@ def verify_counts(data, cv, sm, pdf):
                    "equipment_nozzle_links": rel["EquipmentComponentComposition"],
                    "endpoint_connections": rel["PipingEnd1Conn"] + rel["PipingEnd2Conn"]}.items():
         require(type(cv["piping_synthesis"].get(key)) is int and cv["piping_synthesis"][key] == n, "piping summary " + key)
+    verify_endpoint_coverage(data, cv["pipe_network_census"]["dead_end_attribution"])
     v = cv["pid_verification"]
     require(all(type(v.get(key)) is int and v[key] == reps for key in ("xml_rep_count", "matched_graphic_oids",
             "matched_model_uids", "matched_representation_uids")), "advertised representation count")

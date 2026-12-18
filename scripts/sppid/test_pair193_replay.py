@@ -155,3 +155,95 @@ def test_counts_only_common_adjudicated_items(review):
         pending["dwg"]["uid"] = uid
         with pytest.raises(audit.AuditError, match=message):
             review.counts(report, decisions, "one")
+
+
+def test_review_reports_each_route_without_borrowing_pending_decisions(review, tmp_path, monkeypatch):
+    # One format can be ready for a targeted recheck while the other still needs evidence.
+    sealed = tmp_path / "sealed"
+    sealed.mkdir()
+    summary = {"routes": {r: {"changed": []} for r in audit.ROUTES}, "route_differences": [[], []]}
+    report = {"public_smoke": False, "routes": {
+        r: {"records": {"a": {}, "b": {}, "c": {}},
+            "topology": {"business_objects": [{"uid": u} for u in "abc"]}}
+        for r in audit.ROUTES}}
+    monkeypatch.setattr(audit, "verify_repeat", lambda *args: (summary, report))
+    def row(key, left, right):
+        return {"source": key, "expected": "valve", "reference": "drawing", "evidence": "reviewed",
+                "dwg": {"uid": key, "status": left}, "dxf": {"uid": key, "status": right}}
+
+    decisions = {"repeat_sha256": "pair", "items": [row("a", "correct", "correct"),
+                 row("b", "wrong", "pending")], "extras": []}
+
+    def render(name, expected):
+        path, output = tmp_path / (name + ".json"), tmp_path / (name + ".md")
+        audit.dump(path, decisions)
+        monkeypatch.setattr(sys, "argv", ["review193", str(sealed), "pair", "--decisions", str(path),
+                                         "--out", str(output)])
+        assert review.main() == expected
+        return output.read_text(encoding="utf-8")
+
+    partial = render("partial", 3)
+    assert "共同裁决 1 项，待核 1 项" in partial
+    assert "| DWG | 1 | 1 | 0 | 0 | 1 |" in partial
+    assert "| DXF | 1 | 0 | 0 | 1 | 1 |" in partial
+    assert "暂不扩图" not in partial and "#240" in partial
+    decisions["items"][1] = row("b", "correct", "correct")
+    unlisted = render("unlisted", 3)
+    assert "未归项" in unlisted and "已裁决项统计持平" not in unlisted
+    decisions["extras"] = [{"route": r, "uid": "c", "evidence": "verified surplus"} for r in audit.ROUTES]
+    with_extras = render("extras", 3)
+    assert "| DWG | 2 | 0 | 0 | 1 |" in with_extras
+    assert "| DXF | 2 | 0 | 0 | 0 | 0 |" in with_extras
+    decisions["extras"] = []
+    decisions["items"].append(row("c", "correct", "correct"))
+    complete = render("complete", 0)
+    assert "已裁决项统计持平" in complete and "自动放行" in complete
+    assert "共同裁决 3 项，待核 0 项" in complete
+
+
+@pytest.mark.parametrize("mismatch", ["wrong_kind", "missing", "double", "boolean", "negative"])
+def test_coverage_must_match_xml_endpoints_even_when_total_is_correct(mismatch):
+    data = {"kinds": {"branch": "PIDBranchPoint", "port": "PIDPipingPort",
+                      "tee": "PIDPipingBranchPoint", "a": "PIDPipingConnector",
+                      "b": "PIDPipingConnector"},
+            "edges": {("PipingEnd1Conn", "port", "a"): "a1",
+                      ("PipingEnd2Conn", "tee", "a"): "a2",
+                      ("PipingEnd1Conn", "branch", "b"): "b1"}}
+    ends = {"snapped_to_port": 1, "snapped_to_tee": 1, "snapped_to_offpage": 1,
+            "touching_equipment_shell": 0, "open_free_end": 1}
+    audit.verify_endpoint_coverage(data, ends)
+    if mismatch == "wrong_kind":
+        ends.update(snapped_to_port=2, snapped_to_tee=0)
+    elif mismatch == "missing":
+        del ends["open_free_end"]
+    elif mismatch == "double":
+        ends["open_free_end"] = 2
+    elif mismatch == "boolean":
+        ends["snapped_to_port"] = True
+    else:
+        ends.update(touching_equipment_shell=-1, open_free_end=2)
+    with pytest.raises(audit.AuditError, match="endpoint"):
+        audit.verify_endpoint_coverage(data, ends)
+
+
+def test_signal_domain_missing_end_and_unproved_direction():
+    graph = {"kinds": {"a": "PIDSignalPort", "b": "PIDSignalPort",
+                       "p": "PIDPipingPort", "c": "PIDSignalConnector",
+                       "i": "PIDInstrument", "j": "PIDInstrument"},
+             "edges": [("SignalPortComposition", "a", "i"), ("SignalEnd1Conn", "a", "c")]}
+    assert ["signal_missing_end", "c", 1] in audit.signal_review(graph)
+    graph["edges"].append(("SignalEnd2Conn", "b", "c"))
+    assert ["signal_port_missing_owner", "c", "b"] in audit.signal_review(graph)
+    graph["edges"].append(("SignalPortComposition", "b", "j"))
+    assert audit.signal_review(graph) == [["confirm_signal_direction_and_loop", "c"]]
+    graph["edges"][-1] = ("SignalPortComposition", "b", "i")
+    assert ["signal_same_owner", "c"] in audit.signal_review(graph)
+    graph["edges"][2] = ("SignalEnd2Conn", "p", "c")
+    with pytest.raises(audit.AuditError, match="cross-domain"):
+        audit.signal_review(graph)
+    graph["edges"][2] = ("SignalEnd2Conn", "a", "c")
+    with pytest.raises(audit.AuditError, match="same signal"):
+        audit.signal_review(graph)
+    graph["edges"][2] = ("SignalEnd1Conn", "b", "c")
+    with pytest.raises(audit.AuditError, match="duplicate signal"):
+        audit.signal_review(graph)
