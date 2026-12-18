@@ -77,3 +77,32 @@ def test_refuses_unsupported_observations(bad):
         valve["ports"].pop()
     with pytest.raises(ValueError):
         compare(report, a, b)
+
+
+def test_optional_backup_flow_requires_matching_inlet_and_independent_reference():
+    report, a, b = observations()
+    b["samples"][1].update(inlet_number=1, flow_evidence="backup-flow")
+    a["samples"].reverse()
+    assert compare(report, a, b)["matched_ports"] == 4
+
+
+@pytest.mark.parametrize("problem", ["flow-reused", "backup-inlet", "backup-flow-ref", "coincident", "area-break"])
+def test_reject_inconsistent_or_unrelated_port_evidence(problem):
+    report, catalog, backup = observations()
+    connector, valve = catalog["samples"]
+    if problem == "flow-reused":
+        connector["evidence"] = valve["flow_evidence"]
+        catalog["samples"].reverse()
+    elif problem == "backup-inlet":
+        backup["samples"][1]["inlet_number"] = 2
+    elif problem == "backup-flow-ref":
+        backup["samples"][1].update(inlet_number=1, flow_evidence=valve["flow_evidence"])
+    elif problem == "coincident":
+        for source in (catalog, backup):
+            ports = source["samples"][1]["ports"]
+            ports[1]["relative_mm"] = list(ports[0]["relative_mm"])
+    else:
+        row, = (r for r in report["rows"] if r["path"] == connector["path"])
+        row["index"] = [{"ItemType": "AreaBreak"}]
+    with pytest.raises(ValueError):
+        compare(report, catalog, backup)

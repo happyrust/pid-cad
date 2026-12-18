@@ -14,7 +14,15 @@ ANGLE_PATH = "Piping/Valves/Angle/Angle Check Valve.sym"
 
 def candidates(rows):
     # The issue does not identify which of several similarly named connectors was checked.
-    return {"connector": [r for r in rows if r["role_hint"] == "connector"],
+    def is_opc(row):
+        if row["role_hint"] != "connector":
+            return False
+        entries = row["index"]
+        if entries:
+            return len(entries) == 1 and entries[0]["ItemType"] == "OPC"
+        return any(part.casefold().endswith("opc's") for part in row["directory"].split("/"))
+
+    return {"connector": [r for r in rows if is_opc(r)],
             "angle_check": [r for r in rows if r["path"] == ANGLE_PATH]}
 
 
@@ -43,6 +51,7 @@ def normalize(report, observation, source):
     choices = candidates(report["rows"])
     result = {}
     references = set()
+    flow_ref = inlet = None
     samples = observation["samples"]
     if not isinstance(samples, list) or len(samples) != 2:
         raise ValueError("one connector and one angle check required")
@@ -63,26 +72,33 @@ def normalize(report, observation, source):
             if type(index) is not int or index < 0 or index in points:
                 raise ValueError("invalid or duplicate port number")
             points[index] = (reference(port["type"]), pair(port["relative_mm"]), number(port["angle_deg"]) % 360)
-        if kind == "angle_check" and source == "catalog":
+        if kind == "angle_check":
+            if len({tuple(p[1]) for p in points.values()}) != len(points):
+                raise ValueError("coincident valve ports")
             inlet = item.get("inlet_number")
-            flow_ref = reference(item.get("flow_evidence"))
-            if type(inlet) is not int or inlet not in points or flow_ref in references:
-                raise ValueError("independent flow observation required")
-            references.add(flow_ref)
+            if source == "catalog" or inlet is not None or item.get("flow_evidence") is not None:
+                if type(inlet) is not int or inlet not in points:
+                    raise ValueError("invalid inlet number")
+                if source == "catalog" or item.get("flow_evidence") is not None:
+                    flow_ref = reference(item.get("flow_evidence"))
         result[kind] = (item["path"], points)
+    if flow_ref is not None:
+        if flow_ref in references:
+            raise ValueError("independent flow observation required")
+        references.add(flow_ref)
     if sum(len(pts) for _, pts in result.values()) != 4:
         raise ValueError("expected four historical points in total")
-    return result, references
+    return result, references, inlet
 
 
 def compare(report, catalog, backup):
     if not report["summary"]["target_archive"]:
         raise ValueError("target archive required")
-    first, refs = normalize(report, catalog, "catalog")
-    second, other = normalize(report, backup, "backup")
+    first, refs, inlet = normalize(report, catalog, "catalog")
+    second, other, backup_inlet = normalize(report, backup, "backup")
     if refs & other:
         raise ValueError("source observations must be independent")
-    if first != second:
+    if first != second or (backup_inlet is not None and backup_inlet != inlet):
         raise ValueError("port evidence differs")
     return dict(archive_sha256=report["archive_sha256"], matched_samples=2,
                 matched_ports=4, automatic_admissions=0)
