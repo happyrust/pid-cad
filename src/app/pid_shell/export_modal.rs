@@ -606,6 +606,7 @@ fn run_batch_export(
     write_xml: bool,
     verify_ab: bool,
 ) -> Result<ExportSummary, String> {
+    crate::io::pid_convert::check_sheet_names(files)?;
     let started = Instant::now();
     std::fs::create_dir_all(out_dir).map_err(|e| format!("无法创建输出目录 {}: {e}", out_dir.display()))?;
     let mut files_written = 0usize;

@@ -7,6 +7,8 @@
 pub mod bom;
 pub mod cause_effect;
 pub mod class_map;
+#[cfg(not(target_arch = "wasm32"))]
+mod delivery;
 pub mod diff;
 pub mod drawing_index;
 pub mod drc;
@@ -221,6 +223,8 @@ pub use class_map::{
     audit_document_blocks, default_legend_class_map, BlockAuditSummary, BlockMatchKind,
     BlockOverrideRule, BlockResolution, IgnoreReason, LegendClassMap, LegendMapRules, MappedBlock,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use delivery::check_sheet_names;
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::{
     convert_document_to_dual, convert_path_to_dir, export_author_document_to_dir,

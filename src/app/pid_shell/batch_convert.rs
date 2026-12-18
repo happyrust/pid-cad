@@ -233,7 +233,14 @@ fn push_unique_inputs(state: &mut State, paths: Vec<PathBuf>) {
             state.inputs.push(p);
         }
     }
-    state.status_error = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        state.status_error = crate::io::pid_convert::check_sheet_names(&state.inputs).err();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        state.status_error = None;
+    }
     if state.batch_label.is_empty() {
         if let Some(parent) = state.inputs.first().and_then(|p| p.parent()) {
             state.batch_label = parent.to_string_lossy().into_owned();
@@ -481,7 +488,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::RemoveInput(idx) => {
             if idx < app.pid_shell.batch_convert.inputs.len() {
-                app.pid_shell.batch_convert.inputs.remove(idx);
+                let bc = &mut app.pid_shell.batch_convert;
+                bc.inputs.remove(idx);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    bc.status_error = crate::io::pid_convert::check_sheet_names(&bc.inputs).err();
+                }
             }
             Task::none()
         }
@@ -509,6 +521,17 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 let bc = &mut app.pid_shell.batch_convert;
                 if bc.inputs.is_empty() || bc.running {
                     return Task::none();
+                }
+                if !bc.preview_only {
+                    let error = if bc.output_dir.trim().is_empty() {
+                        Some("请先选择输出目录或勾选仅识别预览。".to_owned())
+                    } else {
+                        crate::io::pid_convert::check_sheet_names(&bc.inputs).err()
+                    };
+                    if let Some(error) = error {
+                        bc.status_error = Some(error);
+                        return Task::none();
+                    }
                 }
                 bc.running = true;
                 bc.cancelled = false;
@@ -738,6 +761,7 @@ fn run_batch_recognition(
     out_dir: Option<PathBuf>,
 ) -> Result<Vec<BatchSheetRow>, String> {
     if let Some(ref dir) = out_dir {
+        crate::io::pid_convert::check_sheet_names(&inputs)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("无法创建输出目录 {}: {e}", dir.display()))?;
     }

@@ -1933,6 +1933,7 @@ pub fn convert_path_to_dir(
     }
     let mut files = Vec::new();
     collect_input_drawings(input, &mut files)?;
+    super::delivery::check_sheet_names(&files)?;
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("create out dir {}: {e}", out_dir.display()))?;
 
@@ -2546,6 +2547,33 @@ mod tests {
         );
         assert!(report.piping_synthesis.pipelines >= 1);
         assert!(report.piping_synthesis.piping_connectors >= 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue220_conflicting_sources_are_rejected_without_any_output() {
+        let root = std::env::temp_dir().join(format!("ocs220-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inputs = root.join("in");
+        let out = root.join("out");
+        let first = inputs.join("a/SHEET.dxf");
+        let doc = build_synthetic_sheet();
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir(inputs.join("b")).unwrap();
+        crate::io::save(&doc, &first).unwrap();
+        let before = std::fs::read(&first).unwrap();
+        for file_name in ["SHEET.dxf", "SHEET.dwg", "sheet.dxf"] {
+            let second = inputs.join("b").join(file_name);
+            crate::io::save(&doc, &second).unwrap();
+            let other = std::fs::read(&second).unwrap();
+            let err = convert_path_to_dir(&inputs, &out, &ConvertOptions::default()).unwrap_err();
+            assert!(err.contains("同名冲突"));
+            assert_eq!(std::fs::read(&first).unwrap(), before);
+            assert_eq!(std::fs::read(&second).unwrap(), other);
+            assert!(!out.exists());
+            std::fs::remove_file(second).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
