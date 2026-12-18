@@ -151,7 +151,7 @@ impl Checked {
             *count += 1;
         }
         report.summary = summary;
-        report.blocked = summary.errors > 0;
+        report.refresh_blocked();
         // 一模一样的两条豁免各算各的：`now` 里还有几条，就留几条。
         let mut left: Vec<&Waiver> = now.iter().collect();
         report.stale_waivers = self

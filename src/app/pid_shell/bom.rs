@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use iced::widget::{button, column, container, row, scrollable, text, tooltip::Position, Space};
+use iced::widget::{button, container, row, scrollable, text, tooltip::Position, Space};
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::project_index::{self, Scope, Snapshot};
@@ -372,8 +372,11 @@ fn publish(app: &mut OpenCADStudio, pick: Selection) {
             Selection::All => "全部 15 册".into(),
             Selection::One(code) => format!("当前分册 {code}"),
         };
-        let msg=format!("发布门禁全项放行！{} · {} 张图 · {which}。已向「{}」输出 {} 个文件（{} 条表内记录，共 {} 字节）。",
-            tables.scope,tables.drawings,r.dir.display(),r.files,r.data_rows,r.bytes);
+        let msg = format!(
+            "发布门禁{} · {} · {} 张图 · {which}。已向「{}」输出 {} 个文件（{} 条表内记录，共 {} 字节）。{}",
+            tables.status, tables.scope, tables.drawings, r.dir.display(), r.files, r.data_rows,
+            r.bytes, tables.notes.join("。")
+        );
         Ok::<_, String>((r.dir, msg))
     })();
     let st = &mut app.pid_shell.bom;

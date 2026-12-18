@@ -553,3 +553,188 @@ fn wave41_e05_mixed_project_geometry_only_closed_member_blocks_preview_and_both_
     assert_eq!(fs::read_to_string(&marker).unwrap(), manifest);
     assert_eq!(fs::read(single_file).unwrap(), prior_output);
 }
+
+#[test]
+fn issue227_scope_master_and_rule_switch_agree_on_disk() {
+    use crate::pid::master_data;
+    let _lock = crate::headless_ui_lock();
+    let project = Scratch::new();
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let i = app.active_tab;
+    let path = project.0.join("A.dwg");
+    let doc = coverage_document(Some("E-1001"));
+    let bytes = crate::io::save_to_bytes(&doc, "dwg", document::DxfVersion::AC1032).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    app.tabs[i].scene.document = doc;
+    app.tabs[i].scene.document.source_path = Some(path.display().to_string());
+    app.tabs[i].current_path = Some(path.clone());
+    app.tabs[i].scene.bump_geometry();
+    let mut mismatches = Vec::new();
+    for (case, master) in [
+        ("损坏", serde_json::json!({"version": 9999})),
+        ("未配置", serde_json::Value::Null),
+        ("正常", master_data::defaults("HG/T 20519").to_json()),
+    ] {
+        let marker = serde_json::json!({
+            "version": 1, "master_data": master,
+            "drawings": [{"file":"A.dwg","drawing_id":"A-200"}]
+        });
+        fs::write(
+            project.0.join(master_data::PROJECT_FILE),
+            marker.to_string(),
+        )
+        .unwrap();
+        for scope in [Scope::Current, Scope::OpenTabs, Scope::AllProject] {
+            app.pid_shell.project_index.scope = scope;
+            for enabled in [true, false] {
+                let output = Scratch::new();
+                app.pid_shell.tag_rules.disabled_rules.clear();
+                if !enabled {
+                    app.pid_shell
+                        .tag_rules
+                        .disabled_rules
+                        .insert("DR-009".into());
+                }
+                let _ = update(&mut app, Message::OutputRootPicked(Some(output.0.clone())));
+                let _ = update(&mut app, Message::SelectCatalog("S4"));
+                let label = format!("{case}/{scope:?}/DR-009={enabled}");
+                let block = case == "损坏" || (case == "未配置" && enabled);
+                let checked = super::super::validation::fresh_report(&app, Trigger::OnDemand);
+                let forecast = preview(&app);
+                let expected_skips =
+                    usize::from(case != "正常") * 5 + usize::from(scope == Scope::Current) * 3;
+                let s4 = forecast
+                    .as_ref()
+                    .ok()
+                    .map(|tables| tables.books[14].bytes());
+                let proof = s4
+                    .as_deref()
+                    .map(String::from_utf8_lossy)
+                    .unwrap_or_default();
+                let status = if block {
+                    "拦截"
+                } else if case == "未配置" {
+                    "带说明放行"
+                } else {
+                    "通过"
+                };
+                let mut ok = checked.as_ref().is_some_and(|r| {
+                    r.blocked == block
+                        && r.summary.rules_skipped == expected_skips
+                        && r.summary.errors == usize::from(enabled && case != "正常")
+                }) && forecast.as_ref().is_ok_and(|r| r.gate.is_some() == block)
+                    && proof.contains(status)
+                    && (case == "正常"
+                        || (proof.contains("A-200")
+                            && proof.contains(case)
+                            && proof.contains("5 条")))
+                    && (scope != Scope::Current
+                        || (proof.contains("不适用") && proof.contains("3 条")));
+                let mut observed = Vec::new();
+                for (action, files) in [
+                    (Message::ExportSelectedVolume, 1),
+                    (Message::DeliverPackage, 15),
+                ] {
+                    let previous = output.entries();
+                    let _ = update(&mut app, action);
+                    let st = &app.pid_shell.bom;
+                    let written = if output.entries() == previous {
+                        0
+                    } else {
+                        let dir = st.last_export_dir.as_ref().unwrap();
+                        let csv = fs::read(dir.join("S4-合规校审签核底稿.csv")).unwrap();
+                        ok &= Some(&csv) == s4.as_ref();
+                        fs::read_dir(dir).unwrap().count()
+                    };
+                    observed.push(written);
+                    ok &= if block {
+                        written == 0
+                            && st.package_summary.is_none()
+                            && st
+                                .package_error
+                                .as_ref()
+                                .is_some_and(|e| e.contains("A-200"))
+                    } else {
+                        written == files
+                            && st.package_error.is_none()
+                            && st.package_summary.as_ref().is_some_and(|s| {
+                                !s.contains("全项放行")
+                                    && (case != "未配置" || s.contains("未配置"))
+                                    && (scope != Scope::Current || s.contains("不适用"))
+                            })
+                    };
+                }
+                eprintln!(
+                    "{label} E04={:?} preview={:?} files={observed:?} match={ok}",
+                    checked.as_ref().map(|r| (
+                        r.summary.errors,
+                        r.summary.rules_skipped,
+                        r.blocked
+                    )),
+                    forecast.as_ref().map(|r| r.gate.is_some())
+                );
+                if !ok {
+                    mismatches.push(format!("{label} files={observed:?} S4={proof}"));
+                }
+            }
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn issue227_corrupt_peer_blocks_without_a_legend_error_and_recovers() {
+    use crate::pid::{graph_data, master_data};
+    let _lock = crate::headless_ui_lock();
+    let output = Scratch::new();
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let a = app.active_tab;
+    let task = app.update(AppMessage::TabNew);
+    app.drive_headless_task(task).unwrap();
+    let b = app.active_tab;
+    let master = master_data::defaults("HG/T 20519");
+    for (i, name) in [(a, "A"), (b, "B")] {
+        let tab = &mut app.tabs[i];
+        tab.scene.document = coverage_document(Some(&format!("E-100{i}")));
+        tab.scene.document.source_path =
+            Some(output.0.join(format!("{name}.dwg")).display().to_string());
+        master_data::store_in_drawing(&mut tab.scene.document, &master);
+        tab.scene.bump_geometry();
+    }
+    app.active_tab = a;
+    app.pid_shell.tag_rules.disabled_rules = ["DR-009".to_owned()].into();
+    app.pid_shell.project_index.scope = Scope::OpenTabs;
+    let _ = update(&mut app, Message::OutputRootPicked(Some(output.0.clone())));
+    assert!(preview(&app).unwrap().gate.is_none());
+    graph_data::store(
+        &mut app.tabs[b].scene.document,
+        master_data::PID_AUTHOR_MASTERDATA,
+        &[serde_json::json!({"broken":true})],
+    );
+    for action in [Message::DeliverPackage, Message::ExportSelectedVolume] {
+        let _ = update(&mut app, action);
+        let reason = app.pid_shell.bom.package_error.as_deref().unwrap();
+        assert!(
+            reason.contains("B · 主数据损坏") && !reason.contains("A · 主数据损坏"),
+            "{reason}"
+        );
+        assert!(!reason.contains("0 项未整改"));
+        assert!(app.pid_shell.bom.package_summary.is_none());
+        assert_eq!(output.entries(), 0);
+    }
+    let report = super::super::validation::display_report(&app).unwrap();
+    assert!(report.blocked && report.missing_required_checks());
+    assert!(project_index::snapshot(&app)
+        .unwrap()
+        .check_batch_masters()
+        .is_err());
+    assert_eq!(report.summary.errors, 0);
+    assert!(preview(&app).unwrap().gate.is_some());
+    master_data::store_in_drawing(&mut app.tabs[b].scene.document, &master);
+    assert!(preview(&app).unwrap().gate.is_none());
+    let _ = update(&mut app, Message::DeliverPackage);
+    assert_eq!(output.entries(), 1);
+}

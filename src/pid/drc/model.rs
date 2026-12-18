@@ -713,13 +713,45 @@ pub struct CheckReport {
     pub scope: Scope,
     pub elapsed_ms: u64,
     pub summary: Summary,
-    /// 有没被豁免的错误。
+    /// 存在严重错误，或主数据损坏导致启用的必检规则没有执行。
     pub blocked: bool,
     /// 按严重度、规则号、图号、对象键排好。
     pub results: Vec<CheckResult>,
     pub notices: Vec<Notice>,
     /// 图里记着、这次却没有对应结果的豁免。
     pub stale_waivers: Vec<Waiver>,
+}
+
+impl CheckReport {
+    pub fn missing_required_checks(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|n| n.code == "MASTERDATA_UNREADABLE")
+    }
+
+    pub fn release_blocked(&self) -> bool {
+        self.blocked || self.summary.errors != 0 || self.missing_required_checks()
+    }
+
+    pub fn master_not_configured(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|n| n.code == "MASTERDATA_NOT_CONFIGURED")
+    }
+
+    pub fn release_status(&self) -> &'static str {
+        if self.release_blocked() {
+            "拦截"
+        } else if self.master_not_configured() {
+            "带说明放行"
+        } else {
+            "通过"
+        }
+    }
+
+    pub fn refresh_blocked(&mut self) {
+        self.blocked = self.summary.errors != 0 || self.missing_required_checks();
+    }
 }
 
 fn waiver_note<S: Serializer>(waiver: &Option<Waiver>, serializer: S) -> Result<S::Ok, S::Error> {

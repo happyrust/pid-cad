@@ -309,17 +309,25 @@ fn preflight_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndic
                 unrecognized = super::bom::unrecognized_drawings(app, &scope).len();
             }
             Ok(_) => {}
-            Err(_) => return PreflightIndicator {
-                dot: ColorToken::Danger, label: "范围未能校审 · 禁止移交".into(),
-                target_screen: Some(PidScreen::Validation),
-            },
+            Err(_) => {
+                return PreflightIndicator {
+                    dot: ColorToken::Danger,
+                    label: "范围未能校审 · 禁止移交".into(),
+                    target_screen: Some(PidScreen::Validation),
+                }
+            }
         }
     }
-    let errors = super::validation::display_report(app).map_or(0, |r| r.summary.errors);
+    let report = super::validation::display_report(app);
+    let errors = report.as_ref().map_or(0, |r| r.summary.errors);
+    let missing = report.as_ref().is_some_and(|r| r.missing_required_checks());
     if unrecognized != 0 {
         let mut label = format!("移交阻断 · {unrecognized} 张图纸未识别");
         if errors != 0 {
             label.push_str(&format!(" · 工程校审 {errors} 项阻断"));
+        }
+        if missing {
+            label.push_str(" · 主数据必检缺失");
         }
         // Recognition is a separate prerequisite, not a fabricated DRC finding.
         return PreflightIndicator {
@@ -327,11 +335,25 @@ fn preflight_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndic
         };
     }
     let conversion = conversion_indicator(app, screen);
-    if errors == 0 {
+    if errors == 0 && !missing {
+        if matches!(screen, PidScreen::Validation | PidScreen::Deliverables)
+            && report.as_ref().is_some_and(|r| r.master_not_configured())
+        {
+            return PreflightIndicator {
+                dot: ColorToken::Amber,
+                label: "主数据未配置 · 带说明放行".into(),
+                target_screen: Some(PidScreen::Validation),
+            };
+        }
         return conversion;
     }
-    let label = format!("工程校审 {errors} 项阻断");
-    if screen.workspace() == PidWorkspace::Convert && !matches!(conversion.dot, ColorToken::Success) {
+    let label = match (errors, missing) {
+        (0, true) => "工程校审阻断 · 主数据必检缺失".to_owned(),
+        (_, true) => format!("工程校审 {errors} 项阻断 · 主数据必检缺失"),
+        _ => format!("工程校审 {errors} 项阻断"),
+    };
+    if screen.workspace() == PidWorkspace::Convert && !matches!(conversion.dot, ColorToken::Success)
+    {
         return PreflightIndicator {
             dot: ColorToken::Danger,
             label: format!("{} · {label}", conversion.label),
@@ -1210,6 +1232,26 @@ mod engineering_gate_tests {
         assert_eq!(drc_only.target_screen, Some(PidScreen::Validation));
         master_data::store_in_drawing(&mut app.tabs[blank].scene.document, &initialized);
         assert!(matches!(preflight_indicator(&app, screen).dot, ColorToken::Success));
+    }
+
+    #[test]
+    fn issue227_footer_distinguishes_incomplete_checks_from_zero_errors() {
+        let _guard = crate::headless_ui_lock();
+        let mut app = OpenCADStudio::new_for_test();
+        assert!(app.show_pid_screen(PidScreen::Editor));
+        app.pid_shell.tag_rules.disabled_rules = ["DR-009".to_owned()].into();
+        let screen = PidScreen::Deliverables;
+        let unset = preflight_indicator(&app, screen);
+        assert!(unset.label.contains("未配置") && matches!(unset.dot, ColorToken::Amber));
+        let i = app.active_tab;
+        graph_data::store(
+            &mut app.tabs[i].scene.document,
+            master_data::PID_AUTHOR_MASTERDATA,
+            &[serde_json::json!({"invalid": true})],
+        );
+        let bad = preflight_indicator(&app, screen);
+        assert!(bad.label.contains("必检缺失") && matches!(bad.dot, ColorToken::Danger));
+        assert_eq!(bad.target_screen, Some(PidScreen::Validation));
     }
 
     #[test]

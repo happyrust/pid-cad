@@ -144,6 +144,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .font(ui_font(theme, font::Weight::Medium))
                     .color(ColorToken::TextSecondary.color(theme)),
             );
+            for note in &tables.notes {
+                right_col = right_col.push(
+                    text(note.clone())
+                        .size(12)
+                        .color(ColorToken::TextPrimary.color(theme)),
+                );
+            }
             if let Some(book) = tables
                 .books
                 .iter()
@@ -164,9 +171,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         "交付目录（默认临时目录）"
     };
     let can_ship = failure.is_none() && !cfg!(target_arch = "wasm32");
-    let gate_text = failure
-        .as_deref()
-        .unwrap_or("预检通过；导出前将重新校验所选范围。");
+    let gate_text = match &evaluated {
+        Ok(tables) if can_ship => format!("预检{}，导出前将重新校验所选范围。", tables.status),
+        _ => failure
+            .clone()
+            .unwrap_or_else(|| "本地目录导出仅在桌面版可用。".into()),
+    };
     let hint = if cfg!(target_arch = "wasm32") {
         "本地目录导出仅在桌面版可用。"
     } else if failure.is_some() {
@@ -198,7 +208,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .spacing(8)
             .align_y(alignment::Vertical::Center),
             row![
-                text(gate_text.to_string())
+                text(gate_text)
                     .size(12)
                     .width(Fill)
                     .font(ui_font(theme, font::Weight::Medium))

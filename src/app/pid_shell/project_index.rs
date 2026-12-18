@@ -49,19 +49,65 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn tab_for(&self, drawing: &str) -> Option<u64> { self.tabs.get(drawing).copied() }
+    pub(super) fn tab_for(&self, drawing: &str) -> Option<u64> {
+        self.tabs.get(drawing).copied()
+    }
+
+    // Keep E03's cross-drawing write guard even though E04 now reports damaged data per sheet.
+    pub(super) fn check_batch_masters(&self) -> Result<(), String> {
+        if self.scope != Scope::Current {
+            for (drawing, master) in self.summaries.iter().zip(&self.masters) {
+                if let master_data::Resolved::Unreadable { error, .. } = master {
+                    return Err(format!("{} 主数据不可读：{error}", drawing.drawing_id));
+                }
+            }
+        }
+        Ok(())
+    }
 
     pub fn report(&self, app: &OpenCADStudio, trigger: drc::Trigger) -> drc::CheckReport {
         let rules = app.pid_shell.tag_rules.effective_ruleset();
         let types = TypeLib::embedded();
         let scope = drc::Scope {
-            kind: if self.scope == Scope::Current { drc::ScopeKind::Drawing } else { drc::ScopeKind::Project },
-            drawing_id: (self.scope == Scope::Current).then(|| self.summaries[0].drawing_id.clone()),
-            pbs: None, cross_drawing: self.index.is_some(),
+            kind: if self.scope == Scope::Current {
+                drc::ScopeKind::Drawing
+            } else {
+                drc::ScopeKind::Project
+            },
+            drawing_id: (self.scope == Scope::Current)
+                .then(|| self.summaries[0].drawing_id.clone()),
+            pbs: None,
+            cross_drawing: self.index.is_some(),
         };
-        let run = |drawings: &[model::DrawingSummary], others: &[model::DrawingSummary], master: &master_data::Resolved| {
-            drc::check(&drc::CheckInput { rules: &rules, master, types: &types, drawings,
-                index: self.index.as_ref(), others, waivers: &self.waivers, trigger, scope: scope.clone() })
+        let run = |drawings: &[model::DrawingSummary],
+                   others: &[model::DrawingSummary],
+                   master: &master_data::Resolved| {
+            let mut report = drc::check(&drc::CheckInput {
+                rules: &rules,
+                master,
+                types: &types,
+                drawings,
+                index: self.index.as_ref(),
+                others,
+                waivers: &self.waivers,
+                trigger,
+                scope: scope.clone(),
+            });
+            for notice in &mut report.notices {
+                let reason = match notice.code.as_str() {
+                    "MASTERDATA_UNREADABLE" => "主数据损坏或不可读，必检缺失",
+                    "MASTERDATA_NOT_CONFIGURED" => "主数据未配置",
+                    "PROJECT_RULES_SKIPPED" if self.scope == Scope::Current => "当前范围不适用",
+                    _ => continue,
+                };
+                let ids = drawings
+                    .iter()
+                    .map(|d| d.drawing_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                notice.message = format!("{ids} · {reason}。{}", notice.message);
+            }
+            report
         };
         if self.masters.iter().all(|m| *m == self.masters[0]) {
             return run(&self.summaries, &[], &self.masters[0]);
@@ -322,62 +368,135 @@ fn strict_document(path:&Path) -> Result<Document,String> {
 
 /// Unused block definitions and the bookkeeping of a blank DWG are not sheet content.
 fn has_sheet_content(doc: &Document) -> bool {
-    let drawn = |e: &document::EntityType| !matches!(e,
-        document::EntityType::Block(_) | document::EntityType::BlockEnd(_) | document::EntityType::Viewport(_));
-    doc.model_space_entities().any(drawn) || doc.block_records.iter()
-        .filter(|record| record.is_paper_space())
-        .flat_map(|record| record.entity_handles.iter())
-        .filter_map(|&h| doc.get_entity(h)).any(drawn)
+    let drawn = |e: &document::EntityType| {
+        !matches!(
+            e,
+            document::EntityType::Block(_)
+                | document::EntityType::BlockEnd(_)
+                | document::EntityType::Viewport(_)
+        )
+    };
+    doc.model_space_entities().any(drawn)
+        || doc
+            .block_records
+            .iter()
+            .filter(|record| record.is_paper_space())
+            .flat_map(|record| record.entity_handles.iter())
+            .filter_map(|&h| doc.get_entity(h))
+            .any(drawn)
 }
 
-fn assemble(app: &OpenCADStudio, watch: &mut Watch) -> Result<Snapshot,String> {
-    if !app.tabs.get(app.active_tab).is_some_and(|t| !t.is_start) { return Err("请先打开一张图纸".into()); }
-    let scope = app.pid_shell.project_index.scope;
-    let (root,mut members) = match scope {
-        Scope::AllProject => project_members(app, watch)?,
-        Scope::Current => (PathBuf::new(), vec![open_member(app,app.active_tab,watch)?]),
-        Scope::OpenTabs => (PathBuf::new(), app.tabs.iter().enumerate().filter(|(_,t)|!t.is_start)
-            .map(|(i,_)|open_member(app,i,watch)).collect::<Result<Vec<_>,_>>()?),
-    };
-    if members.is_empty() || members.len()>MAX_DRAWINGS {return Err("范围必须包含 1 至 256 张图纸".into());}
-    members.sort_by(|a,b| a.id.cmp(&b.id));
-    let mut ids=BTreeSet::new(); let mut files=BTreeSet::new();
-    for m in &members {
-        if m.id.trim().is_empty() || !ids.insert(m.id.trim().to_lowercase()) {return Err(format!("重复或无效的图号「{}」，请先明确图纸身份",m.id));}
-        if let Some(p)=m.file.as_deref() {if !files.insert(normalized(p)) {return Err(format!("同一文件有多份打开状态：{}",p.display()));}}
+fn assemble(app: &OpenCADStudio, watch: &mut Watch) -> Result<Snapshot, String> {
+    if !app.tabs.get(app.active_tab).is_some_and(|t| !t.is_start) {
+        return Err("请先打开一张图纸".into());
     }
-    let library=SymbolLibrary::load_from_env();
-    let tolerance=app.pid_shell.tag_rules.effective_ruleset().connect_tolerance;
-    let mut snap=Snapshot{scope,summaries:Vec::new(),populated_drawings:BTreeSet::new(),waivers:Vec::new(),index:None,rows:Vec::new(),tabs:BTreeMap::new(),masters:Vec::new()};
+    let scope = app.pid_shell.project_index.scope;
+    let (root, mut members) = match scope {
+        Scope::AllProject => project_members(app, watch)?,
+        Scope::Current => (
+            PathBuf::new(),
+            vec![open_member(app, app.active_tab, watch)?],
+        ),
+        Scope::OpenTabs => (
+            PathBuf::new(),
+            app.tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !t.is_start)
+                .map(|(i, _)| open_member(app, i, watch))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    };
+    if members.is_empty() || members.len() > MAX_DRAWINGS {
+        return Err("范围必须包含 1 至 256 张图纸".into());
+    }
+    members.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut ids = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    for m in &members {
+        if m.id.trim().is_empty() || !ids.insert(m.id.trim().to_lowercase()) {
+            return Err(format!("重复或无效的图号「{}」，请先明确图纸身份", m.id));
+        }
+        if let Some(p) = m.file.as_deref() {
+            if !files.insert(normalized(p)) {
+                return Err(format!("同一文件有多份打开状态：{}", p.display()));
+            }
+        }
+    }
+    let library = SymbolLibrary::load_from_env();
+    let tolerance = app
+        .pid_shell
+        .tag_rules
+        .effective_ruleset()
+        .connect_tolerance;
+    let mut snap = Snapshot {
+        scope,
+        summaries: Vec::new(),
+        populated_drawings: BTreeSet::new(),
+        waivers: Vec::new(),
+        index: None,
+        rows: Vec::new(),
+        tabs: BTreeMap::new(),
+        masters: Vec::new(),
+    };
     for m in members {
         let owned;
-        let (doc,source,tid) = match m.tab {
+        let (doc, source, tid) = match m.tab {
             Some(i) => {
-                if app.tabs[i].recovery_save_as_required {return Err(format!("{} 是恢复图纸，请先另存完整图纸后再进行工程校审或移交",m.id));}
-                (&app.tabs[i].scene.document,model::SummarySource::Open,Some(app.tabs[i].id))
-            },
+                if app.tabs[i].recovery_save_as_required {
+                    return Err(format!(
+                        "{} 是恢复图纸，请先另存完整图纸后再进行工程校审或移交",
+                        m.id
+                    ));
+                }
+                (
+                    &app.tabs[i].scene.document,
+                    model::SummarySource::Open,
+                    Some(app.tabs[i].id),
+                )
+            }
             None => {
-                let file=m.file.as_deref().ok_or("未打开的图纸缺少路径")?;
-                if checked_path(file)?.parent()!=Some(root.as_path()){return Err(format!("图纸越出工程目录：{}",file.display()));}
-                owned=strict_document(file).map_err(|e| format!("无法完整读取图纸 {}（{}）：{e}",m.id,file.display()))?;
-                (&owned,model::SummarySource::File,None)
+                let file = m.file.as_deref().ok_or("未打开的图纸缺少路径")?;
+                if checked_path(file)?.parent() != Some(root.as_path()) {
+                    return Err(format!("图纸越出工程目录：{}", file.display()));
+                }
+                owned = strict_document(file)
+                    .map_err(|e| format!("无法完整读取图纸 {}（{}）：{e}", m.id, file.display()))?;
+                (&owned, model::SummarySource::File, None)
             }
         };
-        let dir=m.file.as_deref().and_then(Path::parent);
-        let master=master_data::resolve(doc,dir);
-        if !matches!(scope,Scope::Current) {
-            if let master_data::Resolved::Unreadable {error,..}=&master {return Err(format!("{} 主数据不可读：{error}",m.id));}
-        }
+        let dir = m.file.as_deref().and_then(Path::parent);
+        let master = master_data::resolve(doc, dir);
         snap.masters.push(master);
-        if has_sheet_content(doc) { snap.populated_drawings.insert(m.id.clone()); }
-        if let Some(id)=tid {snap.tabs.insert(m.id.clone(),id);}
-        properties::append_rows(&mut snap.rows,doc,&m.id,tid);
-        snap.waivers.push((m.id.clone(),drc::waivers(doc)));
-        snap.summaries.push(model::summarize(doc,&library,model::SummaryMeta{drawing_id:m.id,
-            file:m.file.as_deref().and_then(Path::file_name).map(|n|n.to_string_lossy().into_owned()),
-            pbs:m.pbs,source,fingerprint:None},tolerance));
+        if has_sheet_content(doc) {
+            snap.populated_drawings.insert(m.id.clone());
+        }
+        if let Some(id) = tid {
+            snap.tabs.insert(m.id.clone(), id);
+        }
+        properties::append_rows(&mut snap.rows, doc, &m.id, tid);
+        snap.waivers.push((m.id.clone(), drc::waivers(doc)));
+        snap.summaries.push(model::summarize(
+            doc,
+            &library,
+            model::SummaryMeta {
+                drawing_id: m.id,
+                file: m
+                    .file
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned()),
+                pbs: m.pbs,
+                source,
+                fingerprint: None,
+            },
+            tolerance,
+        ));
     }
-    if scope!=Scope::Current { snap.index=Some(model::build_index(&root,&snap.summaries,&[]).map_err(|e|e.to_string())?); }
+    if scope != Scope::Current {
+        snap.index =
+            Some(model::build_index(&root, &snap.summaries, &[]).map_err(|e| e.to_string())?);
+    }
     Ok(snap)
 }
 

@@ -122,7 +122,7 @@ pub fn check(input: &CheckInput) -> CheckReport {
         notices.extend(index_notices(index, input.drawings));
     }
     notices.extend(unknown);
-    CheckReport {
+    let mut report = CheckReport {
         version: REPORT_VERSION,
         rule_set_version: input.rules.version.clone(),
         rule_set_digest: rule_set_digest(input.rules),
@@ -138,11 +138,13 @@ pub fn check(input: &CheckInput) -> CheckReport {
         },
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         summary,
-        blocked: summary.errors > 0,
+        blocked: false,
         results,
         notices,
         stale_waivers,
-    }
+    };
+    report.refresh_blocked();
+    report
 }
 
 /// 把图里记着的豁免挂到对得上的结果上（§3.7），返回这次对不上的。图号、规则号、对象键都相同才算

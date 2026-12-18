@@ -431,7 +431,33 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         );
     }
 
-    let mut body = column![kpis, filter_row].spacing(14).padding(24).width(Fill);
+    let mut body = column![kpis, filter_row]
+        .spacing(14)
+        .padding(24)
+        .width(Fill);
+    if let Some(report) = &report {
+        let color = if report.blocked {
+            ColorToken::Danger
+        } else {
+            ColorToken::TextPrimary
+        };
+        body = body.push(
+            text(format!(
+                "校审{} · 已执行 {} 条规则",
+                report.release_status(),
+                report.summary.rules_run
+            ))
+            .size(13)
+            .color(color.color(theme)),
+        );
+        for note in &report.notices {
+            body = body.push(
+                text(note.message.clone())
+                    .size(12)
+                    .color(ColorToken::TextPrimary.color(theme)),
+            );
+        }
+    }
     if let Some(ref msg) = st.notice {
         body = body.push(
             container(
@@ -520,7 +546,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         })
         .unwrap_or_default();
 
-    if items.is_empty() {
+    if items.is_empty() && report.as_ref().is_some_and(|r| r.missing_required_checks()) {
+        body = body.push(
+            text("必检未完成，修复主数据后请重新校审。").color(ColorToken::Danger.color(theme)),
+        );
+    } else if items.is_empty() {
         body = body.push(
             container(
                 column![

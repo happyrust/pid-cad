@@ -105,7 +105,7 @@ fn val<'a>(o: &'a SummaryObject, key: &str) -> &'a str {
 }
 
 pub(super) fn release_gate(report: &CheckReport) -> Option<String> {
-    if !report.blocked && report.summary.errors == 0 {
+    if !report.release_blocked() {
         return None;
     }
     let examples = report
@@ -116,9 +116,23 @@ pub(super) fn release_gate(report: &CheckReport) -> Option<String> {
         .map(|r| format!("{} {}：{}", r.object.drawing_id, r.rule_id, r.rule_name))
         .collect::<Vec<_>>()
         .join("；");
+    let mut reasons = Vec::new();
+    if report.summary.errors > 0 {
+        reasons.push(format!(
+            "所选范围存在 {} 项未整改的严重错误。{examples}",
+            report.summary.errors
+        ));
+    }
+    reasons.extend(
+        report
+            .notices
+            .iter()
+            .filter(|n| n.code == "MASTERDATA_UNREADABLE")
+            .map(|n| n.message.clone()),
+    );
     Some(format!(
-        "发布门禁拦截：所选范围存在 {} 项未整改的严重错误。{} 请前往「工程校审」整改后再导出。",
-        report.summary.errors, examples
+        "发布门禁拦截：{} 请前往「工程校审」整改后再导出。",
+        reasons.join("。")
     ))
 }
 
@@ -126,6 +140,8 @@ pub(super) fn release_gate(report: &CheckReport) -> Option<String> {
 pub(super) struct Registers {
     pub books: [Volume; 15],
     pub gate: Option<String>,
+    pub status: &'static str,
+    pub notes: Vec<String>,
     pub scope: String,
     pub drawings: usize,
 }
@@ -344,9 +360,28 @@ impl Registers {
             "发布前自动校审",
             scope,
             &report.rule_set_version,
-            if gate.is_none() { "通过" } else { "拦截" },
+            report.release_status(),
             &counts,
         ]));
+        let notes: Vec<_> = report.notices.iter().map(|n| n.message.clone()).collect();
+        for note in &report.notices {
+            let status = match note.code.as_str() {
+                "MASTERDATA_UNREADABLE" => "必检缺失",
+                "MASTERDATA_NOT_CONFIGURED" => "未配置",
+                "PROJECT_RULES_SKIPPED" if !report.scope.cross_drawing => "范围不适用",
+                _ => "说明",
+            };
+            books[14].rows.push(words(&[
+                "校审范围",
+                scope,
+                "规则执行",
+                status,
+                &note.message,
+            ]));
+            books[0]
+                .rows
+                .push(words(&["校审说明", scope, "", &note.message]));
+        }
         for finding in &report.results {
             let status = if finding.waived {
                 "已豁免"
@@ -404,6 +439,8 @@ impl Registers {
         Ok(Self {
             books,
             gate,
+            status: report.release_status(),
+            notes,
             scope: scope.into(),
             drawings: drawings.len(),
         })

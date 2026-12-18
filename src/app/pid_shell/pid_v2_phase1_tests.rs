@@ -1103,13 +1103,12 @@ fn wave3_e04_drc_check_waiver_and_e05_deliverables_gate() {
         "unexpected gate error: {:?}",
         app.pid_shell.bom.package_error
     );
-    assert!(
-        app.pid_shell
-            .bom
-            .package_summary
-            .as_deref()
-            .is_some_and(|s| s.contains("发布门禁全项放行"))
-    );
+    assert!(app
+        .pid_shell
+        .bom
+        .package_summary
+        .as_deref()
+        .is_some_and(|s| s.contains("发布门禁通过") && s.contains("范围不适用")));
     let export_dir = app
         .pid_shell
         .bom

@@ -288,15 +288,19 @@ fn undo_steps(app:&mut OpenCADStudio, steps:&[(u64,u64,usize)]) -> Result<(),Str
     Ok(())
 }
 
-fn apply_batch(app:&mut OpenCADStudio) -> Result<(),String> {
-    let scope=project_index::fresh_snapshot(app)?;
-    let rows=&scope.rows;
-    let st=&app.pid_shell.properties;
-    if !st.preview_open || st.preview_stamp!=Some(preview_stamp(app,rows)) {
+fn apply_batch(app: &mut OpenCADStudio) -> Result<(), String> {
+    let scope = project_index::fresh_snapshot(app)?;
+    scope.check_batch_masters()?;
+    let rows = &scope.rows;
+    let st = &app.pid_shell.properties;
+    if !st.preview_open || st.preview_stamp != Some(preview_stamp(app, rows)) {
         return Err("所选对象、范围或值已变化，请先重新预览。".into());
     }
-    let selected:Vec<_>=rows.iter().filter(|r|st.selected.contains(&r.key)).collect();
-    if selected.is_empty() || selected.len()!=st.selected.len() {
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|r| st.selected.contains(&r.key))
+        .collect();
+    if selected.is_empty() || selected.len() != st.selected.len() {
         return Err("所选对象已离开范围或不存在，请重新勾选。".into());
     }
     let origin=app.tabs[app.active_tab].id;
