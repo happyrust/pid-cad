@@ -1,0 +1,219 @@
+{
+  "issue": 198,
+  "date": "2026-12-18",
+  "baseline": "94dc348082b4fe8b071d06ed48bfbdaa44e40c56",
+  "candidate": "2037eb548c50603bdc339dd3cb6de6d9867c5cbd",
+  "workstream_commits": {
+    "224": "556013288bbf3b5571fb29016d961da9cffec07c",
+    "225": "0d62e7873def7563adca167e325c7e43ddeff6dd",
+    "226": "2037eb548c50603bdc339dd3cb6de6d9867c5cbd"
+  },
+  "test_binary_sha256": "c83eedd2d8c336a75b398b7f239b9cd33b78a464bbe86c4f24ecd82d3ef723c8",
+  "cargo_lock_sha256": "ef4076391ea93394d30a262a6d3142d4dd595a1ca6669660d2ec5fbbb55468a5",
+  "environment": {
+    "os": "Windows x86_64",
+    "rustc": "rustc 1.102.0-nightly (cb1dc3302 2026-12-11)",
+    "cargo": "cargo 1.102.0-nightly (7eba9fe95 2026-12-11)",
+    "python": "3.12.10",
+    "ICED_TEST_BACKEND": "tiny-skia",
+    "RUST_MIN_STACK": 67108864,
+    "CARGO_INCREMENTAL": 0,
+    "RUST_TEST_THREADS": 2,
+    "optimization": 0,
+    "seed_zip": "unset",
+    "sppid_runner": "unset"
+  },
+  "baseline_failure": {
+    "stale_result": "A",
+    "history": "B",
+    "running": false,
+    "mixed_full_enabled": true,
+    "all_failed_running": true
+  },
+  "rust": {
+    "library": {
+      "passed": 8197,
+      "failed": 0,
+      "ignored": 118,
+      "measured": 0,
+      "filtered_out": 0
+    },
+    "focused": {
+      "passed": 19,
+      "failed": 0,
+      "ignored": 0,
+      "measured": 0,
+      "filtered_out": 8296
+    },
+    "focused_repeat": {
+      "passed": 19,
+      "failed": 0,
+      "ignored": 0,
+      "measured": 0,
+      "filtered_out": 8296
+    },
+    "ui_subset": {
+      "passed": 99,
+      "failed": 0,
+      "ignored": 0,
+      "measured": 0,
+      "filtered_out": 8216
+    },
+    "focused_tests": [
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::accepted_review_is_frozen_and_closing_the_tab_invalidates_preflight",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::cancellation_while_reading_or_staging_releases_only_its_own_files",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::full_export_counts_receipts_and_ignores_old_completions",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::mid_batch_failure_reports_published_failed_and_remaining_sheets",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::partial_export_delivers_exactly_one_verified_five_file_set",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::public_drawing_exercises_batch_on_real_dxf_and_dwg",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::replaced_source_same_size_and_reused_modal_must_recheck",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::reviewed_unsaved_tag_matches_single_batch_and_saved_reopen",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::s01_cancel_after_publish_preserves_the_first_bundle_and_stops_next_sheet",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::s01_cancel_restart_never_accepts_late_result_in_either_order",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::s03_unedited_promotion_rejection_and_batch_input_version_are_distinct",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::s05_invalid_output_combinations_block_before_writing_single_and_batch",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::s05b_selection_and_receipt_match_mixed_failed_and_empty_queues",
+      "app::pid_shell::pid_v2_phase1_tests::batch_export_tests::source_guard_rechecks_after_staging_and_preserves_occupied_files",
+      "app::pid_shell::pid_v2_phase1_tests::s01a_s01b_queue_ready_and_cancel_progress",
+      "app::pid_shell::pid_v2_phase1_tests::s05_export_modal_blocks_duplicate_tags_and_locates_review",
+      "app::pid_shell::pid_v2_phase1_tests::s05b_batch_partial_export_skips_blocked_sheets",
+      "io::pid_convert::delivery::tests::late_conflict_rolls_back_only_new_files_and_owns_no_old_files",
+      "io::pid_convert::delivery::tests::reject_cross_directory_duplicate_case_and_format_before_writing"
+    ]
+  },
+  "python": {
+    "sppid": 202,
+    "pid-platform": 590,
+    "failures": 0
+  },
+  "design_tokens": 37,
+  "clippy": {
+    "dev": {
+      "before": 729,
+      "after": 729,
+      "added": [],
+      "removed": [],
+      "stack": [
+        [
+          "src/app/update/mod.rs",
+          1446,
+          "this function may allocate 1156636 bytes on the stack",
+          "this function may allocate 1156362 bytes on the stack"
+        ]
+      ]
+    },
+    "test": {
+      "before": 1129,
+      "after": 1129,
+      "added": [],
+      "removed": [],
+      "stack": [
+        [
+          "src/app/collab/collab_large_props.rs",
+          711,
+          "this function may allocate 872015 bytes on the stack",
+          "this function may allocate 872655 bytes on the stack"
+        ],
+        [
+          "src/app/collab/collab_large_props.rs",
+          1096,
+          "this function may allocate 869728 bytes on the stack",
+          "this function may allocate 870368 bytes on the stack"
+        ],
+        [
+          "src/app/collab/collab_offline_queue.rs",
+          404,
+          "this function may allocate 869440 bytes on the stack",
+          "this function may allocate 870080 bytes on the stack"
+        ],
+        [
+          "src/app/update/mod.rs",
+          1446,
+          "this function may allocate 1156636 bytes on the stack",
+          "this function may allocate 1156362 bytes on the stack"
+        ]
+      ]
+    }
+  },
+  "format": [
+    "src/app/pid_shell/batch_convert.rs before=43 after=0 new=0",
+    "src/app/pid_shell/batch_export_tests.rs rustfmt=0",
+    "src/app/pid_shell/chrome.rs before=11 after=11 new=0",
+    "src/app/pid_shell/export_modal.rs before=19 after=0 new=0",
+    "src/app/pid_shell/pid_v2_phase1_tests.rs before=9 after=8 new=0",
+    "src/app/pid_shell/review.rs before=27 after=27 new=0",
+    "src/app/update/mod.rs before=14 after=14 new=0",
+    "src/io/pid_convert/delivery.rs rustfmt=0",
+    "src/io/pid_convert/export.rs before=0 after=0 new=0",
+    "src/io/pid_convert/mod.rs before=0 after=0 new=0",
+    "src/io/pid_convert/promote.rs before=2 after=2 new=0"
+  ],
+  "arch": {
+    "upward_pairs": 33,
+    "files": 183,
+    "added": 0,
+    "unlayered": [
+      "pid"
+    ]
+  },
+  "fixture_sha256": {
+    "first": {
+      "five-file-set _Data.xml": "bd018652b019ac4f1d8783edb5e1d07e20426150c5102c79ae548ebe2b043fb9",
+      "five-file-set _Meta.xml": "c1aa7c4f0dba991231e2c16de6b12310ffd8f06a97964f1b82d71ef25980b8c5",
+      "five-file-set _Coverage.json": "8f971cedc4f122cd0bc0214c56f9096a6f852f8f9ddec90228ad6a6e2ecd019b",
+      "five-file-set .pid": "6e1abf873ae6aa0b0f9f98c8a0e7b3880ef791c3563ccecbcd5e2caf32d04158",
+      "five-file-set .pidplot.pdf": "787e278b1af74a08508e03b084bd5b450a5713ec79c68aa8c145a330610269bd",
+      "fixture-dxf_Data.xml": "8ff9a0bb7943e180ba738efa601b5002f7a8358dc8a2498259f3933983e7c68b",
+      "fixture-dxf_Meta.xml": "687e545b3c550f328b186c7bc2334d151202cc9c69c458f4583a9fa4ead20fde",
+      "fixture-dxf_Coverage.json": "c69114f42e8189b67fed62e675654acf3a18bfbbcf5543357049e0c369393f00",
+      "fixture-dwg_Data.xml": "37399b765746fa0c7a71b58f99ab1fa538e585af38d0c3d936d7b46a21e342fa",
+      "fixture-dwg_Meta.xml": "96fcc6a3598507df7f11c036c76bc837ef05d566eff60e7b014c20d2e166937a",
+      "fixture-dwg_Coverage.json": "818bb3f3e54f41b26c9fbf8ae40a35721cf3924238871d791813623ee5dbb36c",
+      "fixture-dxf.dxf": "60372c545843be004c820a364f06d891845ccf15c319795a6b63c170ac17a21e",
+      "fixture-dwg.dwg": "9600772a386612548f22c93c51f41b2c4d7356dcacf8ba0ce29e05cb145a06fc"
+    },
+    "repeat": {
+      "five-file-set _Data.xml": "bd018652b019ac4f1d8783edb5e1d07e20426150c5102c79ae548ebe2b043fb9",
+      "five-file-set _Meta.xml": "c1aa7c4f0dba991231e2c16de6b12310ffd8f06a97964f1b82d71ef25980b8c5",
+      "five-file-set _Coverage.json": "8f971cedc4f122cd0bc0214c56f9096a6f852f8f9ddec90228ad6a6e2ecd019b",
+      "five-file-set .pid": "6a6e628f9eb6f625bdf40bfbb7e6215e603e900793c10f2e460e5fd0739154e2",
+      "five-file-set .pidplot.pdf": "787e278b1af74a08508e03b084bd5b450a5713ec79c68aa8c145a330610269bd",
+      "fixture-dxf_Data.xml": "8ff9a0bb7943e180ba738efa601b5002f7a8358dc8a2498259f3933983e7c68b",
+      "fixture-dxf_Meta.xml": "687e545b3c550f328b186c7bc2334d151202cc9c69c458f4583a9fa4ead20fde",
+      "fixture-dxf_Coverage.json": "c69114f42e8189b67fed62e675654acf3a18bfbbcf5543357049e0c369393f00",
+      "fixture-dwg_Data.xml": "37399b765746fa0c7a71b58f99ab1fa538e585af38d0c3d936d7b46a21e342fa",
+      "fixture-dwg_Meta.xml": "96fcc6a3598507df7f11c036c76bc837ef05d566eff60e7b014c20d2e166937a",
+      "fixture-dwg_Coverage.json": "818bb3f3e54f41b26c9fbf8ae40a35721cf3924238871d791813623ee5dbb36c",
+      "fixture-dxf.dxf": "60372c545843be004c820a364f06d891845ccf15c319795a6b63c170ac17a21e",
+      "fixture-dwg.dwg": "9600772a386612548f22c93c51f41b2c4d7356dcacf8ba0ce29e05cb145a06fc"
+    },
+    "between_run_differences": [
+      "five-file-set .pid"
+    ]
+  },
+  "evidence_sha256": {
+    "full-final.log": "4ab2e658ea61506a15e899bb50b4715494ac4b8669a4fe0872fb7c4bb9829446",
+    "focus-final.log": "4ae0e20fcdc1e71cd5a6a35a7e95b9f5fbb968fb66fc4d83c74001c5ba4c32d3",
+    "repeat-198.log": "ab76f69f4d747e8cec4bc96f20c7e55a024e4bb5c8a098eb8c1c068689625a3a",
+    "ui-198.log": "ab356b406c9f01ebe41262f2a34a25b06c3581a4135feaeebb93b623f98b3248",
+    "py-sppid.log": "e43b0da38907586d5e8fc740df82d9c506773d9fb4e2af1a46444f4567fd1450",
+    "py-design.log": "2361d1739c3a8acf22c594825368d2830f63b18af09bc77b35a08fcefde8b659",
+    "tokens.log": "fdd2fa45427ebfed51da8bc393600c8b7b7fc94cf62139a761816326f9312b04",
+    "archdiff.log": "453cb7b835346514ab076550246f9a9dcb0c754ee88dea8bfffb01ec439456f8",
+    "arch.log": "9c7f27703930f1cfd448fadcbdf5d19c54e151330d0eacc85ece62256599d41a",
+    "format.txt": "3654a1beffe0eeee6a91bbed5618395af9d4f4be78426be4b4faabc020769b63",
+    "cand-clippy.log": "1db565a4add6e836b032cd72f2c2708940c167d06de400329958c95437cb676f",
+    "cand-clippy-test.log": "e46c6300a037d6e6c33011fd483c6d2d9fa4af5df2233db84071484a91d51c32",
+    "warnings.json": "9893c7e685e51c56d14dd76d6057beecd7358b457ec4fb50ba1008e86aaefd8b",
+    "warnings-test.json": "2e7beb314d8b59a9fb6b3a3d719cd0268c3492b029a25ad4f1cbbf57cddffb0d",
+    "red.log": "62ba98fbef434f7735f2400eb4f0f1e3a385cf4faa02536a5445db68dc961783",
+    "base-clippy.log": "7c7332419edff62112a503f822a9808e969cb83d61c681e22f89a50404d5530f",
+    "base-clippy-test.log": "c7b2a3a72e61ac08c486c2cd3edb60cc229c7a26511e04e5b8178f99f984b666"
+  },
+  "limits": [
+    "headless UI",
+    "public DWG and DXF fixtures",
+    "synthetic P&ID and seed",
+    "no original vendor application or remote delivery"
+  ]
+}
