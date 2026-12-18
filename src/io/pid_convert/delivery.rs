@@ -1,12 +1,29 @@
 //! Publish one drawing at a time. All generation and verification happen in a
 //! private directory on the destination volume before any final name is used.
 
-use super::export::{verify_published_xml_pair, ConvertOptions};
+use super::export::{
+    convert_document_to_dual, verify_dual_bundle, verify_published_xml_pair, CheckOutcome,
+    ConvertOptions, ConvertSheetReport, DualConvertBundle, SheetChecks,
+};
+use super::promote::save_author_document_to_dual;
 use crate::io::pid_publish::ExportBundle;
+use document::Document;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub struct SheetReceipt {
+    pub report: ConvertSheetReport,
+    pub files: Vec<PathBuf>,
+    /// Same order as `files`.
+    pub sha256: Vec<String>,
+    pub pid_written: bool,
+    pub pdf_written: bool,
+    pub strict_checked: bool,
+    pub plot_checked: bool,
+}
 
 fn check_stem(stem: &str) -> Result<(), String> {
     let base = stem
@@ -198,6 +215,109 @@ pub(crate) fn prepare_preview_bundle(
         stage,
         targets,
         hashes,
+    })
+}
+
+fn write_xml_pair(stage: &Stage, stem: &str, bundle: &ExportBundle) -> Result<(), String> {
+    stage.write(&format!("{stem}_Data.xml"), &bundle.data_xml)?;
+    stage.write(&format!("{stem}_Meta.xml"), &bundle.meta_xml)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_selected_document(
+    doc: &Document,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    authored: bool,
+    write_xml: bool,
+    verify_ab: bool,
+    checks: &mut SheetChecks,
+) -> Result<SheetReceipt, String> {
+    *checks = SheetChecks::default();
+    check_stem(stem)?;
+    if !opts.wants_dual_pid() && (opts.verify_plot_pdf || !write_xml) {
+        return Err("请勾选 XML 或选择种子模板导出 .pid，出图需要 .pid。".to_string());
+    }
+    let dual = if authored {
+        save_author_document_to_dual(doc, stem, opts)?
+    } else {
+        convert_document_to_dual(doc, stem, opts)?
+    };
+    publish_sheet(dual, stem, out_dir, opts, write_xml, verify_ab, checks)
+}
+
+pub(super) fn publish_sheet(
+    mut dual: DualConvertBundle,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    write_xml: bool,
+    verify_ab: bool,
+    checks: &mut SheetChecks,
+) -> Result<SheetReceipt, String> {
+    *checks = SheetChecks::default();
+    check_stem(stem)?;
+    let pid_written = dual.pid_bytes.is_some();
+    let pdf_written = opts.verify_plot_pdf;
+    if !pid_written && (opts.wants_dual_pid() || pdf_written || !write_xml) {
+        return Err("未生成所需的 .pid，无法完成本次导出。".to_owned());
+    }
+    let names = output_names(stem, write_xml, pid_written, pdf_written);
+    let files = checked_targets(out_dir, &names)?;
+    let bundle = &dual.publish;
+    checks.strict_vendor = CheckOutcome::Failed;
+    verify_published_xml_pair(stem, &opts.plant, &bundle.data_xml, &bundle.meta_xml)?;
+    checks.strict_vendor = CheckOutcome::Passed;
+    let stage = Stage::new(out_dir)?;
+    if write_xml {
+        write_xml_pair(&stage, stem, bundle)?;
+    }
+    let plot_checked = pid_written && (pdf_written || verify_ab);
+    if let Some(raw) = &dual.pid_bytes {
+        stage.write(&format!("{stem}.pid"), raw)?;
+        if plot_checked {
+            checks.plot = CheckOutcome::Failed;
+            let result = verify_dual_bundle(
+                &dual.report.doc_uid,
+                &bundle.data_xml,
+                raw,
+                Some(&stage.0),
+                stem,
+            )
+            .map_err(|e| format!("出图校验失败：{e}"))?;
+            if !result.is_cross_file_and_a_valid() || !result.is_b_plot_valid() {
+                return Err(format!("{stem} 出图校验失败：{result:?}"));
+            }
+            checks.plot = CheckOutcome::Passed;
+            dual.report.pid_verification = Some(result);
+        } else if !dual
+            .report
+            .pid_verification
+            .as_ref()
+            .is_some_and(|r| r.is_cross_file_and_a_valid())
+        {
+            return Err(format!("{stem} 的 .pid 重读校验失败。"));
+        }
+    }
+    let mut coverage = serde_json::to_vec_pretty(&dual.report).map_err(|e| e.to_string())?;
+    coverage.push(b'\n');
+    stage.write(&format!("{stem}_Coverage.json"), &coverage)?;
+    let mut sha256 = Vec::with_capacity(names.len());
+    for name in &names {
+        let bytes =
+            fs::read(stage.0.join(name)).map_err(|e| format!("读取暂存文件 {name} 失败：{e}"))?;
+        sha256.push(format!("{:x}", Sha256::digest(&bytes)));
+    }
+    stage.publish(&files)?;
+    Ok(SheetReceipt {
+        report: dual.report,
+        files,
+        sha256,
+        pid_written,
+        pdf_written,
+        strict_checked: true,
+        plot_checked,
     })
 }
 

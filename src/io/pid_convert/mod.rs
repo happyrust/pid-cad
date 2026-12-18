@@ -15,7 +15,7 @@ pub mod export;
 #[cfg(not(target_arch = "wasm32"))]
 mod delivery;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use delivery::{check_sheet_names, check_targets, prepare_preview_bundle};
+pub(crate) use delivery::{check_sheet_names, check_targets, prepare_preview_bundle, export_selected_document, SheetReceipt};
 pub mod external_props;
 pub mod find;
 pub mod hazop;
@@ -232,7 +232,7 @@ pub use export::{
     verify_dual_bundle, verify_published_xml_pair, DualConvertBundle,
 };
 pub use export::{
-    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, ConvertOptions,
+    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, CheckOutcome, ConvertOptions, SheetChecks,
     ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
     DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus,
 };

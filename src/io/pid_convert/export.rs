@@ -427,6 +427,22 @@ pub struct ConvertSheetReport {
     pub pid_verification: Option<DualVerifyReport>,
 }
 
+/// Outcomes are recorded at the check, independently of publication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    #[default]
+    NotRun,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetChecks {
+    pub strict_vendor: CheckOutcome,
+    pub plot: CheckOutcome,
+}
+
 /// Summary of converting a single file or a directory of DWG/DXF sheets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchConvertSummary {

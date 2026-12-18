@@ -659,7 +659,14 @@ fn s05b_batch_partial_export_skips_blocked_sheets() {
         },
     ];
 
-    let _ = app.update(AppMessage::PidShell(Message::OpenExport(ExportScope::Batch)));
+    app.pid_shell.export_modal.write_pid = false;
+    app.pid_shell
+        .batch_convert
+        .source_versions
+        .insert(PathBuf::from("PID-OK.dwg"), "mock".to_owned());
+    let _ = app.update(AppMessage::PidShell(Message::OpenExport(
+        ExportScope::Batch,
+    )));
     assert!(app.pid_shell.export_modal.open);
     let pf = export_modal::compute_preflight(&app);
     assert_eq!(pf.valid_batch_count, 1);

@@ -1,6 +1,7 @@
 //! Exercise the actual iced tasks, including deliberately reordered completions.
 use super::*;
 use batch_convert::Message as Batch;
+use export_modal::Message as Export;
 use std::fs;
 use std::path::Path;
 
@@ -71,6 +72,41 @@ impl Drop for Scratch {
 fn save_dxf(doc: &document::Document, path: &Path) {
     let bytes = crate::io::save_to_bytes(doc, "dxf", document::DxfVersion::AC1032).unwrap();
     fs::write(path, bytes).unwrap();
+}
+
+fn recognize(app: &mut OpenCADStudio, paths: &[PathBuf]) {
+    app.pid_shell.batch_convert.inputs = paths.to_vec();
+    let task = batch_convert::update(app, Batch::StartBatch);
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.pid_shell.batch_convert.running);
+    assert_eq!(app.pid_shell.batch_convert.results.len(), paths.len());
+}
+
+fn review_first(app: &mut OpenCADStudio, path: &Path) -> usize {
+    recognize(app, &[path.to_owned()]);
+    let task = batch_convert::update(app, Batch::OpenForReview(0));
+    app.drive_headless_task(task).unwrap();
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Review));
+    let tab = &app.tabs[app.active_tab];
+    assert!(!tab.is_start && tab.current_path.as_deref() == Some(path));
+    app.active_tab
+}
+
+fn open_xml(app: &mut OpenCADStudio, scope: ExportScope, dir: &Path) {
+    let _ = export_modal::open_for(app, scope);
+    let modal = &mut app.pid_shell.export_modal;
+    modal.out_dir = dir.to_string_lossy().into_owned();
+    modal.write_pid = false;
+    modal.write_xml = true;
+    modal.write_pdf = false;
+    modal.seed_path.clear();
+}
+
+fn export(app: &mut OpenCADStudio, msg: Export) {
+    let task = export_modal::update(app, msg);
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.pid_shell.export_modal.running);
+    assert!(app.pid_shell.export_modal.open);
 }
 
 #[test]
@@ -231,4 +267,171 @@ fn cancellation_while_reading_or_staging_releases_only_its_own_files() {
         }
         assert_eq!(fs::read(out.join("keep.txt")).unwrap(), b"unchanged");
     }
+}
+
+#[test]
+fn s05b_selection_and_receipt_match_mixed_failed_and_empty_queues() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let out = dir.0.join("out");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    for n in 0..=1 {
+        if n == 1 {
+            recognize(&mut app, &[dir.0.join("missing.dxf")]);
+        }
+        let pf = export_modal::compute_preflight(&app);
+        assert_eq!(pf.valid_batch_count, 0);
+        assert!(!pf.can_export && !pf.can_export_valid_only);
+        export(&mut app, Export::StartExport);
+        export(&mut app, Export::StartExportValidOnly);
+        assert!(!out.exists());
+    }
+    let good = dir.drawing("good");
+    recognize(&mut app, &[good.clone(), dir.0.join("missing.dxf")]);
+    let pf = export_modal::compute_preflight(&app);
+    assert!(!pf.can_export && pf.can_export_valid_only, "{pf:?}");
+    assert_eq!(pf.valid_batch_count, 1);
+    assert_eq!(pf.exclusions.len(), 1);
+    assert!(pf.exclusions[0].contains("missing.dxf"));
+    let bc = &mut app.pid_shell.batch_convert;
+    let mut duplicate = bc.results[0].clone();
+    duplicate.file_name = "duplicate.dxf".to_owned();
+    duplicate.duplicate_count = 1;
+    bc.results.push(duplicate);
+    let pf = export_modal::compute_preflight(&app);
+    assert_eq!(pf.exclusions.len(), 2);
+    assert!(pf.exclusions[1].contains("重号"));
+    assert!(pf.can_export_valid_only && !pf.can_export);
+    export(&mut app, Export::StartExport);
+    assert!(!out.exists());
+    fs::create_dir(&out).unwrap();
+    for name in ["good.pid", "good.pidplot.pdf"] {
+        fs::write(out.join(name), b"old").unwrap();
+    }
+    export(&mut app, Export::StartExportValidOnly);
+    let result = app.pid_shell.export_modal.result.as_ref().unwrap();
+    assert_eq!(result.files_written, 3, "{result:?}");
+    assert_eq!(result.artifacts.len(), 3);
+    for (p, digest) in &result.artifacts {
+        assert_eq!(&crate::io::recovery::sha256_file(p).unwrap(), digest);
+    }
+    assert_eq!(
+        (
+            result.pid_files,
+            result.pdf_files,
+            result.plot_checks,
+            result.strict_checks
+        ),
+        (0, 0, 0, 1)
+    );
+    assert!(result.strict_vendor_ok && !result.a_b_verified);
+    assert_eq!(result.notes.len(), 2);
+    assert_eq!(app.pid_shell.batch_convert.recent_batches[0].files, [good]);
+    assert_eq!(fs::read(out.join("good.pid")).unwrap(), b"old");
+    assert_eq!(fs::read(out.join("good.pidplot.pdf")).unwrap(), b"old");
+    export(&mut app, Export::StartExportValidOnly);
+    assert!(app.pid_shell.export_modal.error.is_some());
+    assert_eq!(
+        app.pid_shell
+            .export_modal
+            .result
+            .as_ref()
+            .unwrap()
+            .files_written,
+        0
+    );
+}
+
+#[test]
+fn s05_invalid_output_combinations_block_before_writing_single_and_batch() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let dir = Scratch::new();
+    let source = dir.drawing("source");
+    let i = review_first(&mut app, &source);
+    let out = dir.0.join("out");
+    for scope in [ExportScope::SingleTab(i), ExportScope::Batch] {
+        open_xml(&mut app, scope, &out);
+        let pf = export_modal::compute_preflight(&app);
+        assert!(pf.can_export, "{pf:?}");
+        for (pid, xml, pdf) in [
+            (false, false, true),
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (false, true, true),
+        ] {
+            let m = &mut app.pid_shell.export_modal;
+            m.write_pid = pid;
+            m.write_xml = xml;
+            m.write_pdf = pdf;
+            assert!(!export_modal::compute_preflight(&app).can_export);
+            export(&mut app, Export::StartExport);
+            assert!(app.pid_shell.export_modal.error.is_some());
+            assert!(!out.exists());
+        }
+    }
+}
+
+#[test]
+fn full_export_counts_receipts_and_ignores_old_completions() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let files = [dir.drawing("one"), dir.drawing("two")];
+    recognize(&mut app, &files);
+    let out = dir.0.join("full");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    let pf = export_modal::compute_preflight(&app);
+    assert!(pf.can_export && !pf.can_export_valid_only);
+    export(&mut app, Export::StartExportValidOnly);
+    assert!(!out.exists());
+    let task = export_modal::update(&mut app, Export::StartExport);
+    assert!(app.pid_shell.export_modal.running);
+    let _ = export_modal::update(&mut app, Export::Finished(0, Err("late".into())));
+    let _ = export_modal::update(&mut app, Export::StartExport);
+    assert!(app.pid_shell.export_modal.running);
+    assert!(app.pid_shell.export_modal.error.is_none());
+    app.drive_headless_task(task).unwrap();
+    let m = &app.pid_shell.export_modal;
+    let receipt = m.result.as_ref().unwrap();
+    assert!(!m.running && m.error.is_none());
+    assert_eq!(receipt.files_written, 6);
+    assert_eq!(receipt.inputs.len(), 2);
+    assert_eq!(receipt.artifacts.len(), 6);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 6);
+    assert_eq!(app.pid_shell.batch_convert.recent_batches[0].files, files);
+    let _ = export_modal::update(&mut app, Export::Finished(1, Err("late".into())));
+    assert!(app.pid_shell.export_modal.error.is_none());
+    for _ in 0..2 {
+        render_once(&app);
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    }
+}
+
+#[test]
+fn mid_batch_failure_reports_published_failed_and_remaining_sheets() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let files = [dir.drawing("done"), dir.drawing("bad"), dir.drawing("next")];
+    recognize(&mut app, &files);
+    let out = dir.0.join("mixed");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    let task = export_modal::update(&mut app, Export::StartExport);
+    fs::write(&files[1], b"replacement").unwrap();
+    app.drive_headless_task(task).unwrap();
+    let m = &app.pid_shell.export_modal;
+    assert!(m.open && !m.running && m.error.is_some());
+    let receipt = m.result.as_ref().unwrap();
+    assert!(receipt.failure.as_ref().unwrap().contains("bad.dxf"));
+    assert_eq!(receipt.notes.len(), 1);
+    assert!(receipt.notes[0].contains("next.dxf"));
+    assert_eq!(receipt.files_written, 3);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    assert_eq!(
+        app.pid_shell.batch_convert.recent_batches[0].files,
+        files[..1]
+    );
 }
