@@ -46,6 +46,9 @@ pub struct ConvertOptions {
     pub class_map_path: Option<String>,
     #[serde(default)]
     pub external_props_path: Option<String>,
+    /// Explicit engineering decision for one source drawing. Never persisted as a default.
+    #[serde(skip)]
+    pub reviewed_new_receiver: Option<String>,
     #[serde(default)]
     pub verify_plot_pdf: bool,
 }
@@ -63,6 +66,7 @@ impl Default for ConvertOptions {
             sym_library_dir: None,
             class_map_path: None,
             external_props_path: None,
+            reviewed_new_receiver: None,
             verify_plot_pdf: false,
         }
     }
@@ -566,13 +570,22 @@ fn chain_pipe_segments(
     // 每条边是原图哪个实体的；跨过断口补的边不是哪个实体的
     let mut edge_entity: Vec<Option<u64>> = Vec::new();
     let mut adj: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut drawn_edges = BTreeSet::new();
     for seg in filtered {
         let u = intern_node(seg.start, &mut node_coords);
         let v = intern_node(seg.end, &mut node_coords);
         while adj.len() <= u.max(v) {
             adj.push(Vec::new());
         }
-        if u == v {
+        // Node snapping can also catch parallel strokes. Compare source coordinates.
+        let key = |p: (f64, f64)| {
+            (
+                (p.0 * 1e6 / upm).round() as i64,
+                (p.1 * 1e6 / upm).round() as i64,
+            )
+        };
+        let (a, b) = (key(seg.start), key(seg.end));
+        if u == v || !drawn_edges.insert((a.min(b), a.max(b), seg.layer.trim())) {
             continue;
         }
         let ei = edges.len();
@@ -799,6 +812,45 @@ fn nearest_label_for_run(
     best.map(|(_, s)| s.to_string())
 }
 
+// Tee cuts can split one source stroke into arbitrarily many runs.
+// Carry a unique number only along touching pieces of that same straight entity.
+fn retain_straight_labels(runs: &[ChainedRun], labels: &mut [Option<String>], upm: f64) {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let eps = 1e-5 * upm;
+    for (idx, run) in runs.iter().enumerate() {
+        for (pair, &handle) in run.points.windows(2).zip(&run.entities) {
+            let Some(h) = handle else { continue };
+            let (a, b) = (pair[0], pair[1]);
+            let (x, y, row, vertical) = if (a.1 - b.1).abs() < eps {
+                (a.0, b.0, a.1, false)
+            } else if (a.0 - b.0).abs() < eps {
+                (a.1, b.1, a.0, true)
+            } else {
+                continue;
+            };
+            groups
+                .entry((h, &run.layer, vertical, (row / eps).round() as i64))
+                .or_default()
+                .push((x.min(y), x.max(y), idx));
+        }
+    }
+    for mut pieces in groups.into_values().filter(|p| p.len() > 1) {
+        pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if pieces.windows(2).any(|w| (w[0].1 - w[1].0).abs() > eps) {
+            continue;
+        }
+        let names: BTreeSet<_> = pieces.iter().filter_map(|p| labels[p.2].clone()).collect();
+        if names.len() != 1 {
+            continue;
+        }
+        for (_, _, i) in pieces {
+            if labels[i].is_none() && runs[i].points.len() == 2 {
+                labels[i] = names.first().cloned();
+            }
+        }
+    }
+}
+
 struct PlacedSymbolRef {
     sym_idx: usize,
     graphic_oid: u32,
@@ -826,7 +878,20 @@ fn build_core_conversion(
     seed_reserved_oids: Option<(u32, &BTreeSet<u32>)>,
 ) -> Result<CoreConversionState, String> {
     let map = default_legend_class_map();
-    let rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
+        if seed_reserved_oids.is_none()
+            || opts
+                .sym_library_dir
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            || opts.external_props_path.is_some()
+        {
+            return Err("审定收球筒须有空白模板、原生符号库且不能叠加外部属性表。".into());
+        }
+        let catalog = resolve_effective_class_map(opts)?;
+        super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+    }
     let upm = rec.units_per_mm.max(1e-6);
 
     let effective_doc_name: String =
@@ -876,7 +941,14 @@ fn build_core_conversion(
             sym.at.1
         );
         let uid = alloc.alloc_primary_uid(None, &stable_key);
-        let goid = alloc.alloc_graphic_oid(None);
+        // Reserve the reviewed symbol after the ordinary pipe graphics so
+        // every existing representation and its relation UIDs remain stable.
+        let reviewed = opts.reviewed_new_receiver.is_some() && idx + 1 == rec.symbols.len();
+        let goid = if reviewed {
+            0
+        } else {
+            alloc.alloc_graphic_oid(None)
+        };
 
         let mut attrs: BTreeMap<(String, String), String> = BTreeMap::new();
         if sym.sppid_class == "PIDBranchPoint" {
@@ -884,6 +956,18 @@ fn build_core_conversion(
                 attrs.insert(
                     ("IOffpageConnector".to_string(), "ToFromText".to_string()),
                     tf.clone(),
+                );
+            }
+        }
+        if let Some(model) = super::recognize::legacy_headers::valve_model(sym) {
+            attrs.insert(
+                ("IPipingComponent".into(), "PipModelCode".into()),
+                model.into(),
+            );
+            if let Some(nd) = &sym.nominal_diameter {
+                attrs.insert(
+                    ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+                    nd.clone(),
                 );
             }
         }
@@ -955,6 +1039,7 @@ fn build_core_conversion(
         .map(|cr| nearest_label_for_run(cr, &rec.pipe_labels, label_dist))
         .collect();
 
+    retain_straight_labels(&chained, &mut run_labels, upm);
     // Propagate unambiguous line label across shared junctions on the same layer (`L3-3`).
     let junc_tol = opts.snap_tol_mm * upm;
     for _pass in 0..2 {
@@ -1027,6 +1112,18 @@ fn build_core_conversion(
             graphic_oid: rgoid,
             entities: cr.entities.clone(),
         });
+    }
+
+    if opts.reviewed_new_receiver.is_some() {
+        let reviewed = placed_symbols.last_mut().ok_or("缺少审定收球筒。")?;
+        if reviewed.graphic_oid != 0 || reviewed.sym_idx + 1 != rec.symbols.len() {
+            return Err("审定收球筒顺序异常。".into());
+        }
+        reviewed.graphic_oid = alloc.alloc_graphic_oid(None);
+        dwg.items
+            .last_mut()
+            .ok_or("缺少审定设备记录。")?
+            .graphic_oids[0] = reviewed.graphic_oid;
     }
 
     let mut piping_stats = synthesize_piping_network(
@@ -1397,6 +1494,7 @@ pub fn convert_document_to_dual(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut barrel = None;
     let mut placer = SymbolPlacer::new(sym_dir.as_deref());
     let (line_style_id, text_style_id) = pick_seed_style_ids(&seed_pkg);
     let rep_uid_map = compute_representation_uid_map(&state.dwg);
@@ -1425,13 +1523,22 @@ pub fn convert_document_to_dual(
             .symbol_path
             .clone()
             .unwrap_or_else(|| format!("Symbols\\{}.sym", sym.source_block));
-        let pose = placer.pose(
+        let mut pose = placer.pose(
             doc,
             &layout,
             &rel_sym,
             sym.bbox,
             sym.entity_handle.map(document::Handle::new),
         );
+        if opts.reviewed_new_receiver.is_some() && ps.sym_idx + 1 == state.rec.symbols.len() {
+            barrel = Some(super::recognize::reviewed_receiver::placement::fit(
+                doc,
+                sym,
+                sym_dir.as_deref().ok_or("审定收球筒必须使用原生符号库。")?,
+                &layout,
+                &mut pose,
+            )?);
+        }
         inc.symbols.push(AddedSymbolSpec {
             preferred_oid: Some(ps.graphic_oid),
             symbol_rel_path: rel_sym,
@@ -1565,6 +1672,7 @@ pub fn convert_document_to_dual(
         } else {
             inc.attributes.len()
         };
+    let first_loose_line = inc.lines.len();
     let loose = carry_loose(
         &loose_strokes,
         &Frame::of_template(&seed_pkg, page_mm),
@@ -1574,6 +1682,12 @@ pub fn convert_document_to_dual(
         line_style_id,
         oid_room(min_next_oid, named),
     );
+
+    if let Some(barrel) = barrel {
+        barrel.align(&mut inc.lines[first_loose_line..]);
+    } else if opts.reviewed_new_receiver.is_some() {
+        return Err("审定收球筒未写入。".into());
+    }
 
     let labels = labels.finish();
     inc.texts
@@ -1959,6 +2073,9 @@ pub fn convert_path_to_dir(
     if !input.exists() {
         return Err(format!("input path does not exist: {}", input.display()));
     }
+    if opts.reviewed_new_receiver.is_some() && !input.is_file() {
+        return Err("审定收球筒只适用于单张原始图纸。".into());
+    }
     let mut files = Vec::new();
     collect_input_drawings(input, &mut files)?;
     super::delivery::check_targets(&files, out_dir, true, opts)?;
@@ -2196,6 +2313,79 @@ pub(crate) mod tests {
     use document::tables::BlockRecord;
     use document::types::Vector3;
     use document::{EntityType, Handle};
+
+    #[test]
+    fn straight_labels_preserve_tees_and_stop_at_ambiguous_pieces() {
+        let segment = |x: f64, h| ChainedRun {
+            points: vec![(x, 10.), (x + 2., 10.)],
+            entities: vec![Some(h)],
+            layer: "PIPE".into(),
+        };
+        let runs = [
+            segment(0., 1),
+            segment(2., 1),
+            segment(4., 1),
+            segment(6., 1),
+            segment(8., 2),
+        ];
+        let mut labels = vec![Some("a".into()), None, None, None, None];
+        retain_straight_labels(&runs, &mut labels, 1.);
+        assert_eq!(labels[3].as_deref(), Some("a"));
+        assert_eq!(labels[4], None);
+        let mut conflict = vec![Some("a".into()), None, Some("b".into()), None, None];
+        retain_straight_labels(&runs, &mut conflict, 1.);
+        assert!(conflict[1].is_none() && conflict[3].is_none());
+        let mut gap = vec![Some("a".into()), None];
+        retain_straight_labels(&[segment(0., 1), segment(4., 1)], &mut gap, 1.);
+        assert!(gap[1].is_none());
+    }
+
+    #[test]
+    fn reviewed_receiver_never_falls_back_to_xml_only() {
+        let opts = ConvertOptions {
+            reviewed_new_receiver: Some("PR-100".into()),
+            ..Default::default()
+        };
+        assert!(convert_document_to_publish(&Document::new(), "d", &opts).is_err());
+        let saved = serde_json::to_string(&opts).unwrap();
+        assert!(!saved.contains("PR-100"));
+    }
+
+    #[test]
+    fn coincident_pipe_edges_do_not_create_a_phantom_junction() {
+        let segment = |a, b, layer: &str| PipeSegmentHit {
+            start: (a, 2.),
+            end: (b, 2.),
+            layer: layer.to_owned(),
+            entity_handle: None,
+        };
+        let (runs, _, _) = chain_pipe_segments(
+            &[
+                segment(1., 12., "PIPE"),
+                segment(12., 1., "PIPE"),
+                segment(12., 25., "PIPE"),
+            ],
+            &["PIPE".into()],
+            &[],
+            &[],
+            1.,
+            1.,
+        );
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].points, vec![(1., 2.), (12., 2.), (25., 2.)]);
+        let mut parallel = segment(1., 12., "PIPE");
+        parallel.start.1 += 0.2;
+        parallel.end.1 += 0.2;
+        let (distinct, _, _) = chain_pipe_segments(
+            &[segment(1., 12., "PIPE"), parallel],
+            &["PIPE".into()],
+            &[(1., 2.), (12., 2.)],
+            &[],
+            1.,
+            1.,
+        );
+        assert_eq!(distinct.iter().map(|r| r.entities.len()).sum::<usize>(), 2);
+    }
 
     /// 接成一条的管线记着每一段是原图哪个实体画的；跨过断口补的那一段不是哪个实体画的。
     #[test]

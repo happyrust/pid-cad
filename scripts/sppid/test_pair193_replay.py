@@ -13,13 +13,15 @@ audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
 
-def make_run(folder, *, seed="seed-1", receiver="test", content=b"test"):
+def make_run(folder, *, seed="seed-1", receiver="test", content=b"test", reviewed=False):
     folder.mkdir()
     report = {
         "contract": "pid193-pair-1", "public_smoke": True, "drawing": "piped",
         "plant": "QA01", "receiver": receiver, "inputs_sha256": {"seed": seed}, "routes": {},
         "differences": {"different_or_unverified": []},
     }
+    if reviewed:
+        report["reviewed_new_receiver"] = True
     for ext in audit.ROUTES:
         dest = folder / ext / "out"
         dest.mkdir(parents=True)
@@ -38,6 +40,13 @@ def test_replay_requires_the_same_case_and_resources(tmp_path, change):
     seals = [make_run(one), make_run(two, **change)]
     with pytest.raises(audit.AuditError, match="different run inputs"):
         audit.repeat_diff(one, two, seals)
+
+
+def test_ordinary_and_reviewed_runs_cannot_share_a_receipt(tmp_path):
+    a, b = tmp_path / "first", tmp_path / "second"
+    seals = [make_run(a), make_run(b, reviewed=True)]
+    with pytest.raises(audit.AuditError, match="engineering decisions"):
+        audit.repeat_diff(a, b, seals)
 
 
 def test_replay_requires_independent_intact_runs(tmp_path):
@@ -60,6 +69,9 @@ def test_replay_keeps_unexplained_pid_changes(tmp_path):
 
 
 @pytest.mark.parametrize("failure, message", [
+    ("review-no-symbols", "project symbols"),
+    ("review-wrong-tag", "receiver tag"),
+    ("review-public", "engineering mode"),
     ("unapproved", "approved blank seed"),
     ("reference", "reference XML"),
     ("directory", "isolate the two"),
@@ -92,6 +104,12 @@ def test_engineering_case_rejected_before_conversion(tmp_path, monkeypatch, fail
                      xml_check=SOURCE.parents[3] / "scripts/sppid/xml_spec_check.py",
                      blank_seed_sha256=None if failure == "unapproved" else digest, public_smoke=False)
     monkeypatch.setattr(audit, "run_tool", lambda *a, **k: pytest.fail("unexpected conversion"))
+    if failure.startswith("review-"):
+        args.reviewed_new_receiver = True
+        args.public_smoke = failure == "review-public"
+        args.sym_dir = None if failure == "review-no-symbols" else fixture("sym/test.sym").parent
+        if failure == "review-wrong-tag":
+            args.receiver = "--ignored"
     with pytest.raises(audit.AuditError, match=message):
         audit.convert(args)
     assert not args.out.exists()

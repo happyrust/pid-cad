@@ -11,6 +11,10 @@ use super::class_map::{BlockResolution, LegendClassMap};
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_publish::format_nominal_diameter_attr;
 
+#[path = "legacy_headers.rs"]
+pub(super) mod legacy_headers;
+#[path = "reviewed_receiver.rs"]
+pub(super) mod reviewed_receiver;
 #[path = "recognize_sheet_number.rs"]
 mod sheet_number;
 pub(crate) use sheet_number::{title_block_fields, TITLEBLOCK_XRECORD_KEY};
@@ -1474,7 +1478,8 @@ pub fn recognise_sppid_sheet(
         if let Some(fused) = fuse_legacy_autocad_recognition(doc, map, thresholds) {
             symbols = fused.symbols;
             summary = fused.summary;
-            if let Some((segs, labels)) = fused.pipes {
+            if let Some((mut segs, mut labels)) = fused.pipes {
+                legacy_headers::recover(doc, &symbols, &mut segs, &mut labels, upm);
                 pipe_segments = segs;
                 pipe_labels = labels;
             }
@@ -1655,10 +1660,34 @@ fn fuse_legacy_autocad_recognition(
         return None;
     }
 
+    let before = fused_syms.len();
+    legacy_headers::refine_valves(doc, &mut fused_syms);
+    if before > fused_syms.len() {
+        fused_sum.high = fused_syms
+            .iter()
+            .filter(|s| s.tier == ConfidenceTier::High)
+            .count();
+        fused_sum.medium = fused_syms
+            .iter()
+            .filter(|s| s.tier == ConfidenceTier::Medium)
+            .count();
+        fused_sum.low = fused_syms
+            .iter()
+            .filter(|s| s.tier == ConfidenceTier::Low)
+            .count();
+    }
     let pipes = if !legacy.pipes.runs.is_empty() {
         let mut new_segs = Vec::new();
         let mut new_labels = Vec::new();
         for run in &legacy.pipes.runs {
+            if run.lines.is_empty()
+                && run.numbers.is_empty()
+                && (legacy_headers::instrument_stroke(&fused_syms, &run.path)
+                    || legacy_headers::actuator_control(doc, &fused_syms, &run.path)
+                    || legacy_headers::slope_arrow(doc, &run.path))
+            {
+                continue;
+            }
             let first_h = run.handles.first().map(|h| h.value());
             for w in run.path.windows(2) {
                 if (w[0].0 - w[1].0).hypot(w[0].1 - w[1].1) > 1e-6 {

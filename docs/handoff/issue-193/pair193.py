@@ -664,6 +664,11 @@ def convert(args):
         return {key: snapshot_dir(path) if key in ("fonts", "sym_dir") else fingerprint(path) for key, path in files.items()}
     before = inputs()
     public_seed = "8cccc7342c74af3acd2c6b25669554827c8521baf8b0e85444732667cbc2decf"
+    reviewed = getattr(args, "reviewed_new_receiver", False)
+    if reviewed:
+        require(not args.public_smoke and args.sym_dir and args.receiver
+                and args.receiver.strip() == args.receiver and not args.receiver.startswith("-"),
+                "reviewed conversion requires one receiver tag, project symbols and engineering mode")
     if args.public_smoke:
         require(before["seed"] == public_seed and args.plant == "QA01" and
                 name in ("symbols", "piped", "framed", "exploded", "loading", "vent"),
@@ -691,6 +696,8 @@ def convert(args):
             for opt in ("sym_dir", "class_map"):
                 if opt in files:
                     cmd.extend(["--" + opt.replace("_", "-"), files[opt]])
+            if reviewed:
+                cmd.extend(["--reviewed-new-receiver", args.receiver])
             run_tool(cmd, env, work)
             require(fingerprint(src) == before[route] and before == inputs(), "input was changed during export")
     after_export = inventory(out)
@@ -702,11 +709,18 @@ def convert(args):
     routes = {r: read_route(out/r, name, args.plant, files["probe"], env, args.receiver, ref) for r in ROUTES}
     require(args.public_smoke or all(not r["binary"]["extra_model_links"] for r in routes.values()),
             "unexpected object links outside XML: reject non-empty seed or stale payload")
+    if reviewed:
+        for row in routes.values():
+            vessels = row["topology"]["vessels"]
+            approved = [v for v in vessels if v["name"] == args.receiver]
+            require(len(approved) == 1
+                    and approved[0]["fields"].get("IPBSItem.ConstructionStatus") == "@NewConstruction",
+                    "missing or ambiguous reviewed new receiver")
     image = render_pair(out, name)
     delta = container_delta(*[(out / route / "out" / (name+".pid")).read_bytes() for route in ROUTES])
     differences = build_diff(routes["dwg"], routes["dxf"], image, delta)
     report = {"contract": "pid193-pair-1", "public_smoke": args.public_smoke, "drawing": name,
-              "receiver": args.receiver,
+              "receiver": args.receiver, "reviewed_new_receiver": reviewed,
               "plant": args.plant, "inputs_sha256": before, "routes": routes, "differences": differences,
               "xml_spec_checked_files": 4, "case_review_required": True, "native_plant_acceptance": "NOT_TESTED", "spf_acceptance": "NOT_TESTED",
               "format_winner": None, "default_library_modified": False}
@@ -733,6 +747,8 @@ def repeat_diff(first, second, seals):
     a, b = reports
     for key in ("contract", "drawing", "plant", "receiver", "public_smoke", "inputs_sha256"):
         require(a[key] == b[key], "different run inputs: " + key)
+    require(a.get("reviewed_new_receiver", False) == b.get("reviewed_new_receiver", False),
+            "different engineering decisions")
     require(Path(a["drawing"]).name == a["drawing"] and a["drawing"] not in ("", ".", ".."),
             "invalid drawing name")
     result = {}
@@ -803,6 +819,7 @@ def main():
     check.add_argument("--plant", required=True)
     check.add_argument("--xml-check", type=Path, required=True, help="trusted checkout scripts/sppid/xml_spec_check.py")
     check.add_argument("--blank-seed-sha256", help="trusted blank seed checksum, not a user hand-drawn drawing")
+    check.add_argument("--reviewed-new-receiver", action="store_true", help="explicitly confirm --receiver as new construction")
     check.add_argument("--receiver", help="expected vessel tag; a matching Name alone stays provisional")
     check.add_argument("--repeat", action="store_true", help="two fresh pairs, sealed and compared for repeatability")
     check.add_argument("--public-smoke", action="store_true", help="PUBLIC FIXTURES ONLY; allow known residual model links")

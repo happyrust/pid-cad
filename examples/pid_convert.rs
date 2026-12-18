@@ -8,6 +8,7 @@
 //!     [--sym-dir DIR]             Optional Ref/Symbols root for cloning real .sym JSite bodies
 //!     [--class-map FILE]          Optional external SPPID class-map JSON override (#117 / #137)
 //!     [--external-props FILE]     Optional external Equipment/Line schedule (.xlsx/.csv/.tsv/.json, #145)
+//!     [--reviewed-new-receiver TAG]   Explicit single-drawing decision for a new pig receiver
 //!     [--verify-plot]             Also run b-level CAD reload + pid-plot PDF export (<stem>.pidplot.pdf)
 //!     [--summary-json FILE]       Optional path to write BatchConvertSummary JSON
 //! ```
@@ -40,6 +41,7 @@ struct CliArgs {
     sym_dir: Option<String>,
     class_map: Option<String>,
     external_props: Option<String>,
+    reviewed_new_receiver: Option<String>,
     export_schedule: Option<PathBuf>,
     export_loops: Option<PathBuf>,
     export_hazop: Option<PathBuf>,
@@ -70,6 +72,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut sym_dir: Option<String> = None;
     let mut class_map: Option<String> = None;
     let mut external_props: Option<String> = None;
+    let mut reviewed_new_receiver = None;
     let mut export_schedule: Option<PathBuf> = None;
     let mut export_loops: Option<PathBuf> = None;
     let mut export_hazop: Option<PathBuf> = None;
@@ -112,6 +115,15 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--class-map" => {
                 class_map = Some(it.next().ok_or("--class-map requires a JSON file path")?);
+            }
+            "--reviewed-new-receiver" => {
+                let value = it.next().ok_or("--reviewed-new-receiver requires a tag")?;
+                if value.starts_with('-')
+                    || value.trim().is_empty()
+                    || reviewed_new_receiver.replace(value).is_some()
+                {
+                    return Err("expected one reviewed receiver tag".into());
+                }
             }
             "--external-props" => {
                 external_props = Some(it.next().ok_or(
@@ -279,6 +291,18 @@ fn parse_args() -> Result<CliArgs, String> {
                 .to_string(),
         );
     }
+    if reviewed_new_receiver.is_some()
+        && (!input.is_file()
+            || external_props.is_some()
+            || seed_pid.is_none()
+            || sym_dir.is_none()
+            || save_dwg.is_some()
+            || diff_with.is_some()
+            || export_package.is_some()
+            || out_dir.is_none())
+    {
+        return Err("reviewed receiver requires one CAD file, --out, --sym-dir and --seed-pid without auxiliary inputs".into());
+    }
     Ok(CliArgs {
         input,
         out_dir,
@@ -289,6 +313,7 @@ fn parse_args() -> Result<CliArgs, String> {
         sym_dir,
         class_map,
         external_props,
+        reviewed_new_receiver,
         export_schedule,
         export_loops,
         export_hazop,
@@ -327,6 +352,7 @@ fn main() {
         sym_library_dir: args.sym_dir,
         class_map_path: args.class_map,
         external_props_path: args.external_props,
+        reviewed_new_receiver: args.reviewed_new_receiver,
         verify_plot_pdf: args.verify_plot,
         ..Default::default()
     };
@@ -353,6 +379,12 @@ fn main() {
     .into_iter()
     .filter_map(|x| x.as_deref())
     .collect();
+    if opts.reviewed_new_receiver.is_some()
+        && auxiliary.len() > usize::from(args.summary_json.is_some())
+    {
+        eprintln!("error: reviewed receiver only supports a single paired output and its summary");
+        std::process::exit(2);
+    }
     if (args.summary_json.is_some()
         || args.export_schedule.is_some()
         || args.export_loops.is_some())

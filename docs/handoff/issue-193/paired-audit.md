@@ -33,7 +33,7 @@ python -B docs/handoff/issue-193/public_regression.py --fixtures $env:QA_DIR --e
 python -B docs/handoff/issue-193/pair193.py compare --repeat --exe "<同版 pid_convert>" --probe "<同版 pid193_probe>" --xml-check "scripts/sppid/xml_spec_check.py" --dwg "<原图目录一>/首图.dwg" --dxf "<原图目录二>/首图.dxf" --plant "<离线验收标识>" --seed "<核准空白模板>.pid" --blank-seed-sha256 "<独立核准的64位小写摘要>" --fonts "<字体目录>" --sym-dir "<核准原生符号目录>" --class-map "<核准映射.json>" --reference-data "<手绘对照>_Data.xml" --receiver "<目标设备位号>" --out "<尚不存在的本机输出目录>"
 ~~~
 
-如已证实候选使用内置映射或符号，才可省略对应选项并在本地说明原因。标准 pid_convert 仅验证普通直出。专用审定入口需要独立校准和标识。工程模式拒绝 A01，禁止以 --public-smoke 代替工程验证。
+如已证实候选使用内置映射或符号，才可省略对应选项并在本地说明原因。默认执行普通直出。对明确确认为新建的收球筒，在上面的 compare 命令中额外传 --reviewed-new-receiver，另选新目录。转换器会收到 --reviewed-new-receiver 和 --receiver 指定的同一位号。必须同时有唯一设备表说明、图面位号、完整筒体轮廓和对应的新建目录变体。只允许单图加空白模板、原生符号和输出摘要，禁止批量套用、叠加外表或混用普通与审定回执。检查两轮 report.json 的 reviewed_new_receiver、设备状态及位号，另与普通直出对比。筒体图形和短接管线的对齐不证明管嘴或信号连接成立。工程模式拒绝 A01，禁止以 --public-smoke 代替工程验证。
 
 ## 阅读结果与复核
 
