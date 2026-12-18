@@ -148,6 +148,12 @@ struct AutoReview {
 
 #[derive(Debug)]
 pub struct State {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) preparing: Option<Arc<AtomicBool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) prepared: Option<Box<crate::io::pid_convert::sheet_split::PreparedSet>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) process_only: bool,
     pub inputs: Vec<PathBuf>,
     pub batch_label: String,
     pub external_props_path: String,
@@ -182,6 +188,12 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            preparing: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            process_only: false,
             inputs: Vec::new(),
             batch_label: String::new(),
             external_props_path: String::new(),
@@ -216,6 +228,19 @@ impl Default for State {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    #[cfg(not(target_arch = "wasm32"))]
+    PrepareFrames,
+    #[cfg(not(target_arch = "wasm32"))]
+    FilterProcess(bool),
+    #[cfg(not(target_arch = "wasm32"))]
+    RestoreOriginals,
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenFrameList,
+    #[cfg(not(target_arch = "wasm32"))]
+    FramesReady(
+        Arc<AtomicBool>,
+        Result<Box<crate::io::pid_convert::sheet_split::PreparedSet>, String>,
+    ),
     PickFiles,
     PickFolder,
     PickExternalProps,
@@ -299,6 +324,11 @@ pub(crate) fn enqueue_dropped_path(app: &mut OpenCADStudio, path: PathBuf) {
 }
 
 fn push_unique_inputs(state: &mut State, paths: Vec<PathBuf>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if state.preparing.is_some() || state.prepared.is_some() {
+        state.status_error = Some("请先返回原图，再添加新图纸。".into());
+        return;
+    }
     let mut seen: BTreeSet<PathBuf> = state.inputs.iter().cloned().collect();
     for p in paths {
         if seen.insert(p.clone()) {
@@ -492,6 +522,12 @@ pub(crate) fn open_sheet_in_review(app: &mut OpenCADStudio, idx: usize) -> Task<
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.pid_shell.batch_convert.preparing.is_some()
+        && !matches!(message, Message::CancelBatch | Message::FramesReady(..))
+    {
+        return Task::none();
+    }
     // Do not let delayed pickers mutate a live run's input or configuration.
     if app.pid_shell.batch_convert.running
         && !matches!(message, Message::CancelBatch | Message::BatchFinished(..))
@@ -708,6 +744,10 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 app.pid_shell.batch_convert.results.clear();
                 let bc = &mut app.pid_shell.batch_convert;
                 bc.inputs.remove(idx);
+                #[cfg(not(target_arch = "wasm32"))]
+                if bc.inputs.is_empty() {
+                    bc.prepared = None;
+                }
                 bc.source_versions.clear();
                 bc.outcomes.clear();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -718,6 +758,10 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::ClearInputs => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                app.pid_shell.batch_convert.prepared = None;
+            }
             app.pid_shell.batch_convert.results.clear();
             app.pid_shell.batch_convert.source_versions.clear();
             app.pid_shell.batch_convert.outcomes.clear();
@@ -732,6 +776,117 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             app.pid_shell.batch_convert.search_query.clear();
             Task::none()
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::PrepareFrames => {
+            let bc = &app.pid_shell.batch_convert;
+            if bc.inputs.is_empty() || bc.preparing.is_some() || app.pid_shell.export_modal.running
+            {
+                return Task::none();
+            }
+            if bc.inputs.iter().any(|p| has_unsaved_edits(app, p)) {
+                app.pid_shell.batch_convert.status_error =
+                    Some("请先保存已修改的原图，再预览图幅。".into());
+                return Task::none();
+            }
+            let bc = &mut app.pid_shell.batch_convert;
+            let paths = bc.inputs.clone();
+            let process = bc.process_only;
+            let parent = if bc.output_dir.trim().is_empty() {
+                std::env::temp_dir()
+            } else {
+                PathBuf::from(bc.output_dir.trim())
+            };
+            let token = Arc::new(AtomicBool::new(false));
+            bc.preparing = Some(token.clone());
+            bc.status_error = None;
+            Task::perform(
+                async move {
+                    let task = || -> Result<_, String> {
+                        std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+                        let mut random = [0; 8];
+                        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+                        let folder = parent.join(format!(
+                            "AutoPID-sheets-{:016x}",
+                            u64::from_le_bytes(random)
+                        ));
+                        crate::io::pid_convert::sheet_split::prepare(
+                            &paths,
+                            &folder,
+                            process,
+                            false,
+                            || {
+                                if token.load(Ordering::Acquire) {
+                                    Err("分幅已取消".to_owned())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                        .unwrap_or_else(|_| Err("分幅读取异常，原始图纸未修改。".into()));
+                    (token, result)
+                },
+                |(token, result)| send(Message::FramesReady(token, result.map(Box::new))),
+            )
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::FramesReady(token, result) => {
+            let bc = &mut app.pid_shell.batch_convert;
+            if !bc
+                .preparing
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &token))
+            {
+                return Task::none();
+            }
+            bc.preparing = None;
+            if token.load(Ordering::Acquire) {
+                return Task::none();
+            }
+            match result {
+                Err(reason) => bc.status_error = Some(reason),
+                Ok(plan) => {
+                    bc.inputs = plan.paths.clone();
+                    bc.prepared = Some(plan);
+                    bc.preview_only = true;
+                    bc.source_versions.clear();
+                    bc.results.clear();
+                    bc.outcomes.clear();
+                    bc.status_error = None;
+                    bc.generation = bc.generation.wrapping_add(1);
+                }
+            }
+            Task::none()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::FilterProcess(yes) => {
+            app.pid_shell.batch_convert.process_only = yes;
+            Task::none()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::RestoreOriginals => {
+            let bc = &mut app.pid_shell.batch_convert;
+            if let Some(plan) = bc.prepared.take() {
+                bc.inputs = plan.sources.into_iter().map(|v| v.0).collect();
+                bc.results.clear();
+                bc.outcomes.clear();
+                bc.status_error = None;
+                bc.source_versions.clear();
+                bc.generation = bc.generation.wrapping_add(1);
+            }
+            Task::none()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::OpenFrameList => {
+            if let Some(plan) = &app.pid_shell.batch_convert.prepared {
+                if let Err(e) = open::that(&plan.manifest) {
+                    app.pid_shell.batch_convert.status_error =
+                        Some(format!("无法打开分幅清单：{e}"));
+                }
+            }
+            Task::none()
+        }
         Message::StartBatch => {
             #[cfg(target_arch = "wasm32")]
             {
@@ -744,6 +899,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 let bc = &app.pid_shell.batch_convert;
                 if bc.inputs.is_empty() || app.pid_shell.export_modal.running {
                     return Task::none();
+                }
+                if let Some(plan) = &bc.prepared {
+                    if let Err(e) = plan.verify_sources() {
+                        app.pid_shell.batch_convert.status_error = Some(e);
+                        return Task::none();
+                    }
                 }
                 let out_dir = (!bc.preview_only).then(|| PathBuf::from(bc.output_dir.trim()));
                 if let Some(dir) = &out_dir {
@@ -812,6 +973,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::CancelBatch => {
             let bc = &mut app.pid_shell.batch_convert;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ticket) = bc.preparing.take() {
+                ticket.store(true, Ordering::Release);
+                bc.status_error = Some("已停止分幅，原图队列已保留。".to_string());
+                return Task::none();
+            }
             if !bc.running {
                 return Task::none();
             }
@@ -987,6 +1154,10 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::OpenBatchExport => export_modal::open_for(app, export_modal::ExportScope::Batch),
         Message::RestoreRecent(idx) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                app.pid_shell.batch_convert.prepared = None;
+            }
             if let Some(entry) = app.pid_shell.batch_convert.recent_batches.get(idx).cloned() {
                 app.pid_shell.batch_convert.results.clear();
                 app.pid_shell.batch_convert.source_versions.clear();
@@ -1424,6 +1595,12 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 || fname.clone(),
                 |entry| format!("{fname} · {}", entry.status),
             );
+        #[cfg(not(target_arch = "wasm32"))]
+        let label = if let Some(info) = bc.prepared.as_ref().and_then(|p0| p0.labels.get(p)) {
+            format!("{label} · {info}")
+        } else {
+            label
+        };
         queue_rows = queue_rows.push(
             container(
                 row![
@@ -1493,6 +1670,88 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
     let mut parts = column![stepper, configs_row, queue_card];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options: Element<'_, AppMessage> = if let Some(set) = &bc.prepared {
+            row![
+                text(format!(
+                    "已分幅 · 本次可选 {} 幅 · 待核 {} 幅 · 排除 {} 幅",
+                    set.paths.len(),
+                    set.warnings,
+                    set.excluded
+                ))
+                .size(12)
+                .color(ColorToken::TextPrimary.color(theme))
+                .width(Fill),
+                pid_tooltip(
+                    theme,
+                    action_button(
+                        theme,
+                        "查看分幅清单",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::OpenFrameList))
+                    ),
+                    "查看图签、源坐标和跨界实体，核对每幅的归属",
+                    iced::widget::tooltip::Position::Bottom
+                ),
+                action_button(
+                    theme,
+                    "返回原图",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::RestoreOriginals))
+                ),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center)
+            .into()
+        } else if bc.preparing.is_some() {
+            row![
+                text("正在核对图框与来源，请稍候…")
+                    .size(13)
+                    .color(ColorToken::TextPrimary.color(theme))
+                    .width(Fill),
+                action_button(
+                    theme,
+                    "取消分幅",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::CancelBatch))
+                ),
+            ]
+            .align_y(alignment::Vertical::Center)
+            .into()
+        } else {
+            row![
+                pid_tooltip(
+                    theme,
+                    action_button(
+                        theme,
+                        "自动分幅预览",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::PrepareFrames))
+                    ),
+                    "按物理图框生成独立副本，保留原始图纸",
+                    iced::widget::tooltip::Position::Bottom
+                ),
+                checkbox(bc.process_only)
+                    .label("仅工艺及自控图")
+                    .text_size(12)
+                    .size(14)
+                    .on_toggle(|v| send(Message::FilterProcess(v))),
+                text("多幅合图可先分幅，再移除不需要的图幅。")
+                    .size(12)
+                    .color(ColorToken::TextMuted.color(theme)),
+            ]
+            .spacing(14)
+            .align_y(alignment::Vertical::Center)
+            .into()
+        };
+        parts = parts.push(options);
+    }
+
     if let Some(reason) = &bc.status_error {
         parts = parts.push(text(reason).size(12).color(ColorToken::Danger.color(theme)));
     }
