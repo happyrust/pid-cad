@@ -68,6 +68,18 @@ def test_oriented_join(tmp_path, family, angle, nominal, reverse, ext):
     assert rec["props"]["公称直径"] == run["props"]["公称直径"] == nominal
     geom = rec["geometry"]
     assert geom["angle"] % math.tau == pytest.approx(math.radians(angle), abs=1e-8)
+    if angle == 180 and ext == "dxf":
+        import ezdxf
+        ref, = ezdxf.readfile(a).modelspace().query("INSERT")
+        assert ref.dxf.rotation == pytest.approx(180)
+        text = ref.get_attrib("PID_TAG")
+        assert text.dxf.rotation == pytest.approx(0)
+        assert text.dxf.insert.y > geom["at"][1]
+    if angle == 180:
+        label, = geom["labels"]
+        assert label["value"] == rec["tag"]
+        assert label["angle"] == pytest.approx(0)
+        assert label["at"][1] > geom["at"][1]
     assert geom["scale"] == [1, 1]
     assert geom["block"] == "PID_SYM_valve_" + name
     expected = {0: [(39, 30), (44, 30)], 180: [(41, 30), (36, 30)],
@@ -190,21 +202,109 @@ def test_synthetic_reviewed_style_and_damage(tmp_path, ext):
         assert d.draw("PIDFITTING globe_g1_180", (75, 30))["ok"]
     original = inspect(READER, a)
     assert original == inspect(READER, b)
-    receipt = verify_drawing(original, lib, 1e-8)
+    with pytest.raises(ValueError, match="expected G2-0"):
+        verify_drawing(original, lib, 1e-8)
+    receipt = verify_drawing(original, lib, 1e-8, "G1-180")
     assert receipt["angle"] == 180 and receipt["family"] == "G1"
+    if ext == "dwg":
+        import subprocess
+        from native import encode
+        palette = tmp_path / "reviewed.json"
+        palette.write_bytes(encode(lib))
+        cmd = [sys.executable, "-B", Path(__file__).with_name("readback.py"),
+               "--reader", READER, "--library", palette, "--tolerance-mm", "1e-8", a, b]
+        def run(*args):
+            return subprocess.run([*cmd, *args], capture_output=True, text=True, timeout=30)
+        wrong = run()
+        assert wrong.returncode == 2 and "expected G2-0" in wrong.stderr
+        good = run("--expect", "G1-180")
+        assert good.returncode == 0
+        output = json.loads(good.stdout)
+        assert output["expected"] == "G1-180" and output["readback"]
+        assert not output["gui_verified"] and not output["source_checked"]
+        assert run("--expect", "G1-180", "--archive", a).returncode == 2
+    for other in ("G1-0", "G1-270", "G2-270"):
+        with pytest.raises(ValueError, match="expected"):
+            verify_drawing(original, lib, 1e-8, other)
+    for problem in ("extra-valve", "wrong-size", "wrong-line", "extra-connector", "wrong-host"):
+        bad = copy.deepcopy(original)
+        if problem == "extra-valve":
+            bad["records"]["FFFF"] = bad["records"][receipt["handle"]]
+        elif problem == "wrong-size":
+            bad["records"][receipt["run"]]["props"]["公称直径"] = '2"'
+        elif problem == "wrong-line":
+            bad["records"][receipt["line"]]["role"] = "pipe_run"
+        elif problem == "extra-connector":
+            bad["table"]["connectors"].append({"handle": "FFFF"})
+        else:
+            bad["records"][receipt["run"]]["owner"] = "FFFF"
+        with pytest.raises(ValueError):
+            verify_drawing(bad, lib, 1e-8, "G1-180")
     for field, replacement in (("rgb", [0, 0, 0]), ("width", 25), ("type", "dashed"),
                                ("from", [-1.2, 0])):
         bad = copy.deepcopy(original)
         next(iter(bad["strokes"].values()))[0][field] = replacement
         with pytest.raises(ValueError, match="stroke"):
-            verify_drawing(bad, lib, 1e-8)
+            verify_drawing(bad, lib, 1e-8, "G1-180")
     bad = copy.deepcopy(original)
     bad["records"][receipt["handle"]]["ports"] = "P2,P1"
     with pytest.raises(ValueError, match="port order"):
-        verify_drawing(bad, lib, 1e-8)
+        verify_drawing(bad, lib, 1e-8, "G1-180")
     lib["inline_mm"][0]["strokes"][0]["width"] = 25
     with Driver(EXE, lib, tmp_path) as d:
         d.host(nps='1/2"')
         assert not d.q("start", cmd="PIDFITTING globe_g1_180")["ok"]
         assert not d.top()["fittings"]
         assert d.draw("PIDFITTING gate_valve", (40, 30))["ok"]
+
+
+@pytest.mark.parametrize("family,angle,nps", [case for case in CASES if case[:2] != ("G1", 180)])
+def test_reviewed_readback_other_variants(tmp_path, family, angle, nps):
+    """Exercise production validation with an invented eight-stroke test outline."""
+    import copy
+    import json
+    from catalog import GLOBE, LABELS, digest
+    from native import build
+    from readback import check as verify_drawing
+    from test_native import inputs
+
+    report, views, decisions = inputs()
+    path = next(p for p, key in GLOBE.items() if key == family)
+    report["archive_sha256"] = decisions["archive_sha256"] = "87459747a657" + "0" * 52
+    report["rows"][0].update(path=path, family=family)
+    d = decisions["decisions"][0]
+    d.update(path=path, family=family, label=LABELS[family], angle_deg=angle,
+             nominal=nps, span_mm=8.89)
+    d["ports"][1]["at_mm"] = [9.89, 0]
+    view = views["G1"]
+    vertices = [(1, 0), (2, 1), (5, 2), (8, 1), (9.89, 0), (8, -1), (5, -2), (2, -1), (1, 0)]
+    strokes = []
+    for start, end in zip(vertices, vertices[1:]):
+        item = copy.deepcopy(view["displayed"][0])
+        item["primitive"]["Line"] = {k: [v / 1000 for v in xy]
+                                     for k, xy in [("start", start), ("end", end)]}
+        strokes.append(item)
+    view["displayed"] = strokes
+    d["view_sha256"] = digest(json.dumps(strokes, sort_keys=True, separators=(",", ":")).encode())
+    lib = build(report, {family: view}, json.dumps(decisions).encode())
+    first, after = tmp_path / "first.dwg", tmp_path / "resaved.dwg"
+    with Driver(EXE, lib, tmp_path) as app:
+        if angle == 270:
+            app.host((40, 0), (40, 100), nps=nps)
+        else:
+            app.host(nps=nps)
+        assert app.draw(f"PALETTE valve/globe_{family.lower()}_{angle}", (40, 30))["ok"]
+        save(app, first)
+    with Driver(EXE, lib, tmp_path) as app:
+        fresh(app, first)
+        save(app, after)
+    data = inspect(READER, first)
+    assert data == inspect(READER, after)
+    variant = f"{family}-{angle}"
+    receipt = verify_drawing(data, lib, 1e-8, variant)
+    assert (receipt["family"], receipt["angle"], receipt["nominal"]) == (family, angle, nps)
+    if variant == "G2-0":
+        assert verify_drawing(data, lib, 1e-8) == receipt
+    else:
+        with pytest.raises(ValueError, match="expected G2-0"):
+            verify_drawing(data, lib, 1e-8)

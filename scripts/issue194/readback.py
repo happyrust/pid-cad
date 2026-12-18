@@ -3,10 +3,17 @@ import argparse
 import json
 import math
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 import subprocess
 
 from catalog import digest
-from native import OPTIONS, fingerprint
+from native import OPTIONS, build, check_palette, fingerprint, inspect_sources
+
+
+VARIANTS = {f"{key}-{angle}": (key, angle, nominal)
+            for key, combinations in OPTIONS.items() for angle, nominal in combinations}
+FIRST = "G2-0"
 
 
 def require(ok, problem):
@@ -14,7 +21,7 @@ def require(ok, problem):
         raise ValueError(problem)
 
 
-def check(data, library, tolerance):
+def check(data, library, tolerance, expected_variant=FIRST):
     """Validate both links of each named port against geometry, not proximity alone."""
     require(math.isfinite(tolerance) and tolerance > 0, "provide the reviewed precision in mm")
     def close(a, b):
@@ -33,6 +40,9 @@ def check(data, library, tolerance):
     symbol, = (s for c in library["categories"] for s in c["symbols"]
                if f"PID_SYM_{c['id']}_{s['id']}" == geo["block"])
     angle, size = spec["angle_deg"], spec["nominal"]
+    require(expected_variant in VARIANTS
+            and (spec["family"], angle, size) == VARIANTS[expected_variant],
+            f"wrong valve or nominal size, expected {expected_variant}")
     require(library["standard"] == "ANSI_SI_REVIEWED" and
             (angle, size) in OPTIONS[spec["family"]] and
             spec["source"]["definition_sha256"] == fingerprint(spec, symbol), "unverified profile")
@@ -41,6 +51,17 @@ def check(data, library, tolerance):
             "scale or rotation")
     require(fit["fitting_type"] == symbol["id"] and f["kind"] == "VALVE" and
             f["role"] == "fitting" and f["tag"] == fit["tag"] and f["tag"], "valve identity")
+    label, = geo["labels"]
+    require(label["value"] == f["tag"], "displayed tag")
+    if angle in (0, 180):
+        require(abs(label["angle"]) < 1e-10 and label["at"][1] > geo["at"][1], "inverted tag")
+    require(not t.get("connectors") and not t.get("signal_lines")
+            and set(records) == {line["handle"], run["handle"], fit["handle"], *run["segments"]},
+            "expected a single isolated run with one valve")
+    require(records[line["handle"]]["role"] == "pipe_line"
+            and records[line["handle"]]["kind"] == "PIPE_LINE"
+            and records[run["handle"]]["role"] == "pipe_run"
+            and records[run["handle"]]["kind"] == "PIPE_RUN", "wrong line or run role")
     require(line["runs"] == [run["tag"]] and run["line_tag"] == line["tag"]
             and records[line["handle"]]["tag"] == line["tag"]
             and records[run["handle"]]["tag"] == run["tag"]
@@ -57,6 +78,10 @@ def check(data, library, tolerance):
             f["ports"].split(",") == [p["name"] for p in ports], "port order")
     x, y, z = geo["at"]
     require(z == 0 and tolerance < spec["span_mm"] / 2, "position or insufficient precision")
+    require(math.isclose(math.dist(*(p["at"] for p in ports)), spec["span_mm"],
+                         rel_tol=0, abs_tol=tolerance), "port spacing")
+    require(len(symbol["geometry"]) > 0 and all(
+        p["type"] == "equal" and p["direction"] == "unknown" for p in ports), "port metadata")
     ends = set()
     axis = int(angle == 270)
     orientations = set()
@@ -96,12 +121,25 @@ def main():
     parser.add_argument("--reader", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--tolerance-mm", type=float, required=True)
+    parser.add_argument("--archive", type=Path, help="Local reference archive or backup")
+    parser.add_argument("--source-reader", type=Path, help="Path to the native symbol reader")
+    parser.add_argument("--evidence", type=Path, help="Local independent review file")
+    parser.add_argument("--expect", choices=sorted(VARIANTS), default=FIRST,
+                        help="Expected family and angle, default G2-0 (2 inch). Never inferred from DWG.")
     parser.add_argument("first", type=Path)
     parser.add_argument("resaved", type=Path)
     args = parser.parse_args()
     try:
         require(not args.first.samefile(args.resaved), "two separate files required")
-        lib = json.loads(args.library.read_bytes())
+        inputs = (args.archive, args.source_reader, args.evidence)
+        if any(inputs) and not all(inputs):
+            parser.error("--archive, --source-reader and --evidence must be supplied together")
+        if all(inputs):
+            report, views = inspect_sources(args.archive, args.source_reader)
+            lib = build(report, views, args.evidence.read_bytes())
+            check_palette(args.library, lib)
+        else:
+            lib = json.loads(args.library.read_bytes())
         receipts = []
         for path in (args.first, args.resaved):
             require(path.suffix.lower() == ".dwg", "DWG expected")
@@ -109,13 +147,15 @@ def main():
             raw = subprocess.check_output([args.reader.resolve(), path.resolve()], timeout=60)
             row, = (line for line in raw.splitlines() if line.startswith(b"INSPECT194="))
             data = json.loads(row.split(b"=", 1)[1])
-            receipts.append(check(data, lib, args.tolerance_mm))
+            receipts.append(check(data, lib, args.tolerance_mm, args.expect))
             require(digest(path.read_bytes()) == before, "file changed during verification")
             if path == args.first:
                 first = data
         require(receipts[0] == receipts[1] and first == data, "changed drawing after reopening")
-        print(json.dumps(dict(readback=True, gui_verified=False, **receipts[0]), ensure_ascii=False))
-    except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps(dict(readback=True, gui_verified=False, expected=args.expect,
+                              source_checked=all(inputs), **receipts[0]), ensure_ascii=False))
+    except (KeyError, ValueError, TypeError, OSError, BadZipFile, ParseError, OverflowError,
+            RuntimeError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 
 
