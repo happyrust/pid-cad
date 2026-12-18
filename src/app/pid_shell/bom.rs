@@ -370,6 +370,7 @@ fn publish(app: &mut OpenCADStudio, pick: Selection) {
         let r = export::write(&tables, &root, chosen.is_none(), pick)?;
         let which = match pick {
             Selection::All => "全部 15 册".into(),
+            Selection::One(code) if r.files > 1 => format!("当前分册 {code} 及计量说明"),
             Selection::One(code) => format!("当前分册 {code}"),
         };
         let msg = format!(

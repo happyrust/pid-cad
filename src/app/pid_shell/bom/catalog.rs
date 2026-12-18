@@ -142,6 +142,7 @@ pub(super) struct Registers {
     pub gate: Option<String>,
     pub status: &'static str,
     pub notes: Vec<String>,
+    pub measurement: Vec<String>,
     pub scope: String,
     pub drawings: usize,
 }
@@ -357,6 +358,39 @@ impl Registers {
                 ]));
             }
         }
+        let mut measurement = Vec::new();
+        if !b.notices.is_empty() {
+            let sources = b
+                .rows
+                .iter()
+                .filter(|row| row.kind == ObjectKind::PipeLine)
+                .flat_map(|row| &row.drawings)
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            if !sources.is_empty() {
+                measurement.push(format!(
+                    "管线来源图号：{}",
+                    sources.into_iter().collect::<Vec<_>>().join("、")
+                ));
+            }
+            measurement.extend(b.notices.iter().map(|n| n.message.clone()));
+        }
+        for skipped in &b.skipped {
+            let reason = match skipped.reason {
+                bom::SkipReason::EmptyTag => "位号为空",
+            };
+            measurement.push(format!(
+                "图号 {} · {}（{:.2}, {:.2}）{}，未计入材料清单",
+                skipped.drawing_id,
+                bom::kind_label(skipped.kind),
+                skipped.at[0],
+                skipped.at[1],
+                reason
+            ));
+        }
+        for note in &measurement {
+            books[0].rows.push(words(&["计量说明", scope, "", note]));
+        }
         let gate = release_gate(report);
         let counts = format!(
             "{} 张图；{} 项错误；{} 项警告；{} 项提示；{} 项已豁免",
@@ -424,7 +458,7 @@ impl Registers {
                 "范围",
                 scope,
                 &drawings.len().to_string(),
-                &format!("{counts}。以下是完整分册目录；单册导出仅交付所选文件。"),
+                &format!("{counts}。以下是完整分册目录。单册导出时按需随附计量说明。"),
             ]),
         );
         let count_00 = books[0].rows.len() + books.len();
@@ -452,6 +486,7 @@ impl Registers {
             gate,
             status: report.release_status(),
             notes,
+            measurement,
             scope: scope.into(),
             drawings: drawings.len(),
         })

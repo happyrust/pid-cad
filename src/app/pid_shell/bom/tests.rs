@@ -105,28 +105,7 @@ fn registers(blocked: bool) -> Registers {
         },
     )
     .unwrap();
-    let report = drc::CheckReport {
-        version: drc::REPORT_VERSION,
-        rule_set_version: "v1".into(),
-        rule_set_digest: String::new(),
-        checked_at: 0,
-        trigger: Trigger::BeforePublish,
-        scope: drc::Scope {
-            kind: drc::ScopeKind::Project,
-            drawing_id: None,
-            pbs: None,
-            cross_drawing: true,
-        },
-        elapsed_ms: 0,
-        summary: drc::Summary {
-            errors: usize::from(blocked),
-            ..Default::default()
-        },
-        blocked,
-        results: vec![],
-        notices: vec![],
-        stale_waivers: vec![],
-    };
+    let report = register_report(blocked);
     let waivers = vec![(
         "图B".into(),
         vec![drc::Waiver::new("DR-X", "阀", "测试理由", "甲", 1).unwrap()],
@@ -819,4 +798,163 @@ fn issue228_serious_waiver_is_audit_only_after_reopening() {
     assert!(audit.contains("历史例外") && audit.contains("复核人") && audit.contains("未生效"));
     assert!(s4.contains("拦截") && s4.contains("未生效"));
     assert_eq!(fs::read(&path).unwrap(), data);
+}
+
+fn register_report(blocked: bool) -> drc::CheckReport {
+    drc::CheckReport {
+        version: drc::REPORT_VERSION,
+        rule_set_version: "v1".into(),
+        rule_set_digest: String::new(),
+        checked_at: 0,
+        trigger: Trigger::BeforePublish,
+        scope: drc::Scope {
+            kind: drc::ScopeKind::Project,
+            drawing_id: None,
+            pbs: None,
+            cross_drawing: true,
+        },
+        elapsed_ms: 0,
+        summary: drc::Summary {
+            errors: usize::from(blocked),
+            ..Default::default()
+        },
+        blocked,
+        results: vec![],
+        notices: vec![],
+        stale_waivers: vec![],
+    }
+}
+
+#[test]
+fn issue229_measurement_notes_survive_single_and_package() {
+    use std::io::Write;
+    for (unit, expected, assumed, omit) in [
+        ("unitless", "1.50", true, true),
+        ("mm", "1.50", false, false),
+        ("cm", "15.00", false, false),
+        ("m", "1500.00", false, true),
+    ] {
+        let mut sheet = drawing(
+            "P-200",
+            vec![obj(model::ObjectKind::PipeLine, "PIPE_LINE", "L-1001")],
+        );
+        if omit {
+            let mut item = obj(model::ObjectKind::Equipment, "EQUIPMENT", "");
+            item.at = [17.0, 23.0];
+            sheet.objects.push(item);
+        }
+        sheet.length_unit = unit.into();
+        sheet.segments.push(model::SummarySegment {
+            line: "L-1001".into(),
+            run: None,
+            a: [0.0, 0.0],
+            b: [1500.0, 0.0],
+            length: 1500.0,
+            joint_a: None,
+            joint_b: None,
+            handle: "10".into(),
+        });
+        let sheets = [sheet];
+        let b = bom::build(
+            &sheets,
+            &BomOptions {
+                scope: BomScope::project(),
+                source: BomSource::Live,
+                generated_at: 1,
+                symbol_labels: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(b.length_unit_assumed, assumed);
+        assert_eq!(b.skipped.len(), usize::from(omit));
+        // Exercise register construction independently of mandatory-tag checks.
+        let report = register_report(false);
+        let tables = Registers::new("全项目", &sheets, &[], None, &b, &report).unwrap();
+        let output = Scratch::new();
+        let one = export::write(&tables, &output.0, false, Selection::One("10")).unwrap();
+        let all = export::write(&tables, &output.0, false, Selection::All).unwrap();
+        let csv = fs::read(one.dir.join(tables.books[10].filename())).unwrap();
+        assert_eq!(csv, bom::csv_bytes(&bom::rows(&b, None).unwrap()));
+        assert_eq!(
+            csv,
+            fs::read(all.dir.join(tables.books[10].filename())).unwrap()
+        );
+        assert_eq!(
+            fs::read(all.dir.join(tables.books[6].filename())).unwrap(),
+            bom::csv_bytes(&bom::pipe_summary_rows(&b))
+        );
+        assert!(String::from_utf8_lossy(&csv).contains(expected));
+        let summary = fs::read_to_string(all.dir.join(tables.books[0].filename())).unwrap();
+        assert_eq!((one.files, all.files), (2, 15));
+        let notes = fs::read_to_string(one.dir.join("计量说明.txt")).unwrap();
+        for output in [&one, &all] {
+            let paths = fs::read_dir(&output.dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(paths.len(), output.files);
+            assert_eq!(
+                output.bytes,
+                paths
+                    .iter()
+                    .map(|p| fs::read(p).unwrap().len())
+                    .sum::<usize>()
+            );
+        }
+        let preview = tables.measurement.join("\n");
+        for text in [&notes, &summary, &preview] {
+            assert!(
+                text.contains("P-200") && text.contains("图面长度") && text.contains("实际管长"),
+                "{text}"
+            );
+            assert_eq!(text.contains("按毫米算"), assumed);
+            assert_eq!(text.contains("未计入"), omit);
+            assert_eq!(text.contains("位号为空"), omit);
+            if omit {
+                assert!(text.contains("17.00, 23.00"));
+            }
+        }
+        eprintln!(
+            "P-200 unit={unit} metres={expected} assumed={assumed} skipped={} files={}/{}",
+            b.skipped.len(),
+            one.files,
+            all.files
+        );
+        let dir = export::write(&tables, &output.0, false, Selection::One("00")).unwrap();
+        assert_eq!(dir.files, 1);
+        assert_eq!(
+            fs::read_to_string(dir.dir.join(tables.books[0].filename())).unwrap(),
+            summary
+        );
+        for short in [false, true] {
+            let prior = output.entries();
+            let err = export::write_with(
+                &tables,
+                &output.0,
+                false,
+                Selection::One("06"),
+                |p, f, bytes| {
+                    if p.ends_with("计量说明.txt") {
+                        if short {
+                            return f.write_all(&bytes[..1]);
+                        }
+                        return Err(std::io::Error::other("模拟说明写入失败"));
+                    }
+                    f.write_all(bytes)
+                },
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.contains("计量说明.txt") && err.contains("未发布任何分册"),
+                "{err}"
+            );
+            assert_eq!(output.entries(), prior);
+            assert_eq!(
+                fs::read(one.dir.join(tables.books[10].filename())).unwrap(),
+                csv
+            );
+        }
+    }
+    assert!(registers(false).measurement.is_empty());
 }

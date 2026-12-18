@@ -144,7 +144,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .font(ui_font(theme, font::Weight::Medium))
                     .color(ColorToken::TextSecondary.color(theme)),
             );
-            for note in &tables.notes {
+            for note in tables.notes.iter().chain(&tables.measurement) {
                 right_col = right_col.push(
                     text(note.clone())
                         .size(12)

@@ -81,21 +81,39 @@ pub(super) fn write_with(
     let result = (|| {
         let mut bytes = 0;
         let mut data_rows = 0;
-        for book in &selected {
-            // File components come exclusively from the fixed register catalog.
-            let name = book.filename();
-            let path = stage.join(&name);
-            let data = book.bytes();
+        let mut stage_file = |name: &str, data: &[u8]| -> Result<(), String> {
+            let path = stage.join(name);
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
-                .map_err(|e| format!("无法在「{}」创建分册「{name}」：{e}", root.display()))?;
+                .map_err(|e| format!("无法在「{}」创建「{name}」：{e}", root.display()))?;
             owned.push(path.clone());
-            write_file(&path, &mut file, &data)
-                .map_err(|e| format!("写出分册「{name}」失败：{e}"))?;
+            write_file(&path, &mut file, data).map_err(|e| format!("写出「{name}」失败：{e}"))?;
+            if file
+                .metadata()
+                .map_err(|e| format!("无法核对「{name}」：{e}"))?
+                .len()
+                != data.len() as u64
+            {
+                return Err(format!("「{name}」写入不完整"));
+            }
             bytes += data.len();
+            Ok(())
+        };
+        for book in &selected {
+            stage_file(&book.filename(), &book.bytes())?;
             data_rows += book.rows.len();
+        }
+        if matches!(pick, Selection::One(code) if code != "00") && !registers.measurement.is_empty()
+        {
+            let notes = format!(
+                "{} · {} · 计量说明\r\n{}\r\n",
+                selected[0].item.title,
+                registers.scope,
+                registers.measurement.join("\r\n")
+            );
+            stage_file("计量说明.txt", notes.as_bytes())?;
         }
         // The sibling staging reservation excludes another cooperating writer.
         // No existing output (even an empty directory or symlink) is reused.
@@ -113,7 +131,7 @@ pub(super) fn write_with(
             .map_err(|e| format!("无法完成交付目录「{}」：{e}", final_dir.display()))?;
         Ok(Receipt {
             dir: final_dir,
-            files: selected.len(),
+            files: owned.len(),
             data_rows,
             bytes,
         })
