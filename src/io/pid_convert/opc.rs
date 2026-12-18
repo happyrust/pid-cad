@@ -115,6 +115,13 @@ pub struct WorkspaceOpcReport {
     pub connectors: Vec<OpcConnectorItem>,
 }
 
+pub(super) fn same_line(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => false,
+    }
+}
+
 fn norm_dwg_code(raw: &str) -> String {
     raw.trim()
         .trim_end_matches('-')
@@ -550,11 +557,13 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
                 has_return_reference[j] = true;
             }
             if i_hits_j && j_hits_i && open_targets[i].len() == 1 && open_targets[j].len() == 1 {
-                let rank = match (&connectors[i].line_label, &connectors[j].line_label) {
-                    (Some(a), Some(b)) if !a.is_empty() && a == b => 0,
-                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => 2,
-                    _ => 1,
-                };
+                if !same_line(
+                    connectors[i].line_label.as_deref(),
+                    connectors[j].line_label.as_deref(),
+                ) {
+                    continue;
+                }
+                let rank = 0;
                 consider(&mut best[i], rank, j);
                 consider(&mut best[j], rank, i);
             }

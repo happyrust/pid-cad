@@ -233,6 +233,12 @@ pub struct CrossSheetOpcReport {
     pub one_way_in_batch: usize,
     pub external_target_dwg: usize,
     pub without_target_dwg: usize,
+    /// Sheet references include missing and conflicting line labels.
+    #[serde(default)]
+    pub mutual_reference_endpoints: usize,
+    /// Flow confirmation requires independent directional evidence.
+    #[serde(default)]
+    pub confirmed_connections: usize,
     pub pairs: Vec<CrossSheetOpcPair>,
 }
 
@@ -283,7 +289,7 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
             .as_deref()
             .map(norm_dwg_code)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| norm_dwg_code(&sh.drawing_name));
+            .unwrap_or_default();
         if !code.is_empty() {
             dwg_to_sheets.entry(code.clone()).or_default().push(si);
         }
@@ -322,57 +328,56 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
     let total_offpage_connectors = flat.len();
     let with_target_dwg = total_offpage_connectors.saturating_sub(without_target_dwg);
 
-    // Build candidate reciprocal pairs: i < j where i targets j's sheet AND j targets i's sheet.
-    let mut cand_pairs: Vec<(u8, usize, usize)> = Vec::new();
-    for i in 0..flat.len() {
-        if flat[i].targets.is_empty() {
-            continue;
+    let owners = |i: usize| -> Option<usize> {
+        let opc = &flat[i];
+        if opc.targets.len() != 1 {
+            return None;
         }
-        let code_i = &sheet_dwg_code[flat[i].sheet_idx];
-        if code_i.is_empty() {
-            continue;
+        let [target] = dwg_to_sheets.get(&opc.targets[0])?.as_slice() else {
+            return None;
+        };
+        if *target == opc.sheet_idx || dwg_to_sheets.get(&sheet_dwg_code[opc.sheet_idx])?.len() != 1
+        {
+            return None;
         }
-        for j in (i + 1)..flat.len() {
-            if flat[i].sheet_idx == flat[j].sheet_idx || flat[j].targets.is_empty() {
+        Some(*target)
+    };
+    let mut candidates = vec![Vec::new(); flat.len()];
+    let mut mutual = vec![false; flat.len()];
+    for (i, left) in flat.iter().enumerate() {
+        let Some(target) = owners(i) else { continue };
+        for (j, right) in flat.iter().enumerate().skip(i + 1) {
+            if target != right.sheet_idx || owners(j) != Some(left.sheet_idx) {
                 continue;
             }
-            let code_j = &sheet_dwg_code[flat[j].sheet_idx];
-            if code_j.is_empty() {
+            mutual[i] = true;
+            mutual[j] = true;
+            if !super::opc::same_line(left.line_label.as_deref(), right.line_label.as_deref()) {
                 continue;
             }
-            let i_to_j = flat[i].targets.iter().any(|t| t == code_j);
-            let j_to_i = flat[j].targets.iter().any(|t| t == code_i);
-            if i_to_j && j_to_i {
-                let rank = match (&flat[i].line_label, &flat[j].line_label) {
-                    (Some(la), Some(lb)) if !la.is_empty() && la == lb => 0,
-                    (None, None) => 1,
-                    _ => 2,
-                };
-                cand_pairs.push((rank, i, j));
-            }
+            candidates[i].push(j);
+            candidates[j].push(i);
         }
     }
-    cand_pairs.sort_by_key(|&(rank, i, j)| (rank, i, j));
-
     let mut paired_mask = vec![false; flat.len()];
     let mut pairs = Vec::new();
-    for (_, i, j) in cand_pairs {
-        if paired_mask[i] || paired_mask[j] {
+    for (i, c) in candidates.iter().enumerate() {
+        let [j] = c.as_slice() else { continue };
+        let j = *j;
+        if i >= j || candidates[j].as_slice() != [i] {
             continue;
         }
+        let (left, right) = (&flat[i], &flat[j]);
         paired_mask[i] = true;
         paired_mask[j] = true;
         pairs.push(CrossSheetOpcPair {
-            sheet_a_index: flat[i].sheet_idx,
-            sheet_a_dwg: sheet_dwg_code[flat[i].sheet_idx].clone(),
-            uid_a: flat[i].uid.clone(),
-            sheet_b_index: flat[j].sheet_idx,
-            sheet_b_dwg: sheet_dwg_code[flat[j].sheet_idx].clone(),
-            uid_b: flat[j].uid.clone(),
-            line_label: flat[i]
-                .line_label
-                .clone()
-                .or_else(|| flat[j].line_label.clone()),
+            sheet_a_index: left.sheet_idx,
+            sheet_a_dwg: sheet_dwg_code[left.sheet_idx].clone(),
+            uid_a: left.uid.clone(),
+            sheet_b_index: right.sheet_idx,
+            sheet_b_dwg: sheet_dwg_code[right.sheet_idx].clone(),
+            uid_b: right.uid.clone(),
+            line_label: left.line_label.clone(),
         });
     }
 
@@ -397,6 +402,8 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
     CrossSheetOpcReport {
         total_offpage_connectors,
         with_target_dwg,
+        mutual_reference_endpoints: mutual.iter().filter(|v| **v).count(),
+        confirmed_connections: 0,
         reciprocal_paired_connectors: pairs.len() * 2,
         one_way_in_batch,
         external_target_dwg,
@@ -1477,6 +1484,15 @@ pub fn convert_document_to_dual(
 
     let (mut seed_pkg, inferred_tpl) = load_configured_seed(doc, opts)?;
     // 图框和标题栏用谁的、页面多大：原图自己画了图框的，模板自带的图框这就从种子包里拿掉
+    if doc.model_space_entities().take(8193).count() > 8192 {
+        let plan = super::sheet_split::analyze(doc);
+        if plan.sheets.len() > 1 {
+            return Err(format!(
+                "检测到 {} 个图框。为防止编号耗尽和跨幅误连，请先自动分幅，再逐张导出。",
+                plan.sheets.len()
+            ));
+        }
+    }
     let paper = SourcePaper::of(doc);
     let border = SheetBorder::settle(doc, &paper, &mut seed_pkg);
     let page_mm = border.page_mm;
@@ -1672,6 +1688,10 @@ pub fn convert_document_to_dual(
         } else {
             inc.attributes.len()
         };
+    pool.check_capacity(
+        inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
+        inc.attributes.len(),
+    )?;
     let first_loose_line = inc.lines.len();
     let loose = carry_loose(
         &loose_strokes,
@@ -1683,6 +1703,12 @@ pub fn convert_document_to_dual(
         oid_room(min_next_oid, named),
     );
 
+    if loose.no_room > 0 {
+        return Err(format!(
+            "图纸编号余量不足，仍有 {} 条散线或标注未写入。请分幅后复验。",
+            loose.no_room
+        ));
+    }
     if let Some(barrel) = barrel {
         barrel.align(&mut inc.lines[first_loose_line..]);
     } else if opts.reviewed_new_receiver.is_some() {
@@ -3081,6 +3107,55 @@ pub(crate) mod tests {
                 .total_endpoints(),
             rep.piping_synthesis.piping_connectors * 2
         );
+    }
+
+    #[test]
+    fn no_filename_or_ambiguous_target_can_confirm_an_offpage_pair() {
+        fn sheet(n: &str, t: &str) -> ConvertSheetReport {
+            ConvertSheetReport {
+                drawing_name: n.into(),
+                title_block: TitleBlockInfo {
+                    drawing_number: Some(n.into()),
+                    ..Default::default()
+                },
+                offpage_connectors: vec![OffpageConnectorEntry {
+                    uid: n.into(),
+                    target_dwg_number: Some(t.into()),
+                    line_label: Some("50-PG-12345-A1".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+        let a = sheet("DWG-A", "DWG-B");
+        let b = sheet("DWG-B", "DWG-A");
+        let both = pair_cross_sheet_connectors(&[a.clone(), b.clone()]);
+        assert_eq!(both.pairs.len(), 1);
+        assert_eq!(both.confirmed_connections, 0);
+        assert!(
+            pair_cross_sheet_connectors(&[a.clone(), b.clone(), b.clone()])
+                .pairs
+                .is_empty()
+        );
+        for value in [None, Some("WRONG".into()), Some(" ".into())] {
+            let mut other = b.clone();
+            other.offpage_connectors[0].line_label = value;
+            let res = pair_cross_sheet_connectors(&[a.clone(), other]);
+            assert!(res.pairs.is_empty());
+            assert_eq!(res.mutual_reference_endpoints, 2);
+        }
+        let mut alias = a.clone();
+        alias.title_block.drawing_number = None;
+        assert!(pair_cross_sheet_connectors(&[alias, b.clone()])
+            .pairs
+            .is_empty());
+        let mut ambiguous = b.clone();
+        ambiguous
+            .offpage_connectors
+            .push(b.offpage_connectors[0].clone());
+        assert!(pair_cross_sheet_connectors(&[a, ambiguous])
+            .pairs
+            .is_empty());
     }
 
     #[test]

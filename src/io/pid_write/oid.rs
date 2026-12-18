@@ -250,6 +250,40 @@ impl SeedOidPool {
         self.next_oid
     }
 
+    /// Bound the new allocations by the seed's own graphic and attribute
+    /// tables. Historic gaps before the watermark remain reserved.
+    pub(crate) fn check_capacity(&self, graphics: usize, attributes: usize) -> Result<(), String> {
+        if let Some(segments) = &self.graphic_segments {
+            let next = self.next_oid;
+            let room = if segments.contains(&(next >> 13)) {
+                let start = next.max((next & !0x1fff) + 1);
+                let end = next | 0x1fff;
+                ((end - start) as usize + 1)
+                    .saturating_sub(self.used_oids.range(start..=end).count())
+            } else {
+                0
+            };
+            let need = if self.attribute_segment.is_some() {
+                graphics
+            } else {
+                graphics.saturating_add(attributes)
+            };
+            if need > room {
+                return Err(format!("图形编号容量不足，请先分幅。图形需要 {graphics}，属性需要 {attributes}，图纸段可用 {room}，起始编号 {next}"));
+            }
+        }
+        if let Some(segment) = self.attribute_segment {
+            let room = 8191usize.saturating_sub(usize::from(
+                self.max_allocated_in_segment(segment).unwrap_or_default(),
+            ));
+            if attributes > room {
+                return Err(format!(
+                    "属性编号容量不足，请先分幅。需要 {attributes}，属性段可用 {room}"
+                ));
+            }
+        }
+        Ok(())
+    }
     /// 属性行是不是另有自己的编号段，不占图纸上对象的编号。
     pub fn attributes_have_own_segment(&self) -> bool {
         self.attribute_segment.is_some()
@@ -510,5 +544,29 @@ mod tests {
         assert_eq!(pool.alloc_oid(None), Ok(0x600D));
         assert_eq!(pool.alloc_attribute_oid(), Ok(0x600E));
         assert_eq!(pool.alloc_oid(Some(150)), Ok(150));
+    }
+
+    #[test]
+    fn preflight_respects_segment_heads_and_separate_attribute_storage() {
+        let pool = SeedOidPool {
+            next_oid: 8190,
+            used_oids: [42, 8193, 16382].into_iter().collect(),
+            targets: SheetLayerTargets {
+                sheet_stream_path: "/Sheet6".into(),
+                default_layer_oid: 8,
+                labels_layer_oid: 12,
+            },
+            graphic_segments: Some(vec![0]),
+            attribute_segment: Some(1),
+        };
+        assert!(pool.check_capacity(2, 1).is_ok());
+        assert!(pool.check_capacity(3, 1).is_err());
+        assert!(pool.check_capacity(1, 2).is_err());
+        let mut full = pool;
+        full.next_oid = 8192;
+        assert!(full.check_capacity(1, 0).is_err());
+        full.next_oid = 0;
+        assert!(full.check_capacity(8190, 0).is_ok());
+        assert!(full.check_capacity(8191, 0).is_err());
     }
 }
