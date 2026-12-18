@@ -1,0 +1,234 @@
+//! Exercise the actual iced tasks, including deliberately reordered completions.
+use super::*;
+use batch_convert::Message as Batch;
+use std::fs;
+use std::path::Path;
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("ocs-phase1-{:016x}", u64::from_le_bytes(bytes)));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn drawing(&self, stem: &str) -> PathBuf {
+        use document::{
+            entities::{Block, BlockEnd, Insert, Line, Text},
+            tables::BlockRecord,
+            types::Vector3,
+            EntityType,
+        };
+        let mut doc = document::Document::new();
+        let name = "BALL VALVE TYPE 2";
+        let mut record = BlockRecord::new(name);
+        let owner = doc.allocate_handle();
+        record.handle = owner;
+        let mut block = Block::new(name, Vector3::ZERO);
+        block.common.owner_handle = owner;
+        block.common.handle = doc.allocate_handle();
+        record.block_entity_handle = block.common.handle;
+        let mut end = BlockEnd::new();
+        end.common.owner_handle = owner;
+        end.common.handle = doc.allocate_handle();
+        record.block_end_handle = end.common.handle;
+        doc.block_records.add(record).unwrap();
+        doc.add_entity(EntityType::Block(block)).unwrap();
+        doc.add_entity(EntityType::BlockEnd(end)).unwrap();
+        let mut line =
+            Line::from_points(Vector3::new(-3.0, -2.0, 0.0), Vector3::new(3.0, 2.0, 0.0));
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut valve = Insert::new(name, Vector3::new(50.0, 100.0, 0.0));
+        valve.common.layer = "11".to_owned();
+        doc.add_entity(EntityType::Insert(valve)).unwrap();
+        let mut tag =
+            Text::with_value("BV0201501A", Vector3::new(47.0, 106.0, 0.0)).with_height(2.5);
+        tag.common.layer = "11".to_owned();
+        doc.add_entity(EntityType::Text(tag)).unwrap();
+        let path = self.0.join(format!("{stem}.dxf"));
+        save_dxf(&doc, &path);
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.0.parent() == Some(std::env::temp_dir().as_path())
+            && self
+                .0
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("ocs-phase1-"))
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn save_dxf(doc: &document::Document, path: &Path) {
+    let bytes = crate::io::save_to_bytes(doc, "dxf", document::DxfVersion::AC1032).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn s01_cancel_restart_never_accepts_late_result_in_either_order() {
+    let _one = crate::headless_ui_lock();
+    for old_first in [true, false] {
+        let dir = Scratch::new();
+        let mut app = launched_default();
+        let a = dir.drawing("a");
+        let b = dir.drawing("b");
+        let out = dir.0.join("out");
+        app.pid_shell.batch_convert.preview_only = false;
+        app.pid_shell.batch_convert.output_dir = out.to_string_lossy().into_owned();
+        app.pid_shell.batch_convert.inputs = vec![a.clone(), b.clone()];
+        let old = batch_convert::update(&mut app, Batch::StartBatch);
+        let _ = batch_convert::update(&mut app, Batch::CancelBatch);
+        assert_eq!(app.pid_shell.batch_convert.inputs, [a, b.clone()]);
+        app.pid_shell.batch_convert.inputs = vec![b.clone()];
+        let new = batch_convert::update(&mut app, Batch::StartBatch);
+        if old_first {
+            app.drive_headless_task(old).unwrap();
+            assert!(app.pid_shell.batch_convert.running);
+            assert!(app.pid_shell.batch_convert.results.is_empty());
+            assert!(app.pid_shell.batch_convert.recent_batches.is_empty());
+            app.drive_headless_task(new).unwrap();
+        } else {
+            app.drive_headless_task(new).unwrap();
+            app.drive_headless_task(old).unwrap();
+        }
+        let bc = &app.pid_shell.batch_convert;
+        assert!(!bc.running);
+        assert_eq!(bc.results.len(), 1);
+        assert_eq!(bc.results[0].path, b);
+        assert!(bc.results[0].is_exportable(), "{:?}", bc.results);
+        assert_eq!(bc.recent_batches.len(), 1);
+        assert_eq!(bc.recent_batches[0].files, [b]);
+        assert!(!out.join("a_Data.xml").exists());
+        assert!(out.join("b_Data.xml").is_file());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn s01_cancel_after_publish_preserves_the_first_bundle_and_stops_next_sheet() {
+    use iced::futures::StreamExt;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let inputs = vec![
+        dir.drawing("done"),
+        dir.drawing("cancelled"),
+        dir.drawing("pending"),
+    ];
+    let out = dir.0.join("out");
+    app.pid_shell.batch_convert.inputs = inputs.clone();
+    app.pid_shell.batch_convert.preview_only = false;
+    app.pid_shell.batch_convert.output_dir = out.to_string_lossy().into_owned();
+    let task = batch_convert::update(&mut app, Batch::StartBatch);
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(iced_runtime::Action::Output(first)) =
+        iced::futures::executor::block_on(stream.next())
+    else {
+        panic!("expected a completed sheet")
+    };
+    let next = app.update(first);
+    assert_eq!(app.pid_shell.batch_convert.results.len(), 1);
+    let _ = batch_convert::update(&mut app, Batch::CancelBatch);
+    app.drive_headless_task(next).unwrap();
+    let bc = &app.pid_shell.batch_convert;
+    assert!(!bc.running);
+    assert_eq!(bc.inputs, inputs);
+    assert!(out.join("done_Data.xml").is_file());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    assert_eq!(bc.results.len(), 1);
+}
+
+#[test]
+fn cancellation_while_reading_or_staging_releases_only_its_own_files() {
+    use iced::futures::StreamExt;
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::Duration;
+    type Pause = (&'static str, mpsc::Sender<()>, mpsc::Receiver<()>);
+    static PAUSE: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+    fn stop(phase: &str) {
+        let lock = PAUSE.get().unwrap().lock().unwrap();
+        if let Some((expected, reached, resume)) = lock.as_ref() {
+            if phase == *expected {
+                reached.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        }
+    }
+    let _one = crate::headless_ui_lock();
+    for phase in ["reading", "staging", "before_publish", "published"] {
+        let dir = Scratch::new();
+        let mut app = launched_default();
+        let source = dir.drawing("valve");
+        let pending = dir.drawing("pending");
+        let out = dir.0.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("keep.txt"), b"unchanged").unwrap();
+        let (reached, event) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        *PAUSE.get_or_init(Default::default).lock().unwrap() = Some((phase, reached, wait));
+        let bc = &mut app.pid_shell.batch_convert;
+        bc.checkpoint = Some(stop);
+        bc.inputs = vec![source.clone(), pending.clone()];
+        bc.output_dir = out.to_string_lossy().into_owned();
+        bc.preview_only = false;
+        let task = batch_convert::update(&mut app, Batch::StartBatch);
+        let worker = std::thread::spawn(move || {
+            let mut stream = iced_runtime::task::into_stream(task).unwrap();
+            let Some(iced_runtime::Action::Output(message)) =
+                iced::futures::executor::block_on(stream.next())
+            else {
+                panic!("no result")
+            };
+            message
+        });
+        event.recv_timeout(Duration::from_secs(30)).expect(phase);
+        let _ = batch_convert::update(&mut app, Batch::CancelBatch);
+        resume.send(()).unwrap();
+        let old = worker.join().unwrap();
+        let bc = &mut app.pid_shell.batch_convert;
+        assert!(!bc.running);
+        assert_eq!(bc.inputs, [source.clone(), pending.clone()]);
+        assert_eq!(
+            bc.outcomes[0].status,
+            if phase == "published" {
+                "已发布"
+            } else {
+                "已取消"
+            }
+        );
+        assert_eq!(bc.outcomes[1].status, "未执行");
+        assert_eq!(
+            fs::read_dir(&out).unwrap().count(),
+            if phase == "published" { 4 } else { 1 }
+        );
+        assert!(!out.join("pending_Data.xml").exists());
+        bc.checkpoint = None;
+        let next = if phase == "published" {
+            pending
+        } else {
+            source
+        };
+        bc.inputs = vec![next.clone()];
+        let task = batch_convert::update(&mut app, Batch::StartBatch);
+        let _ = app.update(old);
+        assert!(app.pid_shell.batch_convert.running);
+        app.drive_headless_task(task).unwrap();
+        let bc = &app.pid_shell.batch_convert;
+        assert_eq!(bc.results.len(), 1);
+        assert_eq!(bc.recent_batches[0].files, [next]);
+        assert_eq!(bc.outcomes[0].files.len(), 3);
+        for (file, sha) in &bc.outcomes[0].files {
+            assert_eq!(crate::io::recovery::sha256_file(file).unwrap(), *sha);
+        }
+        assert_eq!(fs::read(out.join("keep.txt")).unwrap(), b"unchanged");
+    }
+}

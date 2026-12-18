@@ -949,6 +949,13 @@ impl OpenCADStudio {
                 if is_modal_blocked_key_msg(&msg) {
                     return Task::none();
                 }
+            } else if self.pid_shell.batch_convert.running
+                && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::BatchConvert)
+                && matches!(&msg, Message::ShortcutPressed(k) if k == "ESCAPE")
+            {
+                return self.on_pid_shell(crate::app::pid_shell::Message::BatchConvert(
+                    crate::app::pid_shell::batch_convert::Message::CancelBatch,
+                ));
             } else if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Review)
                 && self.active_modal.is_none()
             {
@@ -2517,18 +2524,11 @@ impl OpenCADStudio {
                     || (from_backup && self.pid_shell.backup.pending_open_in_review)
                 {
                     self.pid_shell.backup.pending_open_in_review = false;
-                    let ti = self.active_tab;
-                    if ti < self.tabs.len()
-                        && !self.tabs[ti].is_start
-                        && crate::io::pid_convert::summarize_author_review(
-                            &self.tabs[ti].scene.document,
-                        )
-                        .total_authored_symbols
-                            == 0
-                    {
-                        let _ = self.dispatch_command("PIDPROMOTE");
-                    }
+                    crate::app::pid_shell::batch_convert::promote_for_review(self);
                     let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::Review);
+                    if from_batch_review {
+                        crate::app::pid_shell::batch_convert::locate_requested_conflict(self);
+                    }
                 } else if from_backup {
                     let _ = self.show_pid_screen(crate::app::pid_shell::PidScreen::Editor);
                 } else if from_sppid_single {

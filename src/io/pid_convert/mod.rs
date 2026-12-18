@@ -12,6 +12,10 @@ pub mod drawing_index;
 pub mod drc;
 pub mod equipment;
 pub mod export;
+#[cfg(not(target_arch = "wasm32"))]
+mod delivery;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use delivery::{check_sheet_names, check_targets, prepare_preview_bundle};
 pub mod external_props;
 pub mod find;
 pub mod hazop;

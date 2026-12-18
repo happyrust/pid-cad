@@ -17,6 +17,10 @@ use crate::cli::GuiConfig;
 use crate::pid::persist::PidAuthor;
 use crate::ui::style::pid_tokens::PidTheme;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "batch_export_tests.rs"]
+mod batch_export_tests;
+
 const WINDOW: Size = Size::new(1600.0, 1000.0);
 
 fn launched_default() -> OpenCADStudio {
@@ -680,7 +684,8 @@ fn s01a_s01b_queue_ready_and_cancel_progress() {
     assert!(says(&app, "批量转换 · 确认队列与配置"));
     render_once(&app);
 
-    app.pid_shell.batch_convert.running = true;
+    let task = batch_convert::update(&mut app, batch_convert::Message::StartBatch);
+    assert!(app.pid_shell.batch_convert.running);
     assert!(says(&app, "取消转换"));
     assert!(says(&app, "正在识别与映射"));
     render_once(&app);
@@ -692,10 +697,9 @@ fn s01a_s01b_queue_ready_and_cancel_progress() {
     assert!(app.pid_shell.batch_convert.cancelled);
     assert!(says(&app, "开始识别与转换 (2)"));
 
-    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
-        batch_convert::Message::BatchFinished(Ok(Vec::new())),
-    )));
-    assert!(!app.pid_shell.batch_convert.cancelled);
+    app.drive_headless_task(task).unwrap();
+    assert!(app.pid_shell.batch_convert.cancelled);
+    assert!(!app.pid_shell.batch_convert.running);
     assert!(app.pid_shell.batch_convert.results.is_empty());
 }
 
