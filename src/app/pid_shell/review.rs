@@ -888,12 +888,20 @@ fn review_toolbar<'a>(
         icon_ctrl(
             include_bytes!("../../../assets/icons/ui/undo.svg"),
             can_undo.then(|| send(Message::Undo)),
-            "撤销上一步复核调整（Ctrl+Z）",
+            if can_undo {
+                "撤销上一步复核调整（Ctrl+Z）"
+            } else {
+                "尚无可撤销的调整，请先修改图纸"
+            },
         ),
         icon_ctrl(
             include_bytes!("../../../assets/icons/ui/redo.svg"),
             can_redo.then(|| send(Message::Redo)),
-            "重做已撤销调整（Ctrl+Y）",
+            if can_redo {
+                "重做已撤销调整（Ctrl+Y）"
+            } else {
+                "请先撤销一次调整，再重做"
+            },
         ),
         sep(),
         action_button(
@@ -948,12 +956,17 @@ fn review_toolbar<'a>(
 
     bar = bar
         .push(Space::new().width(Fill))
-        .push(action_button(
+        .push(pid_tooltip(
             theme,
-            "导出 .pid + XML",
-            Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
-            ButtonTone::Primary,
-            Some(send(Message::OpenExport)),
+            action_button(
+                theme,
+                "导出 .pid + XML",
+                Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+                ButtonTone::Primary,
+                Some(send(Message::OpenExport)),
+            ),
+            "校验并导出当前图纸的智能格式与 XML",
+            iced::widget::tooltip::Position::Bottom,
         ))
         .push(action_button(
             theme,
@@ -1264,7 +1277,12 @@ fn review_queue_pane<'a>(
             .padding(0)
             .style(bare_button)
             .on_press(send(Message::SelectQueueItem(it.handle)));
-            list_col = list_col.push(card);
+            list_col = list_col.push(pid_tooltip(
+                theme,
+                card,
+                "定位 · 在画布高亮当前对象",
+                iced::widget::tooltip::Position::Right,
+            ));
         }
     }
 
@@ -1320,18 +1338,18 @@ fn review_inspector_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element
     let doc = &tab.scene.document;
     let selected = tab.scene.selected_handles_in_order();
 
-    // 尝试找到选中实体或其归属 PID_AUTHOR 记录
-    let resolved_handle = if selected.len() == 1 {
-        let h = selected[0];
-        if PidAuthor::load(doc, h).is_some() {
-            Some(h)
-        } else {
-            crate::io::pid_convert::resolve_owning_author_handles(doc, &[h])
-                .into_iter()
-                .find(|&oh| PidAuthor::load(doc, oh).is_some())
-        }
-    } else {
-        None
+    let resolved_handle = match selected.as_slice() {
+        [] => None,
+        &[h] if PidAuthor::load(doc, h).is_some() => Some(h),
+        [_] => crate::io::pid_convert::resolve_owning_author_handles(doc, &selected)
+            .into_iter()
+            .next(),
+        // A queue selection highlights all strokes of one object. Never use
+        // a stale queue selection to edit an unrelated multi-selection.
+        _ => app.pid_shell.review.selected_queue_handle.filter(|&owner| {
+            let members = expand_author_member_handles(doc, &[owner]);
+            members.len() == selected.len() && members.iter().all(|h| selected.contains(h))
+        }),
     };
 
     let inner: Element<'a, AppMessage> = match resolved_handle {
@@ -1400,19 +1418,29 @@ fn object_inspector<'a>(
                 .font(ui_font(theme, font::Weight::Normal))
                 .color(ColorToken::TextSecondary.color(theme)),
             row![
-                action_button(
+                pid_tooltip(
                     theme,
-                    "采纳确认 (A)",
-                    None,
-                    ButtonTone::Secondary,
-                    Some(send(Message::AcceptSelected)),
+                    action_button(
+                        theme,
+                        "采纳确认 (A)",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::AcceptSelected)),
+                    ),
+                    "采纳确认 · 保留当前识别结果（A）",
+                    iced::widget::tooltip::Position::Bottom,
                 ),
-                action_button(
+                pid_tooltip(
                     theme,
-                    "驳回 (R)",
-                    None,
-                    ButtonTone::Secondary,
-                    Some(send(Message::RejectSelected)),
+                    action_button(
+                        theme,
+                        "驳回 (R)",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::RejectSelected)),
+                    ),
+                    "驳回 · 还原为原始图形（R）",
+                    iced::widget::tooltip::Position::Bottom,
                 ),
                 action_button(
                     theme,
@@ -1686,12 +1714,17 @@ fn prop_edit_row<'a>(
     .align_y(alignment::Vertical::Center);
 
     if is_override {
-        input_row = input_row.push(badge(
+        input_row = input_row.push(pid_tooltip(
             theme,
-            "人工",
-            ColorToken::Accent,
-            ColorToken::AccentSoft,
-            false,
+            badge(
+                theme,
+                "人工",
+                ColorToken::Accent,
+                ColorToken::AccentSoft,
+                false,
+            ),
+            "已人工修改 · 再次识别时保留该值",
+            iced::widget::tooltip::Position::Left,
         ));
     }
 

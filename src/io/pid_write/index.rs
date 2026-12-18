@@ -1038,9 +1038,7 @@ pub fn apply_increments_to_seed(
     }
 
     // Refresh `seed.parsed` via in-memory CFB round-trip so sequential calls see live state.
-    let cfb_bytes = PidWriter::write_to_bytes(seed, &WritePlan::default())
-        .map_err(|e| format!("serialize updated seed package: {e}"))?;
-    *seed = PidPackage::from_bytes(&cfb_bytes).map_err(|e| format!("reparse updated seed: {e}"))?;
+    super::seed::refresh_seed(seed)?;
 
     Ok(stats)
 }
@@ -1300,6 +1298,32 @@ mod tests {
         let raw = PidPackage::new(None, streams, PidDocument::default());
         let bytes = PidWriter::write_to_bytes(&raw, &WritePlan::default()).unwrap();
         PidPackage::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn repeated_writes_preserve_seed_times_and_leave_new_storage_times_unset() {
+        let mut seed = minimal_seed();
+        let known = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
+        seed.storage_timestamps.insert(
+            "/PSMspacemap".into(),
+            pid_parse::StorageTimestamps {
+                created: Some(known),
+                modified: None,
+            },
+        );
+        let write = || {
+            let mut pkg = seed.clone();
+            pkg.replace_stream("/New/Nested/Contents", vec![1, 2, 3]);
+            apply_increments_to_seed(&mut pkg, &PidWriteIncrements::default(), None).unwrap();
+            PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap()
+        };
+        let first = write();
+        let read = load_seed_from_bytes(&first).unwrap();
+        assert_eq!(read.storage_timestamps["/PSMspacemap"].created, Some(known));
+        assert_eq!(read.storage_timestamps["/PSMspacemap"].modified, None);
+        assert!(!read.storage_timestamps.contains_key("/New"));
+        assert!(!read.storage_timestamps.contains_key("/New/Nested"));
+        assert_eq!(first, write());
     }
 
     #[test]

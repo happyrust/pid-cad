@@ -18,6 +18,14 @@ use crate::pid::persist::PidAuthor;
 use crate::ui::style::pid_tokens::PidTheme;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "batch_export_tests.rs"]
+mod batch_export_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "conversion_replay.rs"]
+mod conversion_replay;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn issue223_xml_only_never_counts_old_pid_pdf_or_claims_plot_success() {
     let _one = crate::headless_ui_lock();
@@ -872,6 +880,10 @@ fn s05b_batch_partial_export_skips_blocked_sheets() {
     ];
 
     app.pid_shell.export_modal.write_pid = false;
+    app.pid_shell
+        .batch_convert
+        .source_versions
+        .insert(PathBuf::from("PID-OK.dwg"), "mock".to_owned());
     let _ = app.update(AppMessage::PidShell(Message::OpenExport(
         ExportScope::Batch,
     )));
@@ -899,7 +911,8 @@ fn s01a_s01b_queue_ready_and_cancel_progress() {
     assert!(says(&app, "批量转换 · 确认队列与配置"));
     render_once(&app);
 
-    app.pid_shell.batch_convert.running = true;
+    let task = batch_convert::update(&mut app, batch_convert::Message::StartBatch);
+    assert!(app.pid_shell.batch_convert.running);
     assert!(says(&app, "取消转换"));
     assert!(says(&app, "正在识别与映射"));
     render_once(&app);
@@ -911,10 +924,9 @@ fn s01a_s01b_queue_ready_and_cancel_progress() {
     assert!(app.pid_shell.batch_convert.cancelled);
     assert!(says(&app, "开始识别与转换 (2)"));
 
-    let _ = app.update(AppMessage::PidShell(Message::BatchConvert(
-        batch_convert::Message::BatchFinished(Ok(Vec::new())),
-    )));
-    assert!(!app.pid_shell.batch_convert.cancelled);
+    app.drive_headless_task(task).unwrap();
+    assert!(app.pid_shell.batch_convert.cancelled);
+    assert!(!app.pid_shell.batch_convert.running);
     assert!(app.pid_shell.batch_convert.results.is_empty());
 }
 

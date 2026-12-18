@@ -14,7 +14,7 @@ use super::style::{
     action_button, bare_button, card_style, icon_tinted, input_style, modal_backdrop_style,
     mono_font, pid_tooltip, surface_style, ui_font, ButtonTone,
 };
-use super::{review, Message as ShellMessage, PidScreen};
+use super::{batch_convert, review, Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
 use crate::io::pid_convert::{
     filter_author_handles, summarize_author_review, AuthorReviewStats, CheckOutcome,
@@ -58,6 +58,7 @@ pub struct ExportSummary {
 pub struct State {
     pub open: bool,
     pub scope: ExportScope,
+    target_tab: Option<u64>,
     pub out_dir: String,
     pub seed_path: String,
     pub write_pid: bool,
@@ -74,6 +75,7 @@ impl Default for State {
         Self {
             open: false,
             scope: ExportScope::SingleTab(0),
+            target_tab: None,
             out_dir: String::new(),
             seed_path: String::new(),
             write_pid: true,
@@ -114,6 +116,9 @@ fn send(msg: Message) -> AppMessage {
 }
 
 pub(crate) fn open_for(app: &mut OpenCADStudio, scope: ExportScope) -> Task<AppMessage> {
+    if app.pid_shell.export_modal.running || app.pid_shell.batch_convert.running {
+        return Task::none();
+    }
     let default_dir = if app.pid_shell.export_modal.out_dir.trim().is_empty() {
         Some(default_out_dir(app, &scope))
     } else {
@@ -141,6 +146,10 @@ pub(crate) fn open_for(app: &mut OpenCADStudio, scope: ExportScope) -> Task<AppM
 
     let modal = &mut app.pid_shell.export_modal;
     modal.open = true;
+    modal.target_tab = match scope {
+        ExportScope::SingleTab(i) => app.tabs.get(i).map(|t| t.id),
+        ExportScope::Batch => None,
+    };
     modal.scope = scope;
     modal.running = false;
     modal.error = None;
@@ -190,6 +199,8 @@ pub(crate) struct PreflightState {
     pub can_export: bool,
     pub valid_batch_count: usize,
     pub can_export_valid_only: bool,
+    pub exclusions: Vec<String>,
+    selected: Vec<(PathBuf, String)>,
 }
 
 impl State {
@@ -212,7 +223,11 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
     let modal = &app.pid_shell.export_modal;
     match modal.scope {
         ExportScope::SingleTab(ti) => {
-            let Some(tab) = app.tabs.get(ti).filter(|t| !t.is_start) else {
+            let Some(tab) = app
+                .tabs
+                .get(ti)
+                .filter(|t| !t.is_start && Some(t.id) == modal.target_tab)
+            else {
                 return PreflightState {
                     scope_desc: "当前没有可导出的打开图纸".to_owned(),
                     strict_ok: false,
@@ -224,6 +239,8 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                     can_export: false,
                     valid_batch_count: 0,
                     can_export_valid_only: false,
+                    exclusions: Vec::new(),
+                    selected: Vec::new(),
                 };
             };
             let doc = &tab.scene.document;
@@ -269,7 +286,6 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
             } else {
                 "同类型编码 0 处位号重复，位号唯一性检查通过".to_owned()
             };
-            let options_ready = modal.invalid_options().is_none();
             PreflightState {
                 scope_desc: format!("当前范围：{name}（单图导出）"),
                 strict_ok: true,
@@ -280,9 +296,11 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 ),
                 duplicate_tags: dup_tags,
                 duplicate_detail,
-                can_export: !has_dup && options_ready,
+                can_export: !has_dup && modal.invalid_options().is_none(),
                 valid_batch_count: 0,
                 can_export_valid_only: false,
+                exclusions: Vec::new(),
+                selected: Vec::new(),
             }
         }
         ExportScope::Batch => {
@@ -293,13 +311,31 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 .filter(|r| r.duplicate_count > 0)
                 .map(|r| format!("{}({})", r.file_name, r.duplicate_count))
                 .collect();
-            let valid_batch_count = rows
-                .iter()
-                .filter(|r| r.error.is_none() && r.duplicate_count == 0)
-                .count();
-            let total_syms: usize = rows.iter().map(|r| r.symbol_count).sum();
+            let bc = &app.pid_shell.batch_convert;
+            let mut selected = Vec::new();
+            let mut exclusions = Vec::new();
+            let mut total_syms = 0;
+            for row in rows {
+                let reason = if let Some(err) = &row.error {
+                    err.clone()
+                } else if row.duplicate_count > 0 {
+                    format!("{} 处重号", row.duplicate_count)
+                } else if !row.strict_ok {
+                    "图纸预检未通过".to_owned()
+                } else if batch_convert::has_unsaved_edits(app, &row.path) {
+                    "存在未保存的修改，请保存后重新识别、预检".to_owned()
+                } else if let Some(hash) = bc.source_versions.get(&row.path) {
+                    selected.push((row.path.clone(), hash.clone()));
+                    total_syms += row.symbol_count;
+                    continue;
+                } else {
+                    "缺少输入版本，请重新识别、预检".to_owned()
+                };
+                exclusions.push(format!("{} · {reason}", row.file_name));
+            }
+            let valid_batch_count = selected.len();
+            let ready = valid_batch_count > 0 && modal.invalid_options().is_none() && !bc.running;
             let has_dup = !dup_sheets.is_empty();
-            let options_ready = modal.invalid_options().is_none();
             let dup_detail = if has_dup {
                 format!(
                     "{} 张图纸存在重号阻断：{}",
@@ -311,62 +347,125 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
             };
             PreflightState {
                 scope_desc: format!("当前范围：批量转换 {total} 张图纸（批量导出）"),
-                strict_ok: total > 0 && rows.iter().all(|r| r.error.is_none()),
-                strict_detail: format!("已预检 {total} 张图纸 · 导出规范校验就绪"),
+                strict_ok: total > 0 && exclusions.is_empty(),
+                strict_detail: format!(
+                    "可导出 {valid_batch_count}/{total} 张图纸，排除 {} 张",
+                    exclusions.len()
+                ),
                 oid_aligned_count: total_syms,
                 oid_detail: format!("{total_syms} 个识别符号与管段将分配跨文件唯一对象标识"),
                 duplicate_tags: dup_sheets,
                 duplicate_detail: dup_detail,
-                can_export: total > 0 && valid_batch_count == total && options_ready,
+                can_export: ready && exclusions.is_empty(),
                 valid_batch_count,
-                can_export_valid_only: valid_batch_count < total
-                    && valid_batch_count > 0
-                    && options_ready,
+                can_export_valid_only: ready && !exclusions.is_empty(),
+                exclusions,
+                selected,
             }
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_batch_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
-    let files: Vec<PathBuf> = app
-        .pid_shell
-        .batch_convert
-        .results
-        .iter()
-        .filter(|r| r.error.is_none() && (!valid_only || r.duplicate_count == 0))
-        .map(|r| r.path.clone())
-        .collect();
-    if files.is_empty() {
-        app.pid_shell.export_modal.running = false;
+fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
+    let pf = compute_preflight(app);
+    let modal = &mut app.pid_shell.export_modal;
+    if !modal.open || modal.running {
         return Task::none();
     }
-    app.pid_shell.export_modal.running = true;
-    app.pid_shell.export_modal.error = None;
-    app.pid_shell.export_modal.result = None;
-    let modal = &app.pid_shell.export_modal;
+    modal.error = None;
+    modal.result = None;
+    if !(if valid_only {
+        pf.can_export_valid_only
+    } else {
+        pf.can_export
+    }) {
+        modal.error = Some(
+            modal
+                .invalid_options()
+                .unwrap_or("当前范围未通过预检，请先处理异常图纸。")
+                .to_owned(),
+        );
+        return Task::none();
+    }
+    let bc = &app.pid_shell.batch_convert;
     let out_dir = PathBuf::from(modal.out_dir.trim());
-    let seed_opt = (!modal.seed_path.trim().is_empty())
-        .then(|| modal.seed_path.trim().to_owned());
-    let write_pid = modal.write_pid;
     let write_xml = modal.write_xml;
-    let write_pdf = modal.write_pdf;
-    let verify_ab = write_pid && modal.verify_ab;
-    let props = app.pid_shell.batch_convert.external_props_path.trim();
-    let ext_props = (!props.is_empty()).then(|| props.to_owned());
-    let class_map = (!app.pid_shell.batch_convert.class_map_path.trim().is_empty())
-        .then(|| app.pid_shell.batch_convert.class_map_path.trim().to_owned());
+    let verify_ab = modal.write_pid && modal.verify_ab;
     let opts = ConvertOptions {
-        seed_pid_path: if write_pid { seed_opt } else { None },
-        external_props_path: ext_props,
-        class_map_path: class_map,
-        verify_plot_pdf: write_pdf,
+        seed_pid_path: modal.write_pid.then(|| modal.seed_path.trim().to_owned()),
+        external_props_path: (!bc.external_props_path.trim().is_empty())
+            .then(|| bc.external_props_path.trim().to_owned()),
+        class_map_path: (!bc.class_map_path.trim().is_empty())
+            .then(|| bc.class_map_path.trim().to_owned()),
+        verify_plot_pdf: modal.write_pdf,
         ..Default::default()
     };
-    Task::perform(
-        async move { run_batch_export(&files, &out_dir, &opts, write_xml, verify_ab) },
-        |res| send(Message::Finished(res.map(Box::new))),
-    )
+    modal.running = true;
+    match modal.scope {
+        ExportScope::SingleTab(i) => {
+            let tab = &app.tabs[i];
+            let source = batch_convert::review_source(app, i);
+            let original = source
+                .flatten()
+                .zip(tab.current_path.as_ref())
+                .map(|(hash, p)| (p.clone(), hash.to_owned()));
+            let doc = original.is_none().then(|| tab.scene.document.clone());
+            let authored = source == Some(None) || has_author_data(&tab.scene.document);
+            let stem = original
+                .as_ref()
+                .and_then(|(path, _)| path.file_stem()?.to_str().map(str::to_owned))
+                .or_else(|| {
+                    review::read_title_block_from_doc(&tab.scene.document)
+                        .drawing_number
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .or_else(|| {
+                    tab.current_path
+                        .as_ref()?
+                        .file_stem()?
+                        .to_str()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| tab.tab_title.clone());
+            Task::perform(
+                async move {
+                    if let Some((path, hash)) = original {
+                        let (doc, hash) = batch_convert::load_version(&path, Some(&hash))?;
+                        let mut result = run_single_export(
+                            doc, &stem, &out_dir, &opts, false, write_xml, verify_ab,
+                        )?;
+                        result.inputs.push((path, hash));
+                        Ok(result)
+                    } else {
+                        run_single_export(
+                            doc.ok_or("图纸已关闭")?,
+                            &stem,
+                            &out_dir,
+                            &opts,
+                            authored,
+                            write_xml,
+                            verify_ab,
+                        )
+                    }
+                },
+                |res| send(Message::Finished(res.map(Box::new))),
+            )
+        }
+        ExportScope::Batch => Task::perform(
+            async move {
+                let mut summary =
+                    run_batch_export(&pf.selected, &out_dir, &opts, write_xml, verify_ab)?;
+                summary.notes.extend(
+                    pf.exclusions
+                        .into_iter()
+                        .map(|reason| format!("已排除 {reason}")),
+                );
+                Ok(summary)
+            },
+            |res| send(Message::Finished(res.map(Box::new))),
+        ),
+    }
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
@@ -461,12 +560,22 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 }
                 ExportScope::Batch => {
                     let _ = app.show_pid_screen(PidScreen::BatchConvert);
-                    app.pid_shell.batch_convert.facet = super::batch_convert::BatchFacet::HasDuplicate;
+                    let bc = &mut app.pid_shell.batch_convert;
+                    bc.facet = batch_convert::BatchFacet::All;
+                    bc.search_query.clear();
+                    if let Some(index) = bc
+                        .results
+                        .iter()
+                        .position(|r| r.duplicate_count > 0 && r.error.is_none())
+                    {
+                        bc.locate_conflict = true;
+                        return batch_convert::open_sheet_in_review(app, index);
+                    }
                     Task::none()
                 }
             }
         }
-        Message::StartExport => {
+        Message::StartExport | Message::StartExportValidOnly => {
             #[cfg(target_arch = "wasm32")]
             {
                 app.pid_shell.export_modal.error =
@@ -474,93 +583,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 Task::none()
             }
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let pf = compute_preflight(app);
-                if !pf.can_export {
-                    app.pid_shell.export_modal.error = app
-                        .pid_shell
-                        .export_modal
-                        .invalid_options()
-                        .map(str::to_owned);
-                    return Task::none();
-                }
-                app.pid_shell.export_modal.running = true;
-                app.pid_shell.export_modal.error = None;
-                app.pid_shell.export_modal.result = None;
-                let modal = &app.pid_shell.export_modal;
-                let out_dir = PathBuf::from(modal.out_dir.trim());
-                let seed_opt = (!modal.seed_path.trim().is_empty())
-                    .then(|| modal.seed_path.trim().to_owned());
-                let write_pid = modal.write_pid;
-                let write_xml = modal.write_xml;
-                let write_pdf = modal.write_pdf;
-                let verify_ab = write_pid && modal.verify_ab;
-
-                match modal.scope.clone() {
-                    ExportScope::SingleTab(ti) => {
-                        let Some(tab) = app.tabs.get(ti) else {
-                            app.pid_shell.export_modal.running = false;
-                            app.pid_shell.export_modal.error =
-                                Some("目标图纸标签页已关闭".to_owned());
-                            return Task::none();
-                        };
-                        let doc = tab.scene.document.clone();
-                        let authored = has_author_data(&doc);
-                        let stem = review::read_title_block_from_doc(&doc)
-                            .drawing_number
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                tab.current_path
-                                    .as_ref()
-                                    .and_then(|p| p.file_stem())
-                                    .and_then(|s| s.to_str())
-                                    .map(str::to_string)
-                            })
-                            .unwrap_or_else(|| tab.tab_title.clone());
-                        let ext_props = (!app.pid_shell.batch_convert.external_props_path.trim().is_empty())
-                            .then(|| app.pid_shell.batch_convert.external_props_path.trim().to_owned());
-                        let class_map = (!app.pid_shell.batch_convert.class_map_path.trim().is_empty())
-                            .then(|| app.pid_shell.batch_convert.class_map_path.trim().to_owned());
-                        let opts = ConvertOptions {
-                            seed_pid_path: if write_pid { seed_opt } else { None },
-                            external_props_path: ext_props,
-                            class_map_path: class_map,
-                            verify_plot_pdf: write_pdf,
-                            ..Default::default()
-                        };
-                        Task::perform(
-                            async move {
-                                run_single_export(
-                                    doc, &stem, &out_dir, &opts, authored, write_xml, verify_ab,
-                                )
-                            },
-                            |res| send(Message::Finished(res.map(Box::new))),
-                        )
-                    }
-                    ExportScope::Batch => start_batch_export(app, false),
-                }
-            }
-        }
-        Message::StartExportValidOnly => {
-            #[cfg(target_arch = "wasm32")]
-            {
-                app.pid_shell.export_modal.error =
-                    Some("Web 版本暂不支持本地目录批量写入 .pid 与 XML。".to_owned());
-                Task::none()
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let pf = compute_preflight(app);
-                if !pf.can_export_valid_only {
-                    app.pid_shell.export_modal.error = app
-                        .pid_shell
-                        .export_modal
-                        .invalid_options()
-                        .map(str::to_owned);
-                    return Task::none();
-                }
-                start_batch_export(app, true)
-            }
+            start_export(app, matches!(message, Message::StartExportValidOnly))
         }
         Message::Finished(res) => {
             app.pid_shell.export_modal.running = false;
@@ -569,6 +592,27 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     if let Some(err) = &summary.failure {
                         app.pid_shell.export_modal.error = Some(err.clone());
                         app.command_line.push_error(err);
+                    }
+                    if matches!(app.pid_shell.export_modal.scope, ExportScope::Batch)
+                        && !summary.inputs.is_empty()
+                    {
+                        let files: Vec<_> = summary
+                            .inputs
+                            .iter()
+                            .map(|(path, _)| path.clone())
+                            .collect();
+                        let bc = &mut app.pid_shell.batch_convert;
+                        bc.recent_batches.retain(|r| r.files != files);
+                        bc.recent_batches.insert(
+                            0,
+                            batch_convert::RecentBatchEntry {
+                                label: format!("已导出 {} 张图纸", files.len()),
+                                file_count: files.len(),
+                                files,
+                                output_dir: summary.out_dir.clone(),
+                            },
+                        );
+                        bc.recent_batches.truncate(6);
                     }
                     app.command_line.push_output(&format!(
                         "本次写出 {} 个文件（.pid={}，PDF={}，对象={}）-> {}",
@@ -675,18 +719,19 @@ fn run_single_export(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_batch_export(
-    files: &[PathBuf],
+    selected: &[(PathBuf, String)],
     out_dir: &Path,
     opts: &ConvertOptions,
     write_xml: bool,
     verify_ab: bool,
 ) -> Result<ExportSummary, String> {
     let started = Instant::now();
+    let files: Vec<_> = selected.iter().map(|(path, _)| path.clone()).collect();
     let mut summary = ExportSummary {
         out_dir: out_dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    if let Err(err) = crate::io::pid_convert::check_targets(files, out_dir, write_xml, opts) {
+    if let Err(err) = crate::io::pid_convert::check_targets(&files, out_dir, write_xml, opts) {
         summary.failure = Some(err);
         summary
             .notes
@@ -694,35 +739,34 @@ fn run_batch_export(
         summary.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(summary);
     }
-    for (idx, path) in files.iter().enumerate() {
+    for (idx, (path, hash)) in selected.iter().enumerate() {
         let mut checks = SheetChecks::default();
-        let result = crate::io::load_file(path)
-            .map_err(|err| err.to_string())
-            .and_then(|mut doc| {
-                let authored = has_author_data(&doc);
-                if authored {
-                    crate::pid::propagate::gate_save(&doc).map_err(|e| e.to_string())?;
-                    let _ = crate::io::pid_convert::sync_author_after_edit(&mut doc);
-                }
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .ok_or("图纸文件名无效")?;
-                crate::io::pid_convert::export_selected_document(
-                    &doc,
-                    stem,
-                    out_dir,
-                    opts,
-                    authored,
-                    write_xml,
-                    verify_ab,
-                    &mut checks,
-                )
-            });
+        let result = batch_convert::load_version(path, Some(hash)).and_then(|(mut doc, _)| {
+            let authored = has_author_data(&doc);
+            if authored {
+                crate::pid::propagate::gate_save(&doc).map_err(|e| e.to_string())?;
+                let _ = crate::io::pid_convert::sync_author_after_edit(&mut doc);
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or("图纸文件名无效")?;
+            crate::io::pid_convert::export_selected_document(
+                &doc,
+                stem,
+                out_dir,
+                opts,
+                authored,
+                write_xml,
+                verify_ab,
+                &mut checks,
+            )
+        });
         summary.checks.push((path.display().to_string(), checks));
         match result {
             Ok(receipt) => {
                 summary.record(receipt);
+                summary.inputs.push((path.clone(), hash.clone()));
             }
             Err(err) => {
                 summary.failure = Some(format!("{} 导出失败 · {err}", path.display()));
@@ -824,7 +868,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                 .padding(6)
                 .style(bare_button)
                 .on_press_maybe((!modal.running).then(|| send(Message::Close))),
-                "关闭导出对话框（Esc）",
+                if modal.running {
+                    "导出进行中，请等待写出完成后再关闭"
+                } else {
+                    "关闭导出对话框（Esc）"
+                },
                 iced::widget::tooltip::Position::Bottom,
             ),
         ]
@@ -850,12 +898,17 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             pf.duplicate_detail.clone(),
             ColorToken::Danger,
             ColorToken::DangerSoft,
-            Some(action_button(
+            Some(pid_tooltip(
                 theme,
-                "定位修复",
-                None,
-                ButtonTone::Danger,
-                Some(send(Message::LocateDuplicate)),
+                action_button(
+                    theme,
+                    "定位修复",
+                    None,
+                    ButtonTone::Danger,
+                    (!modal.running).then(|| send(Message::LocateDuplicate)),
+                ),
+                "跳转定位到冲突位号所在画布位置",
+                iced::widget::tooltip::Position::Top,
             )),
         )
     };
@@ -894,6 +947,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             None,
         ),
         dup_card,
+        text(
+            "① XML 样本对照 · 未执行　② 打开智能图纸 · SPPID 未验证　③ 发布结果比对 · SPPID 未验证"
+        )
+        .size(11.5)
+        .font(ui_font(theme, font::Weight::Normal))
+        .color(ColorToken::TextSecondary.color(theme)),
         text("输出目录与产物选项")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
@@ -963,10 +1022,27 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         )
         .width(Fill)
         .padding([10, 12])
-        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+        .style(move |_| surface_style(
+            theme,
+            ColorToken::BgRaised,
+            Some(ColorToken::Border),
+            radius
+        )),
     ]
     .spacing(10);
 
+    if !pf.exclusions.is_empty() {
+        body = body.push(
+            text(format!(
+                "已排除 {} 张图纸\n{}",
+                pf.exclusions.len(),
+                pf.exclusions.join("\n")
+            ))
+            .size(12)
+            .font(ui_font(theme, font::Weight::Normal))
+            .color(ColorToken::Amber.color(theme)),
+        );
+    }
     if let Some(ref err) = modal.error {
         let err = err.replace("StrictVendor", "导出规范校验");
         body = body.push(
@@ -1080,21 +1156,20 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
 
     let hint_text = if modal.running {
         "正在执行预检与写出产物，请稍候…".to_owned()
+    } else if let Some(error) = modal.invalid_options() {
+        error.to_owned()
     } else if pf.can_export_valid_only {
         format!(
-            "存在 {} 张冲突图纸，可返回核对或仅导出已通过的 {} 张图纸",
-            pf.duplicate_tags.len(),
+            "排除 {} 张异常图，可导出 {} 张",
+            pf.exclusions.len(),
             pf.valid_batch_count
         )
     } else if !pf.duplicate_tags.is_empty() {
-        format!(
-            "请先点击「定位修复」解决 {} 重号冲突后再导出",
-            pf.duplicate_tags.join("、")
-        )
-    } else if let Some(reason) = modal.invalid_options() {
-        reason.to_owned()
+        "请先定位并修复重号冲突。".to_owned()
+    } else if !pf.can_export {
+        "没有通过预检的图纸，请修复后重新识别。".to_owned()
     } else {
-        "写出前将校验所选成果，已存在的文件不会被覆盖".to_owned()
+        "导出时将校验本轮成果，保留已有文件。".to_owned()
     };
     let hint_color = if !pf.duplicate_tags.is_empty() {
         ColorToken::Danger
@@ -1103,7 +1178,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     };
 
     let mut footer_row = row![
-        text(hint_text)
+        text(hint_text.clone())
             .size(11.5)
             .font(ui_font(theme, font::Weight::Normal))
             .color(hint_color.color(theme))
@@ -1121,19 +1196,29 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
 
     if pf.can_export_valid_only {
         footer_row = footer_row
-            .push(action_button(
+            .push(pid_tooltip(
                 theme,
-                "返回核对剩余异常图",
-                None,
-                ButtonTone::Secondary,
-                (!modal.running).then(|| send(Message::LocateDuplicate)),
+                action_button(
+                    theme,
+                    "返回核对剩余异常图",
+                    None,
+                    ButtonTone::Secondary,
+                    (!modal.running).then(|| send(Message::LocateDuplicate)),
+                ),
+                "关闭弹窗并直接定位到第一张存在冲突的图纸",
+                iced::widget::tooltip::Position::Top,
             ))
-            .push(action_button(
+            .push(pid_tooltip(
                 theme,
-                format!("仅导出已通过的 {} 张图纸", pf.valid_batch_count),
-                Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
-                ButtonTone::Primary,
-                (!modal.running).then(|| send(Message::StartExportValidOnly)),
+                action_button(
+                    theme,
+                    format!("仅导出已通过的 {} 张图纸", pf.valid_batch_count),
+                    Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+                    ButtonTone::Primary,
+                    (!modal.running).then(|| send(Message::StartExportValidOnly)),
+                ),
+                "跳过未过检图纸，先行导出已通过预检的结果",
+                iced::widget::tooltip::Position::Top,
             ));
     } else {
         let start_label = if modal.running {
@@ -1143,16 +1228,25 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         } else {
             "开始导出".to_owned()
         };
-        footer_row = footer_row.push(action_button(
+        footer_row = footer_row.push(pid_tooltip(
             theme,
-            start_label,
-            Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+            action_button(
+                theme,
+                start_label,
+                Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+                if pf.can_export && !modal.running {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Subtle
+                },
+                (pf.can_export && !modal.running).then(|| send(Message::StartExport)),
+            ),
             if pf.can_export && !modal.running {
-                ButtonTone::Primary
+                "开始导出 · 写出所选文件".to_owned()
             } else {
-                ButtonTone::Subtle
+                hint_text
             },
-            (pf.can_export && !modal.running).then(|| send(Message::StartExport)),
+            iced::widget::tooltip::Position::Top,
         ));
     }
 
