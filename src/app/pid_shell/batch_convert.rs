@@ -526,7 +526,13 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     let error = if bc.output_dir.trim().is_empty() {
                         Some("请先选择输出目录或勾选仅识别预览。".to_owned())
                     } else {
-                        crate::io::pid_convert::check_sheet_names(&bc.inputs).err()
+                        crate::io::pid_convert::check_targets(
+                            &bc.inputs,
+                            &PathBuf::from(bc.output_dir.trim()),
+                            true,
+                            &ConvertOptions::default(),
+                        )
+                        .err()
                     };
                     if let Some(error) = error {
                         bc.status_error = Some(error);

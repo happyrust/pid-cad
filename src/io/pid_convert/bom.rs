@@ -513,7 +513,16 @@ pub fn extract_bom_from_receipt(
     out_dir: &Path,
     summary: &super::BatchConvertSummary,
 ) -> Result<BomScheduleReport, String> {
-    let paths: Vec<_> = summary.files_sha256.keys()
+    if summary
+        .files_sha256
+        .keys()
+        .any(|name| Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name.as_str()))
+    {
+        return Err("无效的批次文件名".into());
+    }
+    let paths: Vec<_> = summary
+        .files_sha256
+        .keys()
         .filter(|name| name.ends_with("_Data.xml"))
         .map(|name| out_dir.join(name))
         .collect();

@@ -225,8 +225,8 @@ pub use class_map::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use delivery::{
-    check_sheet_names, export_preview_bundle, export_selected_document, preflight_conversion_files,
-    save_authored_files, write_new_output, SheetReceipt,
+    check_sheet_names, check_targets, export_preview_bundle, export_selected_document,
+    preflight_conversion_files, save_authored_files, write_new_output, SheetReceipt,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::{
@@ -235,9 +235,9 @@ pub use export::{
     verify_dual_bundle, verify_published_xml_pair, DualConvertBundle,
 };
 pub use export::{
-    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, ConvertOptions,
-    ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
-    DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus,
+    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, CheckOutcome,
+    ConvertOptions, ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
+    DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus, SheetChecks,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use external_props::load_external_property_table;

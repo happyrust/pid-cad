@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::export::{
     collect_input_drawings, convert_document_to_dual, verify_dual_bundle,
-    verify_published_xml_pair, ConvertOptions, ConvertSheetReport, DualConvertBundle,
+    verify_published_xml_pair, CheckOutcome, ConvertOptions, ConvertSheetReport, DualConvertBundle,
+    SheetChecks,
 };
 use super::promote::save_author_document_to_dual;
 use crate::io::pid_publish::ExportBundle;
@@ -359,6 +360,23 @@ fn output_names(stem: &str, xml: bool, pid: bool, pdf: bool) -> Vec<String> {
     names
 }
 
+pub fn check_targets(
+    files: &[PathBuf],
+    out_dir: &Path,
+    xml: bool,
+    opts: &ConvertOptions,
+) -> Result<(), String> {
+    check_sheet_names(files)?;
+    for file in files {
+        let stem = sheet_stem(file)?;
+        checked_targets(
+            out_dir,
+            &output_names(stem, xml, opts.wants_dual_pid(), opts.verify_plot_pdf),
+        )?;
+    }
+    Ok(())
+}
+
 fn checked_targets(out_dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
     names
         .iter()
@@ -397,6 +415,7 @@ pub fn export_preview_bundle(
     stage.publish(&targets)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn export_selected_document(
     doc: &Document,
     stem: &str,
@@ -405,7 +424,9 @@ pub fn export_selected_document(
     authored: bool,
     write_xml: bool,
     verify_ab: bool,
+    checks: &mut SheetChecks,
 ) -> Result<SheetReceipt, String> {
+    *checks = SheetChecks::default();
     check_stem(stem)?;
     if !opts.wants_dual_pid() && (opts.verify_plot_pdf || !write_xml) {
         return Err("请勾选 XML 或选择种子模板导出 .pid，出图需要 .pid。".to_string());
@@ -415,7 +436,7 @@ pub fn export_selected_document(
     } else {
         convert_document_to_dual(doc, stem, opts)?
     };
-    publish_sheet(dual, stem, out_dir, opts, write_xml, verify_ab)
+    publish_sheet(dual, stem, out_dir, opts, write_xml, verify_ab, checks)
 }
 
 pub(super) fn publish_sheet(
@@ -425,7 +446,9 @@ pub(super) fn publish_sheet(
     opts: &ConvertOptions,
     write_xml: bool,
     verify_ab: bool,
+    checks: &mut SheetChecks,
 ) -> Result<SheetReceipt, String> {
+    *checks = SheetChecks::default();
     check_stem(stem)?;
     let pid_written = dual.pid_bytes.is_some();
     let pdf_written = opts.verify_plot_pdf;
@@ -435,7 +458,9 @@ pub(super) fn publish_sheet(
     let names = output_names(stem, write_xml, pid_written, pdf_written);
     let files = checked_targets(out_dir, &names)?;
     let bundle = &dual.publish;
+    checks.strict_vendor = CheckOutcome::Failed;
     verify_published_xml_pair(stem, &opts.plant, &bundle.data_xml, &bundle.meta_xml)?;
+    checks.strict_vendor = CheckOutcome::Passed;
     let stage = Stage::new(out_dir)?;
     if write_xml {
         write_xml_pair(&stage, stem, bundle)?;
@@ -444,6 +469,7 @@ pub(super) fn publish_sheet(
     if let Some(raw) = &dual.pid_bytes {
         stage.write(&format!("{stem}.pid"), raw)?;
         if plot_checked {
+            checks.plot = CheckOutcome::Failed;
             let result = verify_dual_bundle(
                 &dual.report.doc_uid,
                 &bundle.data_xml,
@@ -455,6 +481,7 @@ pub(super) fn publish_sheet(
             if !result.is_cross_file_and_a_valid() || !result.is_b_plot_valid() {
                 return Err(format!("{stem} 出图校验失败：{result:?}"));
             }
+            checks.plot = CheckOutcome::Passed;
             dual.report.pid_verification = Some(result);
         } else if !dual
             .report

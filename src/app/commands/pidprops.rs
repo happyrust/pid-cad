@@ -1112,25 +1112,6 @@ impl OpenCADStudio {
             }
         };
 
-        if summary.files_converted == 0 || summary.files_failed > 0 {
-            self.command_line.push_error(&format!(
-                "PIDCONVERT BATCH: 转换存在失败或无有效图纸（成功={}，失败={}）：{:?}",
-                summary.files_converted, summary.files_failed, summary.errors
-            ));
-            return Some(Task::none());
-        }
-
-        if args.verify {
-            match crate::io::pid_convert::verify_batch_dir_strict(&out_dir, &opts.plant, &summary) {
-                Ok(()) => {}
-                Err(err) => {
-                    self.command_line
-                        .push_error(&format!("PIDCONVERT BATCH VERIFY: {err}"));
-                    return Some(Task::none());
-                }
-            }
-        }
-
         if let Some(ref sjson) = args.summary {
             match serde_json::to_string_pretty(&summary)
                 .map_err(|e| e.to_string())
@@ -1145,6 +1126,25 @@ impl OpenCADStudio {
                         "PIDCONVERT BATCH: 写出汇总 JSON {} 失败：{err}",
                         sjson.display()
                     ));
+                    return Some(Task::none());
+                }
+            }
+        }
+
+        if summary.files_converted == 0 || summary.files_failed > 0 {
+            self.command_line.push_error(&format!(
+                "PIDCONVERT BATCH: 转换存在失败或无有效图纸（成功={}，失败={}）：{:?}",
+                summary.files_converted, summary.files_failed, summary.errors
+            ));
+            return Some(Task::none());
+        }
+
+        if args.verify {
+            match crate::io::pid_convert::verify_batch_dir_strict(&out_dir, &opts.plant, &summary) {
+                Ok(()) => {}
+                Err(err) => {
+                    self.command_line
+                        .push_error(&format!("PIDCONVERT BATCH VERIFY: {err}"));
                     return Some(Task::none());
                 }
             }
@@ -7676,7 +7676,7 @@ mod tests {
             assert_eq!(fs::read(&cov).unwrap(), b"old coverage");
         }
         let _ = app.run_command_line("PIDSAVEPID");
-        assert!(!app.tabs[tab].dirty);
+        assert!(!app.tabs[tab].dirty, "{:?}", app.command_line.history);
         assert!(fs::read(&source).unwrap() != original);
         let bytes = [&source, &data, &meta, &cov].map(|p| fs::read(p).unwrap());
         crate::io::pid_convert::verify_published_xml_pair("SOURCE", "P01", &bytes[1], &bytes[2])

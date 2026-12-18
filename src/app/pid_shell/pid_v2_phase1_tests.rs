@@ -17,6 +17,222 @@ use crate::cli::GuiConfig;
 use crate::pid::persist::PidAuthor;
 use crate::ui::style::pid_tokens::PidTheme;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn issue223_xml_only_never_counts_old_pid_pdf_or_claims_plot_success() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let root = std::env::temp_dir().join(format!("ocs223-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("SHEET.dxf");
+    std::fs::copy("tests/fixtures/plot/page-setups-metric.dxf", &source).unwrap();
+    app.pid_shell.batch_convert.inputs = vec![source];
+    let task = batch_convert::update(&mut app, batch_convert::Message::StartBatch);
+    app.drive_headless_task(task).unwrap();
+    let _ = export_modal::open_for(&mut app, ExportScope::Batch);
+    let modal = &mut app.pid_shell.export_modal;
+    modal.out_dir = root.to_string_lossy().into_owned();
+    modal.write_pid = false;
+    modal.write_xml = true;
+    modal.write_pdf = false;
+    modal.verify_ab = true;
+    for name in ["SHEET.pid", "SHEET.pidplot.pdf"] {
+        std::fs::write(root.join(name), b"old").unwrap();
+    }
+    let task = export_modal::update(&mut app, export_modal::Message::StartExport);
+    app.drive_headless_task(task).unwrap();
+    let modal = &app.pid_shell.export_modal;
+    let result = modal
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("{:?}", modal.error));
+    assert_eq!(
+        (result.files_written, result.pid_files, result.pdf_files),
+        (3, 0, 0)
+    );
+    assert!(result.strict_vendor_ok && !result.a_b_verified);
+    for name in ["SHEET.pid", "SHEET.pidplot.pdf"] {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), b"old");
+    }
+    let task = export_modal::update(&mut app, export_modal::Message::StartExport);
+    app.drive_headless_task(task).unwrap();
+    let modal = &app.pid_shell.export_modal;
+    let blocked = modal.result.as_ref().unwrap();
+    assert!(modal.error.is_some() && blocked.failure.is_some());
+    assert_eq!(blocked.files_written, 0);
+    assert!(blocked.artifacts.is_empty() && blocked.checks.is_empty());
+    assert_eq!(blocked.notes.len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn issue223_single_and_batch_deliver_only_requested_files_and_real_checks() {
+    use crate::io::pid_convert::export::tests::{
+        build_synthetic_seed_pid_bytes, build_synthetic_sheet,
+    };
+    use crate::io::pid_convert::CheckOutcome::{NotRun, Passed};
+    use std::fs;
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let dir = std::env::temp_dir().join(format!("ocs223-matrix-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let src = dir.join("SOURCE.dxf");
+    let doc = build_synthetic_sheet();
+    crate::io::save(&doc, &src).unwrap();
+    let seed = dir.join("seed.pid");
+    fs::write(&seed, build_synthetic_seed_pid_bytes()).unwrap();
+    app.pid_shell.batch_convert.inputs = vec![src.clone()];
+    let task = batch_convert::update(&mut app, batch_convert::Message::StartBatch);
+    app.drive_headless_task(task).unwrap();
+    let _ = app.update(AppMessage::TabNew);
+    let i = app.active_tab;
+    assert!(!app.tabs[i].is_start);
+    app.tabs[i].scene.document = doc;
+    app.tabs[i].current_path = Some(src.clone());
+    app.tabs[i].dirty = false;
+    for (mode, scope) in [ExportScope::SingleTab(i), ExportScope::Batch]
+        .into_iter()
+        .enumerate()
+    {
+        for (n, (xml, pid, pdf, verify, has_seed, expected)) in [
+            (true, false, false, true, false, 3),
+            (false, true, false, false, true, 2),
+            (false, true, false, true, true, 2),
+            (false, true, true, true, true, 3),
+            (true, true, true, true, true, 5),
+            (false, false, true, false, true, 0),
+            (true, true, false, false, false, 0),
+            (false, false, false, false, false, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = dir.join(format!("{mode}-{n}"));
+            fs::create_dir(&out).unwrap();
+            let mut old = Vec::new();
+            for (enabled, name) in [
+                (xml, "SOURCE_Data.xml"),
+                (xml, "SOURCE_Meta.xml"),
+                (pid, "SOURCE.pid"),
+                (pdf, "SOURCE.pidplot.pdf"),
+            ] {
+                if !enabled {
+                    old.push(out.join(name));
+                    fs::write(out.join(name), b"prior").unwrap();
+                }
+            }
+            let _ = export_modal::open_for(&mut app, scope.clone());
+            let m = &mut app.pid_shell.export_modal;
+            m.out_dir = out.to_string_lossy().into_owned();
+            m.seed_path = if has_seed {
+                seed.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            };
+            m.write_pid = pid;
+            m.write_xml = xml;
+            m.write_pdf = pdf;
+            m.verify_ab = verify;
+            let task = export_modal::update(&mut app, export_modal::Message::StartExport);
+            app.drive_headless_task(task).unwrap();
+            let m = &app.pid_shell.export_modal;
+            assert!(!m.running);
+            assert_eq!(
+                fs::read_dir(&out).unwrap().count(),
+                expected + old.len(),
+                "{mode}-{n} {m:?}"
+            );
+            for path in old {
+                assert_eq!(fs::read(path).unwrap(), b"prior");
+            }
+            if expected == 0 {
+                assert!(m.error.is_some() && m.result.is_none());
+                continue;
+            }
+            let result = m
+                .result
+                .as_ref()
+                .unwrap_or_else(|| panic!("{mode}-{n} {m:?}"));
+            assert!(m.error.is_none());
+            assert_eq!(result.files_written, expected);
+            assert_eq!(result.checks.len(), 1);
+            let checks = &result.checks[0].1;
+            assert_eq!(checks.strict_vendor, Passed);
+            assert_eq!(
+                checks.plot,
+                if pid && (verify || pdf) {
+                    Passed
+                } else {
+                    NotRun
+                }
+            );
+            assert_eq!(result.artifacts.len(), expected);
+            for (path, digest) in &result.artifacts {
+                assert_eq!(
+                    crate::io::recovery::sha256_file(path)
+                        .unwrap()
+                        .to_lowercase(),
+                    *digest
+                );
+                assert!(path.starts_with(&out));
+                assert!(xml || path.extension().unwrap() != "xml");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn issue220_queue_and_recognition_reject_collisions_and_report_write_errors() {
+    use batch_convert::Message as Batch;
+    use std::fs;
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let root = std::env::temp_dir().join(format!("ocs220-queue-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let out = root.join("out");
+    let first = root.join("SHEET.dxf");
+    fs::copy("tests/fixtures/plot/page-setups-metric.dxf", &first).unwrap();
+    let other = root.join("nested");
+    fs::create_dir(&other).unwrap();
+    for name in ["SHEET.dxf", "SHEET.dwg", "sheet.dxf"] {
+        let second = other.join(name);
+        fs::copy(&first, &second).unwrap();
+        let _ = batch_convert::update(&mut app, Batch::ClearInputs);
+        let _ = batch_convert::update(
+            &mut app,
+            Batch::PickedFiles(vec![first.clone(), second.clone()]),
+        );
+        let bc = &mut app.pid_shell.batch_convert;
+        assert!(bc
+            .status_error
+            .as_deref()
+            .is_some_and(|s| s.contains("同名")));
+        bc.preview_only = false;
+        bc.output_dir = out.to_string_lossy().into_owned();
+        let task = batch_convert::update(&mut app, Batch::StartBatch);
+        app.drive_headless_task(task).unwrap();
+        assert!(!out.exists());
+        assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
+        fs::remove_file(second).unwrap();
+    }
+    let _ = batch_convert::update(&mut app, Batch::RemoveInput(1));
+    assert!(app.pid_shell.batch_convert.status_error.is_none());
+    // A competing writer claims Meta after the initial preflight.
+    let task = batch_convert::update(&mut app, Batch::StartBatch);
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("SHEET_Meta.xml"), b"unrelated").unwrap();
+    app.drive_headless_task(task).unwrap();
+    let results = &app.pid_shell.batch_convert.results;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].error.is_some() && !results[0].strict_ok);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(fs::read(out.join("SHEET_Meta.xml")).unwrap(), b"unrelated");
+    fs::remove_dir_all(root).unwrap();
+}
+
 const WINDOW: Size = Size::new(1600.0, 1000.0);
 
 fn launched_default() -> OpenCADStudio {
@@ -655,7 +871,10 @@ fn s05b_batch_partial_export_skips_blocked_sheets() {
         },
     ];
 
-    let _ = app.update(AppMessage::PidShell(Message::OpenExport(ExportScope::Batch)));
+    app.pid_shell.export_modal.write_pid = false;
+    let _ = app.update(AppMessage::PidShell(Message::OpenExport(
+        ExportScope::Batch,
+    )));
     assert!(app.pid_shell.export_modal.open);
     let pf = export_modal::compute_preflight(&app);
     assert_eq!(pf.valid_batch_count, 1);

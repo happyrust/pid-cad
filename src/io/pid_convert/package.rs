@@ -182,20 +182,30 @@ pub fn export_handover_package_from_sheets(
     if !manifest.conversion_errors.is_empty() {
         return Err(manifest.conversion_errors.join("\n"));
     }
-    let mut targets: Vec<_> = manifest.files.iter().map(|entry| out_dir.join(&entry.rel_path)).collect();
+    let mut targets: Vec<_> = manifest
+        .files
+        .iter()
+        .map(|entry| out_dir.join(&entry.rel_path))
+        .collect();
     targets.push(out_dir.join("handover_manifest.json"));
-    std::fs::create_dir(out_dir).map_err(|e| format!("无法创建新交付目录 {}: {e}", out_dir.display()))?;
+    std::fs::create_dir(out_dir)
+        .map_err(|e| format!("无法创建新交付目录 {}: {e}", out_dir.display()))?;
     let mut owned = Vec::new();
     let publish = (|| {
         for name in ["drawings", "schedules", "audits"] {
             let path = out_dir.join(name);
-            std::fs::create_dir(&path).map_err(|e| format!("创建 {} 失败：{e}",path.display()))?;
+            std::fs::create_dir(&path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
             owned.push(path);
         }
         stage.publish_relative(&targets, Some(out_dir))
     })();
     if let Err(mut err) = publish {
-        for path in owned.iter().rev().map(PathBuf::as_path).chain(std::iter::once(out_dir)) {
+        for path in owned
+            .iter()
+            .rev()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(out_dir))
+        {
             if let Err(e) = std::fs::remove_dir(path) {
                 err.push_str(&format!("，未能清理 {}：{e}", path.display()));
             }
@@ -253,7 +263,10 @@ fn build_package(
         std::fs::create_dir_all(d).map_err(|e| format!("create dir {}: {e}", d.display()))?;
     }
 
-    let names: Vec<_> = sheets.iter().map(|sheet| PathBuf::from(sheet.drawing_name)).collect();
+    let names: Vec<_> = sheets
+        .iter()
+        .map(|sheet| PathBuf::from(sheet.drawing_name))
+        .collect();
     super::delivery::check_sheet_names(&names)?;
     let mut used_stems = BTreeSet::new();
     let mut stems = Vec::with_capacity(sheets.len());

@@ -427,6 +427,22 @@ pub struct ConvertSheetReport {
     pub pid_verification: Option<DualVerifyReport>,
 }
 
+/// Outcomes are recorded at the check, independently of publication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    #[default]
+    NotRun,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetChecks {
+    pub strict_vendor: CheckOutcome,
+    pub plot: CheckOutcome,
+}
+
 /// Summary of converting a single file or a directory of DWG/DXF sheets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchConvertSummary {
@@ -449,6 +465,8 @@ pub struct BatchConvertSummary {
     pub strict_pairs_checked: usize,
     #[serde(default)]
     pub plots_checked: usize,
+    #[serde(default)]
+    pub checks_by_sheet: BTreeMap<String, SheetChecks>,
     pub sheets: Vec<ConvertSheetReport>,
     pub errors: Vec<String>,
 }
@@ -1909,7 +1927,10 @@ pub(super) fn collect_input_drawings(input: &Path, out: &mut Vec<PathBuf>) -> Re
         return Ok(());
     }
     let rd = std::fs::read_dir(input).map_err(|e| format!("read dir {}: {e}", input.display()))?;
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<PathBuf> = rd
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| format!("read dir {}: {e}", input.display()))?;
     entries.sort();
     for p in entries {
         if p.is_dir() {
@@ -1940,27 +1961,28 @@ pub fn convert_path_to_dir(
     }
     let mut files = Vec::new();
     collect_input_drawings(input, &mut files)?;
-    super::delivery::check_sheet_names(&files)?;
+    super::delivery::check_targets(&files, out_dir, true, opts)?;
     if opts.verify_plot_pdf && !opts.wants_dual_pid() {
         return Err("出图校验需要指定 .pid 种子模板。".to_string());
     }
     let mut summary = BatchConvertSummary::default();
     for f in files {
         let stem = super::delivery::sheet_stem(&f)?;
+        let checks = summary.checks_by_sheet.entry(stem.to_owned()).or_default();
         let result = crate::io::load_file(&f)
             .map_err(|e| format!("load failed: {e}"))
             .and_then(|doc| {
                 super::delivery::export_selected_document(
-                    &doc, stem, out_dir, opts, false, true, false,
+                    &doc, stem, out_dir, opts, false, true, false, checks,
                 )
             });
+        summary.strict_pairs_checked += usize::from(checks.strict_vendor != CheckOutcome::NotRun);
+        summary.plots_checked += usize::from(checks.plot != CheckOutcome::NotRun);
         match result {
             Ok(receipt) => {
                 summary.files_converted += 1;
                 summary.pid_files_written += usize::from(receipt.pid_written);
                 summary.pdf_files_plotted += usize::from(receipt.pdf_written);
-                summary.strict_pairs_checked += usize::from(receipt.strict_checked);
-                summary.plots_checked += usize::from(receipt.plot_checked);
                 for (path, digest) in receipt.files.iter().zip(receipt.sha256) {
                     let name = path.file_name().expect("published output file");
                     summary
@@ -2044,8 +2066,16 @@ fn write_and_verify_dual_bundle(
     // verifying a dual bundle. S05 selects verification and output separately.
     let mut options = opts.clone();
     options.verify_plot_pdf |= verify_strict && dual.pid_bytes.is_some();
-    super::delivery::publish_sheet(dual, stem, out_dir, &options, true, verify_strict)
-        .map(|r| r.report)
+    super::delivery::publish_sheet(
+        dual,
+        stem,
+        out_dir,
+        &options,
+        true,
+        verify_strict,
+        &mut SheetChecks::default(),
+    )
+    .map(|r| r.report)
 }
 
 /// Export an in-memory CAD `Document` directly to `out_dir` (`<stem>_Data.xml`,
@@ -2087,6 +2117,20 @@ pub fn verify_batch_dir_strict(
     summary: &BatchConvertSummary,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
+    if summary.files_converted != summary.sheets.len() || summary.files_failed != 0 {
+        return Err("批次包含失败图纸或回执不完整".into());
+    }
+    for sheet in &summary.sheets {
+        let stem = &sheet.drawing_name;
+        for suffix in ["_Data.xml", "_Meta.xml", "_Coverage.json"] {
+            if !summary
+                .files_sha256
+                .contains_key(&format!("{stem}{suffix}"))
+            {
+                return Err(format!("missing receipt for {stem}{suffix}"));
+            }
+        }
+    }
     let mut xml_pairs_checked = 0;
     for (name, digest) in &summary.files_sha256 {
         if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
@@ -2143,7 +2187,7 @@ pub fn save_cad_file_as_binary_dwg(input: &Path, dwg_out: &Path) -> Result<(), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::io::pid_publish_check::{
         check_publish_xml_bytes, default_publish_spec, CheckOptions, PublishXmlKind,
@@ -2262,7 +2306,7 @@ mod tests {
         }
     }
 
-    fn build_synthetic_sheet() -> Document {
+    pub(crate) fn build_synthetic_sheet() -> Document {
         let mut doc = Document::new();
         define_block(&mut doc, "BALL VALVE TYPE 2", 6.0, 4.0);
         define_block(&mut doc, "PG-PRESSURE GAUGE", 8.0, 8.0);
@@ -2320,7 +2364,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_synthetic_seed_pid_bytes() -> Vec<u8> {
+    pub(crate) fn build_synthetic_seed_pid_bytes() -> Vec<u8> {
         use pid_parse::{PidDocument, PidPackage, PidWriter, RawStream, WritePlan};
 
         fn wrap_psm(type_code: u16, payload: &[u8]) -> Vec<u8> {
@@ -2480,26 +2524,36 @@ mod tests {
         let old_pdf = dir.join("X.pidplot.pdf");
         fs::write(&old_pid, b"old pid").unwrap();
         fs::write(&old_pdf, b"old pdf").unwrap();
-        let xml = export_selected_document(&doc, "X", dir, &opts, false, true, true).unwrap();
+        let mut checks = SheetChecks::default();
+        let xml = export_selected_document(&doc, "X", dir, &opts, false, true, true, &mut checks)
+            .unwrap();
         assert_eq!(xml.files.len(), 3);
         assert!(xml.strict_checked && !xml.plot_checked && !xml.pid_written && !xml.pdf_written);
         assert_eq!(fs::read(&old_pid).unwrap(), b"old pid");
         assert_eq!(fs::read(&old_pdf).unwrap(), b"old pdf");
-        assert!(export_selected_document(&doc, "N", dir, &opts, false, false, false).is_err());
+        assert!(
+            export_selected_document(&doc, "N", dir, &opts, false, false, false, &mut checks)
+                .is_err()
+        );
         let mut opts = ConvertOptions {
             verify_plot_pdf: true,
             ..opts
         };
-        assert!(export_selected_document(&doc, "N", dir, &opts, false, true, false).is_err());
+        assert!(
+            export_selected_document(&doc, "N", dir, &opts, false, true, false, &mut checks)
+                .is_err()
+        );
         opts.seed_pid_bytes = Some(build_synthetic_seed_pid_bytes());
         fs::write(dir.join("Y_Data.xml"), b"old data").unwrap();
-        let dual = export_selected_document(&doc, "Y", dir, &opts, false, false, true).unwrap();
+        let dual = export_selected_document(&doc, "Y", dir, &opts, false, false, true, &mut checks)
+            .unwrap();
         assert!(dual.strict_checked && dual.plot_checked && dual.pid_written && dual.pdf_written);
         assert_eq!(dual.files.len(), 3);
         assert_eq!(fs::read(dir.join("Y_Data.xml")).unwrap(), b"old data");
         assert!(!dir.join("Y_Meta.xml").exists());
         opts.verify_plot_pdf = false;
-        let pid = export_selected_document(&doc, "Z", dir, &opts, false, false, true).unwrap();
+        let pid = export_selected_document(&doc, "Z", dir, &opts, false, false, true, &mut checks)
+            .unwrap();
         assert!(pid.plot_checked && !pid.pdf_written);
         assert_eq!(pid.files.len(), 2);
         assert!(!dir.join("Z.pidplot.pdf").exists());
@@ -2549,9 +2603,14 @@ mod tests {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
         let mut dual = convert_document_to_dual(&doc, "X", &opts).unwrap();
         dual.pid_bytes = Some(b"invalid pid".to_vec());
-        assert!(publish_sheet(dual, "X", dir, &opts, true, true)
-            .unwrap_err()
-            .contains("出图校验"));
+        let mut checks = SheetChecks::default();
+        assert!(
+            publish_sheet(dual, "X", dir, &opts, true, true, &mut checks)
+                .unwrap_err()
+                .contains("出图校验")
+        );
+        assert_eq!(checks.strict_vendor, CheckOutcome::Passed);
+        assert_eq!(checks.plot, CheckOutcome::Failed);
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
         let mut bad = bundle;
         bad.meta_xml.clear();
@@ -2614,6 +2673,14 @@ mod tests {
         assert_eq!(summary.files_sha256.len(), 3);
         assert_eq!(summary.strict_pairs_checked, 1);
         assert_eq!(summary.plots_checked, 0);
+        assert_eq!(
+            summary.checks_by_sheet["UNIT_SHEET_01"].strict_vendor,
+            CheckOutcome::Passed
+        );
+        assert_eq!(
+            summary.checks_by_sheet["UNIT_SHEET_01"].plot,
+            CheckOutcome::NotRun
+        );
         std::fs::write(out_dir.join("OTHER_Data.xml"), b"old").unwrap();
         verify_batch_dir_strict(&out_dir, "P01", &summary).unwrap();
         std::fs::write(out_dir.join("UNIT_SHEET_01_Meta.xml"), b"changed").unwrap();
