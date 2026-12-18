@@ -1065,3 +1065,96 @@ fn bind_roundtrip_library_revision_and_source_guard() {
     assert!(!export_modal::compute_preflight(&reopened).can_export);
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn mapping_buttons_apply_save_and_undo_in_both_themes() {
+    use crate::io::pid_convert::mapping as model;
+    use crate::pid::symbols::SymbolLibrary;
+    use iced_test::core::renderer::Headless as _;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let path = dir.drawing("M-233");
+    let raw = fs::read(&path).unwrap();
+    let lib = include_str!("../../../assets/pid-symbols.json")
+        .replace("gate_valve_alt", "unused_valve")
+        .replace("gate_valve", "ball_valve")
+        .replace("闸阀", "球阀")
+        .replace("VALVE_GATE", "VALVE");
+    app.pid_symbols = SymbolLibrary::load(&lib).unwrap();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let click = |app: &mut OpenCADStudio, label: &str| {
+        let mut sim = iced_test::Simulator::with_size(
+            Default::default(),
+            iced::Size::new(1600., 1000.),
+            app.view_main(),
+        );
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let events: Vec<_> = sim.into_messages().collect();
+        assert!(!events.is_empty(), "{label}");
+        for event in events {
+            let task = app.update(event);
+            app.drive_headless_task(task).unwrap();
+        }
+    };
+    let capture = |app: &OpenCADStudio, name: &str| {
+        let Some(out) = std::env::var_os("AUTOPID_233_PICTURES") else {
+            return;
+        };
+        let dir = PathBuf::from(out);
+        let window = iced::Size::new(1600., 1000.);
+        let mut renderer = iced::futures::executor::block_on(Renderer::new(
+            renderer::Settings::default(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut ui = UserInterface::build(app.view_main(), window, Cache::default(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &app.active_theme,
+            &renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let pixels =
+            renderer.screenshot(iced::Size::new(1600u32, 1000u32), 1.0, iced::Color::BLACK);
+        image::RgbaImage::from_raw(1600, 1000, pixels)
+            .unwrap()
+            .save(dir.join(name))
+            .unwrap();
+    };
+    let mapping_button = format!(
+        "图例映射 · {} 处",
+        app.pid_shell.batch_convert.mapping_sources.len()
+    );
+    click(&mut app, &mapping_button);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+    click(&mut app, "球阀 · 阀门");
+    capture(&app, "mapping-light.png");
+    let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert_eq!(app.pid_shell.theme, PidTheme::Dark);
+    capture(&app, "mapping-dark.png");
+    click(&mut app, "预览影响");
+    assert!(says(&app, "确认应用"), "{:?}", collect_all_texts(&app));
+    capture(&app, "mapping-preview.png");
+    click(&mut app, "确认应用");
+    let h = app.pid_shell.batch_convert.mapping_sources[0].handle;
+    let snapshot = app
+        .pid_shell
+        .mapping
+        .snapshot(&path)
+        .expect("applied model");
+    let binding = model::bound(&snapshot, h).unwrap();
+    assert!(matches!(&binding.choice,model::Choice::Bound(t) if t.block.ends_with("_ball_valve")));
+    click(&mut app, "暂存草稿");
+    let file = model::Store::open(dir.0.join(".autopid-batch-mapping.json")).unwrap();
+    assert_eq!(file.data.book.items.len(), 1);
+    click(&mut app, "撤销");
+    assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+    click(&mut app, "导出清单");
+    assert!(fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .any(|v| v.path().extension().is_some_and(|x| x == "csv")));
+    assert_eq!(fs::read(path).unwrap(), raw);
+}
