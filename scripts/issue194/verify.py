@@ -8,6 +8,8 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+from run_paths import check_run
+
 REPO = Path(__file__).resolve().parents[2]
 KIT = REPO / "docs/handoff/issue-194"
 
@@ -23,6 +25,7 @@ def main():
         parser.add_argument("--" + key, required=True, type=Path)
     args = parser.parse_args()
     out = args.out.resolve()
+    check_run(parser, out, REPO)
     if out.is_relative_to(REPO):
         parser.error("output must be outside the checkout")
     files = {k: getattr(args, k).resolve(strict=True) for k in ("exe", "baseline", "reader")}
@@ -39,7 +42,7 @@ def main():
     env.pop("PYTHONOPTIMIZE", None)
     env.pop("OCS_PID_SYMBOLS", None)
     env.pop("PYTEST_ADDOPTS", None)
-    env.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     assets = list((REPO / "assets").glob("pid-*.json"))
     before = {p.name: sha(p) for p in assets}
     result = dict(binaries=hashes, native_asset=False, passed=False, stages={})
@@ -74,7 +77,8 @@ def main():
     run("cross", KIT / "cross194.py", report_path.parent, files["reader"])
     run("extra", KIT / "extra_guard.py", files["exe"], files["reader"], extra)
     xml = out / "results.xml"
-    run("tests", "-m", "pytest", "-q", REPO / "scripts/issue194", "--junitxml", xml)
+    run("tests", "-m", "pytest", "-q", REPO / "scripts/issue194", "--junitxml", xml,
+        "-o", f"cache_dir={out / 'pytest-cache'}", "--basetemp", out / "pytest-tmp")
     cases = ET.parse(xml).findall(".//testcase")
     if any(c.find("skipped") is not None for c in cases) or sum(
             c.get("name", "").startswith("test_oriented_join[") for c in cases) != 20:
