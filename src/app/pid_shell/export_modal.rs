@@ -63,6 +63,7 @@ pub struct State {
     target_tab: Option<u64>,
     job: u64,
     generation: u64,
+    mapping_revision: u64,
     reviewed: BTreeMap<PathBuf, ReviewSnapshot>,
     pub out_dir: String,
     pub seed_path: String,
@@ -83,6 +84,7 @@ impl Default for State {
             target_tab: None,
             job: 0,
             generation: 0,
+            mapping_revision: 0,
             reviewed: BTreeMap::new(),
             out_dir: String::new(),
             seed_path: String::new(),
@@ -173,6 +175,7 @@ pub(crate) fn open_for(app: &mut OpenCADStudio, scope: ExportScope) -> Task<AppM
     }
     let modal = &mut app.pid_shell.export_modal;
     modal.generation = bc.generation;
+    modal.mapping_revision = app.pid_shell.mapping.serial;
     modal.reviewed = reviewed;
     modal.open = true;
     modal.target_tab = match scope {
@@ -313,6 +316,7 @@ struct SelectedSheet {
     path: PathBuf,
     source_hash: String,
     review: Option<ReviewSnapshot>,
+    mapped: Option<super::mapping::MappedDocument>,
 }
 
 impl SelectedSheet {
@@ -326,6 +330,12 @@ impl SelectedSheet {
                 let digest = review_digest(doc)?;
                 return Ok(((**doc).clone(), snapshot.authored, digest));
             }
+        }
+        if let Some(super::mapping::MappedDocument(mapped)) = &self.mapped {
+            if crate::io::recovery::sha256_file(&self.path)? != self.source_hash {
+                return Err("图纸已换版，请重新识别".into());
+            }
+            return Ok(((**mapped).clone(), true, review_digest(mapped)?));
         }
         let (doc, hash) = batch_convert::load_version(&self.path, Some(&self.source_hash))?;
         let authored = crate::io::pid_convert::promote::is_reviewed(&doc);
@@ -400,7 +410,16 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 .reviewed
                 .values()
                 .next()
-                .and_then(|v| v.valid(app, ti).err());
+                .and_then(|v| v.valid(app, ti).err())
+                .or_else(|| {
+                    (modal.mapping_revision != app.pid_shell.mapping.serial)
+                        .then(|| "映射已变更，请重新预检".to_string())
+                })
+                .or_else(|| {
+                    tab.current_path
+                        .as_deref()
+                        .and_then(|p| app.pid_shell.mapping.error(app, p))
+                });
             let doc = &tab.scene.document;
             let name = tab
                 .current_path
@@ -449,6 +468,11 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 strict_ok: stale.is_none(),
                 strict_detail: stale
                     .clone()
+                    .or_else(|| {
+                        tab.current_path
+                            .as_deref()
+                            .and_then(|path| app.pid_shell.mapping.warning(path))
+                    })
                     .unwrap_or_else(|| format!("导出规范校验就绪 · 标题栏图号 {dwg_no}")),
                 oid_aligned_count: obj_count,
                 oid_detail: format!(
@@ -480,6 +504,10 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 let edited = snap.is_some_and(|v| v.doc.is_some() && v.authored);
                 let reason = if let Some(err) = &row.error {
                     err.clone()
+                } else if modal.mapping_revision != app.pid_shell.mapping.serial {
+                    "映射已变更，请重新预检".into()
+                } else if let Some(err) = app.pid_shell.mapping.error(app, &row.path) {
+                    err
                 } else if row.duplicate_count > 0 && !edited {
                     dup_sheets.push(row.file_name.clone());
                     format!("{} 处重号", row.duplicate_count)
@@ -503,6 +531,11 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                             path: row.path.clone(),
                             source_hash: hash.clone(),
                             review: snap.cloned(),
+                            mapped: app
+                                .pid_shell
+                                .mapping
+                                .snapshot(&row.path)
+                                .map(super::mapping::MappedDocument),
                         });
                         total_syms += row.symbol_count;
                         continue;
@@ -532,10 +565,20 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
             PreflightState {
                 scope_desc: format!("当前范围：批量转换 {total} 张图纸（批量导出）"),
                 strict_ok: total > 0 && exclusions.is_empty(),
-                strict_detail: format!(
-                    "可导出 {valid_batch_count}/{total} 张图纸，排除 {} 张",
-                    exclusions.len()
-                ),
+                strict_detail: {
+                    let warned = rows
+                        .iter()
+                        .filter(|row| app.pid_shell.mapping.warning(&row.path).is_some())
+                        .count();
+                    let mut detail = format!(
+                        "可导出 {valid_batch_count}/{total} 张图纸，排除 {} 张",
+                        exclusions.len()
+                    );
+                    if warned > 0 {
+                        detail.push_str(&format!(" · {warned} 张图纸有待补库元件"));
+                    }
+                    detail
+                },
                 oid_aligned_count: total_syms,
                 oid_detail: format!("{total_syms} 个识别符号与管段将分配跨文件唯一对象标识"),
                 duplicate_tags: dup_sheets,

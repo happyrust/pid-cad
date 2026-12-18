@@ -133,6 +133,7 @@ pub struct SheetOutcome {
 
 #[derive(Debug, Clone)]
 pub struct RecognizedSheet {
+    pub sources: Vec<crate::io::pid_convert::mapping::Source>,
     pub row: BatchSheetRow,
     pub sha256: String,
 }
@@ -165,6 +166,7 @@ pub struct State {
     #[cfg(test)]
     pub checkpoint: Option<fn(&str)>,
     run: Option<Arc<BatchRun>>,
+    pub mapping_sources: Vec<crate::io::pid_convert::mapping::Source>,
     pub source_versions: BTreeMap<PathBuf, String>,
     pub(super) generation: u64,
     auto_reviews: BTreeMap<u64, AutoReview>,
@@ -200,6 +202,7 @@ impl Default for State {
             checkpoint: None,
             run: None,
             source_versions: BTreeMap::new(),
+            mapping_sources: Vec::new(),
             generation: 0,
             auto_reviews: BTreeMap::new(),
             status_error: None,
@@ -305,6 +308,7 @@ fn push_unique_inputs(state: &mut State, paths: Vec<PathBuf>) {
             state.results.clear();
             state.outcomes.clear();
             state.source_versions.clear();
+            state.mapping_sources.clear();
             state.inputs.push(p);
         }
     }
@@ -709,6 +713,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 let bc = &mut app.pid_shell.batch_convert;
                 bc.inputs.remove(idx);
                 bc.source_versions.clear();
+                bc.mapping_sources.clear();
                 bc.outcomes.clear();
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -720,6 +725,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::ClearInputs => {
             app.pid_shell.batch_convert.results.clear();
             app.pid_shell.batch_convert.source_versions.clear();
+            app.pid_shell.batch_convert.mapping_sources.clear();
             app.pid_shell.batch_convert.outcomes.clear();
             app.pid_shell.batch_convert.inputs.clear();
             app.pid_shell.batch_convert.batch_label.clear();
@@ -768,11 +774,13 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 let bc = &mut app.pid_shell.batch_convert;
                 bc.running = true;
                 bc.generation = bc.generation.wrapping_add(1);
+                app.pid_shell.mapping.invalidate();
                 bc.cancelled = false;
                 bc.outcomes.clear();
                 bc.status_error = None;
                 bc.results.clear();
                 bc.source_versions.clear();
+                bc.mapping_sources.clear();
                 bc.facet = BatchFacet::All;
                 bc.pending_open_for_review = None;
                 bc.locate_conflict = false;
@@ -860,6 +868,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             let row = match res {
                 Ok(sheet) => {
                     bc.source_versions.insert(path.clone(), sheet.sha256);
+                    bc.mapping_sources.extend(sheet.sources);
                     let status = if run.out_dir.is_some() {
                         "已发布"
                     } else {
@@ -990,6 +999,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             if let Some(entry) = app.pid_shell.batch_convert.recent_batches.get(idx).cloned() {
                 app.pid_shell.batch_convert.results.clear();
                 app.pid_shell.batch_convert.source_versions.clear();
+                app.pid_shell.batch_convert.mapping_sources.clear();
                 app.pid_shell.batch_convert.outcomes.clear();
                 app.pid_shell.batch_convert.inputs = entry.files;
                 app.pid_shell.batch_convert.batch_label = entry.label;
@@ -1255,6 +1265,11 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
     let dwg_title = rec.title_block.drawing_title.clone().unwrap_or_default();
 
     Ok(RecognizedSheet {
+        sources: if ext == "dwg" || ext == "dxf" {
+            crate::io::pid_convert::mapping::inventory(&doc, &path, &sha256, &rec)
+        } else {
+            Vec::new()
+        },
         sha256,
         row: BatchSheetRow {
             path,
@@ -2287,6 +2302,15 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
                 ButtonTone::Secondary,
                 Some(send(Message::BackToImport)),
+            ),
+            action_button(
+                theme,
+                format!("图例映射 · {} 处", bc.mapping_sources.len()),
+                None,
+                ButtonTone::Secondary,
+                Some(AppMessage::PidShell(super::Message::Mapping(
+                    super::mapping::Message::FromBatch
+                )))
             ),
             action_button(
                 theme,
