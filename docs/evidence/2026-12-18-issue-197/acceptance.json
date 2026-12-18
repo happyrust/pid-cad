@@ -1,0 +1,123 @@
+{
+  "date": "2026-12-18",
+  "platform": "Windows x86_64 MSVC",
+  "base": "f03437a1c7990481ff87bff2d5cd46395098fda2",
+  "code": "d5b9cb8ea893ddf9b4a7a959f9092cf21eaf2781",
+  "commits": {
+    "220": "8f33367479a1e5c00576fe70fcac494c26df8b73",
+    "221": "2e66b1346d4106e8401fffa313319ff739095c10",
+    "222": "0735ba30528b5329ed8c593e517484871198f00a",
+    "223": "d5b9cb8ea893ddf9b4a7a959f9092cf21eaf2781"
+  },
+  "red": {
+    "cli_sha256": "8575292f1e8bde06b3231970e6b98a7beb4c05b96425413a420bc07351e39a46",
+    "cli_failed": [
+      "existing-summary",
+      "existing-data",
+      "existing-meta",
+      "existing-coverage",
+      "existing-save-dwg",
+      "existing-index",
+      "summary-is-dir",
+      "summary-index-alias",
+      "same-name",
+      "summary-data-alias"
+    ],
+    "rust_failure_count": 4
+  },
+  "shared_179": {
+    "exe_sha256": "a881f69dac401c605e93abd2b3c3fd42fb820ae9636a92d8f690e6ade2c3370d",
+    "report": "../2026-12-18-issue-199/cli-guards.json",
+    "all_case_results_equal": true,
+    "rerun_from_standard_path": true
+  },
+  "sample_smoke": {
+    "exe": "85506279afa0a26e040044298dd716bfc20a9dd8ec40484728e35f6031c51569",
+    "seed": "8cccc7342c74af3acd2c6b25669554827c8521baf8b0e85444732667cbc2decf",
+    "samples": {
+      "QA01": {
+        "input": "a0f05f81a6555f6f8c1b2aeddbfe0718aa6611ef3543a1a9c3e7a2a2c0141064",
+        "outputs": {
+          "QA01.pid": "e907aa8451845049a2ff71235fa58540d6e3fd165e6153c6a6ccf160404466d5",
+          "QA01.pidplot.pdf": "d94775f5d08690c88b86129487739654e267c69f1a558d784be0cc814ae7d635",
+          "QA01_Coverage.json": "9063c57ec76829555a9cfe6550a542f62560c708a06489c90856591743ea732c",
+          "QA01_Data.xml": "500d6e766ee3e76e6c8e91050e6b052547e961e142a1ad70a04662eea21b9ffb",
+          "QA01_Meta.xml": "dfc5a72120f1779441c70d060c9b32bf62920b956a71a47a4deddf300733e93c"
+        },
+        "representations": 221,
+        "unchanged": true
+      },
+      "QA02": {
+        "input": "4f2200b7c055d76cfcc3d073e0820ccff2f07b7fcee2fe254736b159f5b6ef60",
+        "outputs": {
+          "QA02.pid": "bb0657346ccd4986f3e066c8cfbded5151ffb8541ecf052934a18ea256a67273",
+          "QA02.pidplot.pdf": "2ed151248540d7947faef9cabd8541e8fe801aad75fe0b668307a57f41040d56",
+          "QA02_Coverage.json": "86fc6c54d8e6a430b6cb86bf4f761d250bfac790fa1f923b2878d3dfca04d7b1",
+          "QA02_Data.xml": "7100b58969c1b2a7f3c2288cc4a1614249eb2a87049f3e7576ae12953a3cfae1",
+          "QA02_Meta.xml": "11dff84e4b7b2dc322575cef015ece363d88ce89384e5b690a4a87b48e73c7ba"
+        },
+        "representations": 520,
+        "unchanged": true
+      }
+    }
+  },
+  "tests": {
+    "rust_library": {
+      "passed": 8206,
+      "failed": 0,
+      "ignored": 118
+    },
+    "focused_subset": 21,
+    "cli": {
+      "passed": 20,
+      "positive_controls": 6,
+      "exit_code": 0
+    },
+    "sppid": 270,
+    "pid_platform": 590,
+    "design_tokens": 37,
+    "clippy": {
+      "parent": [
+        707,
+        1107
+      ],
+      "candidate": [
+        707,
+        1107
+      ],
+      "added": 0
+    },
+    "format_hunks": [
+      "examples/pid_convert.rs before=0 after=0 new=0",
+      "src/app/commands/pidprops.rs before=25 after=25 new=0",
+      "src/app/pid_shell/batch_convert.rs before=43 after=42 new=0",
+      "src/app/pid_shell/export_modal.rs before=19 after=8 new=0",
+      "src/app/pid_shell/pid_v2_phase1_tests.rs before=8 after=7 new=0",
+      "src/io/pid_convert/bom.rs before=0 after=0 new=0",
+      "src/io/pid_convert/delivery.rs before=1 after=0 new=0",
+      "src/io/pid_convert/export.rs before=0 after=0 new=0",
+      "src/io/pid_convert/loops.rs before=0 after=0 new=0",
+      "src/io/pid_convert/mod.rs before=0 after=0 new=0",
+      "src/io/pid_convert/package.rs before=0 after=0 new=0"
+    ],
+    "architecture": {
+      "upward_pairs": 33,
+      "files": 183,
+      "added": 0,
+      "unlayered": [
+        "pid"
+      ]
+    }
+  },
+  "extra_cli": [
+    "stale_data_excluded_from_schedules",
+    "summary_index_case_alias_rejected",
+    "package_child_alias_rejected"
+  ],
+  "excluded": [
+    "native Smart P&ID c1",
+    "SPF publication",
+    "external delivery",
+    "desktop release"
+  ]
+}
