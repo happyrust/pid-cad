@@ -869,6 +869,147 @@ fn editor_palette_click_194_finds_the_right_variant_and_joins_both_ports() {
     }
 }
 
+/// Optional private acceptance. The caller supplies a palette independently
+/// reconstructed from a matching source archive. No native asset goes into Git.
+#[test]
+#[ignore = "requires a locally verified QA194_NATIVE_PALETTE"]
+fn native_palette_194_click_and_edit() {
+    use crate::pid::symbols::SymbolLibrary;
+
+    let _one = crate::headless_ui_lock();
+    let path = std::env::var_os("QA194_NATIVE_PALETTE").expect("private palette required");
+    let raw = std::fs::read_to_string(path).unwrap();
+    let lib = SymbolLibrary::load(&raw).unwrap();
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["standard"], "ANSI_SI_REVIEWED");
+    let cases = data["inline_mm"].as_array().unwrap();
+    assert!(matches!(cases.len(), 1 | 5));
+    assert_eq!(cases[0]["family"], "G2");
+    assert_eq!(cases[0]["angle_deg"], 0);
+    for case in cases {
+        let mut app = launched(false);
+        app.pid_symbols = lib.clone();
+        let block = case["block"].as_str().unwrap();
+        let angle = case["angle_deg"].as_i64().unwrap();
+        let family = case["family"].as_str().unwrap();
+        let nominal = case["nominal"].as_str().unwrap();
+        let number = family.strip_prefix('G').unwrap();
+        let chinese = if family == "G2" {
+            "截止阀二型"
+        } else {
+            "截止阀一型"
+        };
+        let mut symbol_name = String::from("symbol:");
+        symbol_name.push_str(block);
+        run(&mut app, "SETVAR INSUNITS 4");
+        run(&mut app, "PIDPIPE");
+        feed(&mut app, &[[0., 0., 0.], [10., 0., 0.]]);
+        run(&mut app, "PIDPIPE run");
+        let host = if angle == 270 {
+            [[40., 0., 0.], [40., 100., 0.]]
+        } else {
+            [[0., 30., 0.], [100., 30., 0.]]
+        };
+        feed(&mut app, &host);
+        run(
+            &mut app,
+            &format!("PIDSETPROP L-1001-01 公称直径 {nominal}"),
+        );
+        let before = drawing(&app).1;
+        assert_eq!(before["pipe_runs"][0]["props"]["公称直径"], nominal);
+        let _ = editor::update(
+            &mut app,
+            editor::Message::SelectSymbolCategory(Some("valve".to_owned())),
+        );
+        for term in [
+            chinese.to_owned(),
+            format!("Globe Valve Type {number}"),
+            format!("{family} {angle}°"),
+        ] {
+            let _ = editor::update(&mut app, editor::Message::SymbolQueryChanged(term));
+            assert!(at(&drawn(&app), &symbol_name).width > 0.);
+        }
+        let bounds = drawn(&app);
+        let rect = at(&bounds, &symbol_name);
+        assert_eq!(
+            bounds
+                .keys()
+                .filter(|k| k.starts_with("PID_EDITOR:symbol:"))
+                .count(),
+            1
+        );
+        let messages = click(&mut app, rect.center());
+        assert_eq!(running(&app), Some("PIDFITTING"), "{messages:?}");
+        assert!(editor::symbol_is_lit(&app, block));
+        feed(&mut app, &[[40., 30., 0.]]);
+        assert!(!editor::symbol_is_lit(&app, block));
+        let table = drawing(&app).1;
+        let fit = &table["fittings"][0];
+        assert_eq!(table["fittings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fit["fitting_type"],
+            block.strip_prefix("PID_SYM_valve_").unwrap()
+        );
+        let segments = table["pipe_segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(fit["run_tag"], table["pipe_runs"][0]["tag"]);
+        let handle = last_symbol(&app);
+        let document = doc(&app);
+        let document::EntityType::Insert(insert) = document.get_entity(handle).unwrap() else {
+            panic!("expected a valve");
+        };
+        assert_eq!(insert.block_name, block);
+        assert!((insert.rotation.to_degrees() - angle as f64).abs() < 1e-8);
+        let placed = crate::pid::symbols::placed_ports(document, insert);
+        assert_eq!(placed.len(), 2);
+        let mut seen = std::collections::HashSet::new();
+        for (index, (x, y)) in placed.into_iter().enumerate() {
+            let name = format!("连接点{}", index + 1);
+            let segment = fit["ports"][&name].as_str().unwrap();
+            assert!(seen.insert(segment));
+            let host = segments.iter().find(|s| s["handle"] == segment).unwrap();
+            let end = if (index == 0) == (angle == 0) {
+                "end"
+            } else {
+                "start"
+            };
+            assert_eq!(host["run_tag"], fit["run_tag"]);
+            assert_eq!(
+                host[end]["peer"],
+                format!("{}:{name}", fit["handle"].as_str().unwrap())
+            );
+            assert!((host[end]["point"][0].as_f64().unwrap() - x).abs() < 1e-8);
+            assert!((host[end]["point"][1].as_f64().unwrap() - y).abs() < 1e-8);
+        }
+        select(&mut app, handle);
+        assert!(matches!(editor::inspected(&app), Inspected::Object(_)));
+        run(&mut app, "UNDO");
+        assert_eq!(drawing(&app).1, before);
+        run(&mut app, "REDO");
+        assert_eq!(drawing(&app).1, table);
+        if let Some(dir) = std::env::var_os("QA194_CLICK_OUTPUT") {
+            let dir = std::path::PathBuf::from(dir).canonicalize().unwrap();
+            assert!(dir.is_dir());
+            assert!(!dir.starts_with(env!("CARGO_MANIFEST_DIR")));
+            #[cfg(windows)]
+            assert_ne!(
+                dir.to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .get(..2)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+                "C:"
+            );
+            let dest = dir.join(format!("{family}-{angle}.dwg"));
+            assert!(!dest.exists());
+            let reply = request(&mut app, json!({"op":"save", "path":dest}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(dest.is_file());
+        }
+        eprintln!("verified native card {family}-{angle} search, press, both ends, inspect, undo and redo");
+    }
+}
+
 // ── The inspector ────────────────────────────────────────────────────────
 
 /// The inspector shows the selected object as its records have it, and a
