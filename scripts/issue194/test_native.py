@@ -46,12 +46,22 @@ def test_binding_retains_local_coordinates_and_style():
     "wrong-library", "wrong-hash", "wrong-sheet", "wrong-view", "partial", "wrong-nps",
     "wrong-size", "wrong-units", "inferred-flow", "zero-span", "ports-reversed",
     "unsupported-pen", "wrong-symbol", "no-evidence", "off-axis", "unsupported-curve", "duplicate",
+    "boolean-port", "zero-offset", "bad-origin", "missing-ports",
 ])
 def test_unknown_source_or_capability_never_makes_a_palette(problem):
     report, views, review = inputs()
     decision = review["decisions"][0]
     view = views["G1"]
-    if problem == "wrong-library":
+    if problem == "boolean-port":
+        decision["ports"][0]["number"] = True
+    elif problem == "zero-offset":
+        decision["ports"][0]["at_mm"][0] = 1.9999999999
+        decision["span_mm"] = 4.0000000001
+    elif problem == "bad-origin":
+        decision["origin_mm"] = {"x": 2, "y": 0}
+    elif problem == "missing-ports":
+        decision["ports"] = None
+    elif problem == "wrong-library":
         report["summary"]["target_archive"] = False
     elif problem == "wrong-hash":
         review["archive_sha256"] = "x"

@@ -25,6 +25,8 @@ def number(value):
 
 
 def pair(values):
+    if not isinstance(values, list) or len(values) != 2:
+        raise ValueError("expected two coordinates")
     x, y = values
     return [number(x), number(y)]
 
@@ -84,17 +86,19 @@ def variant(row, view, decision, archive_hash, evidence_hash):
         if a == b:
             raise ValueError("degenerate stroke")
         lines.append({"kind": "line", "from": a, "to": b})
+    if not isinstance(decision["ports"], list) or len(decision["ports"]) != 2:
+        raise ValueError("two reviewed ports required")
     a, b = decision["ports"]
     ports = []
     for n, port in enumerate((a, b), 1):
         name = port["name"]
-        if (port["number"] != n or port["kind"] != "equal" or not isinstance(name, str)
+        if (type(port["number"]) is not int or port["number"] != n or port["kind"] != "equal" or not isinstance(name, str)
                 or not name.strip() or name.strip() != name or any(c in name for c in ",:\0")):
             raise ValueError("unknown port order or kind")
         ports.append(dict(name=name, at=local(port["at_mm"]), type="equal", direction="unknown"))
     x, y = ports[0]["at"]
     u, v = ports[1]["at"]
-    if x * u >= 0 or y != 0 or v != 0 or a["name"].casefold() == b["name"].casefold():
+    if x * u >= 0 or min(abs(x), abs(u)) < 1e-8 or y != 0 or v != 0 or a["name"].casefold() == b["name"].casefold():
         raise ValueError("unsupported native connection points")
     span = abs(u - x)
     if not math.isclose(span, number(decision["span_mm"]), abs_tol=1e-9, rel_tol=0):
@@ -112,8 +116,12 @@ def variant(row, view, decision, archive_hash, evidence_hash):
 
 
 def build(report, views, evidence):
+    if not report["summary"]["target_archive"]:
+        raise ValueError("target archive required")
     review = json.loads(evidence)
-    if not report["summary"]["target_archive"] or review["archive_sha256"] != report["archive_sha256"]:
+    if not isinstance(review, dict) or not isinstance(review.get("decisions"), list):
+        raise ValueError("missing review decisions")
+    if review.get("archive_sha256") != report["archive_sha256"]:
         raise ValueError("target archive required")
     rows = {r["family"]: r for r in report["rows"] if r["family"]}
     variants = [variant(rows[d["family"]], views[d["family"]], d, report["archive_sha256"],
@@ -131,12 +139,44 @@ def encode(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
 
 
-def checked_launch(exe, path, expected):
-    """Launch only an explicitly selected local process with the freshly rebuilt library."""
+def decode_view(reader, data):
+    result = subprocess.run([str(reader.resolve(strict=True))], input=data,
+                            check=True, capture_output=True, timeout=60)
+    view = json.loads(result.stdout)
+    if (not isinstance(view, dict) or type(view.get("complete")) is not bool
+            or view.get("unit") != "m" or not isinstance(view.get("displayed"), list)):
+        raise ValueError("unexpected source reader response")
+    view["view_sha256"] = digest(json.dumps(view["displayed"], sort_keys=True, ensure_ascii=False,
+                                           separators=(",", ":"), allow_nan=False).encode())
+    return view
+
+
+def inspect_sources(source, reader):
+    raw = library_bytes(source)
+    report = inventory(raw)
+    views = {}
+    with ZipFile(io.BytesIO(raw)) as archive:
+        for m in archive.infolist():
+            if m.is_dir() or norm(m.filename) not in GLOBE:
+                continue
+            key = GLOBE[norm(m.filename)]
+            if key in views:
+                raise ValueError("duplicate source")
+            views[key] = decode_view(reader, bounded(archive, m))
+    return report, views
+
+
+def check_palette(path, expected):
+    """Match the exact reviewed configuration, including the order of the source ports."""
     actual = path.read_bytes()
     canonical = encode(expected)
     if actual not in (canonical, canonical.replace(b"\n", b"\r\n")):
         raise ValueError("palette differs from reviewed source")
+
+
+def checked_launch(exe, path, expected):
+    """Use a process-local palette only after reconstructing it from the reviewed inputs."""
+    check_palette(path, expected)
     env = dict(os.environ, OCS_PID_SYMBOLS=str(path.resolve(strict=True)))
     return subprocess.run([str(exe.resolve(strict=True)), "--new-instance"], env=env, check=True).returncode
 
@@ -155,22 +195,7 @@ def main():
     try:
         if out.is_relative_to(Path(__file__).resolve().parents[2]):
             raise ValueError("keep private evidence outside the checkout")
-        raw = library_bytes(args.archive)
-        report = inventory(raw)
-        views = {}
-        with ZipFile(io.BytesIO(raw)) as archive:
-            for m in archive.infolist():
-                if m.is_dir() or norm(m.filename) not in GLOBE:
-                    continue
-                key = GLOBE[norm(m.filename)]
-                if key in views:
-                    raise ValueError("duplicate source")
-                result = subprocess.run([str(args.reader.resolve())], input=bounded(archive, m),
-                                        check=True, capture_output=True, timeout=60)
-                view = json.loads(result.stdout)
-                view["view_sha256"] = digest(json.dumps(view["displayed"], sort_keys=True, ensure_ascii=False,
-                                                      separators=(",", ":"), allow_nan=False).encode())
-                views[key] = view
+        report, views = inspect_sources(args.archive, args.reader)
         if args.launch:
             lib = build(report, views, args.evidence.read_bytes())
             return checked_launch(args.launch, out / "palette.json", lib)
@@ -185,7 +210,7 @@ def main():
             write("palette.json", lib)
             return 0
         return 2
-    except (ValueError, KeyError, OSError, TypeError, RuntimeError, BadZipFile, ParseError,
+    except (ValueError, KeyError, OSError, TypeError, RuntimeError, OverflowError, BadZipFile, ParseError,
             subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 
