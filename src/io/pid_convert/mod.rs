@@ -229,6 +229,8 @@ pub use delivery::{
     preflight_conversion_files, save_authored_files, write_new_output, SheetReceipt,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use delivery::{export_checked_document, prepare_preview_bundle, SourceGuard};
+#[cfg(not(target_arch = "wasm32"))]
 pub use export::{
     convert_document_to_dual, convert_path_to_dir, export_author_document_to_dir,
     export_document_to_dir, save_cad_file_as_binary_dwg, verify_batch_dir_strict,

@@ -523,6 +523,9 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             }
             app.push_undo_snapshot(i, "PIDREVIEW_REJECT");
             let (removed, _) = reject_author_handles(&mut app.tabs[i].scene.document, &targets);
+            if removed != 0 {
+                crate::io::pid_convert::promote::mark_reviewed(&mut app.tabs[i].scene.document);
+            }
             let changes: Vec<_> = targets
                 .iter()
                 .map(|&h| (h, crate::scene::ChangeKind::Modified))

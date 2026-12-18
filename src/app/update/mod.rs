@@ -950,6 +950,13 @@ impl OpenCADStudio {
                 if is_modal_blocked_key_msg(&msg) {
                     return Task::none();
                 }
+            } else if self.pid_shell.batch_convert.running
+                && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::BatchConvert)
+                && matches!(&msg, Message::ShortcutPressed(k) if k == "ESCAPE")
+            {
+                return self.on_pid_shell(crate::app::pid_shell::Message::BatchConvert(
+                    crate::app::pid_shell::batch_convert::Message::CancelBatch,
+                ));
             } else if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Review)
                 && self.active_modal.is_none()
             {

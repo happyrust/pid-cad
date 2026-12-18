@@ -393,6 +393,52 @@ fn write_xml_pair(stage: &Stage, stem: &str, bundle: &ExportBundle) -> Result<()
     stage.write(&format!("{stem}_Meta.xml"), &bundle.meta_xml)
 }
 
+/// A private, verified bundle. Dropping this value never touches final paths.
+pub(crate) struct PreparedPreview {
+    stage: Stage,
+    targets: Vec<PathBuf>,
+    hashes: Vec<String>,
+}
+
+impl PreparedPreview {
+    pub(crate) fn publish(self) -> Result<Vec<(PathBuf, String)>, String> {
+        self.stage.publish(&self.targets)?;
+        Ok(self.targets.into_iter().zip(self.hashes).collect())
+    }
+}
+
+pub(crate) fn prepare_preview_bundle(
+    bundle: &ExportBundle,
+    stem: &str,
+    out_dir: &Path,
+    plant: &str,
+    checkpoint: impl Fn() -> Result<(), String>,
+) -> Result<PreparedPreview, String> {
+    check_stem(stem)?;
+    let targets = checked_targets(out_dir, &output_names(stem, true, false, false))?;
+    verify_published_xml_pair(stem, plant, &bundle.data_xml, &bundle.meta_xml)?;
+    let stage = Stage::new(out_dir)?;
+    stage.write(&format!("{stem}_Data.xml"), &bundle.data_xml)?;
+    checkpoint()?;
+    stage.write(&format!("{stem}_Meta.xml"), &bundle.meta_xml)?;
+    checkpoint()?;
+    let coverage = format!("{}\n", bundle.coverage_json);
+    stage.write(&format!("{stem}_Coverage.json"), coverage.as_bytes())?;
+    let hashes = [
+        &bundle.data_xml[..],
+        &bundle.meta_xml[..],
+        coverage.as_bytes(),
+    ]
+    .into_iter()
+    .map(|data| format!("{:x}", Sha256::digest(data)))
+    .collect();
+    Ok(PreparedPreview {
+        stage,
+        targets,
+        hashes,
+    })
+}
+
 pub fn export_preview_bundle(
     bundle: &ExportBundle,
     stem: &str,
@@ -400,19 +446,32 @@ pub fn export_preview_bundle(
     plant: &str,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    check_stem(stem)?;
-    let targets = checked_targets(out_dir, &output_names(stem, true, false, false))?;
-    verify_published_xml_pair(stem, plant, &bundle.data_xml, &bundle.meta_xml)?;
-    let stage = Stage::new(out_dir)?;
-    write_xml_pair(&stage, stem, bundle)?;
-    stage.write(
-        &format!("{stem}_Coverage.json"),
-        format!("{}\n", bundle.coverage_json).as_bytes(),
-    )?;
-    if cancel.load(Ordering::Acquire) {
-        return Err("已取消批量转换".to_string());
+    let check = || {
+        if cancel.load(Ordering::Acquire) {
+            Err("已取消批量转换".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let prepared = prepare_preview_bundle(bundle, stem, out_dir, plant, check)?;
+    check()?;
+    prepared.publish().map(|_| ())
+}
+
+/// Check the actual source once more after conversion and verification.
+/// This guard also covers a reviewed in-memory copy of a disk drawing.
+pub(crate) struct SourceGuard<'a> {
+    pub path: &'a Path,
+    pub sha256: &'a str,
+}
+
+impl SourceGuard<'_> {
+    fn check(&self) -> Result<(), String> {
+        if crate::io::recovery::sha256_file(self.path)? != self.sha256 {
+            return Err("发布前源图纸已换版，请重新识别、预检。".into());
+        }
+        Ok(())
     }
-    stage.publish(&targets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,6 +485,23 @@ pub fn export_selected_document(
     verify_ab: bool,
     checks: &mut SheetChecks,
 ) -> Result<SheetReceipt, String> {
+    export_checked_document(
+        doc, stem, out_dir, opts, authored, write_xml, verify_ab, checks, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_checked_document(
+    doc: &Document,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    authored: bool,
+    write_xml: bool,
+    verify_ab: bool,
+    checks: &mut SheetChecks,
+    source: Option<SourceGuard<'_>>,
+) -> Result<SheetReceipt, String> {
     *checks = SheetChecks::default();
     check_stem(stem)?;
     if !opts.wants_dual_pid() && (opts.verify_plot_pdf || !write_xml) {
@@ -436,10 +512,27 @@ pub fn export_selected_document(
     } else {
         convert_document_to_dual(doc, stem, opts)?
     };
-    publish_sheet(dual, stem, out_dir, opts, write_xml, verify_ab, checks)
+    publish_checked(
+        dual, stem, out_dir, opts, write_xml, verify_ab, checks, source,
+    )
 }
 
 pub(super) fn publish_sheet(
+    dual: DualConvertBundle,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    write_xml: bool,
+    verify_ab: bool,
+    checks: &mut SheetChecks,
+) -> Result<SheetReceipt, String> {
+    publish_checked(
+        dual, stem, out_dir, opts, write_xml, verify_ab, checks, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_checked(
     mut dual: DualConvertBundle,
     stem: &str,
     out_dir: &Path,
@@ -447,6 +540,7 @@ pub(super) fn publish_sheet(
     write_xml: bool,
     verify_ab: bool,
     checks: &mut SheetChecks,
+    source: Option<SourceGuard<'_>>,
 ) -> Result<SheetReceipt, String> {
     *checks = SheetChecks::default();
     check_stem(stem)?;
@@ -500,6 +594,9 @@ pub(super) fn publish_sheet(
         let bytes =
             fs::read(stage.0.join(name)).map_err(|e| format!("读取暂存文件 {name} 失败：{e}"))?;
         sha256.push(format!("{:x}", Sha256::digest(&bytes)));
+    }
+    if let Some(source) = source {
+        source.check()?;
     }
     stage.publish(&files)?;
     Ok(SheetReceipt {

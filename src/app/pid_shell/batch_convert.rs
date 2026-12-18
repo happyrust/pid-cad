@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use iced::widget::{
     button, checkbox, column, container, opaque, row, scrollable, stack, text, text_input, Space,
@@ -103,6 +103,32 @@ pub struct BatchRun {
     opts: ConvertOptions,
     out_dir: Option<PathBuf>,
     cancel: AtomicBool,
+    // Commit and cancellation have a single ordering, including the interval
+    // between publication and delivery of the iced completion message.
+    published: Mutex<BTreeMap<usize, Vec<(PathBuf, String)>>>,
+    #[cfg(test)]
+    checkpoint: Option<fn(&str)>,
+}
+
+impl BatchRun {
+    fn check(&self, _phase: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(checkpoint) = self.checkpoint {
+            checkpoint(_phase);
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            Err("已取消批量转换".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SheetOutcome {
+    pub path: PathBuf,
+    pub status: &'static str,
+    pub files: Vec<(PathBuf, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,8 +161,12 @@ pub struct State {
     pub show_recent: bool,
     pub running: bool,
     pub cancelled: bool,
+    pub outcomes: Vec<SheetOutcome>,
+    #[cfg(test)]
+    pub checkpoint: Option<fn(&str)>,
     run: Option<Arc<BatchRun>>,
     pub source_versions: BTreeMap<PathBuf, String>,
+    pub(super) generation: u64,
     auto_reviews: BTreeMap<u64, AutoReview>,
     pub status_error: Option<String>,
     pub results: Vec<BatchSheetRow>,
@@ -165,8 +195,12 @@ impl Default for State {
             show_recent: false,
             running: false,
             cancelled: false,
+            outcomes: Vec::new(),
+            #[cfg(test)]
+            checkpoint: None,
             run: None,
             source_versions: BTreeMap::new(),
+            generation: 0,
             auto_reviews: BTreeMap::new(),
             status_error: None,
             results: Vec::new(),
@@ -269,6 +303,7 @@ fn push_unique_inputs(state: &mut State, paths: Vec<PathBuf>) {
     for p in paths {
         if seen.insert(p.clone()) {
             state.results.clear();
+            state.outcomes.clear();
             state.source_versions.clear();
             state.inputs.push(p);
         }
@@ -312,8 +347,7 @@ pub(crate) fn promote_for_review(app: &mut OpenCADStudio) {
     let Some(tab) = app.tabs.get(i).filter(|tab| !tab.is_start) else {
         return;
     };
-    if crate::io::pid_convert::summarize_author_review(&tab.scene.document).total_authored_symbols
-        != 0
+    if crate::io::pid_convert::promote::is_reviewed(&tab.scene.document)
         || app
             .pid_shell
             .batch_convert
@@ -375,8 +409,30 @@ pub(super) fn load_version(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<(document::Document, String), String> {
+    load_version_checked(path, expected, || Ok(()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_version_checked(
+    path: &Path,
+    expected: Option<&str>,
+    checkpoint: impl Fn() -> Result<(), String>,
+) -> Result<(document::Document, String), String> {
     use crate::io::recovery::sha256_file;
-    let hash = sha256_file(path)?;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut input = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = input.read(&mut buffer).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        checkpoint()?;
+    }
+    let hash = format!("{:x}", hasher.finalize());
     if expected.is_some_and(|expected| expected != hash) {
         return Err("源图纸已换版，请保存并重新识别、预检。".to_owned());
     }
@@ -563,8 +619,10 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             collect_supported_in_dir(&dir, &mut found);
             app.pid_shell.batch_convert.batch_label = dir.to_string_lossy().into_owned();
             if found.is_empty() {
-                app.pid_shell.batch_convert.status_error =
-                    Some(format!("目录 {} 下未发现有效的 .dwg / .dxf / .pid 文件", dir.display()));
+                app.pid_shell.batch_convert.status_error = Some(format!(
+                    "目录 {} 下未发现有效的 .dwg / .dxf / .pid 文件",
+                    dir.display()
+                ));
             } else {
                 push_unique_inputs(&mut app.pid_shell.batch_convert, found);
             }
@@ -650,6 +708,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 app.pid_shell.batch_convert.results.clear();
                 let bc = &mut app.pid_shell.batch_convert;
                 bc.inputs.remove(idx);
+                bc.source_versions.clear();
+                bc.outcomes.clear();
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     bc.status_error = crate::io::pid_convert::check_sheet_names(&bc.inputs).err();
@@ -660,6 +720,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::ClearInputs => {
             app.pid_shell.batch_convert.results.clear();
             app.pid_shell.batch_convert.source_versions.clear();
+            app.pid_shell.batch_convert.outcomes.clear();
             app.pid_shell.batch_convert.inputs.clear();
             app.pid_shell.batch_convert.batch_label.clear();
             app.pid_shell.batch_convert.status_error = None;
@@ -706,7 +767,9 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 }
                 let bc = &mut app.pid_shell.batch_convert;
                 bc.running = true;
+                bc.generation = bc.generation.wrapping_add(1);
                 bc.cancelled = false;
+                bc.outcomes.clear();
                 bc.status_error = None;
                 bc.results.clear();
                 bc.source_versions.clear();
@@ -739,6 +802,9 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     opts,
                     out_dir,
                     cancel: AtomicBool::new(false),
+                    published: Mutex::default(),
+                    #[cfg(test)]
+                    checkpoint: bc.checkpoint,
                 });
                 bc.run = Some(run.clone());
                 schedule_sheet(run, 0)
@@ -750,7 +816,26 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 return Task::none();
             }
             if let Some(run) = bc.run.take() {
+                let mut committed = run.published.lock().unwrap_or_else(|e| e.into_inner());
                 run.cancel.store(true, Ordering::Release);
+                let current = bc.results.len();
+                for (index, path) in run.history.files.iter().enumerate().skip(current) {
+                    let files = committed.remove(&index).unwrap_or_default();
+                    let status = if !files.is_empty() {
+                        "已发布"
+                    } else if index == current {
+                        "已取消"
+                    } else {
+                        "未执行"
+                    };
+                    app.command_line
+                        .push_info(&format!("{} · {status}", path.display()));
+                    bc.outcomes.push(SheetOutcome {
+                        path: path.clone(),
+                        status,
+                        files,
+                    });
+                }
             }
             bc.cancelled = true;
             bc.running = false;
@@ -761,27 +846,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::BatchFinished(run, index, res) => {
             let bc = &mut app.pid_shell.batch_convert;
-            if run.cancel.load(Ordering::Acquire) {
-                let disposition = match res {
-                    Ok(_) if run.out_dir.is_some() => "已发布",
-                    Ok(_) => "已识别",
-                    Err(_) => "已取消",
-                };
-                for (n, path) in run.history.files.iter().enumerate().skip(index) {
-                    let status = if n == index { disposition } else { "未执行" };
-                    app.command_line.push_info(&format!(
-                        "{} · {} · {status}",
-                        run.history.label,
-                        path.display()
-                    ));
-                }
-                return Task::none();
-            }
             if !bc.running
                 || !bc
                     .run
                     .as_ref()
                     .is_some_and(|active| Arc::ptr_eq(active, &run))
+                || index >= run.history.files.len()
                 || index != bc.results.len()
             {
                 return Task::none();
@@ -805,13 +875,44 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     failed_sheet(path, err)
                 }
             };
+            let files = run
+                .published
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&index)
+                .unwrap_or_default();
+            let status = if row.error.is_some() {
+                "失败"
+            } else if files.is_empty() {
+                "已识别"
+            } else {
+                "已发布"
+            };
+            bc.outcomes.push(SheetOutcome {
+                path: path.clone(),
+                status,
+                files,
+            });
             bc.results.push(row);
             if bc.results.len() < run.history.files.len() {
                 return schedule_sheet(run, index + 1);
             }
             bc.running = false;
             bc.run = None;
-            let rec = run.history.clone();
+            let mut rec = run.history.clone();
+            if run.out_dir.is_some() {
+                rec.files = bc
+                    .outcomes
+                    .iter()
+                    .filter(|item| !item.files.is_empty())
+                    .map(|item| item.path.clone())
+                    .collect();
+                rec.file_count = rec.files.len();
+            }
+            if rec.files.is_empty() {
+                bc.status_error = Some("本次没有发布任何图纸，请查看逐图结果。".into());
+                return Task::none();
+            }
             bc.recent_batches.retain(|r| r.files != rec.files);
             bc.recent_batches.insert(0, rec);
             bc.recent_batches.truncate(6);
@@ -843,7 +944,13 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::OpenPropsPreview => {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if app.pid_shell.batch_convert.external_props_path.trim().is_empty() {
+                if app
+                    .pid_shell
+                    .batch_convert
+                    .external_props_path
+                    .trim()
+                    .is_empty()
+                {
                     return Task::perform(
                         async {
                             rfd::AsyncFileDialog::new()
@@ -883,6 +990,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             if let Some(entry) = app.pid_shell.batch_convert.recent_batches.get(idx).cloned() {
                 app.pid_shell.batch_convert.results.clear();
                 app.pid_shell.batch_convert.source_versions.clear();
+                app.pid_shell.batch_convert.outcomes.clear();
                 app.pid_shell.batch_convert.inputs = entry.files;
                 app.pid_shell.batch_convert.batch_label = entry.label;
                 app.pid_shell.batch_convert.output_dir = entry.output_dir;
@@ -1016,7 +1124,11 @@ fn schedule_sheet(_: Arc<BatchRun>, _: usize) -> Task<AppMessage> {
 fn schedule_sheet(run: Arc<BatchRun>, index: usize) -> Task<AppMessage> {
     Task::perform(
         async move {
-            let result = recognize_sheet(&run, index).map(Box::new);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                recognize_sheet(&run, index)
+            }))
+            .unwrap_or_else(|_| Err("图纸处理异常，已停止该图写入。".to_owned()))
+            .map(Box::new);
             (run, result)
         },
         move |(run, result)| send(Message::BatchFinished(run, index, result)),
@@ -1028,16 +1140,9 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
     let path = run.history.files[index].clone();
     let opts = &run.opts;
     let legend_map = default_legend_class_map();
-    let check_cancel = || {
-        if run.cancel.load(Ordering::Acquire) {
-            Err("已取消批量转换".to_owned())
-        } else {
-            Ok(())
-        }
-    };
-    check_cancel()?;
-    let (doc, sha256) = load_version(&path, None)?;
-    check_cancel()?;
+    run.check("before_read")?;
+    let (doc, sha256) = load_version_checked(&path, None, || run.check("reading"))?;
+    run.check("after_read")?;
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1084,26 +1189,52 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
             recognized_lines.push(clean);
         }
     }
-    let duplicate_count: usize = tag_counts
+    let mut duplicate_count: usize = tag_counts
         .into_values()
         .filter(|&c| c > 1)
         .map(|c| c - 1)
         .sum();
 
-    check_cancel()?;
-    let (bundle, report) = convert_document_to_publish(&doc, &stem, opts)?;
-    check_cancel()?;
+    run.check("conversion")?;
+    let (bundle, report) = if crate::io::pid_convert::promote::is_reviewed(&doc) {
+        let mut reviewed = doc.clone();
+        duplicate_count =
+            crate::io::pid_convert::sync_author_after_edit(&mut reviewed).duplicated_tags;
+        // Recognition generates XML only, even with a seed in the queue.
+        let xml = ConvertOptions {
+            seed_pid_path: None,
+            seed_pid_bytes: None,
+            ..opts.clone()
+        };
+        let dual = crate::io::pid_convert::save_author_document_to_dual(&reviewed, &stem, &xml)?;
+        (dual.publish, dual.report)
+    } else {
+        convert_document_to_publish(&doc, &stem, opts)?
+    };
+    run.check("conversion")?;
     if let Some(dir) = &run.out_dir {
         if duplicate_count > 0 {
             return Err(format!("存在 {duplicate_count} 处重号，已阻断写入。"));
         }
-        crate::io::pid_convert::export_preview_bundle(
+        let prepared = crate::io::pid_convert::prepare_preview_bundle(
             &bundle,
             &stem,
             dir,
             &opts.plant,
-            &run.cancel,
+            || run.check("staging"),
         )?;
+        run.check("before_publish")?;
+        if crate::io::recovery::sha256_file(&path)? != sha256 {
+            return Err("写出前图纸已换版，请重新识别。".into());
+        }
+        let mut committed = run.published.lock().unwrap_or_else(|e| e.into_inner());
+        if run.cancel.load(Ordering::Acquire) {
+            return Err("已取消批量转换".into());
+        }
+        committed.insert(index, prepared.publish()?);
+        drop(committed);
+        #[cfg(test)]
+        let _ = run.check("published");
     } else {
         crate::io::pid_convert::verify_published_xml_pair(
             &stem,
@@ -1189,10 +1320,12 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .size(18)
                     .font(ui_font(theme, font::Weight::Semibold))
                     .color(ColorToken::TextPrimary.color(theme)),
-                text(format!("已就绪 {total} 张图纸 · 确认以下规则配置后即可开始批量识别"))
-                    .size(12)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                text(format!(
+                    "已就绪 {total} 张图纸 · 确认以下规则配置后即可开始批量识别"
+                ))
+                .size(12)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextSecondary.color(theme)),
             ]
             .spacing(4),
             Space::new().width(Fill),
@@ -1249,13 +1382,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ]
                 .spacing(3)
                 .width(Fill),
-                action_button(
-                    theme,
-                    "更换",
-                    None,
-                    ButtonTone::Secondary,
-                    Some(send(msg)),
-                ),
+                action_button(theme, "更换", None, ButtonTone::Secondary, Some(send(msg)),),
             ]
             .spacing(10)
             .align_y(alignment::Vertical::Center),
@@ -1268,7 +1395,11 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let configs_row = row![
         cfg_card("外置工程属性表", props_summary, Message::PickExternalProps),
         cfg_card("符号映射规则", map_summary, Message::PickClassMap),
-        cfg_card("导出图框与输出（A1 默认）", out_summary, Message::PickOutputDir),
+        cfg_card(
+            "导出图框与输出（A1 默认）",
+            out_summary,
+            Message::PickOutputDir
+        ),
     ]
     .spacing(12)
     .width(Fill);
@@ -1285,6 +1416,14 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .and_then(|e| e.to_str())
             .unwrap_or("DWG")
             .to_ascii_uppercase();
+        let label = bc
+            .outcomes
+            .get(idx)
+            .filter(|entry| entry.path == *p)
+            .map_or_else(
+                || fname.clone(),
+                |entry| format!("{fname} · {}", entry.status),
+            );
         queue_rows = queue_rows.push(
             container(
                 row![
@@ -1293,12 +1432,18 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         .font(mono_font(theme, font::Weight::Normal))
                         .color(ColorToken::TextMuted.color(theme))
                         .width(Length::Fixed(28.0)),
-                    text(fname)
+                    text(label)
                         .size(12.5)
                         .font(mono_font(theme, font::Weight::Normal))
                         .color(ColorToken::TextPrimary.color(theme))
                         .width(Fill),
-                    badge(theme, ext, ColorToken::TextSecondary, ColorToken::BgRaised, true),
+                    badge(
+                        theme,
+                        ext,
+                        ColorToken::TextSecondary,
+                        ColorToken::BgRaised,
+                        true
+                    ),
                     action_button(
                         theme,
                         "移除",
@@ -1313,7 +1458,12 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .width(Fill)
             .padding([8, 12])
             .style(move |_| {
-                surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
+                surface_style(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    radius,
+                )
             }),
         );
     }
@@ -1428,7 +1578,12 @@ fn progress_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             )
             .width(Fill)
             .padding([8, 12])
-            .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+            .style(move |_| surface_style(
+                theme,
+                ColorToken::BgRaised,
+                Some(ColorToken::Border),
+                radius
+            )),
         ]
         .spacing(14),
     )
@@ -1585,7 +1740,9 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             )
             .width(Fill)
             .padding([10, 14])
-            .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+            .style(move |_| {
+                surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)
+            }),
         );
     }
 
@@ -1593,7 +1750,14 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .width(Fill)
         .padding([28, 24])
         .align_x(alignment::Horizontal::Center)
-        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::BorderStrong), md_radius));
+        .style(move |_| {
+            surface_style(
+                theme,
+                ColorToken::BgRaised,
+                Some(ColorToken::BorderStrong),
+                md_radius,
+            )
+        });
 
     let short_name = |raw: &str, fallback: &str| -> String {
         let trimmed = raw.trim();
@@ -1647,17 +1811,28 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     iced::widget::tooltip::Position::Top,
                 ),
                 Space::new().width(Fill),
-                text(if bc.show_optional { "收起配置" } else { "选图后可预览配置再开始" })
-                    .size(11)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                text(if bc.show_optional {
+                    "收起配置"
+                } else {
+                    "选图后可预览配置再开始"
+                })
+                .size(11)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextMuted.color(theme)),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
         )
         .width(Fill)
         .padding([8, 10])
-        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+        .style(move |_| {
+            surface_style(
+                theme,
+                ColorToken::BgRaised,
+                Some(ColorToken::Border),
+                radius,
+            )
+        }),
     )
     .width(Fill)
     .padding(0)
@@ -1709,10 +1884,14 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             row![
                 Space::new().width(Fill),
                 button(
-                    text(if bc.show_advanced { "收起种子模板设置" } else { "展开种子模板设置" })
-                        .size(11.5)
-                        .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::Accent.color(theme)),
+                    text(if bc.show_advanced {
+                        "收起种子模板设置"
+                    } else {
+                        "展开种子模板设置"
+                    })
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(ColorToken::Accent.color(theme)),
                 )
                 .padding(0)
                 .style(bare_button)
@@ -1748,9 +1927,17 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             Space::new().width(Fill),
             action_button(
                 theme,
-                if bc.running { "正在识别与转换…" } else { "开始识别与转换" },
+                if bc.running {
+                    "正在识别与转换…"
+                } else {
+                    "开始识别与转换"
+                },
                 Some(include_bytes!("../../../assets/icons/ui/check.svg")),
-                if can_start { ButtonTone::Primary } else { ButtonTone::Subtle },
+                if can_start {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Subtle
+                },
                 can_start.then(|| send(Message::StartBatch)),
             ),
         ]
@@ -1809,13 +1996,22 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     )
                     .padding([2, 6])
                     .style(bare_button)
-                    .on_press(AppMessage::PidShell(ShellMessage::Show(PidScreen::SppidFiles))),
+                    .on_press(AppMessage::PidShell(ShellMessage::Show(
+                        PidScreen::SppidFiles
+                    ))),
                 ]
                 .align_y(alignment::Vertical::Center),
             )
             .width(Fill)
             .padding([10, 12])
-            .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+            .style(move |_| {
+                surface_style(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    radius,
+                )
+            }),
         );
     } else {
         let limit = if bc.show_recent {
@@ -1828,10 +2024,9 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 button(
                     container(
                         row![
-                            container(Space::new())
-                                .width(7)
-                                .height(7)
-                                .style(move |_| surface_style(theme, ColorToken::Accent, None, 3.5)),
+                            container(Space::new()).width(7).height(7).style(move |_| {
+                                surface_style(theme, ColorToken::Accent, None, 3.5)
+                            }),
                             column![
                                 text(r.label.clone())
                                     .size(12.5)
@@ -1855,7 +2050,12 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .width(Fill)
                     .padding([10, 14])
                     .style(move |_| {
-                        surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
+                        surface_style(
+                            theme,
+                            ColorToken::BgRaised,
+                            Some(ColorToken::Border),
+                            radius,
+                        )
                     }),
                 )
                 .width(Fill)
@@ -1896,53 +2096,73 @@ fn workflow_stepper<'a>(
     allow_back_to_import: bool,
 ) -> Element<'a, AppMessage> {
     let radius = NumberToken::RadiusSm.value(theme);
-    let step_pill = |num: u8, label: &'static str, on_press: Option<AppMessage>| -> Element<'a, AppMessage> {
-        let is_current = active_step == num;
-        let is_done = active_step > num;
-        let fg = if is_current {
-            ColorToken::Accent
-        } else if is_done {
-            ColorToken::Success
-        } else {
-            ColorToken::TextMuted
-        };
-        let bg = if is_current {
-            ColorToken::AccentSoft
-        } else if is_done {
-            ColorToken::SuccessSoft
-        } else {
-            ColorToken::BgRaised
-        };
-        let chip = container(
-            row![
-                text(format!("{num}"))
-                    .size(11)
-                    .font(mono_font(theme, font::Weight::Semibold))
-                    .color(fg.color(theme)),
-                text(label)
-                    .size(11.5)
-                    .font(ui_font(
-                        theme,
-                        if is_current { font::Weight::Semibold } else { font::Weight::Medium },
-                    ))
-                    .color(if is_current || is_done {
-                        fg.color(theme)
+    let step_pill =
+        |num: u8, label: &'static str, on_press: Option<AppMessage>| -> Element<'a, AppMessage> {
+            let is_current = active_step == num;
+            let is_done = active_step > num;
+            let fg = if is_current {
+                ColorToken::Accent
+            } else if is_done {
+                ColorToken::Success
+            } else {
+                ColorToken::TextMuted
+            };
+            let bg = if is_current {
+                ColorToken::AccentSoft
+            } else if is_done {
+                ColorToken::SuccessSoft
+            } else {
+                ColorToken::BgRaised
+            };
+            let chip = container(
+                row![
+                    text(format!("{num}"))
+                        .size(11)
+                        .font(mono_font(theme, font::Weight::Semibold))
+                        .color(fg.color(theme)),
+                    text(label)
+                        .size(11.5)
+                        .font(ui_font(
+                            theme,
+                            if is_current {
+                                font::Weight::Semibold
+                            } else {
+                                font::Weight::Medium
+                            },
+                        ))
+                        .color(if is_current || is_done {
+                            fg.color(theme)
+                        } else {
+                            ColorToken::TextSecondary.color(theme)
+                        }),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([5, 10])
+            .style(move |_| {
+                surface_style(
+                    theme,
+                    bg,
+                    Some(if is_current {
+                        ColorToken::Accent
                     } else {
-                        ColorToken::TextSecondary.color(theme)
+                        ColorToken::Border
                     }),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
-        )
-        .padding([5, 10])
-        .style(move |_| surface_style(theme, bg, Some(if is_current { ColorToken::Accent } else { ColorToken::Border }), radius));
+                    radius,
+                )
+            });
 
-        if let Some(msg) = on_press {
-            button(chip).padding(0).style(bare_button).on_press(msg).into()
-        } else {
-            chip.into()
-        }
-    };
+            if let Some(msg) = on_press {
+                button(chip)
+                    .padding(0)
+                    .style(bare_button)
+                    .on_press(msg)
+                    .into()
+            } else {
+                chip.into()
+            }
+        };
 
     container(
         row![
@@ -1971,8 +2191,33 @@ fn workflow_stepper<'a>(
     )
     .width(Fill)
     .padding([8, 12])
-    .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius))
+    .style(move |_| {
+        surface_style(
+            theme,
+            ColorToken::BgRaised,
+            Some(ColorToken::Border),
+            radius,
+        )
+    })
     .into()
+}
+
+/// An edited review may have fixed a duplicate or introduced one since recognition.
+pub(super) fn review_duplicates(app: &OpenCADStudio, row: &BatchSheetRow) -> usize {
+    if let Some(i) = export_modal::matching_tab(app, &row.path) {
+        let t = &app.tabs[i];
+        if !matches!(review_source(app, i), Some(Some(_)))
+            && (review_source(app, i) == Some(None)
+                || crate::io::pid_convert::promote::is_reviewed(&t.scene.document))
+        {
+            return crate::io::pid_convert::summarize_author_review(&t.scene.document)
+                .duplicated_tags
+                .max(usize::from(
+                    crate::pid::propagate::gate_save(&t.scene.document).is_err(),
+                ));
+        }
+    }
+    row.duplicate_count
 }
 
 fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
@@ -1980,14 +2225,30 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let bc = &app.pid_shell.batch_convert;
 
     let total = bc.results.len();
-    let exportable_count = bc.results.iter().filter(|r| r.is_exportable()).count();
+    let duplicates: Vec<_> = bc
+        .results
+        .iter()
+        .map(|r| review_duplicates(app, r))
+        .collect();
+    let exportable = |i: usize| {
+        let r = &bc.results[i];
+        r.strict_ok
+            && r.error.is_none()
+            && duplicates[i] == 0
+            && bc.source_versions.contains_key(&r.path)
+    };
+    let exportable_count = (0..bc.results.len()).filter(|&i| exportable(i)).count();
     let review_count = bc.results.iter().filter(|r| r.needs_review()).count();
-    let dup_count = bc.results.iter().filter(|r| r.duplicate_count > 0).count();
+    let dup_count = duplicates.iter().filter(|&&n| n > 0).count();
     let fallback_sheets = bc.results.iter().filter(|r| r.fallback_count > 0).count();
     let total_syms: usize = bc.results.iter().map(|r| r.symbol_count).sum();
     let dxf_n = bc.results.iter().filter(|r| r.format_tag == "DXF").count();
     let dwg_n = bc.results.iter().filter(|r| r.format_tag == "DWG").count();
-    let pid_n = bc.results.iter().filter(|r| r.format_tag == "裸 .pid").count();
+    let pid_n = bc
+        .results
+        .iter()
+        .filter(|r| r.format_tag == "裸 .pid")
+        .count();
 
     let format_desc = if pid_n > 0 {
         format!("DXF {dxf_n} / DWG {dwg_n} / 裸 .pid {pid_n}")
@@ -2004,7 +2265,11 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .color(ColorToken::TextPrimary.color(theme)),
                 text(format!(
                     "批次 {}（共 {total} 张图纸：{format_desc}）",
-                    if bc.batch_label.is_empty() { "当前批次" } else { &bc.batch_label }
+                    if bc.batch_label.is_empty() {
+                        "当前批次"
+                    } else {
+                        &bc.batch_label
+                    }
                 ))
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
@@ -2014,7 +2279,11 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             Space::new().width(Fill),
             action_button(
                 theme,
-                "添加/替换图纸",
+                if bc.cancelled {
+                    "返回队列重新开始"
+                } else {
+                    "添加/替换图纸"
+                },
                 Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
                 ButtonTone::Secondary,
                 Some(send(Message::BackToImport)),
@@ -2107,11 +2376,36 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     let filter_bar = container(
         row![
-            facet_chip(format!("全部 {total}"), BatchFacet::All, ColorToken::TextPrimary, ColorToken::BgRaised),
-            facet_chip(format!("需复核 {review_count}"), BatchFacet::NeedsReview, ColorToken::Amber, ColorToken::AmberSoft),
-            facet_chip(format!("有兜底映射 {fallback_sheets}"), BatchFacet::HasFallback, ColorToken::TextSecondary, ColorToken::BgRaised),
-            facet_chip(format!("重号阻断 {dup_count}"), BatchFacet::HasDuplicate, ColorToken::Danger, ColorToken::DangerSoft),
-            facet_chip(format!("可导出 {exportable_count}"), BatchFacet::Exportable, ColorToken::Success, ColorToken::SuccessSoft),
+            facet_chip(
+                format!("全部 {total}"),
+                BatchFacet::All,
+                ColorToken::TextPrimary,
+                ColorToken::BgRaised
+            ),
+            facet_chip(
+                format!("需复核 {review_count}"),
+                BatchFacet::NeedsReview,
+                ColorToken::Amber,
+                ColorToken::AmberSoft
+            ),
+            facet_chip(
+                format!("有兜底映射 {fallback_sheets}"),
+                BatchFacet::HasFallback,
+                ColorToken::TextSecondary,
+                ColorToken::BgRaised
+            ),
+            facet_chip(
+                format!("重号阻断 {dup_count}"),
+                BatchFacet::HasDuplicate,
+                ColorToken::Danger,
+                ColorToken::DangerSoft
+            ),
+            facet_chip(
+                format!("可导出 {exportable_count}"),
+                BatchFacet::Exportable,
+                ColorToken::Success,
+                ColorToken::SuccessSoft
+            ),
             Space::new().width(Fill),
             text_input("按文件名或图号搜索…", &bc.search_query)
                 .width(Length::Fixed(240.0))
@@ -2133,12 +2427,12 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .results
         .iter()
         .enumerate()
-        .filter(|(_, r)| match bc.facet {
+        .filter(|(i, r)| match bc.facet {
             BatchFacet::All => true,
             BatchFacet::NeedsReview => r.needs_review(),
             BatchFacet::HasFallback => r.fallback_count > 0,
-            BatchFacet::HasDuplicate => r.duplicate_count > 0,
-            BatchFacet::Exportable => r.is_exportable(),
+            BatchFacet::HasDuplicate => duplicates[*i] > 0,
+            BatchFacet::Exportable => exportable(*i),
         })
         .filter(|(_, r)| {
             q.is_empty()
@@ -2150,13 +2444,41 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     let tbl_header = container(
         row![
-            text("文件名与图签信息").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::FillPortion(3)),
-            text("识别符号").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::FillPortion(1)),
-            text("高 / 中 / 低置信度").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::FillPortion(2)),
-            text("兜底映射").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::FillPortion(1)),
-            text("管段 / 管口").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::FillPortion(1)),
-            text("预检状态").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::FillPortion(2)),
-            text("操作").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(160.0)),
+            text("文件名与图签信息")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::FillPortion(3)),
+            text("识别符号")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::FillPortion(1)),
+            text("高 / 中 / 低置信度")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::FillPortion(2)),
+            text("兜底映射")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::FillPortion(1)),
+            text("管段 / 管口")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::FillPortion(1)),
+            text("预检状态")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::FillPortion(2)),
+            text("操作")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.color(theme))
+                .width(Length::Fixed(160.0)),
         ]
         .spacing(12)
         .align_y(alignment::Vertical::Center),
@@ -2180,12 +2502,20 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::DangerSoft,
                 false,
             )
-        } else if r.duplicate_count > 0 {
+        } else if duplicates[*orig_idx] > 0 {
             badge(
                 theme,
-                format!("重号阻断 · {}", r.duplicate_count),
+                format!("重号阻断 · {}", duplicates[*orig_idx]),
                 ColorToken::Danger,
                 ColorToken::DangerSoft,
+                false,
+            )
+        } else if !exportable(*orig_idx) {
+            badge(
+                theme,
+                "请重新识别",
+                ColorToken::Amber,
+                ColorToken::AmberSoft,
                 false,
             )
         } else if r.needs_review() {
@@ -2304,6 +2634,15 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         rows_col = rows_col.push(row_el);
     }
 
+    if bc.cancelled {
+        for item in &bc.outcomes {
+            rows_col = rows_col.push(
+                text(format!("{} · {}", item.path.display(), item.status))
+                    .size(12)
+                    .color(ColorToken::TextSecondary.color(theme)),
+            );
+        }
+    }
     if filtered.is_empty() {
         rows_col = rows_col.push(
             container(
@@ -2328,10 +2667,15 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
     let step_strip = workflow_stepper(theme, 2, true);
-    let body = container(column![step_strip, kpis, filter_bar, table_card].spacing(14).height(Fill))
-        .width(Fill)
-        .height(Fill)
-        .padding(20);
+
+    let body = container(
+        column![step_strip, kpis, filter_bar, table_card]
+            .spacing(14)
+            .height(Fill),
+    )
+    .width(Fill)
+    .height(Fill)
+    .padding(20);
 
     PosReport::owned(
         "PID_BATCH:results".to_owned(),
@@ -2399,7 +2743,10 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                     theme,
                     "命中实体",
                     format!("{}", modal.matched_entities),
-                    format!("设备/仪表 {} · 管线 {}", modal.matched_equipment, modal.matched_lines),
+                    format!(
+                        "设备/仪表 {} · 管线 {}",
+                        modal.matched_equipment, modal.matched_lines
+                    ),
                     ColorToken::TextPrimary,
                 ),
                 kpi_card(
@@ -2429,11 +2776,31 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
 
         let tbl_hdr = container(
             row![
-                text("位号 / 线号").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(135.0)),
-                text("属性字段").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(120.0)),
-                text("原值").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(85.0)),
-                text("新值（注入）").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(115.0)),
-                text("写入目标").size(11.5).font(ui_font(theme, font::Weight::Semibold)).color(ColorToken::TextSecondary.color(theme)).width(Fill),
+                text("位号 / 线号")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.color(theme))
+                    .width(Length::Fixed(135.0)),
+                text("属性字段")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.color(theme))
+                    .width(Length::Fixed(120.0)),
+                text("原值")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.color(theme))
+                    .width(Length::Fixed(85.0)),
+                text("新值（注入）")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.color(theme))
+                    .width(Length::Fixed(115.0)),
+                text("写入目标")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.color(theme))
+                    .width(Fill),
             ]
             .spacing(8),
         )
@@ -2451,11 +2818,31 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
             diff_rows = diff_rows.push(
                 container(
                     row![
-                        text(d.key.clone()).size(11.5).font(mono_font(theme, font::Weight::Semibold)).color(ColorToken::TextPrimary.color(theme)).width(Length::Fixed(135.0)),
-                        text(d.field.clone()).size(11.5).font(ui_font(theme, font::Weight::Normal)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(120.0)),
-                        text(d.old_val.clone()).size(11.5).font(ui_font(theme, font::Weight::Normal)).color(ColorToken::TextMuted.color(theme)).width(Length::Fixed(85.0)),
-                        text(d.new_val.clone()).size(11.5).font(mono_font(theme, font::Weight::Semibold)).color(ColorToken::Accent.color(theme)).width(Length::Fixed(115.0)),
-                        text(d.target.clone()).size(11).font(mono_font(theme, font::Weight::Normal)).color(ColorToken::TextSecondary.color(theme)).width(Fill),
+                        text(d.key.clone())
+                            .size(11.5)
+                            .font(mono_font(theme, font::Weight::Semibold))
+                            .color(ColorToken::TextPrimary.color(theme))
+                            .width(Length::Fixed(135.0)),
+                        text(d.field.clone())
+                            .size(11.5)
+                            .font(ui_font(theme, font::Weight::Normal))
+                            .color(ColorToken::TextSecondary.color(theme))
+                            .width(Length::Fixed(120.0)),
+                        text(d.old_val.clone())
+                            .size(11.5)
+                            .font(ui_font(theme, font::Weight::Normal))
+                            .color(ColorToken::TextMuted.color(theme))
+                            .width(Length::Fixed(85.0)),
+                        text(d.new_val.clone())
+                            .size(11.5)
+                            .font(mono_font(theme, font::Weight::Semibold))
+                            .color(ColorToken::Accent.color(theme))
+                            .width(Length::Fixed(115.0)),
+                        text(d.target.clone())
+                            .size(11)
+                            .font(mono_font(theme, font::Weight::Normal))
+                            .color(ColorToken::TextSecondary.color(theme))
+                            .width(Fill),
                     ]
                     .spacing(8),
                 )
@@ -2491,7 +2878,14 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                 )
                 .width(Fill)
                 .padding([9, 12])
-                .style(move |_| surface_style(theme, ColorToken::AmberSoft, Some(ColorToken::Amber), radius)),
+                .style(move |_| {
+                    surface_style(
+                        theme,
+                        ColorToken::AmberSoft,
+                        Some(ColorToken::Amber),
+                        radius,
+                    )
+                }),
             );
         }
     }
