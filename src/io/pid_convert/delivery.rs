@@ -93,6 +93,28 @@ fn ensure_directory(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| format!("无法创建输出目录 {}：{e}", path.display()))
 }
 
+fn destination_key(path: &Path) -> Result<PathBuf, String> {
+    require_unused(path)?;
+    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let mut parent = absolute.as_path();
+    let mut suffix = Vec::new();
+    while !parent.try_exists().map_err(|e| e.to_string())? {
+        let name = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("无效路径：{}", path.display()))?;
+        check_stem(name)?;
+        suffix.push(name);
+        parent = parent.parent().ok_or("缺少输出目录")?;
+    }
+    if !parent.is_dir() {
+        return Err(format!("输出目录被文件占用：{}", parent.display()));
+    }
+    let mut full = parent.canonicalize().map_err(|e| e.to_string())?;
+    full.extend(suffix.into_iter().rev());
+    Ok(PathBuf::from(full.to_string_lossy().to_lowercase()))
+}
+
 /// Reject aliases between auxiliary CLI files (e.g. summary/index) and the
 /// drawing set before any action such as --save-dwg is performed.
 pub fn preflight_conversion_files(
@@ -101,26 +123,30 @@ pub fn preflight_conversion_files(
     out_dir: Option<&Path>,
     opts: &ConvertOptions,
     auxiliary: &[&Path],
+    package: Option<&Path>,
 ) -> Result<(), String> {
     if opts.verify_plot_pdf && !opts.wants_dual_pid() {
         return Err("出图校验需要指定 .pid 种子模板。".to_string());
     }
     let mut paths = BTreeSet::new();
+    // Track parent directories as well as leaf names, including not-yet-created ones.
+    let mut parents = BTreeSet::new();
     let mut register = |path: &Path| -> Result<(), String> {
-        require_unused(path)?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| format!("无效路径：{}", path.display()))?;
-        let parent = parent_dir(path);
-        ensure_directory(parent)?;
-        let canonical = parent
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", parent.display()))?;
-        if !paths.insert(canonical.join(name).to_string_lossy().to_lowercase()) {
-            return Err(format!("多个输出指向同一文件：{}", path.display()));
+        let key = destination_key(path)?;
+        if parents.contains(&key) || !paths.insert(key.clone()) {
+            return Err(format!("多个输出指向同一文件或目录：{}", path.display()));
+        }
+        for ancestor in key.ancestors().skip(1) {
+            if paths.contains(ancestor) {
+                return Err(format!("文件与目录相互冲突：{}", path.display()));
+            }
+            parents.insert(ancestor.to_owned());
         }
         Ok(())
     };
+    if let Some(pkg) = package {
+        register(pkg)?;
+    }
     if let Some(dir) = out_dir {
         let mut files = Vec::new();
         if let Some(dwg) = save_dwg {
@@ -493,14 +519,26 @@ mod tests {
         let source = dir.join("SHEET.dxf");
         fs::write(&source, b"input").unwrap();
         let opts = ConvertOptions::default();
-        let check =
-            |files: &[&Path]| preflight_conversion_files(&source, None, Some(dir), &opts, files);
+        let check = |files: &[&Path]| {
+            preflight_conversion_files(&source, None, Some(dir), &opts, files, None)
+        };
         let summary = dir.join("summary.json");
         assert!(check(&[&summary, &dir.join("./SUMMARY.json")]).is_err());
         assert!(check(&[&dir.join("SHEET_Data.xml")]).is_err());
         assert!(check(&[&source]).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"input");
         assert!(check(&[&summary]).is_ok());
+        assert!(check(&[&summary, &summary.join("nested")]).is_err());
+        assert!(!summary.exists());
+        assert!(preflight_conversion_files(
+            &source,
+            None,
+            Some(dir),
+            &opts,
+            &[&summary.join("data.json")],
+            Some(&summary),
+        )
+        .is_err());
         fs::create_dir(&summary).unwrap();
         assert!(check(&[&summary]).is_err());
         assert_eq!(fs::read_dir(dir).unwrap().count(), 2);

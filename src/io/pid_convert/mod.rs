@@ -170,7 +170,7 @@ pub use spec_check::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use loops::{extract_loops_from_batch_dir, write_pid_loops_file};
+pub use loops::{extract_loops_from_batch_dir, extract_loops_from_receipt, write_pid_loops_file};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use isolate::write_pid_isolation_file;
@@ -198,7 +198,7 @@ pub use loose::LooseCensus;
 pub use drc::{audit_sheet_drc, DrcFinding, DrcKind, DrcSeverity, DrcSummary, SheetDrcReport};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use bom::{extract_bom_from_batch_dir, write_bom_schedule_file};
+pub use bom::{extract_bom_from_batch_dir, extract_bom_from_receipt, write_bom_schedule_file};
 pub use bom::{
     extract_bom_from_documents, format_bom_delimited, format_bom_json, ingest_data_xml_into_bom,
     BomScheduleReport, BomScheduleRow, BomScheduleSummary, BomSheetInput, BOM_CSV_HEADERS,

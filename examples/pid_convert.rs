@@ -16,17 +16,18 @@ use std::path::PathBuf;
 
 use OpenCADStudio::io::pid_convert::{
     convert_path_to_dir, diff_pid_files, export_handover_package_from_path,
-    extract_bom_from_batch_dir, extract_cause_effect_from_path, extract_drawing_index_from_path,
+    extract_bom_from_receipt, extract_cause_effect_from_path, extract_drawing_index_from_path,
     extract_equipment_from_path, extract_hazop_from_path, extract_insulation_from_path,
-    extract_io_list_from_path, extract_lines_from_path, extract_loops_from_batch_dir,
+    extract_io_list_from_path, extract_lines_from_path, extract_loops_from_receipt,
     extract_nozzles_from_path, extract_relief_from_path, extract_specialties_from_path,
     extract_tie_ins_from_path, extract_utilities_from_path, extract_valves_from_path,
-    save_cad_file_as_binary_dwg, write_bom_schedule_file, write_pid_cause_effect_file,
-    write_pid_diff_file, write_pid_drawing_index_file, write_pid_equipment_file,
-    write_pid_hazop_file, write_pid_insulation_file, write_pid_io_list_file,
-    write_pid_line_list_file, write_pid_loops_file, write_pid_nozzle_file, write_pid_relief_file,
-    write_pid_specialty_file, write_pid_tie_in_file, write_pid_utility_file, write_pid_valve_file,
-    ConvertOptions, PackageOptions,
+    preflight_conversion_files, save_cad_file_as_binary_dwg, write_bom_schedule_file,
+    write_new_output, write_pid_cause_effect_file, write_pid_diff_file,
+    write_pid_drawing_index_file, write_pid_equipment_file, write_pid_hazop_file,
+    write_pid_insulation_file, write_pid_io_list_file, write_pid_line_list_file,
+    write_pid_loops_file, write_pid_nozzle_file, write_pid_relief_file, write_pid_specialty_file,
+    write_pid_tie_in_file, write_pid_utility_file, write_pid_valve_file, ConvertOptions,
+    PackageOptions,
 };
 
 struct CliArgs {
@@ -320,16 +321,6 @@ fn main() {
         }
     };
 
-    let effective_input = if let Some(ref dwg_out) = args.save_dwg {
-        if let Err(err) = save_cad_file_as_binary_dwg(&args.input, dwg_out) {
-            eprintln!("error: save-dwg failed: {err}");
-            std::process::exit(1);
-        }
-        dwg_out.clone()
-    } else {
-        args.input.clone()
-    };
-
     let opts = ConvertOptions {
         plant: args.plant,
         seed_pid_path: args.seed_pid,
@@ -340,10 +331,66 @@ fn main() {
         ..Default::default()
     };
 
-    if let Some(ref ins_out) = args.export_insulation {
-        match extract_insulation_from_path(&effective_input)
-            .and_then(|rep| write_pid_insulation_file(&rep, ins_out).map(|()| rep))
+    let auxiliary: Vec<_> = [
+        &args.summary_json,
+        &args.export_index,
+        &args.diff_out,
+        &args.export_schedule,
+        &args.export_loops,
+        &args.export_hazop,
+        &args.export_utilities,
+        &args.export_valves,
+        &args.export_nozzles,
+        &args.export_specialties,
+        &args.export_lines,
+        &args.export_equipment,
+        &args.export_relief,
+        &args.export_cause_effect,
+        &args.export_io,
+        &args.export_tieins,
+        &args.export_insulation,
+    ]
+    .into_iter()
+    .filter_map(|x| x.as_deref())
+    .collect();
+    if (args.summary_json.is_some()
+        || args.export_schedule.is_some()
+        || args.export_loops.is_some())
+        && args.out_dir.is_none()
+    {
+        eprintln!("error: summary, schedule and loops require --out");
+        std::process::exit(2);
+    }
+    if args.diff_out.is_some() && args.diff_with.is_none() {
+        eprintln!("error: --diff-out requires --diff-with");
+        std::process::exit(2);
+    }
+    if let Err(err) = preflight_conversion_files(
+        &args.input,
+        args.save_dwg.as_deref(),
+        args.out_dir.as_deref(),
+        &opts,
+        &auxiliary,
+        args.export_package.as_deref(),
+    ) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+    let effective_input = if let Some(ref dwg_out) = args.save_dwg {
+        if let Err(err) = write_new_output(dwg_out, |p| save_cad_file_as_binary_dwg(&args.input, p))
         {
+            eprintln!("error: save-dwg failed: {err}");
+            std::process::exit(1);
+        }
+        dwg_out.clone()
+    } else {
+        args.input.clone()
+    };
+
+    if let Some(ref ins_out) = args.export_insulation {
+        match extract_insulation_from_path(&effective_input).and_then(|rep| {
+            write_new_output(ins_out, |p| write_pid_insulation_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_insulation: sheets={} scanned_lines={} insulated={} traced={} hot={} cold={} personal={} valve_boxes={} mto_groups={}",
@@ -384,9 +431,9 @@ fn main() {
     }
 
     if let Some(ref ti_out) = args.export_tieins {
-        match extract_tie_ins_from_path(&effective_input)
-            .and_then(|rep| write_pid_tie_in_file(&rep, ti_out).map(|()| rep))
-        {
+        match extract_tie_ins_from_path(&effective_input).and_then(|rep| {
+            write_new_output(ti_out, |p| write_pid_tie_in_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_tiein: sheets={} total={} explicit={} bl_opc={} dbb_ready={} single_valve={} hazards={}",
@@ -424,9 +471,9 @@ fn main() {
     }
 
     if let Some(ref io_out) = args.export_io {
-        match extract_io_list_from_path(&effective_input)
-            .and_then(|rep| write_pid_io_list_file(&rep, io_out).map(|()| rep))
-        {
+        match extract_io_list_from_path(&effective_input).and_then(|rep| {
+            write_new_output(io_out, |p| write_pid_io_list_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_io: sheets={} items={} dcs_hw={} dcs_spare={} sis_hw={} sis_spare={} local={} soft={} unconnected={}",
@@ -465,9 +512,9 @@ fn main() {
     }
 
     if let Some(ref ce_out) = args.export_cause_effect {
-        match extract_cause_effect_from_path(&effective_input)
-            .and_then(|rep| write_pid_cause_effect_file(&rep, ce_out).map(|()| rep))
-        {
+        match extract_cause_effect_from_path(&effective_input).and_then(|rep| {
+            write_new_output(ce_out, |p| write_pid_cause_effect_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_cause_effect: sheets={} interlocks={} multi_sheet={} complete={} missing_actuator={} orphan_actuator={} causes={} actuators={}",
@@ -504,9 +551,9 @@ fn main() {
     }
 
     if let Some(ref rl_out) = args.export_relief {
-        match extract_relief_from_path(&effective_input)
-            .and_then(|rep| write_pid_relief_file(&rep, rl_out).map(|()| rep))
-        {
+        match extract_relief_from_path(&effective_input).and_then(|rep| {
+            write_new_output(rl_out, |p| write_pid_relief_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_relief: sheets={} total={} psv={} pse={} breather={} bdv={} flare={} atm={} compliant={} unsealed_violations={}",
@@ -544,9 +591,9 @@ fn main() {
     }
 
     if let Some(ref eq_out) = args.export_equipment {
-        match extract_equipment_from_path(&effective_input)
-            .and_then(|rep| write_pid_equipment_file(&rep, eq_out).map(|()| rep))
-        {
+        match extract_equipment_from_path(&effective_input).and_then(|rep| {
+            write_new_output(eq_out, |p| write_pid_equipment_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_equipment: sheets={} total={} vessels={} rotating={} exchangers={} tanks={} misc={} untagged={} duplicates={}",
@@ -582,9 +629,9 @@ fn main() {
     }
 
     if let Some(ref ll_out) = args.export_lines {
-        match extract_lines_from_path(&effective_input)
-            .and_then(|rep| write_pid_line_list_file(&rep, ll_out).map(|()| rep))
-        {
+        match extract_lines_from_path(&effective_input).and_then(|rep| {
+            write_new_output(ll_out, |p| write_pid_line_list_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_lines: sheets={} total_pipelines={} multi_sheet={} both_term={} single_end={} unterminated={}",
@@ -616,9 +663,9 @@ fn main() {
     }
 
     if let Some(ref sp_out) = args.export_specialties {
-        match extract_specialties_from_path(&effective_input)
-            .and_then(|rep| write_pid_specialty_file(&rep, sp_out).map(|()| rep))
-        {
+        match extract_specialties_from_path(&effective_input).and_then(|rep| {
+            write_new_output(sp_out, |p| write_pid_specialty_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_specialty: sheets={} total_items={} specialties={} reducers={} flanges={} rollup_groups={}",
@@ -649,9 +696,9 @@ fn main() {
     }
 
     if let Some(ref idx_out) = args.export_index {
-        match extract_drawing_index_from_path(&effective_input)
-            .and_then(|rep| write_pid_drawing_index_file(&rep, idx_out).map(|()| rep))
-        {
+        match extract_drawing_index_from_path(&effective_input).and_then(|rep| {
+            write_new_output(idx_out, |p| write_pid_drawing_index_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_index: sheets={} ok={} missing_num={} dup_num={} equip={} valves={} inst={} lines={}",
@@ -683,9 +730,9 @@ fn main() {
     }
 
     if let Some(ref nz_out) = args.export_nozzles {
-        match extract_nozzles_from_path(&effective_input)
-            .and_then(|rep| write_pid_nozzle_file(&rep, nz_out).map(|()| rep))
-        {
+        match extract_nozzles_from_path(&effective_input).and_then(|rep| {
+            write_new_output(nz_out, |p| write_pid_nozzle_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_nozzle: sheets={} equipment={} total_nozzles={} connected={} spare={} orphan={}",
@@ -714,9 +761,9 @@ fn main() {
     }
 
     if let Some(ref vm_out) = args.export_valves {
-        match extract_valves_from_path(&effective_input)
-            .and_then(|rep| write_pid_valve_file(&rep, vm_out).map(|()| rep))
-        {
+        match extract_valves_from_path(&effective_input).and_then(|rep| {
+            write_new_output(vm_out, |p| write_pid_valve_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_valve: sheets={} total_valves={} resolved={} unresolved={} mto_groups={}",
@@ -743,9 +790,9 @@ fn main() {
     }
 
     if let Some(ref ut_out) = args.export_utilities {
-        match extract_utilities_from_path(&effective_input)
-            .and_then(|rep| write_pid_utility_file(&rep, ut_out).map(|()| rep))
-        {
+        match extract_utilities_from_path(&effective_input).and_then(|rep| {
+            write_new_output(ut_out, |p| write_pid_utility_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_utility: sheets={} services={} utility_services={} pipelines={} battery_limits={}",
@@ -771,9 +818,9 @@ fn main() {
     }
 
     if let Some(ref hz_out) = args.export_hazop {
-        match extract_hazop_from_path(&effective_input)
-            .and_then(|rep| write_pid_hazop_file(&rep, hz_out).map(|()| rep))
-        {
+        match extract_hazop_from_path(&effective_input).and_then(|rep| {
+            write_new_output(hz_out, |p| write_pid_hazop_file(&rep, p)).map(|()| rep)
+        }) {
             Ok(rep) => {
                 println!(
                     "pid_hazop: sheets={} nodes={} multi_sheet={} protected={} unprotected={} pipelines={} safeguards={}",
@@ -847,7 +894,7 @@ fn main() {
             }
         };
         if let Some(ref do_p) = args.diff_out {
-            if let Err(err) = write_pid_diff_file(&rep, do_p) {
+            if let Err(err) = write_new_output(do_p, |p| write_pid_diff_file(&rep, p)) {
                 eprintln!("error: diff-out failed: {err}");
                 std::process::exit(1);
             }
@@ -872,16 +919,17 @@ fn main() {
     match convert_path_to_dir(&effective_input, out_dir, &opts) {
         Ok(summary) => {
             if let Some(ref sjson) = args.summary_json {
-                if let Some(parent) = sjson.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(txt) = serde_json::to_string_pretty(&summary) {
-                    let _ = std::fs::write(sjson, format!("{txt}\n"));
+                if let Err(err) = write_new_output(sjson, |p| {
+                    let txt = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+                    std::fs::write(p, format!("{txt}\n")).map_err(|e| e.to_string())
+                }) {
+                    eprintln!("error: summary-json failed: {err}");
+                    std::process::exit(1);
                 }
             }
             if let Some(ref sched_p) = args.export_schedule {
-                match extract_bom_from_batch_dir(out_dir)
-                    .and_then(|bom| write_bom_schedule_file(&bom, sched_p))
+                match extract_bom_from_receipt(out_dir, &summary)
+                    .and_then(|bom| write_new_output(sched_p, |p| write_bom_schedule_file(&bom, p)))
                 {
                     Ok(()) => {}
                     Err(err) => {
@@ -891,8 +939,8 @@ fn main() {
                 }
             }
             if let Some(ref loops_p) = args.export_loops {
-                match extract_loops_from_batch_dir(out_dir)
-                    .and_then(|lp| write_pid_loops_file(&lp, loops_p))
+                match extract_loops_from_receipt(out_dir, &summary)
+                    .and_then(|lp| write_new_output(loops_p, |p| write_pid_loops_file(&lp, p)))
                 {
                     Ok(()) => {}
                     Err(err) => {

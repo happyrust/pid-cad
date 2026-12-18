@@ -592,7 +592,19 @@ pub fn loop_matches_query(lp: &PidInstrumentLoop, query: &str) -> bool {
 /// Extract an ISA-5.1 Instrument Loop Index from `_Data.xml` files in `out_dir` (`#156`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn extract_loops_from_batch_dir(out_dir: &Path) -> Result<PidLoopReport, String> {
-    let bom = extract_bom_from_batch_dir(out_dir)?;
+    loops_from_bom(extract_bom_from_batch_dir(out_dir)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn extract_loops_from_receipt(
+    out_dir: &Path,
+    summary: &super::BatchConvertSummary,
+) -> Result<PidLoopReport, String> {
+    loops_from_bom(super::bom::extract_bom_from_receipt(out_dir, summary)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn loops_from_bom(bom: super::bom::BomScheduleReport) -> Result<PidLoopReport, String> {
     let mut entries = Vec::new();
     for row in &bom.rows {
         let Some(parsed) = parse_isa_instrument_tag(&row.item_tag, &row.sppid_class) else {

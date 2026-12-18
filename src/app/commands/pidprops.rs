@@ -1089,6 +1089,20 @@ impl OpenCADStudio {
             ..Default::default()
         };
 
+        if let Some(path) = args.summary.as_deref() {
+            if let Err(err) = crate::io::pid_convert::preflight_conversion_files(
+                &in_path,
+                None,
+                Some(&out_dir),
+                &opts,
+                &[path],
+                None,
+            ) {
+                self.command_line
+                    .push_error(&format!("PIDCONVERT BATCH: {err}"));
+                return Some(Task::none());
+            }
+        }
         let summary = match crate::io::pid_convert::convert_path_to_dir(&in_path, &out_dir, &opts) {
             Ok(s) => s,
             Err(err) => {
@@ -1118,13 +1132,12 @@ impl OpenCADStudio {
         }
 
         if let Some(ref sjson) = args.summary {
-            if let Some(parent) = sjson.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
-            }
             match serde_json::to_string_pretty(&summary)
                 .map_err(|e| e.to_string())
                 .and_then(|txt| {
-                    std::fs::write(sjson, format!("{txt}\n")).map_err(|e| e.to_string())
+                    crate::io::pid_convert::write_new_output(sjson, |staged| {
+                        std::fs::write(staged, format!("{txt}\n")).map_err(|e| e.to_string())
+                    })
                 }) {
                 Ok(()) => {}
                 Err(err) => {
