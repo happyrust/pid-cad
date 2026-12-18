@@ -303,74 +303,124 @@ fn apply_batch(app: &mut OpenCADStudio) -> Result<(), String> {
     if selected.is_empty() || selected.len() != st.selected.len() {
         return Err("所选对象已离开范围或不存在，请重新勾选。".into());
     }
-    let origin=app.tabs[app.active_tab].id;
-    let mode=st.mode;
-    let field=st.target_field.trim().to_owned(); let value=st.target_value.trim().to_owned();
-    if mode==BatchMode::EditProp && (value.is_empty() || !EDITABLE_FIELDS.contains(&field.as_str())) {
+    let origin = app.tabs[app.active_tab].id;
+    let mode = st.mode;
+    let field = st.target_field.trim().to_owned();
+    let value = st.target_value.trim().to_owned();
+    if mode == BatchMode::EditProp
+        && (value.is_empty() || !EDITABLE_FIELDS.contains(&field.as_str()))
+    {
         return Err("请选择允许修改的字段并填写新值。".into());
     }
-    let targets:BTreeMap<RowKey,String>= if mode==BatchMode::Renumber {
-        if st.renum_prefix.trim().is_empty() {return Err("编号前缀不能为空".into());}
-        let (plan,conflict)=compute_renumber_plan(rows,st);
-        if let Some(e)=conflict {return Err(e);}
-        plan.into_iter().map(|(key,_,tag)|(key,tag)).collect()
-    } else {BTreeMap::new()};
-    let mut groups=BTreeMap::<usize,Vec<(Handle, String)>>::new();
-    for row in selected {
-        let next=targets.get(&row.key).map(String::as_str).unwrap_or("");
-        if !available(app,row.key,&row.raw_tag) || !available(app,row.key,next) {
-            return Err(format!("{} 的对象未打开、只读或被占用；未写入任何图纸。",row.drawing));
+    let targets: BTreeMap<RowKey, String> = if mode == BatchMode::Renumber {
+        if st.renum_prefix.trim().is_empty() {
+            return Err("编号前缀不能为空".into());
         }
-        let i=app.tabs.iter().position(|t|Some(t.id)==row.key.tab).ok_or("目标图纸已关闭")?;
-        if app.refuses_step(i) {return Err(format!("{} 为只读图纸",row.drawing));}
-        let handle=row.key.handle;
-        let actual=PidAuthor::load(&app.tabs[i].scene.document,handle).ok_or("对象已不存在，请重新预览")?;
-        if mode==BatchMode::EditProp && split_props(&actual.props).0.get(&field)==Some(&value) {continue;}
-        if mode==BatchMode::Renumber && actual.tag==next && actual.tag_status=="ok" {continue;}
-        groups.entry(i).or_default().push((handle,next.to_owned()));
+        let (plan, conflict) = compute_renumber_plan(rows, st);
+        if let Some(e) = conflict {
+            return Err(e);
+        }
+        plan.into_iter().map(|(key, _, tag)| (key, tag)).collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut groups = BTreeMap::<usize, Vec<(Handle, String)>>::new();
+    for row in selected {
+        let next = targets.get(&row.key).map(String::as_str).unwrap_or("");
+        if !available(app, row.key, &row.raw_tag) || !available(app, row.key, next) {
+            return Err(format!(
+                "{} 的对象未打开、只读或被占用；未写入任何图纸。",
+                row.drawing
+            ));
+        }
+        let i = app
+            .tabs
+            .iter()
+            .position(|t| Some(t.id) == row.key.tab)
+            .ok_or("目标图纸已关闭")?;
+        if app.refuses_step(i) {
+            return Err(format!("{} 为只读图纸", row.drawing));
+        }
+        let handle = row.key.handle;
+        let actual = PidAuthor::load(&app.tabs[i].scene.document, handle)
+            .ok_or("对象已不存在，请重新预览")?;
+        if mode == BatchMode::EditProp && split_props(&actual.props).0.get(&field) == Some(&value) {
+            continue;
+        }
+        if mode == BatchMode::Renumber && actual.tag == next && actual.tag_status == "ok" {
+            continue;
+        }
+        groups.entry(i).or_default().push((handle, next.to_owned()));
     }
-    if groups.is_empty() {return Err("已选对象无实际变化，未写入任何图纸。".into());}
-    if app.graph_undo_open {return Err("请先完成当前编辑命令，再应用批量修改。".into());}
-    let count=groups.values().map(Vec::len).sum::<usize>();
-    let sheets=groups.len();
+    if groups.is_empty() {
+        return Err("已选对象无实际变化，未写入任何图纸。".into());
+    }
+    if app.graph_undo_open {
+        return Err("请先完成当前编辑命令，再应用批量修改。".into());
+    }
+    let count = groups.values().map(Vec::len).sum::<usize>();
+    let sheets = groups.len();
     // A server may reject a collaboration write after this UI transaction. Never promise an
     // atomic multi-drawing edit across an independently controlled collaboration session.
-    if sheets>1 && groups.keys().any(|&i| {
-        let tid=app.tabs[i].id;
-        app.drawing_sessions.iter().any(|s|s.tab==tid) ||
-            (app.collab.wanted() && (app.collab.document==Some(tid) || app.collab.document.is_none()))
-    }) {return Err("协同图纸须按单图应用，不能合并为跨图事务。".into());}
-    let mut receipts=Vec::new();
-    for (i,items) in groups {
+    if sheets > 1
+        && groups.keys().any(|&i| {
+            let tid = app.tabs[i].id;
+            app.drawing_sessions.iter().any(|s| s.tab == tid)
+                || (app.collab.wanted()
+                    && (app.collab.document == Some(tid) || app.collab.document.is_none()))
+        })
+    {
+        return Err("协同图纸须按单图应用，不能合并为跨图事务。".into());
+    }
+    let mut receipts = Vec::new();
+    for (i, items) in groups {
         app.finish_pending_history(i);
-        let before=app.tabs[i].edit_revision;
-        let handles:Vec<_>=items.iter().map(|(h,_)|*h).collect();
+        let before = app.tabs[i].edit_revision;
+        let handles: Vec<_> = items.iter().map(|(h, _)| *h).collect();
         match mode {
-            BatchMode::EditProp => {app.commit_pid_author_property(i,&handles,&format!("{PROPS_FIELD_PREFIX}{field}"),&value);}
+            BatchMode::EditProp => {
+                app.commit_pid_author_property(
+                    i,
+                    &handles,
+                    &format!("{PROPS_FIELD_PREFIX}{field}"),
+                    &value,
+                );
+            }
             BatchMode::Renumber => {
-                app.push_undo_snapshot(i,"批量重编号");
-                for (h,tag) in items {
-                    let mut a=PidAuthor::load(&app.tabs[i].scene.document,h).expect("preflighted author");
-                    a.tag=tag; a.tag_source="manual".into(); a.tag_status="ok".into();
-                    a.store(&mut app.tabs[i].scene.document,h);
+                app.push_undo_snapshot(i, "批量重编号");
+                for (h, tag) in items {
+                    let mut a = PidAuthor::load(&app.tabs[i].scene.document, h)
+                        .expect("preflighted author");
+                    a.tag = tag;
+                    a.tag_source = "manual".into();
+                    a.tag_status = "ok".into();
+                    a.store(&mut app.tabs[i].scene.document, h);
                 }
-                let _=crate::io::pid_convert::sync_paired_canvas_tag_texts(&mut app.tabs[i].scene.document);
-                app.tabs[i].dirty=true;
+                let _ = crate::io::pid_convert::sync_paired_canvas_tag_texts(
+                    &mut app.tabs[i].scene.document,
+                );
+                app.tabs[i].dirty = true;
             }
         }
         app.finish_pending_history(i);
-        let t=&mut app.tabs[i];
-        if t.edit_revision==before || t.history.undo_stack.is_empty() {
-            undo_steps(app,&receipts)?;
+        let t = &mut app.tabs[i];
+        if t.edit_revision == before || t.history.undo_stack.is_empty() {
+            undo_steps(app, &receipts)?;
             return Err("写入未被该图接受，已撤回本批之前的改动。".into());
         }
         t.scene.bump_geometry();
-        receipts.push((t.id,t.edit_revision,t.history.undo_stack.len()));
+        receipts.push((t.id, t.edit_revision, t.history.undo_stack.len()));
     }
     app.refresh_properties();
-    let st=&mut app.pid_shell.properties;
-    st.last_undo=Some(UndoGroup{scope:scope.scope,origin,steps:receipts,count});
-    st.preview_open=false; st.preview_stamp=None;
+    let st = &mut app.pid_shell.properties;
+    st.last_undo = Some(UndoGroup {
+        scope: scope.scope,
+        origin,
+        steps: receipts,
+        count,
+    });
+    st.preview_open = false;
+    st.preview_stamp = None;
     st.notice=Some(match mode {
         BatchMode::EditProp=>format!("已将 {sheets} 张图的 {count} 个对象的「{field}」批量更新为「{value}」（支持整批撤回）。"),
         BatchMode::Renumber=>format!("已对 {sheets} 张图的 {count} 个对象完成批量重编号（支持整批撤回）。"),
