@@ -664,12 +664,9 @@ fn waive_all(app: &mut OpenCADStudio, path: &Path) {
     drc::set_waivers(&mut app.tabs[i].scene.document, &waivers);
 }
 
-/// `block`: a drawing with unwaived errors is refused with `RULE_BLOCKED` and
-/// the file on disk keeps every byte; once they are waived it saves, and a
-/// `block` save prints no summary (one check per save). The same on the
-/// synchronous and the background save (SPEC-pid-drc §4.3).
+/// Historical records never turn a manual block-mode save into a successful write.
 #[test]
-fn save_gate_block_refuses_until_the_errors_are_waived() {
+fn issue228_save_gate_rechecks_historical_errors() {
     for windowed in [false, true] {
         let scratch = Scratch::new();
         let path = scratch.0.join("PID-1101.dwg");
@@ -686,6 +683,17 @@ fn save_gate_block_refuses_until_the_errors_are_waived() {
         assert!(app.tabs[i].dirty);
 
         waive_all(&mut app, &path);
+        let refused = request(&mut app, json!({"op":"save","path":path}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused.to_string().contains("RULE_BLOCKED"), "{refused}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(app.tabs[i].dirty);
+        let mut clean = document::Document::new();
+        crate::pid::master_data::store_in_drawing(
+            &mut clean,
+            &crate::pid::master_data::defaults("HG/T 20519"),
+        );
+        app.tabs[i].scene.document = clean;
         let saved = request(&mut app, json!({"op":"save","path":path}));
         assert_eq!(saved["ok"], true, "{saved}");
         assert_ne!(std::fs::read(&path).unwrap(), before);

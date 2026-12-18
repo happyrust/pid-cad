@@ -738,3 +738,85 @@ fn issue227_corrupt_peer_blocks_without_a_legend_error_and_recovers() {
     let _ = update(&mut app, Message::DeliverPackage);
     assert_eq!(output.entries(), 1);
 }
+
+#[test]
+fn issue228_serious_waiver_is_audit_only_after_reopening() {
+    let _lock = crate::headless_ui_lock();
+    let scratch = Scratch::new();
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let i = app.active_tab;
+    app.pid_shell.tag_rules.disabled_rules.clear();
+    let path = scratch.0.join("LEGACY.dwg");
+    let mut doc = coverage_document(Some("E-1001"));
+    doc.source_path = Some(path.display().to_string());
+    app.tabs[i].scene.document = doc;
+    app.tabs[i].current_path = Some(path.clone());
+    app.tabs[i].scene.bump_geometry();
+    let first = super::super::validation::fresh_report(&app, Trigger::OnDemand).unwrap();
+    let error = first
+        .results
+        .iter()
+        .find(|r| r.rule_id == "DR-009")
+        .unwrap();
+    let start = || super::super::validation::Message::BeginWaive {
+        rule_id: error.rule_id.clone(),
+        object_key: error.object_key.clone(),
+    };
+    let _ = super::super::validation::update(&mut app, start());
+    assert!(app.pid_shell.validation.waiving.is_none());
+    let cmd = format!("PIDCHECK WAIVE DR-009 \"{}\" 历史例外", error.object_key);
+    let task = app.run_command_line("PIDCHECK");
+    app.drive_headless_task(task).unwrap();
+    let task = app.run_command_line(&cmd);
+    app.drive_headless_task(task).unwrap();
+    assert_eq!(
+        app.command_line.last_error_code.as_deref(),
+        Some("WAIVER_ERROR_FORBIDDEN")
+    );
+    let accepted = !drc::waivers(&app.tabs[i].scene.document).is_empty();
+    let old = drc::Waiver::new("DR-009", &error.object_key, "历史例外", "复核人", 1234).unwrap();
+    drc::set_waivers(&mut app.tabs[i].scene.document, std::slice::from_ref(&old));
+    let data = crate::io::save_to_bytes(
+        &app.tabs[i].scene.document,
+        "dwg",
+        document::DxfVersion::AC1032,
+    )
+    .unwrap();
+    fs::write(&path, &data).unwrap();
+    let mut reopened = crate::io::load_file(&path).unwrap();
+    assert_eq!(
+        drc::waivers(&reopened).as_slice(),
+        std::slice::from_ref(&old)
+    );
+    reopened.source_path = Some(path.display().to_string());
+    app.tabs[i].scene.document = reopened;
+    app.tabs[i].scene.bump_geometry();
+    let output = Scratch::new();
+    let _ = update(&mut app, Message::OutputRootPicked(Some(output.0.clone())));
+    app.pid_shell.project_index.scope = Scope::Current;
+    let report = super::super::validation::fresh_report(&app, Trigger::OnDemand).unwrap();
+    let tables = preview(&app).unwrap();
+    let audit = String::from_utf8(tables.books[9].bytes()).unwrap();
+    let s4 = String::from_utf8(tables.books[14].bytes()).unwrap();
+    for msg in [Message::ExportSelectedVolume, Message::DeliverPackage] {
+        let _ = update(&mut app, msg);
+    }
+    eprintln!(
+        "legacy accepted={accepted} errors={} blocked={} disk={}",
+        report.summary.errors,
+        report.blocked,
+        output.entries()
+    );
+    assert!(!accepted);
+    assert!(report.blocked && tables.gate.is_some());
+    assert_eq!(output.entries(), 0);
+    assert_eq!(report.summary.waived, 0);
+    assert!(report
+        .results
+        .iter()
+        .any(|r| r.rule_id == "DR-009" && !r.waived && r.waiver.as_ref() == Some(&old)));
+    assert!(audit.contains("历史例外") && audit.contains("复核人") && audit.contains("未生效"));
+    assert!(s4.contains("拦截") && s4.contains("未生效"));
+    assert_eq!(fs::read(&path).unwrap(), data);
+}

@@ -335,11 +335,21 @@ impl Registers {
                 ]));
             }
         }
+        let inactive: std::collections::BTreeSet<_> = report
+            .results
+            .iter()
+            .filter(|r| r.waiver.is_some() && !r.severity.may_waive())
+            .map(|r| (&r.object.drawing_id, &r.rule_id, &r.object_key))
+            .collect();
         for (id, set) in waivers {
             for w in set {
                 books[9].rows.push(words(&[
                     id,
-                    "校审豁免",
+                    if inactive.contains(&(id, &w.rule_id, &w.object_key)) {
+                        "历史豁免未生效"
+                    } else {
+                        "校审豁免"
+                    },
                     &w.rule_id,
                     &w.object_key,
                     &w.reason,
@@ -387,6 +397,7 @@ impl Registers {
                 "已豁免"
             } else {
                 match finding.severity {
+                    Severity::Error if finding.waiver.is_some() => "错误（历史豁免未生效）",
                     Severity::Error => "错误",
                     Severity::Warning => "警告",
                     Severity::Info => "提示",

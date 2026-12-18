@@ -366,6 +366,10 @@ pub enum Severity {
 }
 
 impl Severity {
+    pub fn may_waive(self) -> bool {
+        self != Self::Error
+    }
+
     pub const ALL: [Self; 3] = [Self::Error, Self::Warning, Self::Info];
 
     /// 规则包和检查结果里的写法。
@@ -670,10 +674,18 @@ pub struct CheckResult {
     pub points: Vec<[f64; 2]>,
     /// 涉及对象自己的哪些属性，给属性表高亮用。
     pub fields: Vec<String>,
+    /// True only for effective waivers. A matched historical record on an error is audit-only.
     pub waived: bool,
     /// 结果里只写豁免的 `reason`、`by`、`at`。
     #[serde(serialize_with = "waiver_note")]
     pub waiver: Option<Waiver>,
+}
+
+impl CheckResult {
+    pub fn attach_waiver(&mut self, record: Option<Waiver>) {
+        self.waived = record.is_some() && self.severity.may_waive();
+        self.waiver = record;
+    }
 }
 
 /// 不是违规、但用户该知道的事（§3.6 的 `notices[]`）。

@@ -172,9 +172,8 @@ fn apply_waivers(
                     && result.object_key == waiver.object_key
             }) {
                 matched = true;
-                if !result.waived {
-                    result.waived = true;
-                    result.waiver = Some(waiver.clone());
+                if result.waiver.is_none() {
+                    result.attach_waiver(Some(waiver.clone()));
                 }
             }
             let known = input
@@ -1828,8 +1827,7 @@ mod tests {
     }
 
     /// 豁免按规则号和对象键对上同一张图上的结果（§3.7），对象键的四种写法各一例：有自己编号的
-    /// 对象、管口、仪表回路和图纸、其余对象（这里是页间连接符）。豁免了的结果还在，`waived` 为真、
-    /// 带着那条豁免，不计入三个严重度，另计 `已豁免`；`blocked` 只看没豁免的错误。
+    /// 对象、管口、仪表回路和图纸、其余对象（这里是页间连接符）。历史错误记录只留作审计。
     #[test]
     fn waivers_match_results_on_the_rule_and_the_object_key() {
         let rules = only(vec![
@@ -1893,16 +1891,19 @@ mod tests {
             .map(|result| result.waiver.as_ref())
             .collect();
         assert_eq!(attached, every.iter().map(Some).collect::<Vec<_>>());
-        assert!(report.results.iter().all(|result| result.waived));
-        assert_eq!(counts(&report), (0, 0, 0, 5, false));
+        assert!(report
+            .results
+            .iter()
+            .all(|result| result.waived == result.severity.may_waive()));
+        assert_eq!(counts(&report), (2, 0, 0, 3, true));
         assert!(report.stale_waivers.is_empty());
 
         let first = [("PID-1101".to_owned(), vec![waiver("XY-001", "PUMP|P-101")])];
         let report = run_waived(&rules, &drawings, &first);
-        assert_eq!(counts(&report), (1, 1, 2, 1, true));
+        assert_eq!(counts(&report), (2, 1, 2, 0, true));
         let value = serde_json::to_value(&report).expect("能写成 JSON");
-        assert_eq!(value["summary"]["已豁免"], 1);
-        assert_eq!(value["results"][0]["waived"], json!(true));
+        assert_eq!(value["summary"]["已豁免"], 0);
+        assert_eq!(value["results"][0]["waived"], json!(false));
         assert_eq!(
             value["results"][0]["waiver"],
             json!({ "reason": "已知，按设计如此", "by": "zhangsan", "at": 1_794_800_000 })
@@ -1918,7 +1919,7 @@ mod tests {
         )];
         assert_eq!(
             counts(&run_waived(&rules, &drawings, &both)),
-            (0, 1, 2, 2, false)
+            (2, 1, 2, 0, true)
         );
 
         let near = [
@@ -1968,7 +1969,7 @@ mod tests {
         let report = check_with(vec![pump("P-101")]);
         assert_eq!(
             (report.summary.errors, report.summary.waived, report.blocked),
-            (0, 1, false)
+            (1, 0, true)
         );
         assert_eq!(report.stale_waivers, std::slice::from_ref(&gone));
 

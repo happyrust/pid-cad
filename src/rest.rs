@@ -1440,6 +1440,7 @@ pub(crate) fn map_status(response: Value, created: bool) -> u16 {
         | "RULE_BUILTIN_READONLY"
         | "RULE_ID_RESERVED"
         | "RULE_ID_DUPLICATED"
+        | "WAIVER_ERROR_FORBIDDEN"
         | "RULE_BLOCKED"
         // 材料清单（材料清单规格 §3.5）：范围里有重复的位号、有图读不出来，清单不产出。
         | "BOM_DUPLICATE_TAG"
@@ -2160,6 +2161,7 @@ mod tests {
             ("RULE_BUILTIN_READONLY", 409),
             ("RULE_ID_RESERVED", 409),
             ("RULE_ID_DUPLICATED", 409),
+            ("WAIVER_ERROR_FORBIDDEN", 409),
             ("RULE_BLOCKED", 409),
             ("RULE_NOT_FOUND", 404),
             ("WAIVER_TARGET_NOT_FOUND", 404),

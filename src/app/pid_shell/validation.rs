@@ -119,10 +119,19 @@ fn start_waiver(app: &mut OpenCADStudio, drawing: &str, rule_id: String, object_
         app.pid_shell.validation.error = Some("请先打开该结果所属的图纸再登记豁免。".into());
         return;
     };
-    let valid = display_report(app).is_some_and(|r| r.results.iter().any(|i|
-        i.object.drawing_id == drawing && i.rule_id == rule_id && i.object_key == object_key
-            && !i.waived && i.severity != Severity::Error));
-    if !valid || !project_index::editable(app,app.tabs[index].id,"") || app.refuses_history_replay(index, "登记校审豁免") {
+    let valid = display_report(app).is_some_and(|r| {
+        r.results.iter().any(|i| {
+            i.object.drawing_id == drawing
+                && i.rule_id == rule_id
+                && i.object_key == object_key
+                && !i.waived
+                && i.severity.may_waive()
+        })
+    });
+    if !valid
+        || !project_index::editable(app, app.tabs[index].id, "")
+        || app.refuses_history_replay(index, "登记校审豁免")
+    {
         app.pid_shell.validation.error = Some("该项不可豁免，或所属图纸只读。".into());
         return;
     }
@@ -205,19 +214,31 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::SubmitWaiver => {
-            let Some((rule_id, object_key)) = app.pid_shell.validation.waiving.clone() else { return Task::none(); };
-            let Some(id) = app.pid_shell.validation.waiver_tab else { return Task::none(); };
+            let Some((rule_id, object_key)) = app.pid_shell.validation.waiving.clone() else {
+                return Task::none();
+            };
+            let Some(id) = app.pid_shell.validation.waiver_tab else {
+                return Task::none();
+            };
             let Some(ti) = app.tabs.iter().position(|t| !t.is_start && t.id == id) else {
                 app.pid_shell.validation.error = Some("所属图纸已关闭，未写入豁免。".into());
                 return Task::none();
             };
             let valid = project_index::fresh_snapshot(app).ok().is_some_and(|s| {
-                s.report(app, Trigger::OnDemand).results.iter().any(|r|
-                    s.tab_for(&r.object.drawing_id) == Some(id) && r.rule_id == rule_id
-                    && r.object_key == object_key && !r.waived && r.severity != Severity::Error)
+                s.report(app, Trigger::OnDemand).results.iter().any(|r| {
+                    s.tab_for(&r.object.drawing_id) == Some(id)
+                        && r.rule_id == rule_id
+                        && r.object_key == object_key
+                        && !r.waived
+                        && r.severity.may_waive()
+                })
             });
-            if !valid || !project_index::editable(app,id,"") || app.refuses_history_replay(ti, "登记校审豁免") {
-                app.pid_shell.validation.error = Some("图纸范围或结果已变化，或图纸只读；请重新校审。".into());
+            if !valid
+                || !project_index::editable(app, id, "")
+                || app.refuses_history_replay(ti, "登记校审豁免")
+            {
+                app.pid_shell.validation.error =
+                    Some("图纸范围或结果已变化，或图纸只读；请重新校审。".into());
                 return Task::none();
             }
             let operator = if app.collab.user_id.trim().is_empty() {
@@ -593,21 +614,28 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .unwrap_or(r.object.type_code.as_str())
                 .to_owned();
             let handle_opt = r.object.handle.clone();
-            let open_tab = snapshot.as_ref().ok().and_then(|s|s.tab_for(&r.object.drawing_id));
-            let can_waive = open_tab.is_some_and(|t|project_index::editable(app,t,r.object.tag.as_deref().unwrap_or(""))) && !r.waived && r.severity != Severity::Error;
+            let open_tab = snapshot
+                .as_ref()
+                .ok()
+                .and_then(|s| s.tab_for(&r.object.drawing_id));
+            let can_waive = open_tab.is_some_and(|t| {
+                project_index::editable(app, t, r.object.tag.as_deref().unwrap_or(""))
+            }) && !r.waived
+                && r.severity.may_waive();
             let owner = r.object.drawing_id.clone();
             let waive_rule = r.rule_id.clone();
             let waive_key = r.object_key.clone();
 
-            let mut actions = row![
-                action_button(
-                    theme,
-                    "定位",
-                    None,
-                    ButtonTone::Secondary,
-                    open_tab.is_some().then(|| send(Message::LocateOn { drawing: owner.clone(), handle: handle_opt })),
-                ),
-            ]
+            let mut actions = row![action_button(
+                theme,
+                "定位",
+                None,
+                ButtonTone::Secondary,
+                open_tab.is_some().then(|| send(Message::LocateOn {
+                    drawing: owner.clone(),
+                    handle: handle_opt
+                })),
+            ),]
             .spacing(8);
             if can_waive {
                 actions = actions.push(action_button(
@@ -626,7 +654,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             let waiver_line = r
                 .waiver
                 .as_ref()
-                .map(|w| format!(" · 豁免原因：{}（确认人 {}）", w.reason, w.by))
+                .map(|w| {
+                    let label = if r.waived {
+                        "豁免原因"
+                    } else {
+                        "历史豁免未生效，须整改"
+                    };
+                    format!(" · {label}：{}（确认人 {}）", w.reason, w.by)
+                })
                 .unwrap_or_default();
 
             body = body.push(

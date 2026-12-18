@@ -2246,27 +2246,6 @@ mod tests {
         (tab.dirty, tab.history.undo_stack.len(), bytes)
     }
 
-    /// 先查一遍（`PIDCHECK`），把规则 `rule` 报的错误都豁免掉，再存成 `path`。
-    fn waive_all(app: &mut OpenCADStudio, rule: &str, path: &Path) {
-        run(app, "PIDCHECK");
-        let i = app.active_tab;
-        let kept = app.tabs[i].pid_check.as_ref().expect("PIDCHECK 记下了结果");
-        let mut keys: Vec<String> = Vec::new();
-        for result in &kept.report.results {
-            let error = result.rule_id == rule && result.severity == Severity::Error;
-            if error && !keys.contains(&result.object_key) {
-                keys.push(result.object_key.clone());
-            }
-        }
-        assert!(!keys.is_empty(), "没有 {rule} 的错误");
-        for key in keys {
-            let line = format!("PIDCHECK WAIVE {rule} \"{key}\" 名称发布后补");
-            let ran = run(app, &line);
-            assert_eq!(ran.error, None, "{line}: {}", ran.said);
-        }
-        save(app, path);
-    }
-
     /// 让出包的 `step` 这一步失败着跑一行。
     fn run_broken(app: &mut OpenCADStudio, step: &'static str, line: &str) -> Ran {
         BREAK_AT.with(|at| at.set(Some(step)));
@@ -2723,21 +2702,50 @@ mod tests {
         assert_eq!(gates["drc_hints"], open("提示"), "{gates}");
     }
 
-    /// PUB-4 验收第 2 条：有没豁免的错误时 `PUBLISH_BLOCKED`，项目目录里不多任何文件、目录，也没有快照；把错误
-    /// 豁免掉、存盘后发布成了，豁免的那条在 `drc-report.json` 里。再发布一次是第 2 版，两个包都在；`REV` 不大于
-    /// 已有的最大修订号是 `PUBLISH_REVISION_INVALID`，什么也不写。
+    /// PUB-4: reject error overrides, then correct the drawing before issuing two revisions.
     #[test]
-    fn pidpublish_blocks_until_the_errors_are_waived_and_numbers_each_publication() {
+    fn issue228_pidpublish_requires_correction_before_numbering_revisions() {
         let scratch = Scratch::new();
-        only_rule(&scratch, "DR-010");
+        only_rule(&scratch, "DR-009");
         let mut app = sheet(&scratch);
         let current = scratch.path("PID-1101.dwg");
         let before = scratch.listing();
         let ran = run(&mut app, "PIDPUBLISH");
         assert_eq!(ran.code.as_deref(), Some(PUBLISH_BLOCKED), "{}", ran.said);
-        assert_eq!(scratch.listing(), before, "拦下了还写了东西");
-
-        waive_all(&mut app, "DR-010", &current);
+        assert_eq!(scratch.listing(), before);
+        run(&mut app, "PIDCHECK");
+        let i = app.active_tab;
+        let key = app.tabs[i]
+            .pid_check
+            .as_ref()
+            .unwrap()
+            .report
+            .results
+            .iter()
+            .find(|r| r.rule_id == "DR-009")
+            .unwrap()
+            .object_key
+            .clone();
+        let ran = run(&mut app, &format!("PIDCHECK WAIVE DR-009 \"{key}\" 暂缓"));
+        assert_eq!(ran.code.as_deref(), Some("WAIVER_ERROR_FORBIDDEN"));
+        let history =
+            crate::pid::drc::Waiver::new("DR-009", &key, "旧理由", "复核人", 1234).unwrap();
+        crate::pid::drc::set_waivers(
+            &mut app.tabs[i].scene.document,
+            std::slice::from_ref(&history),
+        );
+        app.tabs[i].dirty = true;
+        save(&mut app, &current);
+        let before = scratch.listing();
+        let ran = run(&mut app, "PIDPUBLISH");
+        assert_eq!(ran.code.as_deref(), Some(PUBLISH_BLOCKED), "{}", ran.said);
+        assert_eq!(scratch.listing(), before);
+        crate::pid::master_data::store_in_drawing(
+            &mut app.tabs[i].scene.document,
+            &crate::pid::master_data::defaults("HG/T 20519"),
+        );
+        app.tabs[i].dirty = true;
+        save(&mut app, &current);
         let published = scratch.path(DEFAULT_TARGET);
         for revision in 1..=2 {
             let ran = run(&mut app, "PIDPUBLISH");
@@ -2750,15 +2758,14 @@ mod tests {
         }
         let latest = published.join("PID-1101-r002");
         let checked = json_at(&latest.join("drc-report.json"));
-        let waived = checked["results"]
+        assert_eq!(checked["blocked"], false, "{checked}");
+        assert!(checked["stale_waivers"]
             .as_array()
-            .expect("检查结果")
+            .unwrap()
             .iter()
-            .filter(|result| result["rule_id"] == "DR-010" && result["waived"] == true)
-            .count();
-        assert!(waived > 0, "{checked}");
+            .any(|w| w["reason"] == "旧理由"));
         let manifest = json_at(&latest.join("manifest.json"));
-        assert_eq!(manifest["gates"]["waived"], waived, "{manifest}");
+        assert_eq!(manifest["gates"]["waived"], 0, "{manifest}");
         assert_eq!(manifest["snapshot_seq"], 2, "{manifest}");
         assert_eq!(snapshots(&scratch), ["0001.json", "0002.json"]);
 

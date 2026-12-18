@@ -992,15 +992,15 @@ pub static PID_CHECK_RULES_SET: OpDef = OpDef {
 
 pub static PID_CHECK_WAIVE: OpDef = OpDef {
     name: "pid_check_waive",
-    doc: "Waive one result of the drawing's latest P&ID rule check (ocs_read pid_check) by rule id and object key, with a reason; one undo step. Waiving it again replaces the reason. result: waivers (the drawing's count).",
+    doc: "Waive one warning or informational result of the drawing's latest P&ID rule check (ocs_read pid_check) by rule id and object key, with a reason; one undo step. Waiving it again replaces the reason. result: waivers (the drawing's count).",
     batchable: true,
     params: &[
-        req("rule_id", Ty::Str, "Rule id such as DR-014; case-insensitive."),
+        req("rule_id", Ty::Str, "Rule id such as DR-005; case-insensitive."),
         req("object_key", Ty::Str, "object_key of the result, as pid_check lists it."),
         req("reason", Ty::Str, "Why it is accepted; 1 to 200 characters."),
     ],
     rules: &[Rule::RejectUnknown],
-    example: r#"{"op":"pid_check_waive","rule_id":"DR-014","object_key":"PIPE_LINE|L-1","reason":"Vent to atmosphere"}"#,
+    example: r#"{"op":"pid_check_waive","rule_id":"DR-005","object_key":"INSTRUMENT|FT-101","reason":"Independent field instrument"}"#,
 };
 
 pub static PID_CHECK_UNWAIVE: OpDef = OpDef {
@@ -1008,11 +1008,11 @@ pub static PID_CHECK_UNWAIVE: OpDef = OpDef {
     doc: "Remove one waiver of the drawing by rule id and object key, even one no result matches any more; one undo step. result: waivers (the drawing's count).",
     batchable: true,
     params: &[
-        req("rule_id", Ty::Str, "Rule id such as DR-014; case-insensitive."),
+        req("rule_id", Ty::Str, "Rule id such as DR-005; case-insensitive."),
         req("object_key", Ty::Str, "object_key of the waiver."),
     ],
     rules: &[Rule::RejectUnknown],
-    example: r#"{"op":"pid_check_unwaive","rule_id":"DR-014","object_key":"PIPE_LINE|L-1"}"#,
+    example: r#"{"op":"pid_check_unwaive","rule_id":"DR-005","object_key":"INSTRUMENT|FT-101"}"#,
 };
 
 pub static PID_BOM_EXPORT: OpDef = OpDef {

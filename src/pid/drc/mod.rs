@@ -374,26 +374,26 @@ mod tests {
         );
     }
 
-    /// 错误都豁免了就放行（§4.3「改完或豁免完能存」）；还剩一条就只报那一条。
     #[test]
-    fn save_gate_lets_a_drawing_through_once_its_errors_are_waived() {
+    fn issue228_block_save_rejects_partial_and_full_historical_error_waivers() {
         let dir = Dir::new("waived");
         dir.gate("block");
         let path = dir.0.join("PID-1101.dwg");
         let mut doc = synthetic_drawing(20);
         let errors = unwaived_errors(&doc, &path);
         assert!(!errors.is_empty());
-
-        set_waivers(&mut doc, &waive(&errors[1..]));
-        assert_eq!(
-            gate_save(&doc, Some(&path)),
-            Err(PidError::RuleBlocked {
-                errors: 1,
-                first: listed(&errors[..1]),
-            })
-        );
-        set_waivers(&mut doc, &waive(&errors));
-        assert_eq!(gate_save(&doc, Some(&path)), Ok(()));
+        for records in [&errors[1..], &errors[..]] {
+            let history = waive(records);
+            set_waivers(&mut doc, &history);
+            assert_eq!(
+                gate_save(&doc, Some(&path)),
+                Err(PidError::RuleBlocked {
+                    errors: errors.len(),
+                    first: listed(&errors),
+                })
+            );
+            assert_eq!(waivers(&doc), history);
+        }
     }
 
     /// 图号按项目文件取，与项目索引一致：图纸级结果的对象键、豁免都跟着它。项目文件没写这个
@@ -455,7 +455,7 @@ mod tests {
             "内置包是 warn"
         );
         dir.gate("warn");
-        assert_eq!(save_summary(&doc, &path), Some(line));
+        assert_eq!(save_summary(&doc, &path), Some(line.clone()));
         for gate in ["off", "block"] {
             dir.gate(gate);
             assert_eq!(save_summary(&doc, &path), None, "{gate}");
@@ -464,15 +464,7 @@ mod tests {
         dir.gate("warn");
         let errors = unwaived_errors(&doc, &path);
         set_waivers(&mut doc, &waive(&errors[..1]));
-        assert_eq!(
-            save_summary(&doc, &path),
-            Some(format!(
-                "规则检查：错误 {} 条，警告 {} 条，提示 {} 条，已豁免 1 条",
-                counts.errors - 1,
-                counts.warnings,
-                counts.infos
-            ))
-        );
+        assert_eq!(save_summary(&doc, &path), Some(line));
 
         dir.write(builtin_rules::PROJECT_PACK_FILE, "{ 坏了");
         assert_eq!(gate_save(&doc, Some(&path)), Ok(()), "项目包坏了不拦保存");
