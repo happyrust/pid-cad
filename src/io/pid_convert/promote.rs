@@ -16,7 +16,7 @@ use super::export::{
     apply_configured_external_props, compute_representation_uid_map, load_configured_seed,
     pick_seed_style_ids, resolve_effective_class_map, verify_dual_bundle, DualConvertBundle,
 };
-use super::export::{ConvertOptions, ConvertSheetReport, DeadEndAttribution, PipeNetworkCensus};
+use super::export::{ConvertOptions, ConvertSheetReport, PipeNetworkCensus};
 #[cfg(not(target_arch = "wasm32"))]
 use super::loose::{carry_loose, oid_room, Frame, LooseCensus, LooseStrokes, SheetBorder, Stroke};
 use super::recognize::{recognise_sppid_sheet, ConfidenceSummary, ConfidenceTier, TitleBlockInfo};
@@ -27,8 +27,8 @@ use super::sheet_layout::{
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_publish::{
     default_class_map, export_drawing_bundle_with_map, parse_sppid_line_number, pipeline_uid,
-    populate_item_tag_attributes, synthesize_piping_network, ExportDrawing, ExportItem,
-    PipeRunInput, SymbolEndpointRef, UidAllocator, VariantResolutionSummary,
+    populate_item_tag_attributes, ExportDrawing, ExportItem, PipeRunInput, SymbolEndpointRef,
+    UidAllocator, VariantResolutionSummary,
 };
 use crate::io::PID_SEMANTICS_XDATA_APP;
 use crate::pid::persist::PidAuthor;
@@ -61,6 +61,16 @@ pub struct AuthorSyncReport {
     pub duplicated_tags: usize,
 }
 
+pub(super) fn is_pipe_owner(auth: &PidAuthor) -> bool {
+    matches!(
+        auth.topology.as_str(),
+        crate::pid::topology::ROLE_PIPE_LINE | crate::pid::topology::ROLE_PIPE_RUN
+    ) && parse_props_map(&auth.props)
+        .get("_source")
+        .and_then(|v| v.as_str())
+        == Some("convert:pipe-owner")
+}
+
 /// Sheet-level three-tier confidence and review status of `PID_AUTHOR` entities (`L3-7` / `#136`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorReviewStats {
@@ -81,7 +91,10 @@ pub fn summarize_author_review(doc: &Document) -> AuthorReviewStats {
         let Some(auth) = PidAuthor::load(doc, h) else {
             continue;
         };
-        if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
+        if auth.topology == ROLE_PIPE_SEGMENT
+            || auth.type_code == TYPE_PIPE_SEGMENT
+            || is_pipe_owner(&auth)
+        {
             continue;
         }
         stats.total_authored_symbols += 1;
@@ -111,7 +124,10 @@ pub fn filter_author_handles(doc: &Document, filter: &str) -> Vec<Handle> {
         let Some(auth) = PidAuthor::load(doc, h) else {
             continue;
         };
-        if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
+        if auth.topology == ROLE_PIPE_SEGMENT
+            || auth.type_code == TYPE_PIPE_SEGMENT
+            || is_pipe_owner(&auth)
+        {
             continue;
         }
         let pmap = parse_props_map(&auth.props);
@@ -170,7 +186,10 @@ pub fn resolve_owning_author_handles(doc: &Document, selected: &[Handle]) -> Vec
         let Some(auth) = PidAuthor::load(doc, oh) else {
             continue;
         };
-        if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
+        if auth.topology == ROLE_PIPE_SEGMENT
+            || auth.type_code == TYPE_PIPE_SEGMENT
+            || is_pipe_owner(&auth)
+        {
             continue;
         }
         let pmap = parse_props_map(&auth.props);
@@ -266,7 +285,10 @@ pub fn accept_author_handles(doc: &mut Document, handles: &[Handle]) -> usize {
         let Some(mut auth) = PidAuthor::load(doc, h) else {
             continue;
         };
-        if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
+        if auth.topology == ROLE_PIPE_SEGMENT
+            || auth.type_code == TYPE_PIPE_SEGMENT
+            || is_pipe_owner(&auth)
+        {
             continue;
         }
         auth.tag_source = "manual".to_string();
@@ -537,6 +559,9 @@ fn refresh_duplicate_tag_statuses(doc: &mut Document) -> usize {
     dup_entities
 }
 
+#[path = "promote_ownership.rs"]
+mod ownership;
+
 /// Idempotently promote DWG/DXF recognition results on `doc` into `PID_AUTHOR` + `TopologyTable` (`M1..M3`).
 pub fn promote_sheet_to_author(
     doc: &mut Document,
@@ -545,18 +570,10 @@ pub fn promote_sheet_to_author(
     let map = default_legend_class_map();
     let rec = recognise_sppid_sheet(doc, map, opts.thresholds);
     let upm = rec.units_per_mm.max(1e-6);
-    let snap_tol = opts.snap_tol_mm * upm;
 
     let mut report = PromoteReport::default();
 
-    struct PromotedSym {
-        handle: Handle,
-        sppid_class: String,
-        source_block: String,
-        tag: Option<String>,
-        to_from_text: Option<String>,
-        ports: Vec<(f64, f64)>,
-    }
+    use ownership::PromotedSym;
     let mut promoted_syms: Vec<PromotedSym> = Vec::new();
     let mut symbol_member_handles: BTreeSet<Handle> = BTreeSet::new();
 
@@ -688,6 +705,18 @@ pub fn promote_sheet_to_author(
             pmap.entry("公称直径".to_string())
                 .or_insert_with(|| serde_json::Value::String(nd.clone()));
         }
+        let model = super::recognize::legacy_headers::valve_model(sym);
+        let faces = model.and_then(|_| {
+            ownership::Faces::from_members(
+                doc,
+                sym.member_handles.iter().copied().map(Handle::new),
+                sym.bbox,
+            )
+        });
+        pmap.remove("_valve_model");
+        if let Some(name) = model {
+            pmap.insert("_valve_model".into(), serde_json::json!(name));
+        }
         if let Some(ref desc) = sym.description {
             pmap.entry("说明".to_string())
                 .or_insert_with(|| serde_json::Value::String(desc.clone()));
@@ -732,7 +761,22 @@ pub fn promote_sheet_to_author(
                 Some(author.tag.clone())
             },
             to_from_text: sym.to_from_text.clone(),
-            ports: sym.ports.clone(),
+            faces,
+            ports: if let Some(faces) = faces {
+                faces.points.to_vec()
+            } else if matches!(
+                sym.sppid_class.as_str(),
+                "PIDPipingComponent" | "PIDInlineInstrument"
+            ) {
+                match doc.get_entity(handle) {
+                    Some(EntityType::Insert(insert)) => {
+                        crate::pid::symbols::placed_ports(doc, insert)
+                    }
+                    _ => Vec::new(),
+                }
+            } else {
+                sym.ports.clone()
+            },
         });
     }
 
@@ -811,161 +855,7 @@ pub fn promote_sheet_to_author(
         }
     }
 
-    let mut topo = TopologyTable::default();
-    let mut line_groups: BTreeMap<String, Vec<_>> = BTreeMap::new();
-    let default_line_label = rec
-        .pipe_labels
-        .first()
-        .map(|l| l.raw_text.clone())
-        .unwrap_or_else(|| "50-PG-0001-B9-".to_string());
-
-    for &(lh, a, b) in &raw_lines {
-        let mut best_lbl: Option<(f64, &str)> = None;
-        for lb in &rec.pipe_labels {
-            let d = point_to_seg_dist(lb.at, a, b);
-            if d <= 40.0 * upm && best_lbl.is_none_or(|(bd, _)| d < bd) {
-                best_lbl = Some((d, lb.raw_text.as_str()));
-            }
-        }
-        let chosen = best_lbl
-            .map(|(_, s)| s.to_string())
-            .unwrap_or_else(|| default_line_label.clone());
-        line_groups.entry(chosen).or_default().push((lh, a, b));
-    }
-
-    let snap_endpoint = |pt: (f64, f64)| -> SegmentEnd {
-        let mut best: Option<(f64, Handle, usize)> = None;
-        for ps in &promoted_syms {
-            for (pi, &sp) in ps.ports.iter().enumerate() {
-                let d = (pt.0 - sp.0).hypot(pt.1 - sp.1);
-                if d <= snap_tol && best.is_none_or(|(bd, _, _)| d < bd) {
-                    best = Some((d, ps.handle, pi));
-                }
-            }
-        }
-        if let Some((_, sh, pi)) = best {
-            let port_name = if pi % 2 == 0 {
-                VALVE_PORT_NAMES[0]
-            } else {
-                VALVE_PORT_NAMES[1]
-            };
-            SegmentEnd::joined([pt.0, pt.1], sh, port_name)
-        } else {
-            SegmentEnd::open([pt.0, pt.1])
-        }
-    };
-
-    let mut fitting_bound_segs: BTreeMap<(Handle, String), String> = BTreeMap::new();
-    let mut per_handle_subsegs: BTreeMap<Handle, Vec<String>> = BTreeMap::new();
-
-    for (line_tag, segs) in &line_groups {
-        let Some(&(first_h, _, _)) = segs.first() else {
-            continue;
-        };
-        let mut line_props = BTreeMap::new();
-        if let Some(parsed) = parse_sppid_line_number(line_tag) {
-            line_props.insert("size".to_string(), parsed.nominal_diameter_attr);
-            line_props.insert("fluid".to_string(), parsed.fluid_code);
-            line_props.insert("spec".to_string(), parsed.materials_class);
-        }
-        topo.append_line(line_tag, first_h, line_props.clone());
-        report.pipe_lines_promoted += 1;
-
-        let run_tag = format!("{line_tag}-01");
-        topo.append_run(line_tag, &run_tag, first_h, line_props, Vec::new());
-        report.pipe_runs_promoted += 1;
-
-        for &(sh, a, b) in segs {
-            let start_end = snap_endpoint(a);
-            let end_end = snap_endpoint(b);
-            for se in [&start_end, &end_end] {
-                if let Some(ref peer_str) = se.peer {
-                    if let Some((h_str, p_name)) = peer_str.split_once(':') {
-                        if let Some(sym_h) = parse_handle(h_str) {
-                            fitting_bound_segs
-                                .entry((sym_h, p_name.to_string()))
-                                .or_insert_with(|| handle_text(sh));
-                        }
-                    }
-                }
-            }
-            topo.append_segment(&run_tag, sh, start_end, end_end);
-            report.pipe_segments_promoted += 1;
-            per_handle_subsegs.entry(sh).or_default().push(format!(
-                "{:.4},{:.4},{:.4},{:.4}|{}",
-                a.0, a.1, b.0, b.1, line_tag
-            ));
-        }
-    }
-
-    for (sh, encoded_list) in per_handle_subsegs {
-        let mut seg_auth = PidAuthor::load(doc, sh).unwrap_or_default();
-        seg_auth.type_code = TYPE_PIPE_SEGMENT.to_string();
-        seg_auth.topology = ROLE_PIPE_SEGMENT.to_string();
-        let mut smap = parse_props_map(&seg_auth.props);
-        if let Some(first_enc) = encoded_list.first() {
-            if let Some((_, lbl)) = first_enc.split_once('|') {
-                smap.insert(
-                    "_line_label".to_string(),
-                    serde_json::Value::String(lbl.to_string()),
-                );
-            }
-        }
-        let non_line = !matches!(doc.get_entity(sh), Some(EntityType::Line(_)));
-        if non_line || encoded_list.len() > 1 {
-            smap.insert(
-                "_segments".to_string(),
-                serde_json::Value::String(encoded_list.join(";")),
-            );
-        } else {
-            smap.remove("_segments");
-        }
-        seg_auth.props = serde_json::Value::Object(smap).to_string();
-        seg_auth.store(doc, sh);
-    }
-
-    let first_run_tag = topo
-        .pipe_runs
-        .first()
-        .map(|r| r.tag.clone())
-        .unwrap_or_default();
-    let first_line_tag = topo
-        .pipe_lines
-        .first()
-        .map(|l| l.tag.clone())
-        .unwrap_or_default();
-
-    for ps in &promoted_syms {
-        if matches!(
-            ps.sppid_class.as_str(),
-            "PIDPipingComponent" | "PIDInlineInstrument"
-        ) {
-            let mut ports_map = BTreeMap::new();
-            for pname in VALVE_PORT_NAMES {
-                let bound = fitting_bound_segs
-                    .get(&(ps.handle, pname.to_string()))
-                    .cloned();
-                ports_map.insert(pname.to_string(), bound);
-            }
-            topo.fittings.push(FittingRecord {
-                handle: handle_text(ps.handle),
-                run_tag: first_run_tag.clone(),
-                fitting_type: ps.source_block.to_ascii_lowercase().replace(' ', "_"),
-                tag: ps.tag.clone(),
-                ports: ports_map,
-            });
-            report.fittings_promoted += 1;
-        } else if ps.sppid_class == "PIDBranchPoint" {
-            let mut rec_conn = ConnectorRecord::new(
-                handle_text(ps.handle),
-                ConnectorKind::PipeOut,
-                first_line_tag.clone(),
-            );
-            rec_conn.peer_drawing = ps.to_from_text.clone();
-            topo.upsert_connector(rec_conn);
-            report.connectors_promoted += 1;
-        }
-    }
+    let topo = ownership::resolve(doc, &promoted_syms, &raw_lines, &rec, opts, &mut report)?;
 
     topo.store(doc);
     let _ = refresh_duplicate_tag_statuses(doc);
@@ -1968,8 +1858,21 @@ pub fn sync_author_after_edit(doc: &mut Document) -> AuthorSyncReport {
         .retain(|c| parse_handle(&c.handle).is_some_and(|h| PidAuthor::load(doc, h).is_some()));
     pruned_records += before_conn.saturating_sub(topo.connectors.len());
 
+    let living: BTreeSet<_> = topo
+        .pipe_segments
+        .iter()
+        .map(|s| s.handle.as_str())
+        .collect();
+    for fitting in &mut topo.fittings {
+        for bound in fitting.ports.values_mut() {
+            if bound.as_deref().is_some_and(|s| !living.contains(s)) {
+                *bound = None;
+            }
+        }
+    }
+
     let mut cleared_dangling_peers = 0usize;
-    let mut updated_moved_endpoints = 0usize;
+    let mut updated_moved_endpoints = ownership::sync_moved_fittings(doc, &mut topo);
 
     for seg in &mut topo.pipe_segments {
         for end_slot in [&mut seg.start, &mut seg.end] {
@@ -1996,6 +1899,11 @@ pub fn sync_author_after_edit(doc: &mut Document) -> AuthorSyncReport {
                 cleared_dangling_peers += 1;
                 continue;
             };
+            // Named fitting ports are updated as a reciprocal pair. Never move
+            // an individual pipe end to the centre of a wide symbol.
+            if PidAuthor::load(doc, peer_h).is_some_and(|a| a.topology == ROLE_FITTING) {
+                continue;
+            }
             if let Some(anchor) = entity_world_anchor(peer_ent) {
                 let d = (end_slot.point[0] - anchor.0).hypot(end_slot.point[1] - anchor.1);
                 if d > 25.0 {
@@ -2065,6 +1973,7 @@ pub fn save_author_document_to_dual(
         lettered: Vec<u64>,
     }
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
+    let topo = TopologyTable::load(doc);
     // 写进 .pid 的位号文字，核对图面时要知道它们各自照的是原图哪处字
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
     let mut loose = LooseCensus::default();
@@ -2179,18 +2088,27 @@ pub fn save_author_document_to_dual(
         let goid = alloc.alloc_graphic_oid(None);
 
         let mut attrs: BTreeMap<(String, String), String> = BTreeMap::new();
-        let tf_txt = pmap
+        let mut tf_txt = pmap
             .get("对端图号")
             .or_else(|| pmap.get("_to_from_text"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
         if sppid_cls == "PIDBranchPoint" {
+            if let Some(c) = topo.connector_by_handle(h) {
+                tf_txt = c.peer_drawing.clone();
+            }
             if let Some(ref tf) = tf_txt {
                 attrs.insert(
                     ("IOffpageConnector".to_string(), "ToFromText".to_string()),
                     tf.clone(),
                 );
             }
+        }
+        if let Some(model) = pmap.get("_valve_model").and_then(|v| v.as_str()) {
+            attrs.insert(
+                ("IPipingComponent".into(), "PipModelCode".into()),
+                model.to_owned(),
+            );
         }
         if let Some(nd) = pmap
             .get("公称直径")
@@ -2215,11 +2133,11 @@ pub fn save_author_document_to_dual(
             uid: uid.clone(),
             class: sppid_cls.clone(),
             name: name_opt.clone(),
+            description: pmap.get("说明").and_then(|v| v.as_str()).map(str::to_owned),
             variant_id: Some(variant_id),
             symbol_path: Some(sym_path.clone()),
             graphic_oids: vec![goid],
             attributes: attrs,
-            ..Default::default()
         };
         populate_item_tag_attributes(&mut item);
 
@@ -2269,16 +2187,42 @@ pub fn save_author_document_to_dual(
         dwg.items.push(item);
     }
 
-    let mut piping_stats = synthesize_piping_network(
+    let snap_tol = opts.snap_tol_mm * upm * 2.5;
+    let bindings = ownership::export_bindings(
+        doc,
+        &topo,
+        &mut run_inputs,
+        &seg_entities,
+        sym_draws.iter().map(|draw| draw.entity),
+        &mut endpoints,
+        opts.snap_tol_mm * upm,
+    );
+    let mut piping_stats = crate::io::pid_publish::relations::synthesize_bound_network(
         &mut dwg,
         &mut alloc,
         &endpoints,
         &run_inputs,
-        opts.snap_tol_mm * upm * 2.5,
+        snap_tol,
+        Some(&bindings),
     )?;
+    let (dead_end_attribution, opc_labels) =
+        super::export::published_endpoint_census(&dwg, &endpoints, &run_inputs, snap_tol)?;
+    let offpage_connectors = dwg
+        .items
+        .iter()
+        .filter(|item| item.class == "PIDBranchPoint")
+        .map(|item| super::export::OffpageConnectorEntry {
+            uid: item.uid.clone(),
+            target_dwg_number: item
+                .attributes
+                .get(&("IOffpageConnector".into(), "ToFromText".into()))
+                .cloned(),
+            description: item.description.clone(),
+            line_label: opc_labels.get(&item.uid).cloned(),
+        })
+        .collect();
 
     // Ensure lines in TopologyTable are also represented as PIDPipeline items
-    let topo = TopologyTable::load(doc);
     let mut existing_pipes: BTreeSet<String> = dwg
         .items
         .iter()
@@ -2320,13 +2264,10 @@ pub fn save_author_document_to_dual(
         variant_resolution: VariantResolutionSummary::default(),
         piping_synthesis: piping_stats,
         pipe_network_census: PipeNetworkCensus {
-            dead_end_attribution: DeadEndAttribution {
-                snapped_to_port: run_inputs.len() * 2,
-                ..Default::default()
-            },
+            dead_end_attribution,
             ..Default::default()
         },
-        offpage_connectors: Vec::new(),
+        offpage_connectors,
         total_items_written: dwg.items.len(),
         total_relations_written: dwg.relations.len(),
         skipped_items: Vec::new(),
@@ -2523,6 +2464,10 @@ pub fn save_author_document_to_dual(
 #[path = "promote_tag_owner_tests.rs"]
 mod tag_owner_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "promote_ownership_tests.rs"]
+mod promoted_ownership;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2535,7 +2480,7 @@ mod tests {
     use document::tables::BlockRecord;
     use document::types::Vector3;
 
-    fn define_block(doc: &mut Document, name: &str, w: f64, h: f64) {
+    pub(super) fn define_block(doc: &mut Document, name: &str, w: f64, h: f64) {
         if doc.block_records.get(name).is_some() {
             return;
         }
@@ -2868,6 +2813,26 @@ mod tests {
         assert_eq!(all.newly_promoted, 1);
         assert_eq!(all.updated_in_place, 1);
         assert_eq!(PidAuthor::load(&doc, h2).unwrap().tag, "BV-1001");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn authored_open_segment_does_not_claim_two_port_connections() {
+        let mut doc = Document::new();
+        let line = Line::from_points(Vector3::ZERO, Vector3::new(100.0, 0.0, 0.0));
+        let h = doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut auth = PidAuthor::new(TYPE_PIPE_SEGMENT, "");
+        auth.topology = ROLE_PIPE_SEGMENT.to_string();
+        auth.store(&mut doc, h);
+        let dual = save_author_document_to_dual(&doc, "OPEN-ENDS", &ConvertOptions::default())
+            .expect("export an isolated pipe segment");
+        let ends = &dual.report.pipe_network_census.dead_end_attribution;
+        assert_eq!(dual.report.piping_synthesis.piping_connectors, 1);
+        assert_eq!(dual.report.piping_synthesis.endpoint_connections, 0);
+        assert_eq!(ends.total_endpoints(), 2);
+        assert_eq!(ends.open_free_end, 2);
+        assert_eq!(ends.snapped_to_port, 0);
+        assert!(!String::from_utf8_lossy(&dual.publish.data_xml).contains("PipingEnd"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
