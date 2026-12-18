@@ -7,15 +7,18 @@
 pub mod bom;
 pub mod cause_effect;
 pub mod class_map;
+#[cfg(not(target_arch = "wasm32"))]
+mod delivery;
 pub mod diff;
 pub mod drawing_index;
 pub mod drc;
 pub mod equipment;
 pub mod export;
 #[cfg(not(target_arch = "wasm32"))]
-mod delivery;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use delivery::{check_sheet_names, check_targets, prepare_preview_bundle, export_selected_document, SheetReceipt};
+pub(crate) use delivery::{
+    check_sheet_names, check_targets, export_selected_document, prepare_preview_bundle,
+    SheetReceipt, SourceGuard,
+};
 pub mod external_props;
 pub mod find;
 pub mod hazop;
@@ -232,9 +235,9 @@ pub use export::{
     verify_dual_bundle, verify_published_xml_pair, DualConvertBundle,
 };
 pub use export::{
-    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, CheckOutcome, ConvertOptions, SheetChecks,
-    ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
-    DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus,
+    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, CheckOutcome,
+    ConvertOptions, ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
+    DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus, SheetChecks,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use external_props::load_external_property_table;

@@ -2241,7 +2241,7 @@ pub fn save_cad_file_as_binary_dwg(input: &Path, dwg_out: &Path) -> Result<(), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::io::pid_publish_check::{
         check_publish_xml_bytes, default_publish_spec, CheckOptions, PublishXmlKind,
@@ -2418,7 +2418,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_synthetic_seed_pid_bytes() -> Vec<u8> {
+    pub(crate) fn build_synthetic_seed_pid_bytes() -> Vec<u8> {
         use pid_parse::{PidDocument, PidPackage, PidWriter, RawStream, WritePlan};
 
         fn wrap_psm(type_code: u16, payload: &[u8]) -> Vec<u8> {

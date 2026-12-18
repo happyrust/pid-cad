@@ -1,8 +1,10 @@
 //! S05 预检导出对话框（.pid + publish XML）。
 
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use iced::widget::{
@@ -60,6 +62,8 @@ pub struct State {
     pub scope: ExportScope,
     target_tab: Option<u64>,
     job: u64,
+    generation: u64,
+    reviewed: BTreeMap<PathBuf, ReviewSnapshot>,
     pub out_dir: String,
     pub seed_path: String,
     pub write_pid: bool,
@@ -78,6 +82,8 @@ impl Default for State {
             scope: ExportScope::SingleTab(0),
             target_tab: None,
             job: 0,
+            generation: 0,
+            reviewed: BTreeMap::new(),
             out_dir: String::new(),
             seed_path: String::new(),
             write_pid: true,
@@ -146,7 +152,28 @@ pub(crate) fn open_for(app: &mut OpenCADStudio, scope: ExportScope) -> Task<AppM
         }
     }
 
+    let mut reviewed = BTreeMap::new();
+    let bc = &app.pid_shell.batch_convert;
+    match scope {
+        ExportScope::Batch => {
+            for row in &bc.results {
+                if let Some(i) = matching_tab(app, &row.path) {
+                    reviewed.insert(row.path.clone(), ReviewSnapshot::new(app, i));
+                }
+            }
+        }
+        ExportScope::SingleTab(i) => {
+            if let Some(tab) = app.tabs.get(i) {
+                reviewed.insert(
+                    tab.current_path.clone().unwrap_or_default(),
+                    ReviewSnapshot::new(app, i),
+                );
+            }
+        }
+    }
     let modal = &mut app.pid_shell.export_modal;
+    modal.generation = bc.generation;
+    modal.reviewed = reviewed;
     modal.open = true;
     modal.target_tab = match scope {
         ExportScope::SingleTab(i) => app.tabs.get(i).map(|t| t.id),
@@ -189,6 +216,130 @@ fn default_out_dir(app: &OpenCADStudio, scope: &ExportScope) -> String {
     }
 }
 
+/// A tab index can be recycled. Keep the identity and the same revision
+/// checks used by background saves, including undo and block edits.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Revision {
+    tab: u64,
+    revision: u64,
+    geometry: u64,
+    blocks: u64,
+    dirty: bool,
+    path: Option<PathBuf>,
+}
+
+impl Revision {
+    fn capture(app: &OpenCADStudio, i: usize) -> Self {
+        let t = &app.tabs[i];
+        Self {
+            tab: t.id,
+            revision: t.edit_revision,
+            geometry: t.scene.geometry_epoch,
+            blocks: t.scene.block_epoch,
+            dirty: t.dirty,
+            path: t.current_path.clone(),
+        }
+    }
+}
+
+pub(super) fn matching_tab(app: &OpenCADStudio, path: &std::path::Path) -> Option<usize> {
+    app.tabs
+        .iter()
+        .position(|t| !t.is_start && t.current_path.as_deref() == Some(path))
+        .or_else(|| app.tab_showing(path))
+}
+
+#[derive(Clone)]
+struct ReviewSnapshot {
+    stamp: Revision,
+    doc: Option<Arc<document::Document>>,
+    authored: bool,
+    error: Option<String>,
+}
+
+impl std::fmt::Debug for ReviewSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewSnapshot")
+            .field("stamp", &self.stamp)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReviewSnapshot {
+    fn new(app: &OpenCADStudio, i: usize) -> Self {
+        let t = &app.tabs[i];
+        let source = batch_convert::review_source(app, i);
+        let authored =
+            source == Some(None) || crate::io::pid_convert::promote::is_reviewed(&t.scene.document);
+        let use_memory = !matches!(source, Some(Some(_)));
+        let doc = use_memory.then(|| Arc::new(t.scene.document.clone()));
+        let mut error = gate_save(&t.scene.document)
+            .err()
+            .map(|e| format!("位号重号 · {e}"));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(path), Some(saved)) = (&t.current_path, &t.disk_fingerprint) {
+            if crate::io::edit_lock::FileFingerprint::capture(path)
+                .ok()
+                .as_ref()
+                != Some(saved)
+            {
+                error = Some("打开的图纸已换版，请重新打开并预检".into());
+            }
+        }
+        if t.history.pending.is_some() {
+            error = Some("图纸编辑尚未结束，请提交修改并重新预检".into());
+        }
+        Self {
+            stamp: Revision::capture(app, i),
+            doc,
+            authored,
+            error,
+        }
+    }
+
+    fn valid(&self, app: &OpenCADStudio, i: usize) -> Result<(), String> {
+        if self.stamp != Revision::capture(app, i) || app.tabs[i].history.pending.is_some() {
+            return Err("图纸已编辑或换版，请重新预检".into());
+        }
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SelectedSheet {
+    path: PathBuf,
+    source_hash: String,
+    review: Option<ReviewSnapshot>,
+}
+
+impl SelectedSheet {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve(&self) -> Result<(document::Document, bool, String), String> {
+        if let Some(snapshot) = &self.review {
+            if let Some(doc) = &snapshot.doc {
+                if crate::io::recovery::sha256_file(&self.path)? != self.source_hash {
+                    return Err("源图纸已换版，请重新识别、预检。".into());
+                }
+                let digest = review_digest(doc)?;
+                return Ok(((**doc).clone(), snapshot.authored, digest));
+            }
+        }
+        let (doc, hash) = batch_convert::load_version(&self.path, Some(&self.source_hash))?;
+        let authored = crate::io::pid_convert::promote::is_reviewed(&doc);
+        Ok((doc, authored, hash))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn review_digest(doc: &document::Document) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = crate::io::save_to_bytes(doc, "dxf", document::DxfVersion::AC1032)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreflightState {
     pub scope_desc: String,
@@ -202,7 +353,7 @@ pub(crate) struct PreflightState {
     pub valid_batch_count: usize,
     pub can_export_valid_only: bool,
     pub exclusions: Vec<String>,
-    selected: Vec<(PathBuf, String)>,
+    selected: Vec<SelectedSheet>,
 }
 
 impl State {
@@ -245,6 +396,11 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                     selected: Vec::new(),
                 };
             };
+            let stale = modal
+                .reviewed
+                .values()
+                .next()
+                .and_then(|v| v.valid(app, ti).err());
             let doc = &tab.scene.document;
             let name = tab
                 .current_path
@@ -290,15 +446,21 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
             };
             PreflightState {
                 scope_desc: format!("当前范围：{name}（单图导出）"),
-                strict_ok: true,
-                strict_detail: format!("导出规范校验就绪 · 标题栏图号 {dwg_no}"),
+                strict_ok: stale.is_none(),
+                strict_detail: stale
+                    .clone()
+                    .unwrap_or_else(|| format!("导出规范校验就绪 · 标题栏图号 {dwg_no}")),
                 oid_aligned_count: obj_count,
                 oid_detail: format!(
                     "{obj_count} / {obj_count} 个对象将在智能图纸与 XML 中保持唯一标识一致"
                 ),
                 duplicate_tags: dup_tags,
                 duplicate_detail,
-                can_export: !has_dup && modal.invalid_options().is_none(),
+                can_export: !has_dup
+                    && !modal.running
+                    && modal.invalid_options().is_none()
+                    && stale.is_none()
+                    && !modal.reviewed.is_empty(),
                 valid_batch_count: 0,
                 can_export_valid_only: false,
                 exclusions: Vec::new(),
@@ -308,28 +470,43 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
         ExportScope::Batch => {
             let rows = &app.pid_shell.batch_convert.results;
             let total = rows.len();
-            let dup_sheets: Vec<String> = rows
-                .iter()
-                .filter(|r| r.duplicate_count > 0)
-                .map(|r| format!("{}({})", r.file_name, r.duplicate_count))
-                .collect();
+            let mut dup_sheets = Vec::new();
             let bc = &app.pid_shell.batch_convert;
             let mut selected = Vec::new();
             let mut exclusions = Vec::new();
             let mut total_syms = 0;
             for row in rows {
+                let snap = modal.reviewed.get(&row.path);
+                let edited = snap.is_some_and(|v| v.doc.is_some() && v.authored);
                 let reason = if let Some(err) = &row.error {
                     err.clone()
-                } else if row.duplicate_count > 0 {
+                } else if row.duplicate_count > 0 && !edited {
+                    dup_sheets.push(row.file_name.clone());
                     format!("{} 处重号", row.duplicate_count)
                 } else if !row.strict_ok {
-                    "图纸预检未通过".to_owned()
-                } else if batch_convert::has_unsaved_edits(app, &row.path) {
-                    "存在未保存的修改，请保存后重新识别、预检".to_owned()
+                    "图纸预检未通过".into()
+                } else if modal.generation != bc.generation {
+                    "批次已变更，请重新预检".into()
                 } else if let Some(hash) = bc.source_versions.get(&row.path) {
-                    selected.push((row.path.clone(), hash.clone()));
-                    total_syms += row.symbol_count;
-                    continue;
+                    let valid = match (snap, matching_tab(app, &row.path)) {
+                        (Some(v), Some(i)) => v.valid(app, i),
+                        (None, None) => Ok(()),
+                        _ => Err("图纸标签已变更，请重新预检".into()),
+                    };
+                    if let Err(err) = valid {
+                        if err.contains("重号") {
+                            dup_sheets.push(row.file_name.clone());
+                        }
+                        err
+                    } else {
+                        selected.push(SelectedSheet {
+                            path: row.path.clone(),
+                            source_hash: hash.clone(),
+                            review: snap.cloned(),
+                        });
+                        total_syms += row.symbol_count;
+                        continue;
+                    }
                 } else {
                     "缺少输入版本，请重新识别、预检".to_owned()
                 };
@@ -347,12 +524,10 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                     dup_sheets.len(),
                     dup_sheets.join("、")
                 )
+            } else if total == 0 || !exclusions.is_empty() {
+                "未通过预检的图纸请逐项核对".to_owned()
             } else {
-                if total == 0 || !exclusions.is_empty() {
-                    "未通过预检的图纸请逐项核对".to_owned()
-                } else {
-                    format!("全部 {total} 张图纸 0 重号冲突，位号唯一性检查通过")
-                }
+                format!("全部 {total} 张图纸 0 重号冲突，位号唯一性检查通过")
             };
             PreflightState {
                 scope_desc: format!("当前范围：批量转换 {total} 张图纸（批量导出）"),
@@ -392,8 +567,15 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
         modal.error = Some(
             modal
                 .invalid_options()
-                .unwrap_or("当前范围未通过预检，请先处理异常图纸。")
-                .to_owned(),
+                .map(str::to_owned)
+                .or_else(|| pf.exclusions.first().cloned())
+                .unwrap_or_else(|| {
+                    if !pf.strict_ok {
+                        pf.strict_detail.clone()
+                    } else {
+                        "当前范围未通过预检，请先处理异常图纸。".to_owned()
+                    }
+                }),
         );
         return Task::none();
     }
@@ -421,8 +603,21 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
                 .flatten()
                 .zip(tab.current_path.as_ref())
                 .map(|(hash, p)| (p.clone(), hash.to_owned()));
-            let doc = original.is_none().then(|| tab.scene.document.clone());
-            let authored = source == Some(None) || has_author_data(&tab.scene.document);
+            let doc = app
+                .pid_shell
+                .export_modal
+                .reviewed
+                .values()
+                .next()
+                .and_then(|snap| snap.doc.clone());
+            let input_path = tab.current_path.clone();
+            let expected = input_path
+                .as_ref()
+                .and_then(|p| bc.source_versions.get(p))
+                .cloned();
+            let edited = tab.dirty;
+            let authored = source == Some(None)
+                || crate::io::pid_convert::promote::is_reviewed(&tab.scene.document);
             let stem = original
                 .as_ref()
                 .and_then(|(path, _)| path.file_stem()?.to_str().map(str::to_owned))
@@ -445,20 +640,50 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
                         if let Some((path, hash)) = original {
                             let (doc, hash) = batch_convert::load_version(&path, Some(&hash))?;
                             let mut result = run_single_export(
-                                doc, &stem, &out_dir, &opts, false, write_xml, verify_ab,
+                                doc,
+                                &stem,
+                                &out_dir,
+                                &opts,
+                                false,
+                                write_xml,
+                                verify_ab,
+                                Some(crate::io::pid_convert::SourceGuard {
+                                    path: &path,
+                                    sha256: &hash,
+                                }),
                             )?;
                             result.inputs.push((path, hash));
                             Ok(result)
                         } else {
-                            run_single_export(
-                                doc.ok_or("图纸已关闭")?,
+                            let doc = doc.ok_or("图纸已关闭")?;
+                            if let (Some(path), Some(hash)) = (&input_path, &expected) {
+                                if crate::io::recovery::sha256_file(path)? != *hash {
+                                    return Err("源图纸已换版，请重新识别、预检。".into());
+                                }
+                            }
+                            let digest = review_digest(&doc)?;
+                            let mut result = run_single_export(
+                                (*doc).clone(),
                                 &stem,
                                 &out_dir,
                                 &opts,
                                 authored,
                                 write_xml,
                                 verify_ab,
-                            )
+                                input_path.as_deref().zip(expected.as_deref()).map(
+                                    |(path, sha256)| crate::io::pid_convert::SourceGuard {
+                                        path,
+                                        sha256,
+                                    },
+                                ),
+                            )?;
+                            result
+                                .inputs
+                                .push((input_path.unwrap_or_else(|| PathBuf::from(&stem)), digest));
+                            if edited {
+                                result.notes.push("本次使用未保存的核对快照".into());
+                            }
+                            Ok(result)
                         }
                     }))
                     .unwrap_or_else(|_| Err("单图导出异常，未完成交付。".to_owned()))
@@ -490,6 +715,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::Close => {
             if !app.pid_shell.export_modal.running {
                 app.pid_shell.export_modal.open = false;
+                app.pid_shell.export_modal.reviewed.clear();
             }
             Task::none()
         }
@@ -565,6 +791,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::LocateDuplicate => {
+            app.pid_shell.export_modal.reviewed.clear();
             let scope = app.pid_shell.export_modal.scope.clone();
             app.pid_shell.export_modal.open = false;
             match scope {
@@ -674,12 +901,6 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn has_author_data(doc: &document::Document) -> bool {
-    doc.model_space_entities()
-        .any(|e| PidAuthor::load(doc, e.common().handle).is_some())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 impl ExportSummary {
     fn record(&mut self, receipt: crate::io::pid_convert::SheetReceipt) {
         let report = receipt.report;
@@ -702,6 +923,7 @@ impl ExportSummary {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn run_single_export(
     mut doc: document::Document,
     stem: &str,
@@ -710,6 +932,7 @@ fn run_single_export(
     authored: bool,
     write_xml: bool,
     verify_ab: bool,
+    source: Option<crate::io::pid_convert::SourceGuard<'_>>,
 ) -> Result<ExportSummary, String> {
     let started = Instant::now();
     if authored {
@@ -725,6 +948,7 @@ fn run_single_export(
         write_xml,
         verify_ab,
         &mut checks,
+        source,
     );
     let mut summary = ExportSummary {
         out_dir: out_dir.to_string_lossy().into_owned(),
@@ -741,14 +965,14 @@ fn run_single_export(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_batch_export(
-    selected: &[(PathBuf, String)],
+    selected: &[SelectedSheet],
     out_dir: &Path,
     opts: &ConvertOptions,
     write_xml: bool,
     verify_ab: bool,
 ) -> Result<ExportSummary, String> {
     let started = Instant::now();
-    let files: Vec<_> = selected.iter().map(|(path, _)| path.clone()).collect();
+    let files: Vec<_> = selected.iter().map(|sheet| sheet.path.clone()).collect();
     let mut summary = ExportSummary {
         out_dir: out_dir.to_string_lossy().into_owned(),
         ..Default::default()
@@ -761,11 +985,11 @@ fn run_batch_export(
         summary.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(summary);
     }
-    for (idx, (path, hash)) in selected.iter().enumerate() {
+    for (idx, sheet) in selected.iter().enumerate() {
+        let path = &sheet.path;
         let mut checks = SheetChecks::default();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            batch_convert::load_version(path, Some(hash)).and_then(|(mut doc, _)| {
-                let authored = has_author_data(&doc);
+            sheet.resolve().and_then(|(mut doc, authored, digest)| {
                 if authored {
                     crate::pid::propagate::gate_save(&doc).map_err(|e| e.to_string())?;
                     let _ = crate::io::pid_convert::sync_author_after_edit(&mut doc);
@@ -783,15 +1007,33 @@ fn run_batch_export(
                     write_xml,
                     verify_ab,
                     &mut checks,
+                    Some(crate::io::pid_convert::SourceGuard {
+                        path,
+                        sha256: &sheet.source_hash,
+                    }),
                 )
+                .map(|receipt| (receipt, digest))
             })
         }))
         .unwrap_or_else(|_| Err("图纸导出异常，未完成交付。".to_owned()));
         summary.checks.push((path.display().to_string(), checks));
         match result {
-            Ok(receipt) => {
+            Ok((receipt, digest)) => {
                 summary.record(receipt);
-                summary.inputs.push((path.clone(), hash.clone()));
+                if let Some(snapshot) = sheet.review.as_ref().filter(|v| v.doc.is_some()) {
+                    let state = if snapshot.stamp.dirty {
+                        "未保存"
+                    } else {
+                        "已保存"
+                    };
+                    summary.notes.push(format!(
+                        "{} · 核对快照（{state}）· 版本 {} · 源文件 SHA-256 {}",
+                        path.display(),
+                        snapshot.stamp.revision,
+                        sheet.source_hash
+                    ));
+                }
+                summary.inputs.push((path.clone(), digest));
             }
             Err(err) => {
                 summary.failure = Some(format!("{} 导出失败 · {err}", path.display()));
@@ -1057,6 +1299,24 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     ]
     .spacing(10);
 
+    for snap in modal
+        .reviewed
+        .values()
+        .filter(|v| v.doc.is_some() && v.stamp.dirty)
+    {
+        let name = snap
+            .stamp
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .unwrap_or_default()
+            .to_string_lossy();
+        body = body.push(
+            text(format!("{name} · 使用未保存的核对快照，源文件保持不变"))
+                .size(12)
+                .color(ColorToken::Amber.color(theme)),
+        );
+    }
     if !pf.exclusions.is_empty() {
         body = body.push(
             text(format!(

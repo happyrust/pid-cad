@@ -283,6 +283,29 @@ pub fn accept_author_handles(doc: &mut Document, handles: &[Handle]) -> usize {
     count
 }
 
+// The absence of author records is ambiguous after the final candidate is
+// rejected. Persist that decision with the drawing, including across Save As.
+const REVIEWED_KEY: &str = "PID_REVIEWED";
+
+pub(crate) fn mark_reviewed(doc: &mut Document) {
+    let owner = doc.header.model_space_block_handle;
+    doc.ensure_xrecord(owner, REVIEWED_KEY);
+    if let Some(record) = doc.xrecord_mut(owner, REVIEWED_KEY) {
+        record.entries = vec![document::objects::XRecordEntry::string(
+            1,
+            "reviewed=1".to_owned(),
+        )];
+    }
+}
+
+pub(crate) fn is_reviewed(doc: &Document) -> bool {
+    doc.xrecord(doc.header.model_space_block_handle, REVIEWED_KEY)
+        .is_some()
+        || doc
+            .model_space_entities()
+            .any(|e| PidAuthor::load(doc, e.common().handle).is_some())
+}
+
 /// Remove `PID_AUTHOR` from `handles` and prune any topology bindings referencing them (`L3-7` REJECT).
 pub fn reject_author_handles(doc: &mut Document, handles: &[Handle]) -> (usize, AuthorSyncReport) {
     let owners = resolve_owning_author_handles(doc, handles);

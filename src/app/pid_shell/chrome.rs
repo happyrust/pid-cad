@@ -366,7 +366,11 @@ fn conversion_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndi
         }
     }
     if screen == PidScreen::BatchConvert && !app.pid_shell.batch_convert.results.is_empty() {
-        let failed = app.pid_shell.batch_convert.results.iter()
+        let failed = app
+            .pid_shell
+            .batch_convert
+            .results
+            .iter()
             .filter(|row| row.error.is_some() || (!row.strict_ok && row.duplicate_count == 0))
             .count();
         if failed > 0 {
@@ -381,7 +385,7 @@ fn conversion_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndi
             .batch_convert
             .results
             .iter()
-            .filter(|r| r.duplicate_count > 0)
+            .filter(|r| super::batch_convert::review_duplicates(app, r) > 0)
             .count();
         let rev_sheets: usize = app
             .pid_shell

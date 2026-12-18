@@ -166,6 +166,7 @@ pub struct State {
     pub checkpoint: Option<fn(&str)>,
     run: Option<Arc<BatchRun>>,
     pub source_versions: BTreeMap<PathBuf, String>,
+    pub(super) generation: u64,
     auto_reviews: BTreeMap<u64, AutoReview>,
     pub status_error: Option<String>,
     pub results: Vec<BatchSheetRow>,
@@ -199,6 +200,7 @@ impl Default for State {
             checkpoint: None,
             run: None,
             source_versions: BTreeMap::new(),
+            generation: 0,
             auto_reviews: BTreeMap::new(),
             status_error: None,
             results: Vec::new(),
@@ -345,8 +347,7 @@ pub(crate) fn promote_for_review(app: &mut OpenCADStudio) {
     let Some(tab) = app.tabs.get(i).filter(|tab| !tab.is_start) else {
         return;
     };
-    if crate::io::pid_convert::summarize_author_review(&tab.scene.document).total_authored_symbols
-        != 0
+    if crate::io::pid_convert::promote::is_reviewed(&tab.scene.document)
         || app
             .pid_shell
             .batch_convert
@@ -766,6 +767,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 }
                 let bc = &mut app.pid_shell.batch_convert;
                 bc.running = true;
+                bc.generation = bc.generation.wrapping_add(1);
                 bc.cancelled = false;
                 bc.outcomes.clear();
                 bc.status_error = None;
@@ -1187,14 +1189,28 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
             recognized_lines.push(clean);
         }
     }
-    let duplicate_count: usize = tag_counts
+    let mut duplicate_count: usize = tag_counts
         .into_values()
         .filter(|&c| c > 1)
         .map(|c| c - 1)
         .sum();
 
     run.check("conversion")?;
-    let (bundle, report) = convert_document_to_publish(&doc, &stem, opts)?;
+    let (bundle, report) = if crate::io::pid_convert::promote::is_reviewed(&doc) {
+        let mut reviewed = doc.clone();
+        duplicate_count =
+            crate::io::pid_convert::sync_author_after_edit(&mut reviewed).duplicated_tags;
+        // Recognition generates XML only, even with a seed in the queue.
+        let xml = ConvertOptions {
+            seed_pid_path: None,
+            seed_pid_bytes: None,
+            ..opts.clone()
+        };
+        let dual = crate::io::pid_convert::save_author_document_to_dual(&reviewed, &stem, &xml)?;
+        (dual.publish, dual.report)
+    } else {
+        convert_document_to_publish(&doc, &stem, opts)?
+    };
     run.check("conversion")?;
     if let Some(dir) = &run.out_dir {
         if duplicate_count > 0 {
@@ -2186,14 +2202,44 @@ fn workflow_stepper<'a>(
     .into()
 }
 
+/// An edited review may have fixed a duplicate or introduced one since recognition.
+pub(super) fn review_duplicates(app: &OpenCADStudio, row: &BatchSheetRow) -> usize {
+    if let Some(i) = export_modal::matching_tab(app, &row.path) {
+        let t = &app.tabs[i];
+        if !matches!(review_source(app, i), Some(Some(_)))
+            && (review_source(app, i) == Some(None)
+                || crate::io::pid_convert::promote::is_reviewed(&t.scene.document))
+        {
+            return crate::io::pid_convert::summarize_author_review(&t.scene.document)
+                .duplicated_tags
+                .max(usize::from(
+                    crate::pid::propagate::gate_save(&t.scene.document).is_err(),
+                ));
+        }
+    }
+    row.duplicate_count
+}
+
 fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
     let bc = &app.pid_shell.batch_convert;
 
     let total = bc.results.len();
-    let exportable_count = bc.results.iter().filter(|r| r.is_exportable()).count();
+    let duplicates: Vec<_> = bc
+        .results
+        .iter()
+        .map(|r| review_duplicates(app, r))
+        .collect();
+    let exportable = |i: usize| {
+        let r = &bc.results[i];
+        r.strict_ok
+            && r.error.is_none()
+            && duplicates[i] == 0
+            && bc.source_versions.contains_key(&r.path)
+    };
+    let exportable_count = (0..bc.results.len()).filter(|&i| exportable(i)).count();
     let review_count = bc.results.iter().filter(|r| r.needs_review()).count();
-    let dup_count = bc.results.iter().filter(|r| r.duplicate_count > 0).count();
+    let dup_count = duplicates.iter().filter(|&&n| n > 0).count();
     let fallback_sheets = bc.results.iter().filter(|r| r.fallback_count > 0).count();
     let total_syms: usize = bc.results.iter().map(|r| r.symbol_count).sum();
     let dxf_n = bc.results.iter().filter(|r| r.format_tag == "DXF").count();
@@ -2381,12 +2427,12 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .results
         .iter()
         .enumerate()
-        .filter(|(_, r)| match bc.facet {
+        .filter(|(i, r)| match bc.facet {
             BatchFacet::All => true,
             BatchFacet::NeedsReview => r.needs_review(),
             BatchFacet::HasFallback => r.fallback_count > 0,
-            BatchFacet::HasDuplicate => r.duplicate_count > 0,
-            BatchFacet::Exportable => r.is_exportable(),
+            BatchFacet::HasDuplicate => duplicates[*i] > 0,
+            BatchFacet::Exportable => exportable(*i),
         })
         .filter(|(_, r)| {
             q.is_empty()
@@ -2456,12 +2502,20 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::DangerSoft,
                 false,
             )
-        } else if r.duplicate_count > 0 {
+        } else if duplicates[*orig_idx] > 0 {
             badge(
                 theme,
-                format!("重号阻断 · {}", r.duplicate_count),
+                format!("重号阻断 · {}", duplicates[*orig_idx]),
                 ColorToken::Danger,
                 ColorToken::DangerSoft,
+                false,
+            )
+        } else if !exportable(*orig_idx) {
+            badge(
+                theme,
+                "请重新识别",
+                ColorToken::Amber,
+                ColorToken::AmberSoft,
                 false,
             )
         } else if r.needs_review() {

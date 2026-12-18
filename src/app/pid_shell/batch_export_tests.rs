@@ -279,6 +279,7 @@ fn s05b_selection_and_receipt_match_mixed_failed_and_empty_queues() {
     for n in 0..=1 {
         if n == 1 {
             recognize(&mut app, &[dir.0.join("missing.dxf")]);
+            open_xml(&mut app, ExportScope::Batch, &out);
         }
         let pf = export_modal::compute_preflight(&app);
         assert_eq!(pf.valid_batch_count, 0);
@@ -289,6 +290,7 @@ fn s05b_selection_and_receipt_match_mixed_failed_and_empty_queues() {
     }
     let good = dir.drawing("good");
     recognize(&mut app, &[good.clone(), dir.0.join("missing.dxf")]);
+    open_xml(&mut app, ExportScope::Batch, &out);
     let pf = export_modal::compute_preflight(&app);
     assert!(!pf.can_export && pf.can_export_valid_only, "{pf:?}");
     assert_eq!(pf.valid_batch_count, 1);
@@ -434,4 +436,401 @@ fn mid_batch_failure_reports_published_failed_and_remaining_sheets() {
         app.pid_shell.batch_convert.recent_batches[0].files,
         files[..1]
     );
+}
+
+#[test]
+fn s03_unedited_promotion_rejection_and_batch_input_version_are_distinct() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let dir = Scratch::new();
+    let path = dir.drawing("source");
+    let i = review_first(&mut app, &path);
+    assert!(matches!(
+        batch_convert::review_source(&app, i),
+        Some(Some(_))
+    ));
+    assert!(!batch_convert::has_unsaved_edits(&app, &path));
+    let out = dir.0.join("single");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("source.pid"), b"old").unwrap();
+    fs::write(out.join("source.pidplot.pdf"), b"old").unwrap();
+    open_xml(&mut app, ExportScope::SingleTab(i), &out);
+    export(&mut app, Export::StartExport);
+    let result = app.pid_shell.export_modal.result.as_ref().unwrap();
+    assert_eq!(
+        (
+            result.files_written,
+            result.strict_checks,
+            result.plot_checks
+        ),
+        (3, 1, 0)
+    );
+    assert!(!result.a_b_verified);
+    assert_eq!(result.inputs[0].0, path);
+    let _ = export_modal::update(&mut app, Export::Close);
+    let doc = &app.tabs[i].scene.document;
+    let handle = doc
+        .model_space_entities()
+        .find_map(|e| PidAuthor::load(doc, e.common().handle).map(|_| e.common().handle))
+        .expect("one promoted valve");
+    let _ = review::update(&mut app, review::Message::SelectQueueItem(handle));
+    let _ = review::update(&mut app, review::Message::RejectSelected);
+    assert_eq!(batch_convert::review_source(&app, i), Some(None));
+    assert!(batch_convert::has_unsaved_edits(&app, &path));
+    let batch = dir.0.join("batch");
+    app.finish_pending_history(i);
+    open_xml(&mut app, ExportScope::Batch, &batch);
+    let pf = export_modal::compute_preflight(&app);
+    assert!(pf.can_export, "{pf:?}");
+    let original = fs::read(&path).unwrap();
+    export(&mut app, Export::StartExport);
+    let modal = &app.pid_shell.export_modal;
+    assert!(modal.error.is_none(), "{:?}", modal.error);
+    let result = modal.result.as_ref().unwrap();
+    assert!(result.notes.iter().any(|s| s.contains("未保存")));
+    assert_eq!(result.items_written, 0);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let _ = export_modal::update(&mut app, Export::Close);
+    app.save_tab_synchronously_protected_as(
+        i,
+        path.clone(),
+        document::DxfVersion::AC1032,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(!app.tabs[i].dirty);
+    let id = app.tabs[i].id;
+    let task = app.update(AppMessage::TabClose(id));
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.tabs.iter().any(|tab| tab.id == id));
+    let i = review_first(&mut app, &path);
+    assert!(crate::io::pid_convert::promote::is_reviewed(
+        &app.tabs[i].scene.document
+    ));
+    assert!(review::collect_queue(&app.tabs[i].scene.document).is_empty());
+    open_xml(&mut app, ExportScope::Batch, &dir.0.join("reopened"));
+    export(&mut app, Export::StartExport);
+    let m = &app.pid_shell.export_modal;
+    assert!(m.error.is_none(), "{:?}", m.error);
+    assert_eq!(m.result.as_ref().unwrap().items_written, 0);
+}
+
+fn edit_tag(app: &mut OpenCADStudio, i: usize, name: &str) {
+    let handle = review::collect_queue(&app.tabs[i].scene.document)[0].handle;
+    for msg in [
+        review::Message::SelectQueueItem(handle),
+        review::Message::FieldInput {
+            handle,
+            field: "pid_tag".into(),
+            text: name.into(),
+        },
+        review::Message::FieldSubmit,
+    ] {
+        let task = app.update(AppMessage::PidShell(Message::Review(msg)));
+        app.drive_headless_task(task).unwrap();
+    }
+    app.finish_pending_history(i);
+    assert_eq!(
+        PidAuthor::load(&app.tabs[i].scene.document, handle)
+            .unwrap()
+            .tag,
+        name
+    );
+}
+
+#[test]
+fn reviewed_unsaved_tag_matches_single_batch_and_saved_reopen() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let file = dir.drawing("reviewed");
+    let original = fs::read(&file).unwrap();
+    let i = review_first(&mut app, &file);
+    edit_tag(&mut app, i, "BV0201599A");
+    let stale = dir.0.join("stale");
+    open_xml(&mut app, ExportScope::Batch, &stale);
+    edit_tag(&mut app, i, "BV0201598A");
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    export(&mut app, Export::StartExport);
+    assert!(!stale.exists());
+    for (scope, folder) in [
+        (ExportScope::Batch, "batch"),
+        (ExportScope::SingleTab(i), "single"),
+    ] {
+        let out = dir.0.join(folder);
+        open_xml(&mut app, scope, &out);
+        let pf = export_modal::compute_preflight(&app);
+        assert!(pf.can_export, "{pf:?}");
+        export(&mut app, Export::StartExport);
+        let m = &app.pid_shell.export_modal;
+        assert!(m.error.is_none(), "{:?}", m.error);
+        let result = m.result.as_ref().unwrap();
+        assert!(result.notes.iter().any(|n| n.contains("未保存")));
+        assert_eq!(result.inputs[0].1.len(), 64);
+        assert_ne!(
+            result.inputs[0].1,
+            crate::io::recovery::sha256_file(&file).unwrap()
+        );
+        let xml = result
+            .artifacts
+            .iter()
+            .find(|(p, _)| p.to_string_lossy().ends_with("_Data.xml"))
+            .unwrap();
+        let bytes = fs::read(&xml.0).unwrap();
+        let xml = String::from_utf8_lossy(&bytes);
+        assert!(xml.contains("BV0201598A"), "missing edited tag");
+        assert!(!xml.contains("BV0201501A"));
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(app.tabs[i].dirty);
+        let _ = export_modal::update(&mut app, Export::Close);
+    }
+    app.save_tab_synchronously_protected_as(
+        i,
+        file.clone(),
+        document::DxfVersion::AC1032,
+        true,
+        false,
+    )
+    .unwrap();
+    let id = app.tabs[i].id;
+    let task = app.update(AppMessage::TabClose(id));
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.tabs.iter().any(|tab| tab.id == id));
+    let i = review_first(&mut app, &file);
+    assert_ne!(id, app.tabs[i].id);
+    let out = dir.0.join("reopened");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    export(&mut app, Export::StartExport);
+    let m = &app.pid_shell.export_modal;
+    assert!(m.error.is_none(), "{:?}", m.error);
+    assert!(
+        String::from_utf8_lossy(&fs::read(out.join("reviewed_Data.xml")).unwrap())
+            .contains("BV0201598A")
+    );
+}
+
+#[test]
+fn replaced_source_same_size_and_reused_modal_must_recheck() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let file = dir.drawing("replaced");
+    recognize(&mut app, std::slice::from_ref(&file));
+    let out = dir.0.join("out");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    let mut bytes = fs::read(&file).unwrap();
+    let n = bytes.len() / 2;
+    bytes[n] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    export(&mut app, Export::StartExport);
+    assert!(app
+        .pid_shell
+        .export_modal
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("换版")));
+    assert!(!out.exists());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn public_drawing_exercises_batch_on_real_dxf_and_dwg() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let files = ["dxf", "dwg"].map(|ext| {
+        let path = dir.0.join(format!("fixture-{ext}.{ext}"));
+        fs::copy(
+            format!("tests/fixtures/plot/page-setups-metric.{ext}"),
+            &path,
+        )
+        .unwrap();
+        path
+    });
+    recognize(&mut app, &files);
+    let out = dir.0.join("fixtures");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    let pf = export_modal::compute_preflight(&app);
+    assert!(pf.can_export, "{pf:?}");
+    export(&mut app, Export::StartExport);
+    let m = &app.pid_shell.export_modal;
+    assert!(m.error.is_none(), "{:?}", m.error);
+    let result = m.result.as_ref().unwrap();
+    assert_eq!(result.files_written, 6);
+    assert_eq!(result.strict_checks, 2);
+    for (path, hash) in result.artifacts.iter().chain(&result.inputs) {
+        assert_eq!(&crate::io::recovery::sha256_file(path).unwrap(), hash);
+        println!("{} {hash}", path.file_name().unwrap().to_string_lossy());
+    }
+}
+
+#[test]
+fn source_guard_rechecks_after_staging_and_preserves_occupied_files() {
+    use crate::io::pid_convert::{
+        export_selected_document, ConvertOptions, SheetChecks, SourceGuard,
+    };
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("changed");
+    let hash = crate::io::recovery::sha256_file(&path).unwrap();
+    let doc = crate::io::load_file(&path).unwrap();
+    let out = dir.0.join("staged");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("keep.txt"), b"untouched").unwrap();
+    fs::write(&path, b"other revision").unwrap();
+    let mut checks = SheetChecks::default();
+    let err = export_selected_document(
+        &doc,
+        "changed",
+        &out,
+        &ConvertOptions::default(),
+        false,
+        true,
+        false,
+        &mut checks,
+        Some(SourceGuard {
+            path: &path,
+            sha256: &hash,
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("换版"), "{err}");
+    assert_eq!(
+        checks.strict_vendor,
+        crate::io::pid_convert::CheckOutcome::Passed
+    );
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(fs::read(out.join("keep.txt")).unwrap(), b"untouched");
+    assert_eq!(fs::read(&path).unwrap(), b"other revision");
+}
+
+#[test]
+fn accepted_review_is_frozen_and_closing_the_tab_invalidates_preflight() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let file = dir.drawing("accepted");
+    let i = review_first(&mut app, &file);
+    let h = review::collect_queue(&app.tabs[i].scene.document)[0].handle;
+    for msg in [
+        review::Message::SelectQueueItem(h),
+        review::Message::AcceptSelected,
+    ] {
+        let t = app.update(AppMessage::PidShell(Message::Review(msg)));
+        app.drive_headless_task(t).unwrap();
+    }
+    app.finish_pending_history(i);
+    assert_eq!(
+        PidAuthor::load(&app.tabs[i].scene.document, h)
+            .unwrap()
+            .tag_source,
+        "manual"
+    );
+    let out = dir.0.join("accepted-out");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    export(&mut app, Export::StartExport);
+    let m = &app.pid_shell.export_modal;
+    assert!(m.error.is_none(), "{:?}", m.error);
+    assert!(m
+        .result
+        .as_ref()
+        .unwrap()
+        .notes
+        .iter()
+        .any(|n| n.contains("未保存")));
+    assert!(
+        String::from_utf8_lossy(&fs::read(out.join("accepted_Data.xml")).unwrap())
+            .contains("BV0201501A")
+    );
+    let _ = export_modal::update(&mut app, Export::Close);
+    app.save_tab_synchronously_protected_as(
+        i,
+        file.clone(),
+        document::DxfVersion::AC1032,
+        true,
+        false,
+    )
+    .unwrap();
+    recognize(&mut app, std::slice::from_ref(&file));
+    let dest = dir.0.join("must-not-write");
+    open_xml(&mut app, ExportScope::Batch, &dest);
+    let id = app.tabs[i].id;
+    let task = app.update(AppMessage::TabClose(id));
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.tabs.iter().any(|t| t.id == id));
+    export(&mut app, Export::StartExport);
+    let m = &app.pid_shell.export_modal;
+    assert!(m.error.as_ref().is_some_and(|err| err.contains("重新预检")));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn partial_export_delivers_exactly_one_verified_five_file_set() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let source = dir.drawing("good");
+    let bad = dir.0.join("broken.dwg");
+    fs::write(&bad, b"broken drawing").unwrap();
+    let seed = dir.0.join("seed.pid");
+    fs::write(
+        &seed,
+        crate::io::pid_convert::export::tests::build_synthetic_seed_pid_bytes(),
+    )
+    .unwrap();
+    recognize(&mut app, &[source.clone(), bad]);
+    let out = dir.0.join("deliver");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    let modal = &mut app.pid_shell.export_modal;
+    modal.write_pid = true;
+    modal.write_pdf = true;
+    modal.verify_ab = true;
+    modal.seed_path = seed.to_string_lossy().into_owned();
+    let pf = export_modal::compute_preflight(&app);
+    assert!(
+        !pf.can_export && pf.can_export_valid_only && pf.valid_batch_count == 1,
+        "{pf:?}"
+    );
+    for _ in 0..2 {
+        assert!(says(&app, "仅导出已通过的 1 张图纸"));
+        render_once(&app);
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    }
+    export(&mut app, Export::StartExportValidOnly);
+    let modal = &app.pid_shell.export_modal;
+    assert!(modal.error.is_none(), "{:?}", modal.error);
+    let summary = modal.result.as_ref().unwrap();
+    assert_eq!(summary.files_written, 5);
+    assert_eq!(
+        (
+            summary.pid_files,
+            summary.pdf_files,
+            summary.strict_checks,
+            summary.plot_checks
+        ),
+        (1, 1, 1, 1)
+    );
+    assert!(summary.a_b_verified && summary.strict_vendor_ok);
+    assert_eq!(summary.inputs.len(), 1);
+    assert_eq!(summary.inputs[0].0, source);
+    assert_eq!(summary.artifacts.len(), 5);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 5);
+    for suffix in [
+        "_Data.xml",
+        "_Meta.xml",
+        "_Coverage.json",
+        ".pid",
+        ".pidplot.pdf",
+    ] {
+        let p = out.join(format!("good{suffix}"));
+        let hash = crate::io::recovery::sha256_file(&p).unwrap();
+        assert!(summary.artifacts.contains(&(p, hash.clone())));
+        println!("five-file-set {suffix} {hash}");
+    }
+    assert_eq!(
+        app.pid_shell.batch_convert.recent_batches[0].files,
+        [source]
+    );
+    assert!(summary.notes.iter().any(|s| s.contains("broken.dwg")));
 }

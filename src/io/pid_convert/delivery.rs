@@ -223,6 +223,22 @@ fn write_xml_pair(stage: &Stage, stem: &str, bundle: &ExportBundle) -> Result<()
     stage.write(&format!("{stem}_Meta.xml"), &bundle.meta_xml)
 }
 
+/// Check the actual source once more after conversion and verification.
+/// This guard also covers a reviewed in-memory copy of a disk drawing.
+pub(crate) struct SourceGuard<'a> {
+    pub path: &'a Path,
+    pub sha256: &'a str,
+}
+
+impl SourceGuard<'_> {
+    fn check(&self) -> Result<(), String> {
+        if crate::io::recovery::sha256_file(self.path)? != self.sha256 {
+            return Err("发布前源图纸已换版，请重新识别、预检。".into());
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn export_selected_document(
     doc: &Document,
@@ -233,6 +249,7 @@ pub fn export_selected_document(
     write_xml: bool,
     verify_ab: bool,
     checks: &mut SheetChecks,
+    source: Option<SourceGuard<'_>>,
 ) -> Result<SheetReceipt, String> {
     *checks = SheetChecks::default();
     check_stem(stem)?;
@@ -244,10 +261,13 @@ pub fn export_selected_document(
     } else {
         convert_document_to_dual(doc, stem, opts)?
     };
-    publish_sheet(dual, stem, out_dir, opts, write_xml, verify_ab, checks)
+    publish_sheet(
+        dual, stem, out_dir, opts, write_xml, verify_ab, checks, source,
+    )
 }
 
-pub(super) fn publish_sheet(
+#[allow(clippy::too_many_arguments)]
+fn publish_sheet(
     mut dual: DualConvertBundle,
     stem: &str,
     out_dir: &Path,
@@ -255,6 +275,7 @@ pub(super) fn publish_sheet(
     write_xml: bool,
     verify_ab: bool,
     checks: &mut SheetChecks,
+    source: Option<SourceGuard<'_>>,
 ) -> Result<SheetReceipt, String> {
     *checks = SheetChecks::default();
     check_stem(stem)?;
@@ -308,6 +329,9 @@ pub(super) fn publish_sheet(
         let bytes =
             fs::read(stage.0.join(name)).map_err(|e| format!("读取暂存文件 {name} 失败：{e}"))?;
         sha256.push(format!("{:x}", Sha256::digest(&bytes)));
+    }
+    if let Some(source) = source {
+        source.check()?;
     }
     stage.publish(&files)?;
     Ok(SheetReceipt {
