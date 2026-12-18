@@ -8,7 +8,7 @@ from subprocess import SubprocessError
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
-from catalog import bounded, digest, inventory, library_bytes, norm
+from catalog import bounded, digest, inventory, library_bytes, norm, review_draft
 from native import OPTIONS, decode_view, encode
 from port_review import draft
 
@@ -53,9 +53,7 @@ def templates(report):
     reviews = []
     decisions = []
     for r in report["rows"]:
-        reviews.append(dict(path=r["path"], sha256=r["sha256"], role=r["role_hint"],
-                            label=r["label"], category=r["category"], reason=None,
-                            requires_connection=None, disposition="pending", evidence={}))
+        reviews.append(review_draft(r))
         key = r["family"]
         if key:
             for angle, size in OPTIONS[key]:

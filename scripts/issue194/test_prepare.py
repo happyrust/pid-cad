@@ -47,3 +47,19 @@ def test_duplicate_paths_block_review():
 def test_drafts_do_not_overwrite_existing_results(tmp_path):
     with pytest.raises(FileExistsError):
         prepare(tmp_path / "missing", None, tmp_path)
+
+
+def test_untouched_drafts_stay_pending_during_a_partial_review():
+    from catalog import reconcile
+    report, _ = inspect_all(archive({"Design/Note.sym": "note", "Misc/U.sym": "unresolved"}), None, decode)
+    report["summary"]["target_archive"] = True
+    reviews, _ = templates(report)
+    reviews["rows"][0].update(reason="checked", label="文字注释", requires_connection=False,
+                              disposition="available", evidence={"graphic": "g", "placed": "p"})
+    summary = reconcile(report, reviews)["summary"]
+    assert (summary["available"], summary["pending"], summary["connected"]) == (1, 1, 0)
+    for key, value in [("sha256", "other"), ("label", "invented"), ("evidence", {"connected": "p"})]:
+        bad = json.loads(json.dumps(reviews))
+        bad["rows"][1][key] = value
+        with pytest.raises(ValueError):
+            reconcile(report, bad)

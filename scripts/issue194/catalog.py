@@ -131,6 +131,12 @@ def inventory(raw):
     return dict(archive_sha256=digest(raw), summary=summary, rows=rows, index_only=missing)
 
 
+def review_draft(row):
+    return dict(path=row["path"], sha256=row["sha256"], role=row["role_hint"],
+                label=row["label"], category=row["category"], reason=None,
+                requires_connection=None, disposition="pending", evidence={})
+
+
 def reconcile(report, reviews):
     """Join private, per-source decisions without granting permissions to CAD."""
     if not report["summary"]["target_archive"]:
@@ -146,7 +152,7 @@ def reconcile(report, reviews):
     counts = Counter()
     for row in report["rows"]:
         review = decisions.pop(row["path"], None)
-        if review is None:
+        if review is None or review == review_draft(row):
             counts["pending"] += 1
             continue
         role = review["role"]
