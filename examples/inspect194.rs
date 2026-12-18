@@ -41,7 +41,16 @@ fn inspect() {
                     })
                     .collect();
                 strokes.insert(i.block_name.clone(), shape);
-                json!({"block":i.block_name,"at":[i.insert_point.x,i.insert_point.y,i.insert_point.z],"angle":i.rotation,"scale":[i.x_scale(),i.y_scale()],"ports":placed_ports(&doc,i)})
+                let labels: Vec<_> = i
+                    .attributes
+                    .iter()
+                    .filter(|a| a.tag == "PID_TAG")
+                    .map(|a| {
+                        json!({"value": a.value, "angle": a.rotation,
+                                  "at": [a.insertion_point.x, a.insertion_point.y]})
+                    })
+                    .collect();
+                json!({"labels":labels,"block":i.block_name,"at":[i.insert_point.x,i.insert_point.y,i.insert_point.z],"angle":i.rotation,"scale":[i.x_scale(),i.y_scale()],"ports":placed_ports(&doc,i)})
             }
             EntityType::Line(l) => {
                 json!({"from":[l.start.x,l.start.y,l.start.z],"to":[l.end.x,l.end.y,l.end.z]})
