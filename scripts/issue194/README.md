@@ -1,68 +1,68 @@
 # #194 可选元件库复验说明 · 2026-12-18
 
-**自动拆管 #206 已通过。原生首件、扩批及整库仍待验。** 本轮未改默认 7 项、阶段一映射、模板或原生资源。验收范围见[范围调整](../../docs/handoff/issue-194/scope.md)和[首件验收卡](../../docs/handoff/issue-194/save-reopen/01-首件验收卡.md)。
+**自动拆管 #206 已通过。原生首件、扩批及整库仍待验。** 默认库仍为 7 项，阶段一映射、模板和原生资源保持原样。验收范围见[范围调整](../../docs/handoff/issue-194/scope.md)和[首件验收卡](../../docs/handoff/issue-194/save-reopen/01-首件验收卡.md)。
 
-## 本机实测
+## 已验证的行为
 
-| 检查 | 结果 | 边界 |
+| 检查 | 本地实测 | 覆盖范围 |
 |---|---|---|
-| 独立调试程序与基线 | 14 正例、44 拒绝、2 旧行为全部通过 | 三种入口、反向管段、非对称连接点、连续插入、撤销重做、交叉歧义、属性冲突 |
-| 交叉读回 | 28 份文件、72 次连接点读数一致 | ezdxf 独立读取 DXF，DWG 用新进程读取 |
-| 专项 pytest | 77 通过，0 跳过 | 清册 24、来源及启动 20、应用 33。含 5 组规格 × 正反向 × DWG/DXF |
-| Windows Vulkan 实窗 | 两个独立进程均正常退出，保存与冷开另存的两侧关系一致 | 合成件，通过面板事件激活，未使用物理鼠标 |
-| 交接副本 | 独立库 3 通过，预设拓扑的保存重开 10 条链路，140 次负控检出 | 仅用于回归，不能据此推断工程接管能力 |
-| 仓库检查 | Rust 库 8,183 通过，118 忽略，0 失败。原 Python 套件 792 通过。双 Clippy 均退出 0，仍有警告 | 格式新增差异为 0。分层 33 对、183 文件，较基线无新增，pid 尚未纳入分层 |
-| 旧库对照 | 644 条，578 条有索引，66 条未登记，另有 3 条仅在索引 | 与目标库相差 84 项。G2 读出 8 条黑色 0.13 mm 实线，宽 8.89 mm，未据此推断连接点或公称口径 |
+| 自动拆管 | 14 个正例、44 个拒绝、2 个旧行为对照全部通过 | 面板、PIDINSERT、PIDFITTING、反向管段、非对称点、连续插入、撤销重做、交叉和口径冲突 |
+| 交叉读回 | 28 份图纸、72 次端点读数一致 | DXF 另用 ezdxf 核对，DWG 由独立进程打开 |
+| 专项测试 | 119 通过，0 跳过 | 应用 37、清册 24、来源及启动 24、历史点位 23、草稿 4、路径 7 |
+| Windows Vulkan 实窗 | 五组规格分别在两个进程中保存和冷开另存，10 个进程全部正常退出 | 合成件、面板事件。重开后再插入一个阀，检查两阀三段，撤销后与首次保存一致。未使用物理鼠标 |
+| 仓库回归 | Rust 库 8,183 通过、118 忽略、0 失败。原 Python 套件 792 通过。双 Clippy 均完成，开发和测试配置分别有 709 和 1109 条警告 | 新增格式差异为 0。既有分层未包含 pid，报告 33 对向上依赖、183 个文件，较基线无新增 |
+| 非目标归档对照 | 644 条来源，643 个可绘制视图，1 个空视图。5 份输出连续两次一致 | 578 条有索引、66 条未登记，另有 3 条仅在索引。重名涉及 31 条，同内容涉及 4 条。图形、放置、接管通过数均为 0 |
 
-从 94dc34808 复现面板放置未拆段和非对称连接点误拆。交接 R2 对反向关联缺失和假重合两例误放行。新候选在提交前核对宿主、图块和管路两侧，失败时保留原图。180°、270° 在零坐标轴上连续插入曾误报偏轴，现按直角精确计算。
+在 94dc34808 基线复现面板只放块和非对称点误拆。交接版本会放过缺少反向关联和假重合。新候选写入前核对管路两侧，失败保留原图。180° 和 270° 沿坐标轴连续插入按直角精确计算。180° 反向阀的位号曾随图块倒立，修复后阀体仍为 180°，位号为 0° 且位于阀体上方。
 
-本机使用 Python 3.12.10、pytest 9.1.1、ezdxf 1.4.4 和同版 nightly Rust 1.102。调试候选 SHA-256 前缀 6d394a5e07b3，基线 7d63a17bc48a，读回器 e9187ac586be。回执索引为 windows-checked/receipt.json（8cac1c344eef）与 ui1/receipt.json（ee09c73a3f13）。回执和截图留在受控环境。调试候选编译后仅对 Rust 的 TagView 调用调整换行，后续脚本和文档独立提交。
+合成实窗读数如下。表内两点按源端序列出，单位为 mm。图形为测试用非对称轮廓，所有实例位号为 V-1001，不可作为原生端口数据。
 
-## 合成复跑
+| 用例 | 公称口径 | 端点 1 | 端点 2 | 另存读回 |
+|---|---|---|---|---|
+| G2-0 | 2″ | (39, 30) | (44, 30) | 一致 |
+| G2-270 | 3/4″ | (40, 31) | (40, 26) | 一致 |
+| G1-0 | 1/2″ | (39, 30) | (44, 30) | 一致 |
+| G1-180 | 1/2″ | (41, 30) | (36, 30) | 一致 |
+| G1-270 | 3/4″ | (40, 31) | (40, 26) | 一致 |
 
-从两个检出分别构建基线和本分支，分开 Cargo 的 target 与 build 缓存，防止同名程序错用。以下在本分支根目录执行。将 $base 设为独立 94dc34808 调试程序，$out 设为仓库外尚不存在的输出目录。使用默认调试目录时执行以下命令。
+专项与实窗回执 SHA-256 前缀分别为 d815d0b7582d 和 5c97c61b8dd8。本轮调试程序、基线、图纸读回器、原件读回器 SHA-256 前缀依次为 f90ac461c078、7d63a17bc48a、f36ad542d858、3cd00360b6af。使用 Python 3.12.10、pytest 9.1.1、ezdxf 1.4.4 和 nightly Rust。原 Python 套件的浏览器用例使用独立的 Chrome for Testing 159.0.8154.112。Rust 全量复跑使用 E 盘短临时路径，构建和日志留在 D 盘。跨盘测试把参照路径固定为 D 盘，不能用同一盘的临时目录模拟跨盘。
 
-~~~powershell
-$env:RUST_MIN_STACK='67108864'
-$env:ICED_TEST_BACKEND='tiny-skia'
-$env:PYTHONUTF8='1'
-Remove-Item Env:OCS_PID_SEED_ZIP,Env:OCS_PID_SPPID_RUNNER,Env:OCS_PID_SYMBOLS -ErrorAction SilentlyContinue
-cargo build --offline --locked --bin autopid --example inspect194 --example source194
-$exe = (Resolve-Path target/debug/autopid.exe).Path
-$read = (Resolve-Path target/debug/examples/inspect194.exe).Path
-$source = (Resolve-Path target/debug/examples/source194.exe).Path
-python scripts/issue194/verify.py --baseline $base --exe $exe --reader $read --out $out
-python scripts/issue194/window.py --exe $exe --reader $read --out "$out-window"
-~~~
+## Windows 自动复验
 
-verify.py 运行交接矩阵、交叉检查、属性保护与专项 pytest。直接运行 pytest 时应提供 QA194_EXE 和 QA194_READER，缺失会跳过应用用例。window.py 需要可用的 Windows Vulkan 桌面。它创建专用桌面、临时用户配置及合成图，用两次独立启动保存、关闭和重读。
+从两个隔离检出分别构建基线 94dc34808 和本分支的调试程序。编译前检查盘符、联接、空间和写权限。每个独立进程先把 TEMP、TMP、TMPDIR 设为同一新建非 C 盘目录，用 [IO.Path]::GetTempPath() 确认，用户配置和缓存也放在非 C 盘。显式分开两份检出的 CARGO_TARGET_DIR 和 CARGO_BUILD_BUILD_DIR，核对 cargo metadata 的实际目录。候选调试构建使用 cargo build --offline --locked --bin autopid --example inspect194 --example source194。两份构建分开存放，不写入发布出口。
 
-## 目标原件与独立候选
-
-在授权环境中指定 $archive 为目标 RefData~4~681.zip 或含它的唯一外层备份，$private 为仓库外私有目录。核实 6,129,918 字节、SHA-256 前缀 87459747a657、728 条唯一来源和目录索引。以下输出目录必须是新的。
+从独立检出的物理路径运行。启动 PowerShell 前也应在父进程将 TEMP、TMP、TMPDIR 和 PSModuleAnalysisCachePath 指向已核验的本次非 C 盘临时目录和其下的缓存文件。$base、$exe、$read 分别是独立的基线程序、候选程序和 inspect194.exe。脚本为每次验证分配 D 盘目录，隔离用户配置和缓存。依赖已安装的 Python 3.11 以上版本、pytest、ezdxf。实窗验证需要 Windows Vulkan 桌面。
 
 ~~~powershell
-python scripts/issue194/catalog.py $archive --out "$private/inventory"
-python scripts/issue194/native.py $archive --reader $source --out "$private/views"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\issue194\run-windows.ps1 -Baseline $base -Exe $exe -Reader $read -WindowsMatrix
 ~~~
 
-第二步只产生视图，未提供证据时退出 2。清册按原路径保留身份。可用 --reviews 指向一份 UTF-8 JSON，顶层含 archive_sha256、rows，每行含 path、sha256、role、category、label、reason、requires_connection、disposition、evidence。role 取 element、connector、line_style、label_template 或 annotation。disposition 取 available、preview、pending 或 inapplicable。evidence 按用途保存 graphic、placed、connected 的本地证据索引。清册报告只检查引用的一致性。审阅者仍需核对实际文件，检查待核、仅预览和不适用理由。退出 0 不能单独充当整库签收。
+输出路径见 Evidence 行。verify/receipt.json 记录程序、资源和各步骤摘要，verify/results.xml 记录用例。windows/receipt.json 记录实窗进程、图纸摘要与端点，截图在各用例的 window-0、window-1 中。省略 -WindowsMatrix 只执行专项回归。直接运行 pytest 时需显式提供 QA194_EXE 和 QA194_READER，缺失会跳过应用用例。verify.py 将此类跳过判作未通过。
 
-$approval 指向单独的本地审核文件。顶层含 archive_sha256 与 decisions 数组。每一项填写 family、path、symbol_sha256、label、category、sheet、view_sha256、unit、origin_mm、ports、span_mm、angle_deg、nominal、evidence。按原版对应视图及目录记录确认原点和两端，不能从笔画猜测。ports 按原始顺序分别填写 number、name、kind、at_mm，编号为 1 和 2，kind 为 equal，坐标与 origin_mm 共用源视图的毫米坐标系。流向留空。视图摘要来自 views.json，evidence 指向独立的复核记录。只支持实线、可表达线宽和等径直通件。先只选择 G2 的 0°、2″，实物通过后逐个验证 G2 270°、3/4″，G1 0° 和 180°、1/2″，G1 270°、3/4″。口径必须采用 ASCII 英寸引号。
+## 原件、清册与历史点位
+
+以下命令在已完成上述非 C 盘环境检查的授权终端执行。$source 指向 source194.exe，$private 是仓库外的私有目录，各输出子目录须为新路径。$archive 指向目标 RefData~4~681.zip 或含有唯一该归档的备份。目标必须为 6,129,918 字节、SHA-256 前缀 87459747a657、728 个唯一来源并含目录索引。旧版对照 G2 能读出 8 条黑色 0.13 mm 实线，图形宽 8.89 mm。这一观察不能证明端点坐标、真实端距或 2″ 公称规格。
 
 ~~~powershell
-python scripts/issue194/native.py $archive --reader $source --evidence $approval --out "$private/pilot"
-python scripts/issue194/native.py $archive --reader $source --evidence $approval --out "$private/pilot" --launch $desktop
+python -B scripts/issue194/prepare.py $archive --reader $source --out "$private/audit"
+python -B scripts/issue194/catalog.py $archive --reviews $reviews --out "$private/reconciled"
+python -B scripts/issue194/port_review.py $archive --catalog $catalogRecord --backup $backupRecord
 ~~~
 
-$desktop 应指向按仓库唯一脚本发布、已核对 version.txt 与程序摘要的目标 AutoPID。第二条命令从本机原件和审核文件重新生成候选并逐字节对比，只对启动的进程设置 OCS_PID_SYMBOLS。直接设置环境变量会跳过原件重建。摘要检查用于发现不一致，不能代替原版确认和授权。
+prepare.py 逐件解码，生成 inventory.json、views.json 和三份待填草稿。非目标包仅供对照，退出 2。图形可解码不会自动获得工程准入。
 
-## 首件实窗签收
+- 将 reviews.draft.json 另存为 $reviews。按完整路径和摘要核实名称、类别、角色、去向、理由及是否接管。role 取 element、connector、line_style、label_template、annotation，disposition 取 available、preview、pending、inapplicable。evidence 记录 graphic、placed、connected 的本地证据索引。可分批填写，原样草稿和缺行均计待验。catalog.py 带审核文件时，尚有待验项退出 3。退出 0 仍需核对实际证据与应交付用途。
+- 以 historical-ports.draft.json 为模板，独立填写 $catalogRecord 和 $backupRecord，source 依次为 catalog 和 backup。选择原版确认的页间连接符及角式止回阀，写入完整路径、摘要和证据索引。两样本共四点，每点记录 number、type、relative_mm、angle_deg。目录侧须用独立 flow_evidence 标明入口 inlet_number，备份若有入口则须相符。比较器按编号核对，角度按整圈归一化。匹配只形成回归记录，自动准入为 0。
+- 从 decisions.draft.json 复制已核定的单个规格到 $approval，保留顶层归档摘要和 decisions 数组。首件只选 G2 0°、2″。确认 sheet、view_sha256、origin_mm、span_mm、evidence 和按原顺序排列的两个 ports。number 分别为 1、2，kind 为 equal，name 唯一，at_mm 和原点使用同一源视图毫米坐标系。未知流向保留 null。历史 8 笔和 8.89 mm 图面端距须单独复核，禁止由轮廓推导连接点或以图面尺寸替代公称直径。仅支持能逐笔表达的实线及等径直通件。
 
-在明确毫米的新图创建单条水平管路，设公称 2″。从阀门分类按中英文检索并实际点击 G2 0°，在中段放置。核对实例属性、两侧连接和样式，保存到 $first 后退出。新进程重开，检查可编辑性，恢复原值并另存 $resaved。按原生资料精度指定 $precision，执行以下独立检查。
+## 原生首件实窗与 DWG 读回
 
 ~~~powershell
-python scripts/issue194/readback.py --reader $read --library "$private/pilot/palette.json" --tolerance-mm $precision $first $resaved
+python -B scripts/issue194/native.py $archive --reader $source --evidence $approval --out "$private/pilot"
+python -B scripts/issue194/native.py $archive --reader $source --evidence $approval --out "$private/pilot" --launch $desktop
+python -B scripts/issue194/readback.py --reader $read --library "$private/pilot/palette.json" --archive $archive --source-reader $source --evidence $approval --expect G2-0 --tolerance-mm $precision $first $resaved
 ~~~
 
-该命令仅核对两份独立 DWG，输出 gui_verified=false。另行留存实窗点选、进程版本、关闭重开及编辑凭据。首件和扩批各自记录，早期页间连接符和角式止回阀四个已证连接点单独复核。原件、审核文件、图纸、原版截图与机器路径均不得上传。
+$desktop 应指向经仓库唯一脚本发布且已核对 version.txt 和程序摘要的目标版本。启动前从原件与审核记录重建并比对候选，只有新进程使用 OCS_PID_SYMBOLS。用明确毫米的新图、水平管路、公称 2″，在阀门分类按中英文检索并实际点击首件。检查图形、属性与两侧连接，保存至 $first 后退出。在新进程重开，验证可编辑性，恢复原值并另存至 $resaved。$precision 使用原件实测精度。
+
+读回默认限定 G2-0，其他四组必须用 --expect 明确指定。--archive、--source-reader、--evidence 必须同时给出，省略这三项会返回 source_checked=false。读回始终标记 gui_verified=false，实窗点选、版本、进程退出和编辑须独立留证。首件通过后再扩批。原件、审核记录、图纸、原版截图及私有路径不上传。
