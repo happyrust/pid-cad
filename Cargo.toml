@@ -1,10 +1,18 @@
 [package]
 name = "OpenCADStudio"
-version = "2026.46.0"
+version = "0.1.0"
 edition = "2021"
 build = "build.rs"
-default-run = "OpenCADStudio"
+default-run = "autopid"
 autotests = false
+
+[lib]
+name = "OpenCADStudio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "autopid"
+path = "src/main.rs"
 
 [workspace]
 exclude = ["vendor"]
@@ -42,7 +50,7 @@ url = "2"
 iced = { path = "../iced", features = ["image", "svg", "advanced", "canvas", "smol", "markdown"] }
 iced_runtime = { path = "../iced/runtime" }
 iced_core = { path = "../iced/core" }
-iced_aw = { git = "https://github.com/HakanSeven12/iced_aw.git", branch = "agent/fix-iced-fonts", features = ["menu", "context_menu", "drop_down", "number_input"] }
+iced_aw = { git = "https://github.com/HakanSeven12/iced_aw.git", rev = "9bff59df71c215abe91710870634886967fc9f1c", features = ["menu", "context_menu", "drop_down", "number_input"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.33", features = ["bytemuck"] }
 rfd = "0.17"

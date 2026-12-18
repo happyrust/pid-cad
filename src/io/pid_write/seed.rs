@@ -7,6 +7,38 @@ use std::path::Path;
 
 use pid_parse::{PidPackage, SummaryPropertyValue};
 
+/// Reparse after changing streams, without letting CFB assign the wall clock
+/// to new directories or to a time field the template left unset.
+pub(super) fn refresh_seed(seed: &mut PidPackage) -> Result<(), String> {
+    use pid_parse::{PidWriter, StorageTimestamps, WritePlan};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // FILETIME zero (1601-01-01) is the CFB sentinel for an unset field.
+    let unset = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    for stream in seed.streams.keys() {
+        for (slash, _) in stream.match_indices('/') {
+            let dir = &stream[..slash.max(1)];
+            let times =
+                seed.storage_timestamps
+                    .entry(dir.to_owned())
+                    .or_insert(StorageTimestamps {
+                        created: None,
+                        modified: None,
+                    });
+            times.created.get_or_insert(unset);
+            times.modified.get_or_insert(unset);
+        }
+    }
+    let bytes = PidWriter::write_to_bytes(seed, &WritePlan::default())
+        .map_err(|e| format!("serialize updated seed package: {e}"))?;
+    let mut refreshed =
+        PidPackage::from_bytes(&bytes).map_err(|e| format!("reparse updated seed: {e}"))?;
+    // The parser omits zero fields. Keep their explicit values for the final write.
+    refreshed.storage_timestamps = std::mem::take(&mut seed.storage_timestamps);
+    *seed = refreshed;
+    Ok(())
+}
+
 const DOC_SUMMARY_STREAM_PATH: &str = "/\x05DocumentSummaryInformation";
 
 /// `{D5CDD502-2E9C-101B-9397-08002B2CF9AE}` (Section 1 standard DocumentSummary).

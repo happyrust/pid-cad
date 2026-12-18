@@ -366,6 +366,10 @@ pub enum Severity {
 }
 
 impl Severity {
+    pub fn may_waive(self) -> bool {
+        self != Self::Error
+    }
+
     pub const ALL: [Self; 3] = [Self::Error, Self::Warning, Self::Info];
 
     /// 规则包和检查结果里的写法。
@@ -670,10 +674,18 @@ pub struct CheckResult {
     pub points: Vec<[f64; 2]>,
     /// 涉及对象自己的哪些属性，给属性表高亮用。
     pub fields: Vec<String>,
+    /// True only for effective waivers. A matched historical record on an error is audit-only.
     pub waived: bool,
     /// 结果里只写豁免的 `reason`、`by`、`at`。
     #[serde(serialize_with = "waiver_note")]
     pub waiver: Option<Waiver>,
+}
+
+impl CheckResult {
+    pub fn attach_waiver(&mut self, record: Option<Waiver>) {
+        self.waived = record.is_some() && self.severity.may_waive();
+        self.waiver = record;
+    }
 }
 
 /// 不是违规、但用户该知道的事（§3.6 的 `notices[]`）。
@@ -713,13 +725,45 @@ pub struct CheckReport {
     pub scope: Scope,
     pub elapsed_ms: u64,
     pub summary: Summary,
-    /// 有没被豁免的错误。
+    /// 存在严重错误，或主数据损坏导致启用的必检规则没有执行。
     pub blocked: bool,
     /// 按严重度、规则号、图号、对象键排好。
     pub results: Vec<CheckResult>,
     pub notices: Vec<Notice>,
     /// 图里记着、这次却没有对应结果的豁免。
     pub stale_waivers: Vec<Waiver>,
+}
+
+impl CheckReport {
+    pub fn missing_required_checks(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|n| n.code == "MASTERDATA_UNREADABLE")
+    }
+
+    pub fn release_blocked(&self) -> bool {
+        self.blocked || self.summary.errors != 0 || self.missing_required_checks()
+    }
+
+    pub fn master_not_configured(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|n| n.code == "MASTERDATA_NOT_CONFIGURED")
+    }
+
+    pub fn release_status(&self) -> &'static str {
+        if self.release_blocked() {
+            "拦截"
+        } else if self.master_not_configured() {
+            "带说明放行"
+        } else {
+            "通过"
+        }
+    }
+
+    pub fn refresh_blocked(&mut self) {
+        self.blocked = self.summary.errors != 0 || self.missing_required_checks();
+    }
 }
 
 fn waiver_note<S: Serializer>(waiver: &Option<Waiver>, serializer: S) -> Result<S::Ok, S::Error> {

@@ -19,6 +19,42 @@ use OpenCADStudio::io;
 use OpenCADStudio::io::pid_legend::{self, Rules};
 use OpenCADStudio::io::pid_pipes;
 
+/// Generate both encodings of each in-memory sheet without reading project data.
+#[test]
+#[ignore = "requires a new QA_DIR for the 12 public DWG/DXF pairs"]
+fn layer_table_ab() {
+    use document::tables::Layer;
+
+    let base = PathBuf::from(std::env::var_os("QA_DIR").expect("set QA_DIR to a new directory"));
+    std::fs::create_dir(&base).expect("QA_DIR must not already exist");
+    let fixtures: [(&str, fn() -> Document); 6] = [
+        ("symbols", synthetic_sheet),
+        ("piped", piped_block_sheet),
+        ("exploded", exploded_sheet),
+        ("framed", framed_sheet),
+        ("loading", loading_island_pipe_sheet),
+        ("vent", vented_block_sheet),
+    ];
+    for (name, make) in fixtures {
+        for explicit in [false, true] {
+            let mut doc = make();
+            if explicit {
+                let known: BTreeSet<_> = doc.layers.iter().map(|l| l.name.clone()).collect();
+                let used: BTreeSet<_> = doc.entities().map(|e| e.common().layer.clone()).collect();
+                for layer in used.difference(&known) {
+                    doc.layers.add(Layer::new(layer.clone())).unwrap();
+                }
+            }
+            for ext in ["dwg", "dxf"] {
+                let path = base.join(format!("{name}_{explicit}.{ext}"));
+                let bytes = io::save_to_bytes(&doc, ext, doc.version).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                io::load_file(&path).expect("generated fixture must reopen");
+            }
+        }
+    }
+}
+
 // ── in-memory sheet ─────────────────────────────────────────────────────
 
 /// Define `name` as a block whose body is `members` (block-local, base at the

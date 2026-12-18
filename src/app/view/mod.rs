@@ -2505,13 +2505,11 @@ bg={bg_ms:.1}ms n={view_count}"
             // viewport drawing / selection is unaffected. In a paper layout
             // the active viewport gets its own picker (below) instead.
             if bare && !tab.is_start {
-                // The P&ID editor's own control, where its design has it.
-                viewport_stack = viewport_stack.push(
-                    iced::widget::pin(iced::widget::opaque(
-                        super::pid_shell::editor::zoom_control(self),
-                    ))
-                    .position(iced::Point::new(16.0, 16.0)),
-                );
+                if self.pid_shell.current() == Some(super::pid_shell::PidScreen::Editor) {
+                    for layer in super::pid_shell::editor::canvas_overlays(self) {
+                        viewport_stack = viewport_stack.push(layer);
+                    }
+                }
                 // Collaboration canvas overlays: claim markers (#55), page
                 // connector pairing badges (#63), and stacked toasts (#50).
                 for layer in super::pid_shell::collab_ui::canvas_collab_overlays(self) {
@@ -4835,7 +4833,7 @@ fn start_page_content<'a>(
     active: super::StartSection,
     templates: Option<&'a [std::path::PathBuf]>,
 ) -> Element<'a, Message> {
-    let headline = text("Open CAD Studio")
+    let headline = text("AutoPID")
         .size(crate::ui::style::start_metrics::HEADLINE)
         .style(start_primary_style);
 
@@ -4980,9 +4978,9 @@ fn start_page_content<'a>(
     }
     #[cfg(target_arch = "wasm32")]
     secondary_items.push(
-        button(text(crate::t!("OCS Desktop")).size(crate::ui::style::start_metrics::ACTION_TEXT))
+        button(text(crate::t!("AutoPID Desktop")).size(crate::ui::style::start_metrics::ACTION_TEXT))
             .on_press(Message::OpenUrl(
-                "https://github.com/HakanSeven12/OpenCADStudio/releases/latest".to_string(),
+                "https://github.com/happyrust/pid-cad/releases/latest".to_string(),
             ))
             .padding(crate::ui::style::start_metrics::ACTION_PAD)
             .style(|theme: &Theme, status| start_action_shape(button::primary(theme, status)))

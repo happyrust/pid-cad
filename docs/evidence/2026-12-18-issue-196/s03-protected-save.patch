@@ -1,0 +1,18 @@
+--- a/src/app/pid_shell/batch_export_tests.rs
++++ b/src/app/pid_shell/batch_export_tests.rs
+@@ -334,6 +334,13 @@
+     export(&mut app, Export::StartExport);
+     assert!(!batch.exists());
+-    save_dxf(&app.tabs[i].scene.document, &path);
+-    app.tabs[i].dirty = false;
++    app.save_tab_synchronously_protected_as(
++        i,
++        path.clone(),
++        document::DxfVersion::AC1032,
++        true,
++        false,
++    )
++    .unwrap();
++    assert!(!app.tabs[i].dirty);
+     app.tabs[i].scene.document = crate::io::load_file(&path).unwrap();
+     export(&mut app, Export::StartExport);

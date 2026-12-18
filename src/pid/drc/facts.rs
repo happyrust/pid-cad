@@ -1168,6 +1168,7 @@ fn direction_name(direction: PortDir) -> &'static str {
         PortDir::In => "流入",
         PortDir::Out => "流出",
         PortDir::Bidir => "双向",
+        PortDir::Unknown => "未知",
     }
 }
 

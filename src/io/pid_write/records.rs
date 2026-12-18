@@ -4,13 +4,20 @@
 
 const TYPE_IGLINE2D: u16 = 0x0018;
 const TYPE_IGTEXTBOX: u16 = 0x004D;
+#[cfg(test)]
 const TYPE_JSHEET_LAYER: u16 = 0x0081;
 const TYPE_IGLINESTRING2D: u16 = 0x0084;
 const TYPE_FREEFORM_ATTR: u16 = 0x0089;
 const TYPE_IGSYMBOL2D: u16 = 0x00CE;
+#[cfg(test)]
 const TYPE_JSHEET: u16 = 0x0114;
 
+/// 原生 `0x00CE igSymbol2d` payload `+14..25` 头部固定标识（真实 SPPID 导出图 60/60 一致）。
+const IGSYMBOL2D_HEADER_PREFIX: [u8; 11] = [
+    0x10, 0x00, 0x00, 0x00, 0x1C, 0x4C, 0x00, 0x00, 0x01, 0x00, 0x0B,
+];
 const IGSYMBOL2D_MATRIX_TAG: [u8; 4] = [0x02, 0x00, 0xA7, 0x50];
+const IGSYMBOL2D_DEFAULT_FLAGS: u32 = 0x0100_5601;
 
 /// Convert paper millimetres to `.pid` sheet metres (`1 m = 1000 mm`).
 pub fn mm_to_sheet_m(mm: f64) -> f64 {
@@ -65,7 +72,7 @@ pub fn encode_igline2d_record(
     payload.extend_from_slice(&oid.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes()); // parent_ref
     payload.extend_from_slice(&sheet_layer_oid.to_le_bytes());
-    payload.extend_from_slice(&1u16.to_le_bytes()); // sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // direct-on-sheet graphic flags (0x0000; 0x0010 only in 0x00FA groups, never 0x0001)
     payload.extend_from_slice(&style_index.to_le_bytes());
     payload.extend_from_slice(&start_m.0.to_le_bytes());
     payload.extend_from_slice(&start_m.1.to_le_bytes());
@@ -97,11 +104,11 @@ pub fn encode_iglinestring2d_record(
     payload.extend_from_slice(&oid.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes()); // parent_ref
     payload.extend_from_slice(&sheet_layer_oid.to_le_bytes());
-    payload.extend_from_slice(&1u16.to_le_bytes()); // sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // direct-on-sheet graphic flags
     payload.extend_from_slice(&style_index.to_le_bytes());
     payload.extend_from_slice(&(vc as u32).to_le_bytes());
-    payload.push(0u8); // form = 0
-    payload.push(0u8); // scope = 0
+    payload.push(1u8); // form = 1
+    payload.push(1u8); // scope = 1
     for &(x, y) in vertices_m {
         payload.extend_from_slice(&x.to_le_bytes());
         payload.extend_from_slice(&y.to_le_bytes());
@@ -168,10 +175,10 @@ pub fn encode_igtextbox_record(
     payload.extend_from_slice(&oid.to_le_bytes());
     payload.extend_from_slice(&parent_ref.to_le_bytes());
     payload.extend_from_slice(&sheet_layer_oid.to_le_bytes());
-    payload.extend_from_slice(&1u16.to_le_bytes()); // sub_type_word
+    payload.extend_from_slice(&0u16.to_le_bytes()); // direct-on-sheet graphic flags
     payload.extend_from_slice(&style_index.to_le_bytes());
     payload.extend_from_slice(&1u16.to_le_bytes()); // text_sub_type = 1
-    payload.extend_from_slice(&0u16.to_le_bytes()); // pad at +20..22
+    payload.extend_from_slice(&1u16.to_le_bytes()); // tail_kind = 1 (36-byte standard placement tail)
     payload.extend_from_slice(&(utf16.len() as u16).to_le_bytes()); // count at +22..24
     for u in utf16 {
         payload.extend_from_slice(&u.to_le_bytes());
@@ -206,8 +213,8 @@ pub fn encode_igsymbol2d_record(params: &SymbolRecordParams) -> Result<Vec<u8>, 
     payload.extend_from_slice(&params.oid.to_le_bytes()); // 0..4
     payload.extend_from_slice(&0u32.to_le_bytes()); // 4..8 parent_ref
     payload.extend_from_slice(&params.sheet_layer_oid.to_le_bytes()); // 8..12
-    payload.extend_from_slice(&1u16.to_le_bytes()); // 12..14 sub_type_word
-    payload.extend_from_slice(&[0u8; 11]); // 14..25
+    payload.extend_from_slice(&0u16.to_le_bytes()); // 12..14 direct-on-sheet graphic flags
+    payload.extend_from_slice(&IGSYMBOL2D_HEADER_PREFIX); // 14..25
     payload.extend_from_slice(&params.style_ref.to_le_bytes()); // 25..29 style_ref
     payload.extend_from_slice(&params.jsite_ref.to_le_bytes()); // 29..33 jsite_ref
     payload.extend_from_slice(&IGSYMBOL2D_MATRIX_TAG); // 33..37
@@ -217,7 +224,7 @@ pub fn encode_igsymbol2d_record(params: &SymbolRecordParams) -> Result<Vec<u8>, 
     payload.extend_from_slice(&params.insertion_m.0.to_le_bytes()); // 69..77
     payload.extend_from_slice(&params.insertion_m.1.to_le_bytes()); // 77..85
     payload.extend_from_slice(&scale.to_le_bytes()); // 85..93
-    payload.extend_from_slice(&0x0100_5001u32.to_le_bytes()); // 93..97 flags
+    payload.extend_from_slice(&IGSYMBOL2D_DEFAULT_FLAGS.to_le_bytes()); // 93..97 flags
     payload.extend_from_slice(&0u32.to_le_bytes()); // 97..101 has_membassy = 0
     payload.extend_from_slice(&0u32.to_le_bytes()); // 101..105
     payload.extend_from_slice(&params.definition_sheet_ref.to_le_bytes()); // 105..109
@@ -254,18 +261,15 @@ pub fn encode_freeform_attr_row_record(
         return Err(format!("invalid FreeFormAttrSet class name {attr_class:?}"));
     }
 
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&row_oid.to_le_bytes()); // +0..4
-    payload.extend_from_slice(&[0u8; 8]); // +4..12
-    payload.extend_from_slice(&described_oid.to_le_bytes()); // +12..16
-    payload.extend_from_slice(&[0xFF, 0xFF, 0x04, 0x01]); // +16..20
+    // Build `+20..` attribute body first so `+18..20` records exact `body.len()` (`payload.len() - 20`).
+    let mut body = Vec::new();
 
     // Set header at +20 (`tag = 0x0000`)
     let mut hdr_body = Vec::with_capacity(attr_class.len() + 2);
     hdr_body.push(0u8);
     hdr_body.extend_from_slice(attr_class.as_bytes());
     hdr_body.push(0u8);
-    payload.extend_from_slice(&attr_frame(0x0000, &hdr_body)?);
+    body.extend_from_slice(&attr_frame(0x0000, &hdr_body)?);
 
     // Text fields (`tag = 0x8010`)
     for &(fname, fval) in text_fields {
@@ -284,34 +288,31 @@ pub fn encode_freeform_attr_row_record(
         fbody.push(0u8);
         fbody.extend_from_slice(fval.as_bytes());
         fbody.push(0u8);
-        payload.extend_from_slice(&attr_frame(0x8010, &fbody)?);
+        body.extend_from_slice(&attr_frame(0x8010, &fbody)?);
     }
+
+    let body_len = u16::try_from(body.len())
+        .map_err(|_| "FreeFormAttrSet body exceeds u16 length limit".to_string())?;
+    let mut payload = Vec::with_capacity(20 + body.len());
+    payload.extend_from_slice(&row_oid.to_le_bytes()); // +0..4
+    payload.extend_from_slice(&[0u8; 8]); // +4..12
+    payload.extend_from_slice(&described_oid.to_le_bytes()); // +12..16
+    payload.extend_from_slice(&[0xFF, 0xFF]); // +16..18
+    payload.extend_from_slice(&body_len.to_le_bytes()); // +18..20 == payload.len() - 20
+    payload.extend_from_slice(&body);
 
     Ok(wrap_psm_record(TYPE_FREEFORM_ATTR, &payload))
 }
 
-/// Build `JProperties` bytes carrying the normalized `.sym` relative path in both
-/// ASCII (`SymbolPath=...`) and UTF-16LE so `parse_jproperties` recovers it cleanly.
+/// Build native `"OLES"` format `JProperties` bytes carrying the normalized `.sym` paths.
 pub(crate) fn encode_jproperties_for_sym_path(sym_rel_path: &str) -> Vec<u8> {
-    let norm = sym_rel_path
-        .trim()
-        .trim_start_matches(['\\', '/'])
-        .replace('/', "\\");
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&1u32.to_le_bytes());
-    buf.extend_from_slice(b"SymbolPath\0");
-    buf.extend_from_slice(norm.as_bytes());
-    buf.push(0);
-    for u in norm.encode_utf16() {
-        buf.extend_from_slice(&u.to_le_bytes());
-    }
-    buf.extend_from_slice(&[0u8; 4]);
-    buf
+    super::server_doc::encode_oles_jproperties(sym_rel_path)
 }
 
 /// Build a self-contained fallback embedded `JSite<site_id>` symbol cache
 /// (`JProperties` + `PSMcluster0` with `JSheet 6`, `JSheetLayer 8 Default`, and
-/// 2 crosshair `igLine2d` strokes) when an external `.sym` library file is absent.
+/// 2 crosshair `igLine2d` strokes) for unit tests.
+#[cfg(test)]
 pub(crate) fn build_fallback_jsite_streams(
     site_id: u32,
     sym_rel_path: &str,
@@ -360,4 +361,116 @@ pub(crate) fn build_fallback_jsite_streams(
         (format!("/JSite{site_id}/PSMcluster0"), cluster),
     ];
     (def_sheet_oid, streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pid_parse::parsers::sheet_records::{
+        decode_iglines, decode_iglinestrings, decode_igsymbols, decode_igtextboxes,
+    };
+
+    fn wrap_chain(rec: &[u8]) -> Vec<u8> {
+        let mut chain = Vec::with_capacity(8 + rec.len());
+        chain.extend_from_slice(&0x6C90_F544u32.to_le_bytes());
+        chain.extend_from_slice(&1u32.to_le_bytes());
+        chain.extend_from_slice(rec);
+        chain
+    }
+
+    #[test]
+    fn encoded_line_has_zero_sub_type_and_decodes() {
+        let rec = encode_igline2d_record(101, 12, 1, (0.01, 0.02), (0.05, 0.02)).unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        let decoded = decode_iglines(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 101);
+        assert_eq!(decoded[0].sub_type_word, 0);
+    }
+
+    #[test]
+    fn encoded_linestring_has_zero_sub_type_form1_scope1_and_decodes() {
+        let rec = encode_iglinestring2d_record(
+            102,
+            12,
+            1,
+            &[(0.01, 0.01), (0.03, 0.01), (0.03, 0.04)],
+        )
+        .unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        assert_eq!(payload[22], 1);
+        assert_eq!(payload[23], 1);
+        let decoded = decode_iglinestrings(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 102);
+        assert_eq!(decoded[0].sub_type_word, 0);
+        assert_eq!(decoded[0].form, 1);
+        assert_eq!(decoded[0].scope, 1);
+    }
+
+    #[test]
+    fn encoded_textbox_has_zero_sub_type_tail_kind1_and_decodes() {
+        let placement = TextPlacement {
+            insertion_m: (0.12, 0.08),
+            rotation_rad: std::f64::consts::FRAC_PI_4,
+            anchor: TextAnchor::Centre,
+        };
+        let rec = encode_igtextbox_record(103, 6, 12, 5, "收发球筒 V-101", &placement).unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        assert_eq!(&payload[18..20], &1u16.to_le_bytes());
+        assert_eq!(&payload[20..22], &1u16.to_le_bytes());
+        let decoded = decode_igtextboxes(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 103);
+        assert_eq!(decoded[0].sub_type_word, 0);
+        assert_eq!(decoded[0].text_sub_type, 1);
+        assert_eq!(decoded[0].text, "收发球筒 V-101");
+    }
+
+    #[test]
+    fn encoded_symbol_has_zero_sub_type_and_decodes() {
+        let rec = encode_igsymbol2d_record(&SymbolRecordParams {
+            oid: 104,
+            sheet_layer_oid: 8,
+            style_ref: 1,
+            jsite_ref: 200,
+            transform: [1.0, 0.0, 0.0, 1.0],
+            insertion_m: (0.2, 0.15),
+            uniform_scale: 1.0,
+            definition_sheet_ref: 38,
+            definition_site_ref: 145,
+        })
+        .unwrap();
+        let payload = &rec[6..];
+        assert_eq!(&payload[12..14], &0u16.to_le_bytes());
+        assert_eq!(&payload[14..25], &IGSYMBOL2D_HEADER_PREFIX);
+        assert_eq!(&payload[93..97], &IGSYMBOL2D_DEFAULT_FLAGS.to_le_bytes());
+        let decoded = decode_igsymbols(&wrap_chain(&rec));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].oid, 104);
+        assert_eq!(decoded[0].jsite_ref, 200);
+        assert_eq!(decoded[0].definition_sheet_ref, 38);
+        assert_eq!(decoded[0].definition_site_ref, 145);
+    }
+
+    #[test]
+    fn encoded_freeform_attr_records_exact_body_length() {
+        for (class, fields) in [
+            ("SymbolIcon", &[][..]),
+            ("P&ID Symbol", &[("Version", "05.00")][..]),
+            (
+                "P&IDAttributes",
+                &[("ModelID", "ABC123"), ("DrawingNo", "DWG-01")][..],
+            ),
+        ] {
+            let rec = encode_freeform_attr_row_record(105, 104, class, fields).unwrap();
+            let payload = &rec[6..];
+            assert_eq!(&payload[16..18], &[0xFF, 0xFF]);
+            let declared_len = u16::from_le_bytes([payload[18], payload[19]]) as usize;
+            assert_eq!(declared_len, payload.len() - 20);
+        }
+    }
 }

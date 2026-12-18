@@ -207,6 +207,47 @@ fn sheet_in_header(doc: &Document, upm: f64) -> Option<Rect> {
     (at_origin && a_sheet).then_some((low.x, low.y, high.x, high.y))
 }
 
+/// 有些 DXF 没有有效的 EXTMIN/EXTMAX，只保留图框层从原点起的两条完整纸边。
+/// 只接受同层、同一标准图幅的唯一组合。普通管线的直角不能用来定纸张。
+fn sheet_from_edges(doc: &Document, upm: f64) -> Option<Rect> {
+    let mut edges = BTreeMap::<(&str, usize), u8>::new();
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * upm;
+    for entity in doc.model_space_entities() {
+        let EntityType::Line(line) = entity else {
+            continue;
+        };
+        let layer = line.common.layer.as_str();
+        if !(layer.eq_ignore_ascii_case("A") || layer.eq_ignore_ascii_case("PUB_TITLE"))
+            || !is_shown(doc, entity)
+        {
+            continue;
+        }
+        let origin = |p: Vector3| near(p.x, 0.) && near(p.y, 0.);
+        let end = if origin(line.start) {
+            line.end
+        } else if origin(line.end) {
+            line.start
+        } else {
+            continue;
+        };
+        for (i, &(w, h)) in STANDARD_SHEETS_MM.iter().enumerate() {
+            if near(end.x, w * upm) && near(end.y, 0.) {
+                *edges.entry((layer, i)).or_default() |= 1;
+            }
+            if near(end.y, h * upm) && near(end.x, 0.) {
+                *edges.entry((layer, i)).or_default() |= 2;
+            }
+        }
+    }
+    let mut matches = edges.into_iter().filter(|(_, mask)| *mask == 3);
+    let ((_, i), _) = matches.next()?;
+    let (w, h) = STANDARD_SHEETS_MM[i];
+    matches
+        .next()
+        .is_none()
+        .then_some((0., 0., w * upm, h * upm))
+}
+
 /// 原图的图纸照原样大小当页面，至少要这么大（宽、高，毫米）：比横放的 A4 略小。
 const OWN_PAGE_MIN_MM: (f64, f64) = (200.0, 140.0);
 /// 原图的图纸照原样大小当页面，对角要不到这么长，毫米：离两米留一点余量。
@@ -269,7 +310,11 @@ impl SourcePaper {
                 outline = Some(rect);
             }
         }
-        let outline = outline.or_else(|| sheet_in_header(doc, upm).filter(|rect| outlines(*rect)));
+        let outline = outline.or_else(|| {
+            sheet_in_header(doc, upm)
+                .or_else(|| sheet_from_edges(doc, upm))
+                .filter(|rect| outlines(*rect))
+        });
         match outline {
             Some(rect) => Self {
                 rect,
@@ -1732,6 +1777,41 @@ pub(super) mod tests {
         doc.header.model_space_extents_max = Vector3::new(772.0, 520.0, 0.0);
         let odd = SourcePaper::of(&doc);
         assert!(!odd.framed, "{odd:?}");
+    }
+
+    #[test]
+    fn missing_extents_use_matching_visible_paper_edges_only() {
+        let drawing = |layer: &str, second: &str, height: f64, hidden: bool| {
+            let mut doc = Document::new();
+            doc.header.model_space_extents_min = Vector3::new(1e20, 1e20, 1e20);
+            doc.header.model_space_extents_max = Vector3::new(-1e20, -1e20, -1e20);
+            for (name, x, y, invisible) in [(layer, 420., 0., false), (second, 0., height, hidden)]
+            {
+                let mut edge = Line::from_points(Vector3::new(x, y, 0.), Vector3::ZERO);
+                edge.common.layer = name.into();
+                edge.common.invisible = invisible;
+                doc.add_entity(EntityType::Line(edge)).unwrap();
+            }
+            for i in 1..=7 {
+                let y = f64::from(i) * 35.;
+                line(&mut doc, (20., y), (380., y));
+            }
+            doc
+        };
+        let mut doc = drawing("A", "A", 297., false);
+        let paper = SourcePaper::of(&doc);
+        assert_eq!(paper.own_page_mm(), Some((420., 297.)));
+        doc.header.model_space_extents_min = Vector3::ZERO;
+        doc.header.model_space_extents_max = Vector3::new(420., 297., 0.);
+        assert_eq!(SourcePaper::of(&doc), paper);
+        for other in [
+            drawing("PIPE", "PIPE", 297., false),
+            drawing("A", "PUB_TITLE", 297., false),
+            drawing("A", "A", 210., false),
+            drawing("A", "A", 297., true),
+        ] {
+            assert!(!SourcePaper::of(&other).framed);
+        }
     }
 
     /// 原图的字写在哪一头、朝哪边，照着记下来：左对齐的记左端，居中的记正中，竖着写的方向跟着转；

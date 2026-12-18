@@ -904,7 +904,9 @@ fn ports_of(
                     type_code: owner.type_code.clone(),
                     tag: owner.tag.clone(),
                     port: def.map_or_else(|| format!("#{}", index + 1), |def| def.name.clone()),
-                    direction: def.map(|def| def.direction),
+                    direction: def
+                        .map(|def| def.direction)
+                        .filter(|dir| *dir != PortDir::Unknown),
                     at: [x, y],
                     joined: false,
                 },

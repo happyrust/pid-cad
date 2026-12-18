@@ -903,7 +903,13 @@ mod tests {
             let document = &mut app.tabs[app.active_tab].scene.document;
             let mut record = document::tables::BlockRecord::new("DISTANT");
             record.flags.is_xref = true;
-            record.xref_path = "D:/library/site.dwg".into();
+            // Keep the synthetic reference on another drive even when TEMP is on D:.
+            let drive = if scratch.0.to_string_lossy().starts_with(['D', 'd']) {
+                'E'
+            } else {
+                'D'
+            };
+            record.xref_path = format!("{drive}:/library/site.dwg");
             record.handle = document.allocate_handle();
             let id = record.handle.value();
             document.block_records.add(record).expect("distant xref");

@@ -52,7 +52,7 @@ fn launched(classic: bool) -> OpenCADStudio {
     app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
     let cfg = GuiConfig {
         classic,
-        new: classic,
+        new: true,
         ..GuiConfig::default()
     };
     let first = app.open_first_screen(&cfg);
@@ -430,7 +430,7 @@ fn the_panel_leaves_the_modules_own_parts_where_they_were_and_closes() {
     let backup = backup_folder(scratch.path());
     let mut app = launched(false);
     restores_into(&mut app, scratch.path());
-    let own = ["toolbar", "palette", "tabs", "drawing", "inspector"];
+    let own = ["toolbar", "palette", "drawing", "inspector"];
     let tab = editor::part(&format!("tab:{}", app.tabs[app.active_tab].id));
     let before = drawn(&app);
     assert!(
@@ -475,6 +475,7 @@ fn the_panel_leaves_the_modules_own_parts_where_they_were_and_closes() {
     for name in own {
         assert_eq!(part_at(&closed, name), part_at(&before, name), "{name}");
     }
+    assert_eq!(closed.get(&tab), before.get(&tab));
     assert_eq!(
         app.pid_backup_browser
             .index()
@@ -867,6 +868,7 @@ fn a_canvas_wide_enough_for_the_sheet_leaves_the_view_as_it_is_framed() {
     let backup = backup_folder(scratch.path());
     let mut app = launched(false);
     let _ = app.update(AppMessage::WindowResized(SCREEN.width, SCREEN.height));
+    let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
     restores_into(&mut app, scratch.path());
     say(&mut app, &open_line(&backup));
     give(

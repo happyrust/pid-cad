@@ -3382,6 +3382,9 @@ mod tests {
         let (pump, _) = row_of(&panel(&mut app, ""), "DR-202", "PID-1102");
         let answer = act(&mut app, &format!("waive={pump}:备用泵"));
         assert_eq!(answer["reason"], "not_on_this_drawing", "{answer}");
+        let (line, _) = row_of(&panel(&mut app, ""), "DR-201", "PID-1101");
+        let denied = act(&mut app, &format!("waive={line}:临时线"));
+        assert_eq!(denied["reason"], "error_not_waivable", "{denied}");
         // A session that may not write waives nothing.
         app.collab.readonly = true;
         let state = panel(&mut app, "");

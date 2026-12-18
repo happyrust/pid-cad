@@ -30,7 +30,7 @@ fn launched(classic: bool) -> OpenCADStudio {
     app.donation_prompt_version = env!("OCS_APP_VERSION").to_owned();
     let cfg = GuiConfig {
         classic,
-        new: classic,
+        new: true,
         ..GuiConfig::default()
     };
     let first = app.open_first_screen(&cfg);
@@ -52,11 +52,15 @@ fn headless() -> iced::Renderer {
 /// Draw the window once, what is open over it included; where every
 /// reporting widget is, in window coordinates.
 fn drawn(app: &OpenCADStudio) -> BTreeMap<String, Rectangle> {
+    drawn_at(app, WINDOW)
+}
+
+fn drawn_at(app: &OpenCADStudio, window: Size) -> BTreeMap<String, Rectangle> {
     use iced_test::core::{mouse, renderer, shell, window as core_window};
     use iced_test::runtime::user_interface::{Cache, UserInterface};
     crate::ui::wrap_bar::forget_bounds("");
     let mut renderer = headless();
-    let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut renderer);
+    let mut ui = UserInterface::build(app.view_main(), window, Cache::default(), &mut renderer);
     // An interface lays what is open over it out when it is updated, and
     // draws none of it that it has not laid out.
     let _ = ui.update(
@@ -105,6 +109,10 @@ fn says(app: &OpenCADStudio, label: &str) -> bool {
 /// A click of the left button at `place`: what the widgets publish.
 /// Nothing is given to the application.
 fn press(app: &OpenCADStudio, place: Point) -> Vec<AppMessage> {
+    press_at(app, WINDOW, place)
+}
+
+fn press_at(app: &OpenCADStudio, window: Size, place: Point) -> Vec<AppMessage> {
     use iced_test::core::{mouse, shell, window as core_window};
     use iced_test::runtime::user_interface::{Cache, UserInterface};
     let mut renderer = headless();
@@ -115,7 +123,7 @@ fn press(app: &OpenCADStudio, place: Point) -> Vec<AppMessage> {
         mouse::Event::ButtonPressed(mouse::Button::Left),
         mouse::Event::ButtonReleased(mouse::Button::Left),
     ] {
-        let mut ui = UserInterface::build(app.view_main(), WINDOW, cache, &mut renderer);
+        let mut ui = UserInterface::build(app.view_main(), window, cache, &mut renderer);
         let _ = ui.update(
             &core_window::Headless,
             &shell::Waker::noop(),
@@ -274,7 +282,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
 
 const PEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/docs/pid-platform/design/pid-platform.pen"
+    "/docs/pid-platform/design/pid-studio-v2.pen"
 );
 
 /// The first node called `name` under `node`.
@@ -298,27 +306,26 @@ fn the_parts_of_the_editor_have_the_sizes_the_design_gives_them() {
         .as_array()
         .expect("top-level nodes")
         .iter()
-        .find(|node| node["id"] == "t4QrJ")
-        .expect("the editor's frame")["descendants"]["tqvXC"];
+        .find(|node| node["id"] == "v2E01")
+        .expect("the editor's frame")["descendants"]["v2erCt"];
     let designed = |name: &str, side: &str| {
         node_named(content, name).unwrap_or_else(|| panic!("no {name}"))[side]
             .as_f64()
             .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
     };
-    assert_eq!(editor::TOOLBAR_HEIGHT, designed("Toolbar", "height"));
-    assert_eq!(editor::PALETTE_WIDTH, designed("Mini Palette", "width"));
-    assert_eq!(editor::INSPECTOR_WIDTH, designed("Inspector", "width"));
+    assert_eq!(editor::TOOLBAR_HEIGHT, designed("Editor Top Strip", "height"));
+    assert_eq!(editor::PALETTE_WIDTH, designed("Left Dock Drawer", "width"));
+    assert_eq!(editor::INSPECTOR_WIDTH, designed("Editor Inspector", "width"));
 
     let _one = crate::headless_ui_lock();
     let app = launched(false);
     let parts = drawn(&app);
-    assert_eq!(at(&parts, "toolbar"), rect(208.0, 44.0, 1392.0, 44.0));
-    assert_eq!(at(&parts, "palette"), rect(208.0, 88.0, 56.0, 886.0));
-    assert_eq!(at(&parts, "tabs"), rect(264.0, 88.0, 1036.0, 32.0));
-    assert_eq!(at(&parts, "drawing"), rect(264.0, 120.0, 1036.0, 854.0));
-    assert_eq!(at(&parts, "inspector"), rect(1300.0, 88.0, 300.0, 886.0));
+    assert_eq!(at(&parts, "toolbar"), rect(200.0, 44.0, 1400.0, 38.0));
+    assert_eq!(at(&parts, "palette"), rect(200.0, 82.0, 244.0, 892.0));
+    assert_eq!(at(&parts, "drawing"), rect(444.0, 82.0, 864.0, 892.0));
+    assert_eq!(at(&parts, "inspector"), rect(1308.0, 82.0, 292.0, 892.0));
     // What the drawing measures by is its frame.
-    assert_eq!(app.win_size, (1036.0, 854.0));
+    assert_eq!(app.win_size, (864.0, 892.0));
     // And the frame is all drawing: nothing of the general interface takes
     // room above it, below it or beside it.
     let area = parts[crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID];
@@ -436,6 +443,57 @@ fn tools(app: &OpenCADStudio) -> Vec<Tool> {
     tools
 }
 
+/// The assembled window (with Nav 200 + both side panels open) leaves 440px for the canvas.
+#[test]
+fn all_floating_tools_remain_clickable_inside_a_narrow_editor_canvas() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let window = Size::new(1176.0, 800.0);
+    let _ = app.update(AppMessage::WindowResized(window.width, window.height));
+    let before = drawing(&app);
+    let parts = drawn_at(&app, window);
+    let canvas = at(&parts, "drawing");
+    assert!((400.0..465.0).contains(&canvas.width), "{canvas:?}");
+    let inside = |bounds: Rectangle| {
+        assert!(
+            bounds.width > 10.0 && bounds.height > 10.0
+                && bounds.x >= canvas.x - 0.5 && bounds.y >= canvas.y - 0.5
+                && bounds.x + bounds.width <= canvas.x + canvas.width + 0.5
+                && bounds.y + bounds.height <= canvas.y + canvas.height + 0.5,
+            "full target {bounds:?} must fit inside {canvas:?}"
+        );
+        bounds.center()
+    };
+
+    for tool in std::iter::once(Tool::Select)
+        .chain(tools(&app).into_iter().filter(|t| !matches!(t, Tool::Connector(_))))
+    {
+        let target = at(&parts, &format!("tool:{}", tool.key()));
+        assert_eq!(
+            told(&press_at(&app, window, inside(target))),
+            [format!("PidShell(Editor(Tool({tool:?})))")]
+        );
+    }
+
+    let head = at(&parts, "tool:connector");
+    assert!(head.y > at(&parts, "tool:select").y, "the capsule should wrap");
+    let toggle = press_at(&app, window, inside(head));
+    assert_eq!(told(&toggle), ["PidShell(Editor(ConnectorMenu(true)))"]);
+    for message in toggle {
+        let _ = app.update(message);
+    }
+    let opened = drawn_at(&app, window);
+    for kind in editor::CONNECTOR_KINDS {
+        let tool = Tool::Connector(kind);
+        let target = at(&opened, &format!("tool:{}", tool.key()));
+        assert_eq!(
+            told(&press_at(&app, window, inside(target))),
+            [format!("PidShell(Editor(Tool({tool:?})))")]
+        );
+    }
+    assert_eq!(drawing(&app), before, "layout and opening the menu do not edit the drawing");
+}
+
 /// Pressing a tool is typing its command: the same command is running
 /// afterwards, and the command line has said the same.
 #[test]
@@ -545,6 +603,15 @@ fn every_other_part_of_the_editor_that_can_be_pressed_does_what_it_says() {
             [format!("Command({line:?})")]
         );
     }
+    assert_eq!(
+        told(&press(&app, at(&parts, "export_dual").center())),
+        ["PidShell(OpenExport(SingleTab(1)))"]
+    );
+    assert_eq!(
+        told(&press(&app, at(&parts, "back_convert").center())),
+        ["PidShell(SwitchWorkspace(Convert))"]
+    );
+
     // 打开 asks for a file (not run here); 新建 opens a blank drawing.
     assert_eq!(
         told(&press(&app, at(&parts, "open").center())),
@@ -582,16 +649,16 @@ fn every_other_part_of_the_editor_that_can_be_pressed_does_what_it_says() {
         .collect();
     assert_eq!(tabs.len(), 2, "{tabs:?}");
 
-    // The switch of the command line.
-    assert!(!app.command_line_hidden);
+    // The switch of the command line (hidden by default in P&ID shell).
+    assert!(app.command_line_hidden);
     assert_eq!(
         click(&mut app, at(&parts, "command-line").center()),
         ["Command(\"COMMANDLINETOGGLE\")"]
     );
-    assert!(app.command_line_hidden);
+    assert!(!app.command_line_hidden);
     let switch = at(&drawn(&app), "command-line").center();
     let _ = click(&mut app, switch);
-    assert!(!app.command_line_hidden);
+    assert!(app.command_line_hidden);
 
     // A square of the palette starts placing its symbol, as the docked
     // palette's cell does (what is placed is compared with the command
@@ -668,6 +735,279 @@ fn a_line_a_symbol_and_a_connector_from_the_editor_are_what_the_command_line_mak
     assert_eq!(topology["pipe_lines"].as_array().map(Vec::len), Some(1));
     assert_eq!(topology["connectors"].as_array().map(Vec::len), Some(1));
     assert_eq!(topology["connectors"][0]["kind"], "pipe_out");
+}
+
+/// Drive the real card widget with a cursor and a button press/release. The
+/// deliberately asymmetric symbols are invented and use no customer data.
+#[cfg(debug_assertions)]
+#[test]
+fn editor_palette_click_194_finds_the_right_variant_and_joins_both_ports() {
+    use crate::pid::symbols::SymbolLibrary;
+
+    let _one = crate::headless_ui_lock();
+    let cases = [
+        ("G2", 0, "2\"", "二型"),
+        ("G2", 270, "3/4\"", "二型"),
+        ("G1", 0, "1/2\"", "一型"),
+        ("G1", 180, "1/2\"", "一型"),
+        ("G1", 270, "3/4\"", "一型"),
+    ];
+    let mut symbols = Vec::new();
+    let mut types = Vec::new();
+    let mut profiles = Vec::new();
+    for (family, angle, nps, label) in cases {
+        let id = format!("globe_{}_{angle}", family.to_ascii_lowercase());
+        let block = format!("PID_SYM_valve_{id}");
+        symbols.push(json!({
+            "id": id, "label":format!("合成截止阀{label} · {angle}° {nps}"),
+            "geometry":[{"kind":"line", "from":[-1,0], "to":[4,0]}],
+            "ports":[
+                {"name":"P1","at":[-1,0],"type":"equal","direction":"bidir"},
+                {"name":"P2","at":[4,0],"type":"equal","direction":"bidir"}
+            ]
+        }));
+        types.push(json!({"symbol":block,"types":["VALVE"]}));
+        profiles.push(json!({
+            "block":block, "family":family, "angle_deg":angle, "nominal":nps, "span_mm":5
+        }));
+    }
+    let lib = json!({
+        "standard":"QA194_SYNTHETIC_ONLY",
+        "categories":[{"id":"valve","label":"阀门","symbols":symbols}],
+        "symbol_type_map":types, "inline_mm":profiles
+    });
+    let library = SymbolLibrary::load(&lib.to_string()).unwrap();
+    let mut app = launched(false);
+    app.pid_symbols = library.clone();
+    let cards = |app: &OpenCADStudio| {
+        drawn(app)
+            .into_iter()
+            .filter_map(|(id, bounds)| {
+                Some((
+                    id.strip_prefix(&editor::part("symbol:"))?.to_owned(),
+                    bounds,
+                ))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(cards(&app).len(), 5);
+    let _ = editor::update(
+        &mut app,
+        editor::Message::SelectSymbolCategory(Some("valve".to_owned())),
+    );
+    for (query, count) in [
+        ("Globe Valve Type 2", 2),
+        ("  gLoBe VaLvE TyPe 1  ", 3),
+        ("截止阀二型", 2),
+        ("截止阀一型", 3),
+        ("阀门", 5),
+        ("G2", 2),
+        ("不存在的规格", 0),
+    ] {
+        let _ = editor::update(&mut app, editor::Message::SymbolQueryChanged(query.into()));
+        assert_eq!(cards(&app).len(), count, "{query}");
+    }
+    for (family, angle, nps, _) in cases {
+        let mut app = launched(false);
+        app.pid_symbols = library.clone();
+        run(&mut app, "SETVAR INSUNITS 4");
+        run(&mut app, "PIDPIPE");
+        feed(&mut app, &[[0., 0., 0.], [10., 0., 0.]]);
+        run(&mut app, "PIDPIPE run");
+        let host = if angle == 270 {
+            [[40., 0., 0.], [40., 100., 0.]]
+        } else {
+            [[0., 30., 0.], [100., 30., 0.]]
+        };
+        feed(&mut app, &host);
+        run(&mut app, &format!("PIDSETPROP L-1001-01 公称直径 {nps}"));
+        let before = drawing(&app).1;
+        assert_eq!(before["pipe_runs"][0]["props"]["公称直径"], nps);
+        let id = format!("globe_{}_{angle}", family.to_ascii_lowercase());
+        let block = format!("PID_SYM_valve_{id}");
+        let _ = editor::update(
+            &mut app,
+            editor::Message::SymbolQueryChanged(format!("{family} {angle}°")),
+        );
+        let found = cards(&app);
+        assert_eq!(found.len(), 1, "{family} {angle}");
+        let place = found[&block].center();
+        let messages = click(&mut app, place);
+        assert_eq!(running(&app), Some("PIDFITTING"), "{messages:?}");
+        assert!(editor::symbol_is_lit(&app, &block), "active card {block}");
+        assert!(editor::tool_is_lit(&app, &Tool::Place("valve".into())));
+        feed(&mut app, &[[40., 30., 0.]]);
+        assert!(!editor::symbol_is_lit(&app, &block));
+        let table = drawing(&app).1;
+        let fits = table["fittings"].as_array().unwrap();
+        assert_eq!(fits.len(), 1, "{family} {angle}: {table}");
+        let fit = &fits[0];
+        assert_eq!(fit["fitting_type"], id);
+        assert_eq!(fit["run_tag"], table["pipe_runs"][0]["tag"]);
+        assert_ne!(fit["ports"]["P1"], fit["ports"]["P2"]);
+        let segments = table["pipe_segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        let points = match angle {
+            0 => [[39., 30.], [44., 30.]],
+            180 => [[41., 30.], [36., 30.]],
+            270 => [[40., 31.], [40., 26.]],
+            _ => unreachable!(),
+        };
+        for (name, point) in ["P1", "P2"].into_iter().zip(points) {
+            let segment = segments
+                .iter()
+                .find(|s| s["handle"] == fit["ports"][name])
+                .unwrap();
+            let peer = format!("{}:{name}", fit["handle"].as_str().unwrap());
+            assert_eq!(segment["run_tag"], fit["run_tag"]);
+            assert!(["start", "end"].iter().any(|&end| {
+                segment[end]["point"] == json!(point) && segment[end]["peer"] == peer
+            }));
+        }
+        run(&mut app, "UNDO");
+        assert_eq!(drawing(&app).1, before);
+    }
+}
+
+/// Optional private acceptance. The caller supplies a palette independently
+/// reconstructed from a matching source archive. No native asset goes into Git.
+#[test]
+#[ignore = "requires a locally verified QA194_NATIVE_PALETTE"]
+fn native_palette_194_click_and_edit() {
+    use crate::pid::symbols::SymbolLibrary;
+
+    let _one = crate::headless_ui_lock();
+    let path = std::env::var_os("QA194_NATIVE_PALETTE").expect("private palette required");
+    let raw = std::fs::read_to_string(path).unwrap();
+    let lib = SymbolLibrary::load(&raw).unwrap();
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["standard"], "ANSI_SI_REVIEWED");
+    let cases = data["inline_mm"].as_array().unwrap();
+    assert!(matches!(cases.len(), 1 | 5));
+    assert_eq!(cases[0]["family"], "G2");
+    assert_eq!(cases[0]["angle_deg"], 0);
+    for case in cases {
+        let mut app = launched(false);
+        app.pid_symbols = lib.clone();
+        let block = case["block"].as_str().unwrap();
+        let angle = case["angle_deg"].as_i64().unwrap();
+        let family = case["family"].as_str().unwrap();
+        let nominal = case["nominal"].as_str().unwrap();
+        let number = family.strip_prefix('G').unwrap();
+        let chinese = if family == "G2" {
+            "截止阀二型"
+        } else {
+            "截止阀一型"
+        };
+        let mut symbol_name = String::from("symbol:");
+        symbol_name.push_str(block);
+        run(&mut app, "SETVAR INSUNITS 4");
+        run(&mut app, "PIDPIPE");
+        feed(&mut app, &[[0., 0., 0.], [10., 0., 0.]]);
+        run(&mut app, "PIDPIPE run");
+        let host = if angle == 270 {
+            [[40., 0., 0.], [40., 100., 0.]]
+        } else {
+            [[0., 30., 0.], [100., 30., 0.]]
+        };
+        feed(&mut app, &host);
+        run(
+            &mut app,
+            &format!("PIDSETPROP L-1001-01 公称直径 {nominal}"),
+        );
+        let before = drawing(&app).1;
+        assert_eq!(before["pipe_runs"][0]["props"]["公称直径"], nominal);
+        let _ = editor::update(
+            &mut app,
+            editor::Message::SelectSymbolCategory(Some("valve".to_owned())),
+        );
+        for term in [
+            chinese.to_owned(),
+            format!("Globe Valve Type {number}"),
+            format!("{family} {angle}°"),
+        ] {
+            let _ = editor::update(&mut app, editor::Message::SymbolQueryChanged(term));
+            assert!(at(&drawn(&app), &symbol_name).width > 0.);
+        }
+        let bounds = drawn(&app);
+        let rect = at(&bounds, &symbol_name);
+        assert_eq!(
+            bounds
+                .keys()
+                .filter(|k| k.starts_with("PID_EDITOR:symbol:"))
+                .count(),
+            1
+        );
+        let messages = click(&mut app, rect.center());
+        assert_eq!(running(&app), Some("PIDFITTING"), "{messages:?}");
+        assert!(editor::symbol_is_lit(&app, block));
+        feed(&mut app, &[[40., 30., 0.]]);
+        assert!(!editor::symbol_is_lit(&app, block));
+        let table = drawing(&app).1;
+        let fit = &table["fittings"][0];
+        assert_eq!(table["fittings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fit["fitting_type"],
+            block.strip_prefix("PID_SYM_valve_").unwrap()
+        );
+        let segments = table["pipe_segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(fit["run_tag"], table["pipe_runs"][0]["tag"]);
+        let handle = last_symbol(&app);
+        let document = doc(&app);
+        let document::EntityType::Insert(insert) = document.get_entity(handle).unwrap() else {
+            panic!("expected a valve");
+        };
+        assert_eq!(insert.block_name, block);
+        assert!((insert.rotation.to_degrees() - angle as f64).abs() < 1e-8);
+        let placed = crate::pid::symbols::placed_ports(document, insert);
+        assert_eq!(placed.len(), 2);
+        let mut seen = std::collections::HashSet::new();
+        for (index, (x, y)) in placed.into_iter().enumerate() {
+            let name = format!("连接点{}", index + 1);
+            let segment = fit["ports"][&name].as_str().unwrap();
+            assert!(seen.insert(segment));
+            let host = segments.iter().find(|s| s["handle"] == segment).unwrap();
+            let end = if (index == 0) == (angle == 0) {
+                "end"
+            } else {
+                "start"
+            };
+            assert_eq!(host["run_tag"], fit["run_tag"]);
+            assert_eq!(
+                host[end]["peer"],
+                format!("{}:{name}", fit["handle"].as_str().unwrap())
+            );
+            assert!((host[end]["point"][0].as_f64().unwrap() - x).abs() < 1e-8);
+            assert!((host[end]["point"][1].as_f64().unwrap() - y).abs() < 1e-8);
+        }
+        select(&mut app, handle);
+        assert!(matches!(editor::inspected(&app), Inspected::Object(_)));
+        run(&mut app, "UNDO");
+        assert_eq!(drawing(&app).1, before);
+        run(&mut app, "REDO");
+        assert_eq!(drawing(&app).1, table);
+        if let Some(dir) = std::env::var_os("QA194_CLICK_OUTPUT") {
+            let dir = std::path::PathBuf::from(dir).canonicalize().unwrap();
+            assert!(dir.is_dir());
+            assert!(!dir.starts_with(env!("CARGO_MANIFEST_DIR")));
+            #[cfg(windows)]
+            assert_ne!(
+                dir.to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .get(..2)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+                "C:"
+            );
+            let dest = dir.join(format!("{family}-{angle}.dwg"));
+            assert!(!dest.exists());
+            let reply = request(&mut app, json!({"op":"save", "path":dest}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(dest.is_file());
+        }
+        eprintln!("verified native card {family}-{angle} search, press, both ends, inspect, undo and redo");
+    }
 }
 
 // ── The inspector ────────────────────────────────────────────────────────
@@ -901,7 +1241,13 @@ fn inspector_says(app: &OpenCADStudio) -> Vec<String> {
     let mut renderer = headless();
     let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut renderer);
     ui.operate(&renderer, &mut texts);
-    texts.found
+    assert_eq!(
+        texts.found.get(..2),
+        Some(["对象属性".to_owned(), "最近操作".to_owned()].as_slice()),
+        "inspector top tabs are rendered: {:?}",
+        texts.found
+    );
+    texts.found[2..].to_vec()
 }
 
 /// The rows of the inspector that can be typed in, by the ids they report
@@ -1673,32 +2019,47 @@ fn nothing_round_the_drawing_takes_a_press_while_a_dialog_is_up() {
     let _one = crate::headless_ui_lock();
     let mut app = launched(false);
     let parts = drawn(&app);
-    let places = [
+    let outer_places = [
         parts[&chrome::nav_bounds_id(PidScreen::Editor)].center(),
         parts["PID_CHROME:help"].center(),
         parts["PID_CHROME:status:ortho"].center(),
-        at(&parts, "tool:pipe").center(),
         at(&parts, "symbol:PID_SYM_equipment_vessel").center(),
         at(&parts, "new").center(),
         at(&parts, "save").center(),
     ];
-    for place in places {
+    let canvas_pipe = at(&parts, "tool:pipe").center();
+    for place in outer_places {
         assert_eq!(press(&app, place).len(), 1, "{place:?} takes a press");
     }
+    assert_eq!(
+        told(&press(&app, canvas_pipe)),
+        ["PidShell(Editor(Tool(Pipe)))"]
+    );
 
     let _ = app.dispatch_command("DWGPROPS");
     assert!(app.active_modal.is_some(), "the dialog is up");
     assert!(app.dialog_is_up());
-    for place in places {
+    for place in outer_places {
         let published = press(&app, place);
         assert!(published.is_empty(), "{place:?}: {:?}", told(&published));
     }
+    let pipe_during_modal = told(&press(&app, canvas_pipe));
+    assert!(
+        !pipe_during_modal
+            .iter()
+            .any(|m| m.starts_with("PidShell") || m.starts_with("Command")),
+        "modal captures pointer over canvas floating bar: {pipe_during_modal:?}"
+    );
 
     let _ = app.update(AppMessage::CloseModal);
     assert!(!app.dialog_is_up());
-    for place in places {
+    for place in outer_places {
         assert_eq!(press(&app, place).len(), 1, "{place:?} takes a press again");
     }
+    assert_eq!(
+        told(&press(&app, canvas_pipe)),
+        ["PidShell(Editor(Tool(Pipe)))"]
+    );
 }
 
 /// With no drawing open the editor says so where the drawing would be, the
@@ -1762,3 +2123,5 @@ fn a_read_only_session_has_no_writing_tool() {
         ["PidShell(Editor(Tool(Select)))"]
     );
 }
+
+mod drawing_isolation;

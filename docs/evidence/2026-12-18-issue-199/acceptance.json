@@ -1,0 +1,142 @@
+{
+  "base": "e1bd781fd3d41275bffd8d1d8d4c8aab17bb0a3c",
+  "cli_sha256": "a881f69dac401c605e93abd2b3c3fd42fb820ae9636a92d8f690e6ade2c3370d",
+  "gui_test_sha256": "4a1ef0b637c980f7fcc77e13d3190f5ae2669ceaa52ba237f7375311d27d71ec",
+  "samples": {
+    "QA01": {
+      "runs": [
+        "cli1",
+        "cli2",
+        "gui1-light",
+        "gui2-dark"
+      ],
+      "files_per_run": 5,
+      "representations": 221,
+      "links_in_error": 0,
+      "a_index_consistent": true,
+      "a_entities": 601,
+      "b_pdf_on_page": 519,
+      "items": 477,
+      "relations": 554,
+      "strict_xml_checked": 8,
+      "strict_violations": 0,
+      "comparison_pairs": 6,
+      "raw_file_matches": 30,
+      "time_differences": 0,
+      "other_byte_differences": 0,
+      "pairwise_matches": {
+        "cli1/cli2": 5,
+        "cli1/gui1": 5,
+        "cli1/gui2": 5,
+        "cli2/gui1": 5,
+        "cli2/gui2": 5,
+        "gui1/gui2": 5
+      },
+      "sizes_bytes": {
+        "_Data.xml": 578342,
+        "_Meta.xml": 1550,
+        ".pid": 180224,
+        ".pidplot.pdf": 142011,
+        "_Coverage.json": 3711
+      }
+    },
+    "QA02": {
+      "runs": [
+        "cli1",
+        "cli2",
+        "gui1-light",
+        "gui2-dark"
+      ],
+      "files_per_run": 5,
+      "representations": 520,
+      "links_in_error": 0,
+      "a_index_consistent": true,
+      "a_entities": 1855,
+      "b_pdf_on_page": 1773,
+      "items": 1121,
+      "relations": 1338,
+      "strict_xml_checked": 8,
+      "strict_violations": 0,
+      "comparison_pairs": 6,
+      "raw_file_matches": 30,
+      "time_differences": 0,
+      "other_byte_differences": 0,
+      "pairwise_matches": {
+        "cli1/cli2": 5,
+        "cli1/gui1": 5,
+        "cli1/gui2": 5,
+        "cli2/gui1": 5,
+        "cli2/gui2": 5,
+        "gui1/gui2": 5
+      },
+      "sizes_bytes": {
+        "_Data.xml": 1395295,
+        "_Meta.xml": 1550,
+        ".pid": 405504,
+        ".pidplot.pdf": 158985,
+        "_Coverage.json": 4330
+      }
+    }
+  },
+  "cli_guards": {
+    "passed": 20,
+    "controls": 6,
+    "failed": 0,
+    "input_changes": 0
+  },
+  "pencil": {
+    "source_sha256": "9b60709871567e72e5e811910efd07c03eff4f813a6ebee4f920f7b4187aa844",
+    "png": 12,
+    "nodes": 1922,
+    "clipped": 0
+  },
+  "rust_inputs_sha256": "05ea59de38bd3c10a9601d6a5103bdd8dd58795c0cca95ec29a3bf359561dbf5",
+  "rust_inputs_count": 1438,
+  "toolchain": {
+    "cargo": "1.102.0-nightly 7eba9fe95",
+    "rustc": "1.102.0-nightly cb1dc3302",
+    "lock_sha256": "ef4076391ea93394d30a262a6d3142d4dd595a1ca6669660d2ec5fbbb55468a5"
+  },
+  "gates": {
+    "rust_library": {
+      "passed": 8211,
+      "failed": 0,
+      "ignored": 119
+    },
+    "backup": 16,
+    "ui": 101,
+    "separate_real_gui_replays": 4,
+    "sppid": 270,
+    "design": 592,
+    "tokens": 37,
+    "rustfmt_files": 19,
+    "new_hunks": 0,
+    "upward_pairs": 33,
+    "upward_files": 183,
+    "added_upward_dependencies": 0,
+    "lint": {
+      "base_source_warnings": 708,
+      "candidate_source_warnings": 708,
+      "new": 0
+    },
+    "lint-test": {
+      "base_source_warnings": 1107,
+      "candidate_source_warnings": 1107,
+      "new": 0
+    },
+    "gui_export_guard_tests": 21,
+    "cli_delivery_path_verified": true,
+    "ignored_real_replay_run_separately": true,
+    "clippy_scope": "Primary warning diagnostics under src/; the same existing needless_return spans a rewrapped file picker call."
+  },
+  "test_config": {
+    "renderer": "tiny-skia",
+    "thread_stack_bytes": 67108864,
+    "plant": "P01",
+    "xml": true,
+    "pid": true,
+    "pdf": true,
+    "manual_edits": false
+  },
+  "method": "Each of the six pairs per sample is compared directly for all five files. Directory timestamps are checked separately, without modifying or masking any byte."
+}

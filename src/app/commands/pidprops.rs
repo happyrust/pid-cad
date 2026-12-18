@@ -239,6 +239,20 @@ impl OpenCADStudio {
         if changed.is_empty() {
             return true;
         }
+        if key.as_deref() == Some("公称直径")
+            && super::pidpipe::inline_mm::diameter_conflict(
+                &self.tabs[i].scene.document,
+                &self.pid_symbols,
+                &changed,
+                value,
+            )
+        {
+            self.command_line.push_error_coded(
+                "INLINE_DIAMETER_LOCKED",
+                "管段上已有定规格阀门，不能单独改变公称直径。",
+            );
+            return false;
+        }
         self.push_undo_snapshot(i, "PIDPROP");
         let document = &mut self.tabs[i].scene.document;
         for (handle, mut author) in changed.iter().cloned() {
@@ -767,25 +781,17 @@ impl OpenCADStudio {
 
         let _ = crate::io::pid_convert::sync_author_after_edit(&mut self.tabs[i].scene.document);
         let fallback_seed = seed_opt
-            .or_else(|| std::env::var("OCS_PID_SEED_ZIP").ok())
+            .or_else(|| {
+                std::env::var("OCS_PID_SEED_ZIP")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| self.pid_source(i).map(|p| p.to_string_lossy().into_owned()));
         let doc_stem = target_pid
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let out_dir = target_pid
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        if let Err(err) = std::fs::create_dir_all(&out_dir) {
-            self.command_line.push_error(&format!(
-                "PIDSAVEPID: 无法创建目录 {}: {err}",
-                out_dir.display()
-            ));
-            return Some(Task::none());
-        }
-
         let opts = crate::io::pid_convert::ConvertOptions {
             seed_pid_path: fallback_seed,
             sym_library_dir: symdir_opt.or_else(|| std::env::var("OCS_PID_SYM_DIR").ok()),
@@ -812,17 +818,15 @@ impl OpenCADStudio {
             );
             return Some(Task::none());
         };
-        if let Err(err) = std::fs::write(&target_pid, pid_bytes) {
+        if let Err(err) = crate::io::pid_convert::save_authored_files(
+            &dual,
+            &target_pid,
+            self.pid_source(i).as_deref(),
+        ) {
             self.command_line
-                .push_error(&format!("PIDSAVEPID: 写入 .pid 失败：{err}"));
+                .push_error(&format!("PIDSAVEPID: 保存失败：{err}"));
             return Some(Task::none());
         }
-        let data_xml_path = out_dir.join(format!("{doc_stem}_Data.xml"));
-        let meta_xml_path = out_dir.join(format!("{doc_stem}_Meta.xml"));
-        let cov_path = out_dir.join(format!("{doc_stem}_Coverage.json"));
-        let _ = std::fs::write(&data_xml_path, &dual.publish.data_xml);
-        let _ = std::fs::write(&meta_xml_path, &dual.publish.meta_xml);
-        let _ = std::fs::write(&cov_path, &dual.publish.coverage_json);
 
         if self.tabs[i].current_path.as_deref() == Some(target_pid.as_path()) {
             self.tabs[i].dirty = false;
@@ -1099,6 +1103,20 @@ impl OpenCADStudio {
             ..Default::default()
         };
 
+        if let Some(path) = args.summary.as_deref() {
+            if let Err(err) = crate::io::pid_convert::preflight_conversion_files(
+                &in_path,
+                None,
+                Some(&out_dir),
+                &opts,
+                &[path],
+                None,
+            ) {
+                self.command_line
+                    .push_error(&format!("PIDCONVERT BATCH: {err}"));
+                return Some(Task::none());
+            }
+        }
         let summary = match crate::io::pid_convert::convert_path_to_dir(&in_path, &out_dir, &opts) {
             Ok(s) => s,
             Err(err) => {
@@ -1107,6 +1125,25 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
         };
+
+        if let Some(ref sjson) = args.summary {
+            match serde_json::to_string_pretty(&summary)
+                .map_err(|e| e.to_string())
+                .and_then(|txt| {
+                    crate::io::pid_convert::write_new_output(sjson, |staged| {
+                        std::fs::write(staged, format!("{txt}\n")).map_err(|e| e.to_string())
+                    })
+                }) {
+                Ok(()) => {}
+                Err(err) => {
+                    self.command_line.push_error(&format!(
+                        "PIDCONVERT BATCH: 写出汇总 JSON {} 失败：{err}",
+                        sjson.display()
+                    ));
+                    return Some(Task::none());
+                }
+            }
+        }
 
         if summary.files_converted == 0 || summary.files_failed > 0 {
             self.command_line.push_error(&format!(
@@ -1122,26 +1159,6 @@ impl OpenCADStudio {
                 Err(err) => {
                     self.command_line
                         .push_error(&format!("PIDCONVERT BATCH VERIFY: {err}"));
-                    return Some(Task::none());
-                }
-            }
-        }
-
-        if let Some(ref sjson) = args.summary {
-            if let Some(parent) = sjson.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match serde_json::to_string_pretty(&summary)
-                .map_err(|e| e.to_string())
-                .and_then(|txt| {
-                    std::fs::write(sjson, format!("{txt}\n")).map_err(|e| e.to_string())
-                }) {
-                Ok(()) => {}
-                Err(err) => {
-                    self.command_line.push_error(&format!(
-                        "PIDCONVERT BATCH: 写出汇总 JSON {} 失败：{err}",
-                        sjson.display()
-                    ));
                     return Some(Task::none());
                 }
             }
@@ -1213,11 +1230,12 @@ impl OpenCADStudio {
                     .filter(|c| c.tab_index == i && c.status == OpcStatus::Paired)
                     .count();
                 self.command_line.push_output(&format!(
-                    "PIDOPC: 打开图纸={} | 总连接符={}（互逆配对={} 对，单向断链={}，外部未打开={}，缺目标图号={}）| 当前图连接符={}（已配对={}）。",
+                    "PIDOPC: 打开图纸={} | 总连接符={}（互逆配对={} 对，目标已开但未配对={}，其中候选未能唯一确定={}，外部未打开={}，缺目标图号={}）| 当前图连接符={}（已配对={}）。",
                     rep.open_sheets,
                     rep.total_connectors,
                     rep.reciprocal_pairs,
                     rep.one_way_open,
+                    rep.ambiguous_open,
                     rep.external_unopened,
                     rep.missing_target,
                     here_total,
@@ -1318,16 +1336,8 @@ impl OpenCADStudio {
                         "PIDOPC JUMP: 已跳转至对端图纸 {peer_dwg}（坐标 {:.1}, {:.1}）。",
                         peer_x, peer_y
                     ));
-                } else if conn.target_open_tab.is_some() {
-                    self.command_line.push_error(
-                        "PIDOPC JUMP: 目标图纸已在标签页中打开，但缺少指回本图的互逆页间连接符（单向断链）。",
-                    );
-                    return Some(Task::none());
                 } else {
-                    let tgt = conn.target_dwg_raw.as_deref().unwrap_or("<未标注图号>");
-                    self.command_line.push_error(&format!(
-                        "PIDOPC JUMP: 目标图纸 {tgt} 当前未在标签页中打开。"
-                    ));
+                    self.command_line.push_error(&format!("PIDOPC JUMP: {}", conn.unresolved_explanation()));
                     return Some(Task::none());
                 }
             }
@@ -7638,6 +7648,83 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn issue221_in_place_failure_preserves_all_files_and_dirty_state() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ocs221-save-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("SOURCE.pid");
+        let data = dir.join("SOURCE_Data.xml");
+        let meta = dir.join("SOURCE_Meta.xml");
+        let cov = dir.join("SOURCE_Coverage.json");
+        let original = make_synthetic_seed_pid_bytes();
+        fs::write(&source, &original).unwrap();
+        fs::write(&data, b"old data").unwrap();
+        fs::create_dir(&meta).unwrap();
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let _ = app.run_command_line("PIDPROMOTE");
+        let tab = app.active_tab;
+        app.tabs[tab].current_path = Some(source.clone());
+        app.tabs[tab].dirty = true;
+        let _ = app.run_command_line("PIDSAVEPID");
+        assert!(app.tabs[tab].dirty);
+        assert!(fs::read(&source).unwrap() == original);
+        assert_eq!(fs::read(&data).unwrap(), b"old data");
+        assert!(meta.is_dir() && !cov.exists());
+        fs::remove_dir(&meta).unwrap();
+        fs::write(&meta, b"old meta").unwrap();
+        fs::write(&cov, b"old coverage").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&meta)
+                .unwrap();
+            let _ = app.run_command_line("PIDSAVEPID");
+            assert!(app.tabs[tab].dirty);
+            assert!(fs::read(&source).unwrap() == original);
+            assert_eq!(fs::read(&data).unwrap(), b"old data");
+            assert_eq!(fs::read(&meta).unwrap(), b"old meta");
+            assert_eq!(fs::read(&cov).unwrap(), b"old coverage");
+        }
+        let _ = app.run_command_line("PIDSAVEPID");
+        assert!(!app.tabs[tab].dirty, "{:?}", app.command_line.history);
+        assert!(fs::read(&source).unwrap() != original);
+        let bytes = [&source, &data, &meta, &cov].map(|p| fs::read(p).unwrap());
+        crate::io::pid_convert::verify_published_xml_pair("SOURCE", "P01", &bytes[1], &bytes[2])
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes[3]).unwrap();
+        let copy = dir.join("COPY.pid");
+        fs::write(&copy, b"existing").unwrap();
+        let _ = app.run_command_line(&format!("PIDSAVEPID \"{}\"", copy.display()));
+        assert_eq!(fs::read(&copy).unwrap(), b"existing");
+        assert!(!dir.join("COPY_Data.xml").exists());
+        assert!([&source, &data, &meta, &cov].map(|p| fs::read(p).unwrap()) == bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue221_package_does_not_clear_previous_delivery() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("ocs221-pkg-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("drawings");
+        fs::create_dir(&dir).unwrap();
+        let existing = dir.join("saved.pid");
+        fs::write(&existing, b"keep me").unwrap();
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let _ = app.run_command_line(&format!("PIDPACKAGE \"{}\" ALLTABS VERIFY", root.display()));
+        assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn pidsavepid_to_a_named_file_leaves_the_pid_the_drawing_came_from_alone() {
         let dir =
             std::env::temp_dir().join(format!("ocs_pidsavepid_source_{}", std::process::id()));
@@ -9494,6 +9581,110 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn p01_pidopc_jump_distinguishes_open_ambiguity_from_absent_targets() {
+        use document::entities::{EntityType, Line};
+        use document::types::Vector3;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn put_sheet(app: &mut OpenCADStudio, filename: &str, targets: &[Option<&str>])
+            -> (usize, Vec<document::Handle>)
+        {
+            let tab = app.active_tab;
+            let mut doc = document::Document::new();
+            let mut handles = Vec::new();
+            for (i, target) in targets.iter().enumerate() {
+                let x = 12.0 * i as f64;
+                let h = doc.add_entity(EntityType::Line(Line::from_points(
+                    Vector3::new(x, 10., 0.), Vector3::new(x + 3., 13., 0.),
+                ))).unwrap();
+                let mut a = PidAuthor::new("offpage_connector", format!("QA-{i}"));
+                a.props = json!({"_sppid_class":"PIDBranchPoint","ToFromText":target}).to_string();
+                a.store(&mut doc, h);
+                handles.push(h);
+            }
+            app.tabs[tab].scene.document = doc;
+            app.tabs[tab].current_path = None;
+            app.tabs[tab].tab_title = filename.to_owned();
+            (tab, handles)
+        }
+        fn export(app: &mut OpenCADStudio, command: &str) -> Value {
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("p01-opc-{command}-{}-{nonce}.json", std::process::id()));
+            assert!(!path.exists());
+            let _ = app.run_command_line(&format!("{command} EXPORT \"{}\"", path.display()));
+            let result = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            result
+        }
+
+        let _lock = crate::headless_ui_lock();
+        let mut app = app();
+        let (a, handles) = put_sheet(&mut app, "DWG-900-01.dwg",
+            &[Some("DWG-900-02"), Some("DWG-900-03"), Some("DWG-900-04"),
+              Some("DWG-900-99"), None, Some("DWG-900-05")]);
+        for name in ["DWG-900-02 first.dwg", "DWG-900-02 second.dwg"] {
+            let _ = app.update(Message::TabNew);
+            put_sheet(&mut app, name, &[Some("DWG-900-01")]);
+        }
+        let _ = app.update(Message::TabNew);
+        put_sheet(&mut app, "DWG-900-03.dwg", &[]); // open, no return connector
+        let _ = app.update(Message::TabNew);
+        put_sheet(&mut app, "DWG-900-04.dwg", &[Some("DWG-900-01"), Some("DWG-900-01")]);
+        let _ = app.update(Message::TabNew);
+        let (peer, peer_handles) = put_sheet(&mut app, "DWG-900-05.dwg", &[Some("DWG-900-01")]);
+        let _ = app.update(Message::TabSwitch(a));
+
+        let audit = export(&mut app, "PIDOPC");
+        let drc = export(&mut app, "PIDDRC");
+        assert_eq!(audit["reciprocal_pairs"], 1);
+        assert_eq!(audit["one_way_open"], 7); // legacy total, including ambiguous cases
+        assert_eq!(audit["ambiguous_open"], 6);
+        assert_eq!(drc["summary"]["ready_for_export"], false);
+        let rows = audit["connectors"].as_array().unwrap();
+        let findings = drc["findings"].as_array().unwrap();
+        let cases = [
+            ("one_way_open", Some("multiple_open_drawings"), "匹配 2 张已打开的图纸"),
+            ("one_way_open", Some("no_reciprocal"), "没有指回本图的互逆连接符"),
+            ("one_way_open", Some("no_unique_reciprocal"), "无法确认唯一互逆对端"),
+            ("external_unopened", None, "没有匹配目标图号 DWG-900-99"),
+            ("missing_target", None, "没有可识别的目标图号"),
+        ];
+        for (i, (status, reason, message)) in cases.iter().enumerate() {
+            let h = handles[i];
+            let id = hex(h);
+            let row = rows.iter().find(|r| r["tab_index"] == a && r["primary_handle_hex"] == id).unwrap();
+            assert_eq!(row["status"].as_str(), Some(*status));
+            assert_eq!(row["open_target_issue"]["reason"].as_str(), *reason);
+            assert_eq!(row["peer"], Value::Null);
+            if i == 0 {
+                assert_eq!(row["open_target_issue"]["count"], 2);
+                assert_eq!(row["target_open_tab"], Value::Null);
+            }
+            if reason.is_some() {
+                let finding = findings.iter().find(|f| f["primary_handle_hex"] == id && f["kind"] == "one_way_opc").unwrap();
+                assert_eq!(finding["severity"], "error");
+                assert!(finding["message"].as_str().unwrap().contains(*message));
+            }
+            select(&mut app, h);
+            let camera = app.tabs[a].scene.camera.borrow().target;
+            let _ = app.run_command_line("PIDOPC JUMP");
+            assert_eq!(app.active_tab, a, "unresolved endpoint changed tabs");
+            assert_eq!(app.tabs[a].scene.selected_handles_in_order(), vec![h]);
+            assert_eq!(app.tabs[a].scene.camera.borrow().target, camera);
+            let history = &app.command_line.history;
+            assert!(history.iter().next_back().unwrap().text.contains(*message), "{history:?}");
+        }
+        select(&mut app, handles[5]);
+        let _ = app.run_command_line("PIDOPC JUMP");
+        assert_eq!(app.active_tab, peer);
+        assert_eq!(app.tabs[peer].scene.selected_handles_in_order(), vec![peer_handles[0]]);
+        let _ = app.run_command_line("PIDOPC JUMP");
+        assert_eq!(app.active_tab, a);
+        assert_eq!(app.tabs[a].scene.selected_handles_in_order(), vec![handles[5]]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

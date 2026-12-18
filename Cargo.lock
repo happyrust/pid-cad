@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "OpenCADStudio"
-version = "2026.46.0"
+version = "0.1.0"
 dependencies = [
  "acadifc",
  "aes 0.8.4",
@@ -4092,7 +4092,7 @@ dependencies = [
 [[package]]
 name = "iced_aw"
 version = "0.14.1"
-source = "git+https://github.com/HakanSeven12/iced_aw.git?branch=agent%2Ffix-iced-fonts#9bff59df71c215abe91710870634886967fc9f1c"
+source = "git+https://github.com/HakanSeven12/iced_aw.git?rev=9bff59df71c215abe91710870634886967fc9f1c#9bff59df71c215abe91710870634886967fc9f1c"
 dependencies = [
  "iced_core",
  "iced_fonts_macros",

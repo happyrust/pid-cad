@@ -504,13 +504,51 @@ pub fn extract_bom_from_batch_dir(out_dir: &Path) -> Result<BomScheduleReport, S
         })
         .collect();
     xml_paths.sort();
+    extract_bom_files(&xml_paths, None)
+}
 
+/// Only consume verified Data artifacts of the current run.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn extract_bom_from_receipt(
+    out_dir: &Path,
+    summary: &super::BatchConvertSummary,
+) -> Result<BomScheduleReport, String> {
+    if summary
+        .files_sha256
+        .keys()
+        .any(|name| Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name.as_str()))
+    {
+        return Err("无效的批次文件名".into());
+    }
+    let paths: Vec<_> = summary
+        .files_sha256
+        .keys()
+        .filter(|name| name.ends_with("_Data.xml"))
+        .map(|name| out_dir.join(name))
+        .collect();
+    if paths.len() != summary.files_converted || paths.is_empty() {
+        return Err("缺少本次写出的配套属性文件".into());
+    }
+    extract_bom_files(&paths, Some(summary))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_bom_files(
+    xml_paths: &[std::path::PathBuf],
+    receipt: Option<&super::BatchConvertSummary>,
+) -> Result<BomScheduleReport, String> {
     let mut acc: BTreeMap<String, BomScheduleRow> = BTreeMap::new();
     let mut scanned = BTreeSet::new();
-    for xp in &xml_paths {
+    for xp in xml_paths {
         let fname = xp.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let stem = fname.strip_suffix("_Data.xml").unwrap_or("SHEET");
         let raw = std::fs::read(xp).map_err(|e| format!("read {}: {e}", xp.display()))?;
+        if let Some(summary) = receipt {
+            use sha2::{Digest, Sha256};
+            if summary.files_sha256.get(fname) != Some(&format!("{:x}", Sha256::digest(&raw))) {
+                return Err(format!("导出文件摘要不符：{fname}"));
+            }
+        }
         let dwg = ingest_data_xml_into_bom(stem, &raw, &mut acc)?;
         scanned.insert(dwg);
     }

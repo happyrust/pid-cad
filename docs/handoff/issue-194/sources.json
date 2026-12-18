@@ -1,0 +1,35 @@
+{
+  "base": "94dc348082b4fe8b071d06ed48bfbdaa44e40c56",
+  "changed": [
+    {
+      "path": "src/pid/symbols.rs",
+      "before": "06faf16914e87ab2434dba19723f6ea65e34728679c9a14c9950e616c6fb04e5",
+      "after": "60252b4d5c17d40daf5c091b91fd46940abfc5f89ce0fc118f6c9c281abb0413"
+    },
+    {
+      "path": "src/app/commands/pidpalette.rs",
+      "before": "7bee8e134bf82b3f0d9838d7ceee7905aa2a49769cdaaad6d2e8bce9a7fc444a",
+      "after": "82b66cebd9bc63da9ed1d41a6435fb0b9251c3c062e91de071bcef412b602014"
+    },
+    {
+      "path": "src/app/commands/pidprops.rs",
+      "before": "2efe90268389cf042bedb0d71a4f0430c6d916965c9af9a5da14b7350d84c3a3",
+      "after": "fbb4cb0467d155e1731d77511bf03b1f7e2c059f828a73622587abd65e376476"
+    },
+    {
+      "path": "src/app/commands/pidbulk.rs",
+      "before": "3ad072f6be41e548b2a8541fa5a6f0e817f03ea4cbb0fe31f0191e47db1ae6d4",
+      "after": "b5e0f88fe1463a46185e5f722180a03095650800692111b8b2a20d069921aaf9"
+    },
+    {
+      "path": "src/app/commands/pidpipe.rs",
+      "before": "abc9df959ffdc4858b4ff32ce7f170ec8304ebcf781ffa697dffc954de08c272",
+      "after": "1602174678ee49669a4c13580536903e426c0ed85dd2fcf38c8596e9bc8d45e4"
+    },
+    {
+      "path": "src/app/commands/pidpipe/inline_mm.rs",
+      "before": null,
+      "after": "80a947cae7905ed0e94d53685b5e52ddd38bfeb00422e07da381bd2d30286c1b"
+    }
+  ]
+}

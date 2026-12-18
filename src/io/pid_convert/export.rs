@@ -46,6 +46,9 @@ pub struct ConvertOptions {
     pub class_map_path: Option<String>,
     #[serde(default)]
     pub external_props_path: Option<String>,
+    /// Explicit engineering decision for one source drawing. Never persisted as a default.
+    #[serde(skip)]
+    pub reviewed_new_receiver: Option<String>,
     #[serde(default)]
     pub verify_plot_pdf: bool,
 }
@@ -63,6 +66,7 @@ impl Default for ConvertOptions {
             sym_library_dir: None,
             class_map_path: None,
             external_props_path: None,
+            reviewed_new_receiver: None,
             verify_plot_pdf: false,
         }
     }
@@ -427,6 +431,22 @@ pub struct ConvertSheetReport {
     pub pid_verification: Option<DualVerifyReport>,
 }
 
+/// Outcomes are recorded at the check, independently of publication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    #[default]
+    NotRun,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetChecks {
+    pub strict_vendor: CheckOutcome,
+    pub plot: CheckOutcome,
+}
+
 /// Summary of converting a single file or a directory of DWG/DXF sheets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchConvertSummary {
@@ -442,6 +462,15 @@ pub struct BatchConvertSummary {
     pub variant_resolution: VariantResolutionSummary,
     #[serde(default)]
     pub cross_sheet_opc_pairing: CrossSheetOpcReport,
+    /// Published file names and hashes, never a scan of the destination directory.
+    #[serde(default)]
+    pub files_sha256: BTreeMap<String, String>,
+    #[serde(default)]
+    pub strict_pairs_checked: usize,
+    #[serde(default)]
+    pub plots_checked: usize,
+    #[serde(default)]
+    pub checks_by_sheet: BTreeMap<String, SheetChecks>,
     pub sheets: Vec<ConvertSheetReport>,
     pub errors: Vec<String>,
 }
@@ -541,13 +570,22 @@ fn chain_pipe_segments(
     // 每条边是原图哪个实体的；跨过断口补的边不是哪个实体的
     let mut edge_entity: Vec<Option<u64>> = Vec::new();
     let mut adj: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut drawn_edges = BTreeSet::new();
     for seg in filtered {
         let u = intern_node(seg.start, &mut node_coords);
         let v = intern_node(seg.end, &mut node_coords);
         while adj.len() <= u.max(v) {
             adj.push(Vec::new());
         }
-        if u == v {
+        // Node snapping can also catch parallel strokes. Compare source coordinates.
+        let key = |p: (f64, f64)| {
+            (
+                (p.0 * 1e6 / upm).round() as i64,
+                (p.1 * 1e6 / upm).round() as i64,
+            )
+        };
+        let (a, b) = (key(seg.start), key(seg.end));
+        if u == v || !drawn_edges.insert((a.min(b), a.max(b), seg.layer.trim())) {
             continue;
         }
         let ei = edges.len();
@@ -774,6 +812,45 @@ fn nearest_label_for_run(
     best.map(|(_, s)| s.to_string())
 }
 
+// Tee cuts can split one source stroke into arbitrarily many runs.
+// Carry a unique number only along touching pieces of that same straight entity.
+fn retain_straight_labels(runs: &[ChainedRun], labels: &mut [Option<String>], upm: f64) {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let eps = 1e-5 * upm;
+    for (idx, run) in runs.iter().enumerate() {
+        for (pair, &handle) in run.points.windows(2).zip(&run.entities) {
+            let Some(h) = handle else { continue };
+            let (a, b) = (pair[0], pair[1]);
+            let (x, y, row, vertical) = if (a.1 - b.1).abs() < eps {
+                (a.0, b.0, a.1, false)
+            } else if (a.0 - b.0).abs() < eps {
+                (a.1, b.1, a.0, true)
+            } else {
+                continue;
+            };
+            groups
+                .entry((h, &run.layer, vertical, (row / eps).round() as i64))
+                .or_default()
+                .push((x.min(y), x.max(y), idx));
+        }
+    }
+    for mut pieces in groups.into_values().filter(|p| p.len() > 1) {
+        pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if pieces.windows(2).any(|w| (w[0].1 - w[1].0).abs() > eps) {
+            continue;
+        }
+        let names: BTreeSet<_> = pieces.iter().filter_map(|p| labels[p.2].clone()).collect();
+        if names.len() != 1 {
+            continue;
+        }
+        for (_, _, i) in pieces {
+            if labels[i].is_none() && runs[i].points.len() == 2 {
+                labels[i] = names.first().cloned();
+            }
+        }
+    }
+}
+
 struct PlacedSymbolRef {
     sym_idx: usize,
     graphic_oid: u32,
@@ -801,7 +878,20 @@ fn build_core_conversion(
     seed_reserved_oids: Option<(u32, &BTreeSet<u32>)>,
 ) -> Result<CoreConversionState, String> {
     let map = default_legend_class_map();
-    let rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
+        if seed_reserved_oids.is_none()
+            || opts
+                .sym_library_dir
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            || opts.external_props_path.is_some()
+        {
+            return Err("审定收球筒须有空白模板、原生符号库且不能叠加外部属性表。".into());
+        }
+        let catalog = resolve_effective_class_map(opts)?;
+        super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+    }
     let upm = rec.units_per_mm.max(1e-6);
 
     let effective_doc_name: String =
@@ -851,7 +941,14 @@ fn build_core_conversion(
             sym.at.1
         );
         let uid = alloc.alloc_primary_uid(None, &stable_key);
-        let goid = alloc.alloc_graphic_oid(None);
+        // Reserve the reviewed symbol after the ordinary pipe graphics so
+        // every existing representation and its relation UIDs remain stable.
+        let reviewed = opts.reviewed_new_receiver.is_some() && idx + 1 == rec.symbols.len();
+        let goid = if reviewed {
+            0
+        } else {
+            alloc.alloc_graphic_oid(None)
+        };
 
         let mut attrs: BTreeMap<(String, String), String> = BTreeMap::new();
         if sym.sppid_class == "PIDBranchPoint" {
@@ -859,6 +956,18 @@ fn build_core_conversion(
                 attrs.insert(
                     ("IOffpageConnector".to_string(), "ToFromText".to_string()),
                     tf.clone(),
+                );
+            }
+        }
+        if let Some(model) = super::recognize::legacy_headers::valve_model(sym) {
+            attrs.insert(
+                ("IPipingComponent".into(), "PipModelCode".into()),
+                model.into(),
+            );
+            if let Some(nd) = &sym.nominal_diameter {
+                attrs.insert(
+                    ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+                    nd.clone(),
                 );
             }
         }
@@ -930,6 +1039,7 @@ fn build_core_conversion(
         .map(|cr| nearest_label_for_run(cr, &rec.pipe_labels, label_dist))
         .collect();
 
+    retain_straight_labels(&chained, &mut run_labels, upm);
     // Propagate unambiguous line label across shared junctions on the same layer (`L3-3`).
     let junc_tol = opts.snap_tol_mm * upm;
     for _pass in 0..2 {
@@ -1002,6 +1112,18 @@ fn build_core_conversion(
             graphic_oid: rgoid,
             entities: cr.entities.clone(),
         });
+    }
+
+    if opts.reviewed_new_receiver.is_some() {
+        let reviewed = placed_symbols.last_mut().ok_or("缺少审定收球筒。")?;
+        if reviewed.graphic_oid != 0 || reviewed.sym_idx + 1 != rec.symbols.len() {
+            return Err("审定收球筒顺序异常。".into());
+        }
+        reviewed.graphic_oid = alloc.alloc_graphic_oid(None);
+        dwg.items
+            .last_mut()
+            .ok_or("缺少审定设备记录。")?
+            .graphic_oids[0] = reviewed.graphic_oid;
     }
 
     let mut piping_stats = synthesize_piping_network(
@@ -1372,6 +1494,7 @@ pub fn convert_document_to_dual(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut barrel = None;
     let mut placer = SymbolPlacer::new(sym_dir.as_deref());
     let (line_style_id, text_style_id) = pick_seed_style_ids(&seed_pkg);
     let rep_uid_map = compute_representation_uid_map(&state.dwg);
@@ -1400,13 +1523,22 @@ pub fn convert_document_to_dual(
             .symbol_path
             .clone()
             .unwrap_or_else(|| format!("Symbols\\{}.sym", sym.source_block));
-        let pose = placer.pose(
+        let mut pose = placer.pose(
             doc,
             &layout,
             &rel_sym,
             sym.bbox,
             sym.entity_handle.map(document::Handle::new),
         );
+        if opts.reviewed_new_receiver.is_some() && ps.sym_idx + 1 == state.rec.symbols.len() {
+            barrel = Some(super::recognize::reviewed_receiver::placement::fit(
+                doc,
+                sym,
+                sym_dir.as_deref().ok_or("审定收球筒必须使用原生符号库。")?,
+                &layout,
+                &mut pose,
+            )?);
+        }
         inc.symbols.push(AddedSymbolSpec {
             preferred_oid: Some(ps.graphic_oid),
             symbol_rel_path: rel_sym,
@@ -1540,6 +1672,7 @@ pub fn convert_document_to_dual(
         } else {
             inc.attributes.len()
         };
+    let first_loose_line = inc.lines.len();
     let loose = carry_loose(
         &loose_strokes,
         &Frame::of_template(&seed_pkg, page_mm),
@@ -1549,6 +1682,12 @@ pub fn convert_document_to_dual(
         line_style_id,
         oid_room(min_next_oid, named),
     );
+
+    if let Some(barrel) = barrel {
+        barrel.align(&mut inc.lines[first_loose_line..]);
+    } else if opts.reviewed_new_receiver.is_some() {
+        return Err("审定收球筒未写入。".into());
+    }
 
     let labels = labels.finish();
     inc.texts
@@ -1896,13 +2035,16 @@ pub fn verify_dual_bundle(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn collect_input_drawings(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(super) fn collect_input_drawings(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if input.is_file() {
         out.push(input.to_path_buf());
         return Ok(());
     }
     let rd = std::fs::read_dir(input).map_err(|e| format!("read dir {}: {e}", input.display()))?;
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<PathBuf> = rd
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| format!("read dir {}: {e}", input.display()))?;
     entries.sort();
     for p in entries {
         if p.is_dir() {
@@ -1931,95 +2073,49 @@ pub fn convert_path_to_dir(
     if !input.exists() {
         return Err(format!("input path does not exist: {}", input.display()));
     }
+    if opts.reviewed_new_receiver.is_some() && !input.is_file() {
+        return Err("审定收球筒只适用于单张原始图纸。".into());
+    }
     let mut files = Vec::new();
     collect_input_drawings(input, &mut files)?;
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("create out dir {}: {e}", out_dir.display()))?;
-
+    super::delivery::check_targets(&files, out_dir, true, opts)?;
+    if opts.verify_plot_pdf && !opts.wants_dual_pid() {
+        return Err("出图校验需要指定 .pid 种子模板。".to_string());
+    }
     let mut summary = BatchConvertSummary::default();
     for f in files {
-        let stem = f
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("SHEET")
-            .to_string();
-        match crate::io::load_file(&f) {
-            Ok(doc) => match convert_document_to_dual(&doc, &stem, opts) {
-                Ok(mut dual) => {
-                    let data_p = out_dir.join(format!("{stem}_Data.xml"));
-                    let meta_p = out_dir.join(format!("{stem}_Meta.xml"));
-                    let cov_p = out_dir.join(format!("{stem}_Coverage.json"));
-                    let mut write_res = std::fs::write(&data_p, &dual.publish.data_xml)
-                        .and_then(|_| std::fs::write(&meta_p, &dual.publish.meta_xml))
-                        .map_err(|e| format!("write xml failed: {e}"));
-
-                    if write_res.is_ok() {
-                        if let Some(ref pid_raw) = dual.pid_bytes {
-                            let pid_p = out_dir.join(format!("{stem}.pid"));
-                            write_res = std::fs::write(&pid_p, pid_raw)
-                                .map_err(|e| format!("write .pid failed: {e}"));
-                            if write_res.is_ok() && opts.verify_plot_pdf {
-                                match verify_dual_bundle(
-                                    &dual.report.doc_uid,
-                                    &dual.publish.data_xml,
-                                    pid_raw,
-                                    Some(out_dir),
-                                    &stem,
-                                ) {
-                                    Ok(ver) => {
-                                        dual.report.pid_verification = Some(ver);
-                                        if let Ok(updated_cov) =
-                                            serde_json::to_string_pretty(&dual.report)
-                                        {
-                                            dual.publish.coverage_json = updated_cov;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        write_res = Err(format!("plot/verify failed: {err}"));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if write_res.is_ok() {
-                        write_res =
-                            std::fs::write(&cov_p, format!("{}\n", dual.publish.coverage_json))
-                                .map_err(|e| format!("write coverage failed: {e}"));
-                    }
-
-                    match write_res {
-                        Ok(()) => {
-                            summary.files_converted += 1;
-                            if dual.pid_bytes.is_some() {
-                                summary.pid_files_written += 1;
-                                if opts.verify_plot_pdf {
-                                    summary.pdf_files_plotted += 1;
-                                }
-                            }
-                            summary.total_items_written += dual.report.total_items_written;
-                            summary.total_relations_written += dual.report.total_relations_written;
-                            summary
-                                .variant_resolution
-                                .merge(&dual.report.variant_resolution);
-                            summary.sheets.push(dual.report);
-                        }
-                        Err(err) => {
-                            summary.files_failed += 1;
-                            summary.errors.push(format!("{stem}: {err}"));
-                        }
-                    }
-                }
-                Err(err) => {
-                    summary.files_failed += 1;
+        let stem = super::delivery::sheet_stem(&f)?;
+        let checks = summary.checks_by_sheet.entry(stem.to_owned()).or_default();
+        let result = crate::io::load_file(&f)
+            .map_err(|e| format!("load failed: {e}"))
+            .and_then(|doc| {
+                super::delivery::export_selected_document(
+                    &doc, stem, out_dir, opts, false, true, false, checks,
+                )
+            });
+        summary.strict_pairs_checked += usize::from(checks.strict_vendor != CheckOutcome::NotRun);
+        summary.plots_checked += usize::from(checks.plot != CheckOutcome::NotRun);
+        match result {
+            Ok(receipt) => {
+                summary.files_converted += 1;
+                summary.pid_files_written += usize::from(receipt.pid_written);
+                summary.pdf_files_plotted += usize::from(receipt.pdf_written);
+                for (path, digest) in receipt.files.iter().zip(receipt.sha256) {
+                    let name = path.file_name().expect("published output file");
                     summary
-                        .errors
-                        .push(format!("{stem}: convert failed: {err}"));
+                        .files_sha256
+                        .insert(name.to_string_lossy().into_owned(), digest);
                 }
-            },
+                summary.total_items_written += receipt.report.total_items_written;
+                summary.total_relations_written += receipt.report.total_relations_written;
+                summary
+                    .variant_resolution
+                    .merge(&receipt.report.variant_resolution);
+                summary.sheets.push(receipt.report);
+            }
             Err(err) => {
                 summary.files_failed += 1;
-                summary.errors.push(format!("{stem}: load failed: {err}"));
+                summary.errors.push(format!("{stem}: {err}"));
             }
         }
     }
@@ -2077,57 +2173,26 @@ pub fn verify_published_xml_pair(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_and_verify_dual_bundle(
-    mut dual: DualConvertBundle,
+    dual: DualConvertBundle,
     stem: &str,
     out_dir: &Path,
     opts: &ConvertOptions,
     verify_strict: bool,
 ) -> Result<ConvertSheetReport, String> {
-    if verify_strict {
-        verify_published_xml_pair(
-            stem,
-            &opts.plant,
-            &dual.publish.data_xml,
-            &dual.publish.meta_xml,
-        )?;
-    }
-
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("create out dir {}: {e}", out_dir.display()))?;
-    let data_p = out_dir.join(format!("{stem}_Data.xml"));
-    let meta_p = out_dir.join(format!("{stem}_Meta.xml"));
-    let cov_p = out_dir.join(format!("{stem}_Coverage.json"));
-
-    std::fs::write(&data_p, &dual.publish.data_xml)
-        .map_err(|e| format!("write {} failed: {e}", data_p.display()))?;
-    std::fs::write(&meta_p, &dual.publish.meta_xml)
-        .map_err(|e| format!("write {} failed: {e}", meta_p.display()))?;
-
-    if let Some(ref pid_raw) = dual.pid_bytes {
-        let pid_p = out_dir.join(format!("{stem}.pid"));
-        std::fs::write(&pid_p, pid_raw)
-            .map_err(|e| format!("write {} failed: {e}", pid_p.display()))?;
-
-        if opts.verify_plot_pdf || verify_strict {
-            let ver = verify_dual_bundle(
-                &dual.report.doc_uid,
-                &dual.publish.data_xml,
-                pid_raw,
-                Some(out_dir),
-                stem,
-            )?;
-            if verify_strict && (!ver.is_cross_file_and_a_valid() || !ver.is_b_plot_valid()) {
-                return Err(format!("{stem}: dual a/b verification failed: {ver:?}"));
-            }
-            dual.report.pid_verification = Some(ver);
-            dual.publish.coverage_json = serde_json::to_string_pretty(&dual.report)
-                .map_err(|e| format!("serialize coverage report: {e}"))?;
-        }
-    }
-
-    std::fs::write(&cov_p, format!("{}\n", dual.publish.coverage_json))
-        .map_err(|e| format!("write {} failed: {e}", cov_p.display()))?;
-    Ok(dual.report)
+    // These older command and package callers also request a PDF when
+    // verifying a dual bundle. S05 selects verification and output separately.
+    let mut options = opts.clone();
+    options.verify_plot_pdf |= verify_strict && dual.pid_bytes.is_some();
+    super::delivery::publish_sheet(
+        dual,
+        stem,
+        out_dir,
+        &options,
+        true,
+        verify_strict,
+        &mut SheetChecks::default(),
+    )
+    .map(|r| r.report)
 }
 
 /// Export an in-memory CAD `Document` directly to `out_dir` (`<stem>_Data.xml`,
@@ -2168,32 +2233,46 @@ pub fn verify_batch_dir_strict(
     expected_plant: &str,
     summary: &BatchConvertSummary,
 ) -> Result<(), String> {
-    let rd = std::fs::read_dir(out_dir)
-        .map_err(|e| format!("read out dir {} failed: {e}", out_dir.display()))?;
-    let mut xml_pairs_checked = 0usize;
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for data_p in entries {
-        let Some(fname) = data_p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(stem) = fname.strip_suffix("_Data.xml") else {
-            continue;
-        };
-        let meta_p = out_dir.join(format!("{stem}_Meta.xml"));
-        let data_raw =
-            std::fs::read(&data_p).map_err(|e| format!("read {} failed: {e}", data_p.display()))?;
-        let meta_raw =
-            std::fs::read(&meta_p).map_err(|e| format!("read {} failed: {e}", meta_p.display()))?;
-        verify_published_xml_pair(stem, expected_plant, &data_raw, &meta_raw)?;
-        xml_pairs_checked += 1;
+    use sha2::{Digest, Sha256};
+    if summary.files_converted != summary.sheets.len() || summary.files_failed != 0 {
+        return Err("批次包含失败图纸或回执不完整".into());
     }
-    if xml_pairs_checked < summary.sheets.len() {
+    for sheet in &summary.sheets {
+        let stem = &sheet.drawing_name;
+        for suffix in ["_Data.xml", "_Meta.xml", "_Coverage.json"] {
+            if !summary
+                .files_sha256
+                .contains_key(&format!("{stem}{suffix}"))
+            {
+                return Err(format!("missing receipt for {stem}{suffix}"));
+            }
+        }
+    }
+    let mut xml_pairs_checked = 0;
+    for (name, digest) in &summary.files_sha256 {
+        if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
+            return Err(format!("invalid output name in receipt: {name}"));
+        }
+        let path = out_dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if format!("{:x}", Sha256::digest(&bytes)) != *digest {
+            return Err(format!("output changed since export: {name}"));
+        }
+        if let Some(stem) = name.strip_suffix("_Data.xml") {
+            let meta = format!("{stem}_Meta.xml");
+            if !summary.files_sha256.contains_key(&meta) {
+                return Err(format!("missing receipt for {meta}"));
+            }
+            let meta_raw =
+                std::fs::read(out_dir.join(&meta)).map_err(|e| format!("read {meta}: {e}"))?;
+            verify_published_xml_pair(stem, expected_plant, &bytes, &meta_raw)?;
+            xml_pairs_checked += 1;
+        }
+    }
+    if xml_pairs_checked == 0 || xml_pairs_checked != summary.sheets.len() {
         return Err(format!(
-            "expected at least {} XML pairs in {}, found {}",
-            summary.sheets.len(),
-            out_dir.display(),
-            xml_pairs_checked
+            "expected {} current XML pairs, found {xml_pairs_checked}",
+            summary.sheets.len()
         ));
     }
     for sheet in &summary.sheets {
@@ -2225,7 +2304,7 @@ pub fn save_cad_file_as_binary_dwg(input: &Path, dwg_out: &Path) -> Result<(), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::io::pid_publish_check::{
         check_publish_xml_bytes, default_publish_spec, CheckOptions, PublishXmlKind,
@@ -2234,6 +2313,79 @@ mod tests {
     use document::tables::BlockRecord;
     use document::types::Vector3;
     use document::{EntityType, Handle};
+
+    #[test]
+    fn straight_labels_preserve_tees_and_stop_at_ambiguous_pieces() {
+        let segment = |x: f64, h| ChainedRun {
+            points: vec![(x, 10.), (x + 2., 10.)],
+            entities: vec![Some(h)],
+            layer: "PIPE".into(),
+        };
+        let runs = [
+            segment(0., 1),
+            segment(2., 1),
+            segment(4., 1),
+            segment(6., 1),
+            segment(8., 2),
+        ];
+        let mut labels = vec![Some("a".into()), None, None, None, None];
+        retain_straight_labels(&runs, &mut labels, 1.);
+        assert_eq!(labels[3].as_deref(), Some("a"));
+        assert_eq!(labels[4], None);
+        let mut conflict = vec![Some("a".into()), None, Some("b".into()), None, None];
+        retain_straight_labels(&runs, &mut conflict, 1.);
+        assert!(conflict[1].is_none() && conflict[3].is_none());
+        let mut gap = vec![Some("a".into()), None];
+        retain_straight_labels(&[segment(0., 1), segment(4., 1)], &mut gap, 1.);
+        assert!(gap[1].is_none());
+    }
+
+    #[test]
+    fn reviewed_receiver_never_falls_back_to_xml_only() {
+        let opts = ConvertOptions {
+            reviewed_new_receiver: Some("PR-100".into()),
+            ..Default::default()
+        };
+        assert!(convert_document_to_publish(&Document::new(), "d", &opts).is_err());
+        let saved = serde_json::to_string(&opts).unwrap();
+        assert!(!saved.contains("PR-100"));
+    }
+
+    #[test]
+    fn coincident_pipe_edges_do_not_create_a_phantom_junction() {
+        let segment = |a, b, layer: &str| PipeSegmentHit {
+            start: (a, 2.),
+            end: (b, 2.),
+            layer: layer.to_owned(),
+            entity_handle: None,
+        };
+        let (runs, _, _) = chain_pipe_segments(
+            &[
+                segment(1., 12., "PIPE"),
+                segment(12., 1., "PIPE"),
+                segment(12., 25., "PIPE"),
+            ],
+            &["PIPE".into()],
+            &[],
+            &[],
+            1.,
+            1.,
+        );
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].points, vec![(1., 2.), (12., 2.), (25., 2.)]);
+        let mut parallel = segment(1., 12., "PIPE");
+        parallel.start.1 += 0.2;
+        parallel.end.1 += 0.2;
+        let (distinct, _, _) = chain_pipe_segments(
+            &[segment(1., 12., "PIPE"), parallel],
+            &["PIPE".into()],
+            &[(1., 2.), (12., 2.)],
+            &[],
+            1.,
+            1.,
+        );
+        assert_eq!(distinct.iter().map(|r| r.entities.len()).sum::<usize>(), 2);
+    }
 
     /// 接成一条的管线记着每一段是原图哪个实体画的；跨过断口补的那一段不是哪个实体画的。
     #[test]
@@ -2344,7 +2496,7 @@ mod tests {
         }
     }
 
-    fn build_synthetic_sheet() -> Document {
+    pub(crate) fn build_synthetic_sheet() -> Document {
         let mut doc = Document::new();
         define_block(&mut doc, "BALL VALVE TYPE 2", 6.0, 4.0);
         define_block(&mut doc, "PG-PRESSURE GAUGE", 8.0, 8.0);
@@ -2402,7 +2554,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_synthetic_seed_pid_bytes() -> Vec<u8> {
+    pub(crate) fn build_synthetic_seed_pid_bytes() -> Vec<u8> {
         use pid_parse::{PidDocument, PidPackage, PidWriter, RawStream, WritePlan};
 
         fn wrap_psm(type_code: u16, payload: &[u8]) -> Vec<u8> {
@@ -2550,6 +2702,145 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn delivery_keeps_old_outputs_and_counts_only_the_selected_files() {
+        use super::super::delivery::{export_selected_document, Stage};
+        use sha2::{Digest, Sha256};
+        use std::fs;
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let dir = &root.0;
+        let doc = build_synthetic_sheet();
+        let opts = ConvertOptions::default();
+        let old_pid = dir.join("X.pid");
+        let old_pdf = dir.join("X.pidplot.pdf");
+        fs::write(&old_pid, b"old pid").unwrap();
+        fs::write(&old_pdf, b"old pdf").unwrap();
+        let mut checks = SheetChecks::default();
+        let xml = export_selected_document(&doc, "X", dir, &opts, false, true, true, &mut checks)
+            .unwrap();
+        assert_eq!(xml.files.len(), 3);
+        assert!(xml.strict_checked && !xml.plot_checked && !xml.pid_written && !xml.pdf_written);
+        assert_eq!(fs::read(&old_pid).unwrap(), b"old pid");
+        assert_eq!(fs::read(&old_pdf).unwrap(), b"old pdf");
+        assert!(
+            export_selected_document(&doc, "N", dir, &opts, false, false, false, &mut checks)
+                .is_err()
+        );
+        let mut opts = ConvertOptions {
+            verify_plot_pdf: true,
+            ..opts
+        };
+        assert!(
+            export_selected_document(&doc, "N", dir, &opts, false, true, false, &mut checks)
+                .is_err()
+        );
+        opts.seed_pid_bytes = Some(build_synthetic_seed_pid_bytes());
+        fs::write(dir.join("Y_Data.xml"), b"old data").unwrap();
+        let dual = export_selected_document(&doc, "Y", dir, &opts, false, false, true, &mut checks)
+            .unwrap();
+        assert!(dual.strict_checked && dual.plot_checked && dual.pid_written && dual.pdf_written);
+        assert_eq!(dual.files.len(), 3);
+        assert_eq!(fs::read(dir.join("Y_Data.xml")).unwrap(), b"old data");
+        assert!(!dir.join("Y_Meta.xml").exists());
+        opts.verify_plot_pdf = false;
+        let pid = export_selected_document(&doc, "Z", dir, &opts, false, false, true, &mut checks)
+            .unwrap();
+        assert!(pid.plot_checked && !pid.pdf_written);
+        assert_eq!(pid.files.len(), 2);
+        assert!(!dir.join("Z.pidplot.pdf").exists());
+        for receipt in [xml, dual, pid] {
+            assert_eq!(receipt.files.len(), receipt.sha256.len());
+            for (path, hash) in receipt.files.iter().zip(receipt.sha256) {
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(fs::read(path).unwrap())),
+                    hash
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn delivery_does_not_publish_on_meta_conflict_cancellation_or_failed_verification() {
+        use super::super::delivery::{export_preview_bundle, publish_sheet, Stage};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let dir = &root.0;
+        let doc = build_synthetic_sheet();
+        let opts = ConvertOptions::default();
+        let (bundle, _) = convert_document_to_publish(&doc, "X", &opts).unwrap();
+        let preview = |cancelled| {
+            export_preview_bundle(&bundle, "X", dir, "P01", &AtomicBool::new(cancelled))
+        };
+        let meta = dir.join("X_Meta.xml");
+        fs::create_dir(&meta).unwrap();
+        assert!(preview(false).is_err());
+        assert!(meta.is_dir());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        fs::remove_dir(&meta).unwrap();
+        fs::write(&meta, b"old meta").unwrap();
+        let original = fs::metadata(&meta).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&meta, readonly).unwrap();
+        let blocked = preview(false);
+        fs::set_permissions(&meta, original).unwrap();
+        assert!(blocked.is_err());
+        assert_eq!(fs::read(&meta).unwrap(), b"old meta");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        fs::remove_file(&meta).unwrap();
+        assert!(preview(true).unwrap_err().contains("取消"));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        let mut dual = convert_document_to_dual(&doc, "X", &opts).unwrap();
+        dual.pid_bytes = Some(b"invalid pid".to_vec());
+        let mut checks = SheetChecks::default();
+        assert!(
+            publish_sheet(dual, "X", dir, &opts, true, true, &mut checks)
+                .unwrap_err()
+                .contains("出图校验")
+        );
+        assert_eq!(checks.strict_vendor, CheckOutcome::Passed);
+        assert_eq!(checks.plot, CheckOutcome::Failed);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        let mut bad = bundle;
+        bad.meta_xml.clear();
+        assert!(
+            export_preview_bundle(&bad, "X", dir, "P01", &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("StrictVendor")
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue220_conflicting_sources_are_rejected_without_any_output() {
+        let root = std::env::temp_dir().join(format!("ocs220-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inputs = root.join("in");
+        let out = root.join("out");
+        let first = inputs.join("a/SHEET.dxf");
+        let doc = build_synthetic_sheet();
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir(inputs.join("b")).unwrap();
+        crate::io::save(&doc, &first).unwrap();
+        let before = std::fs::read(&first).unwrap();
+        for file_name in ["SHEET.dxf", "SHEET.dwg", "sheet.dxf"] {
+            let second = inputs.join("b").join(file_name);
+            crate::io::save(&doc, &second).unwrap();
+            let other = std::fs::read(&second).unwrap();
+            let err = convert_path_to_dir(&inputs, &out, &ConvertOptions::default()).unwrap_err();
+            assert!(err.contains("同名冲突"));
+            assert_eq!(std::fs::read(&first).unwrap(), before);
+            assert_eq!(std::fs::read(&second).unwrap(), other);
+            assert!(!out.exists());
+            std::fs::remove_file(second).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn converts_directory_of_dxf_files_to_publish_triples() {
         let doc = build_synthetic_sheet();
         let tmp = std::env::temp_dir().join(format!("ocs_pid_conv_test_{}", std::process::id()));
@@ -2569,6 +2860,21 @@ mod tests {
         assert!(out_dir.join("UNIT_SHEET_01_Data.xml").is_file());
         assert!(out_dir.join("UNIT_SHEET_01_Meta.xml").is_file());
         assert!(out_dir.join("UNIT_SHEET_01_Coverage.json").is_file());
+        assert_eq!(summary.files_sha256.len(), 3);
+        assert_eq!(summary.strict_pairs_checked, 1);
+        assert_eq!(summary.plots_checked, 0);
+        assert_eq!(
+            summary.checks_by_sheet["UNIT_SHEET_01"].strict_vendor,
+            CheckOutcome::Passed
+        );
+        assert_eq!(
+            summary.checks_by_sheet["UNIT_SHEET_01"].plot,
+            CheckOutcome::NotRun
+        );
+        std::fs::write(out_dir.join("OTHER_Data.xml"), b"old").unwrap();
+        verify_batch_dir_strict(&out_dir, "P01", &summary).unwrap();
+        std::fs::write(out_dir.join("UNIT_SHEET_01_Meta.xml"), b"changed").unwrap();
+        assert!(verify_batch_dir_strict(&out_dir, "P01", &summary).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

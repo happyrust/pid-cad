@@ -114,13 +114,13 @@ fn sanitize_stem(raw: &str, fallback_idx: usize, used: &mut BTreeSet<String>) ->
     } else {
         cleaned
     };
-    if used.insert(base.clone()) {
+    if used.insert(base.to_ascii_lowercase()) {
         return base;
     }
     let mut n = 2usize;
     loop {
         let cand = format!("{base}_{n}");
-        if used.insert(cand.clone()) {
+        if used.insert(cand.to_ascii_lowercase()) {
             return cand;
         }
         n += 1;
@@ -136,7 +136,10 @@ fn collect_package_files_recursive(
     use sha2::{Digest, Sha256};
 
     let rd = std::fs::read_dir(dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = rd
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .map_err(|err| format!("read package directory: {err}"))?;
     paths.sort();
 
     for p in paths {
@@ -170,6 +173,64 @@ pub fn export_handover_package_from_sheets(
     out_dir: &Path,
     pkg_opts: &PackageOptions,
 ) -> Result<HandoverManifest, String> {
+    use super::delivery::{parent_dir, require_unused, Stage};
+    require_unused(out_dir)?;
+    let stage = Stage::new(parent_dir(out_dir))?;
+    let manifest = build_package(sheets, &stage.0, pkg_opts)?;
+    // Retain the diagnostic manifest on a business-rule rejection, as required
+    // by PIDPACKAGE STRICT. Never publish a failed conversion or a partial tree.
+    if !manifest.conversion_errors.is_empty() {
+        return Err(manifest.conversion_errors.join("\n"));
+    }
+    let mut targets: Vec<_> = manifest
+        .files
+        .iter()
+        .map(|entry| out_dir.join(&entry.rel_path))
+        .collect();
+    targets.push(out_dir.join("handover_manifest.json"));
+    std::fs::create_dir(out_dir)
+        .map_err(|e| format!("无法创建新交付目录 {}: {e}", out_dir.display()))?;
+    let mut owned = Vec::new();
+    let publish = (|| {
+        for name in ["drawings", "schedules", "audits"] {
+            let path = out_dir.join(name);
+            std::fs::create_dir(&path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
+            owned.push(path);
+        }
+        stage.publish_relative(&targets, Some(out_dir))
+    })();
+    if let Err(mut err) = publish {
+        for path in owned
+            .iter()
+            .rev()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(out_dir))
+        {
+            if let Err(e) = std::fs::remove_dir(path) {
+                err.push_str(&format!("，未能清理 {}：{e}", path.display()));
+            }
+        }
+        return Err(err);
+    }
+    if pkg_opts.strict_gate && !manifest.handover_ready {
+        return Err(format!(
+            "STRICT 交付门禁未通过（handover_ready=false：drc_errors={}，unsealed_relief_valves={}，incomplete_sis={}，strict_vendor_passed={}，errors={:?}）。",
+            manifest.drc_total_errors,
+            manifest.unsealed_relief_valve_violations,
+            manifest.incomplete_sis_interlocks,
+            manifest.strict_vendor_passed,
+            manifest.conversion_errors
+        ));
+    }
+    Ok(manifest)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_package(
+    sheets: &[PackageSheetInput<'_>],
+    out_dir: &Path,
+    pkg_opts: &PackageOptions,
+) -> Result<HandoverManifest, String> {
     use sha2::{Digest, Sha256};
 
     use super::bom::{extract_bom_from_batch_dir, write_bom_schedule_file};
@@ -199,10 +260,14 @@ pub fn export_handover_package_from_sheets(
     let schedules_dir = out_dir.join("schedules");
     let audits_dir = out_dir.join("audits");
     for d in [&drawings_dir, &schedules_dir, &audits_dir] {
-        let _ = std::fs::remove_dir_all(d);
         std::fs::create_dir_all(d).map_err(|e| format!("create dir {}: {e}", d.display()))?;
     }
 
+    let names: Vec<_> = sheets
+        .iter()
+        .map(|sheet| PathBuf::from(sheet.drawing_name))
+        .collect();
+    super::delivery::check_sheet_names(&names)?;
     let mut used_stems = BTreeSet::new();
     let mut stems = Vec::with_capacity(sheets.len());
     for (idx, sh) in sheets.iter().enumerate() {
@@ -424,17 +489,6 @@ pub fn export_handover_package_from_sheets(
         format!("{man_txt}\n"),
     )
     .map_err(|e| e.to_string())?;
-
-    if pkg_opts.strict_gate && !manifest.handover_ready {
-        return Err(format!(
-            "STRICT 交付门禁未通过（handover_ready=false：drc_errors={}，unsealed_relief_valves={}，incomplete_sis={}，strict_vendor_passed={}，errors={:?}）。",
-            manifest.drc_total_errors,
-            manifest.unsealed_relief_valve_violations,
-            manifest.incomplete_sis_interlocks,
-            manifest.strict_vendor_passed,
-            manifest.conversion_errors
-        ));
-    }
 
     Ok(manifest)
 }

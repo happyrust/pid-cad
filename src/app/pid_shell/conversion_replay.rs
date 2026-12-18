@@ -1,0 +1,222 @@
+//! Exercise real iced controls and the background export, without a window server.
+use super::*;
+use batch_convert::Message as Batch;
+use export_modal::Message as Export;
+use iced_test::core::{renderer::Headless as _, shell, window};
+use iced_test::runtime::user_interface;
+use std::path::Path;
+use std::time::Duration;
+
+fn click(app: &mut OpenCADStudio, label: &str) -> iced::Task<AppMessage> {
+    let mut ui = iced_test::Simulator::with_size(Default::default(), WINDOW, app.view_main());
+    ui.click(label)
+        .unwrap_or_else(|e| panic!("cannot click {label}: {e:?}"));
+    let messages: Vec<_> = ui.into_messages().collect();
+    assert!(!messages.is_empty(), "{label} did not send a message");
+    iced::Task::batch(messages.into_iter().map(|m| app.update(m)))
+}
+
+fn send(app: &mut OpenCADStudio, msg: Message) {
+    let task = app.update(AppMessage::PidShell(msg));
+    app.drive_headless_task(task).unwrap();
+}
+
+fn capture(app: &OpenCADStudio, dir: &Path, file: &str) {
+    let mut renderer = iced::futures::executor::block_on(Renderer::new(
+        renderer::Settings::default(),
+        Some("tiny-skia"),
+    ))
+    .unwrap();
+    let mut ui = UserInterface::build(app.view_main(), WINDOW, Cache::default(), &mut renderer);
+    ui.draw(
+        &mut renderer,
+        &app.active_theme,
+        &renderer::Style::default(),
+        mouse::Cursor::Unavailable,
+    );
+    let size = iced::Size::new(WINDOW.width as u32, WINDOW.height as u32);
+    let pixels = renderer.screenshot(size, 1.0, iced::Color::BLACK);
+    image::RgbaImage::from_raw(size.width, size.height, pixels)
+        .unwrap()
+        .save(dir.join(file))
+        .unwrap();
+}
+
+#[test]
+fn pid_tooltip_schedules_400_ms_then_draws_and_dismisses_in_both_themes() {
+    let _one = crate::headless_ui_lock();
+    for (theme, palette) in [
+        (PidTheme::Light, iced::Theme::Light),
+        (PidTheme::Dark, iced::Theme::Dark),
+    ] {
+        let mut renderer = iced::futures::executor::block_on(Renderer::new(
+            renderer::Settings::default(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let el = style::pid_tooltip(
+            theme,
+            iced::widget::Space::new().width(80).height(32),
+            "导出进行中，请等待写出完成后再关闭",
+            iced::widget::tooltip::Position::Bottom,
+        );
+        let mut ui =
+            UserInterface::build(el, Size::new(360., 110.), Cache::default(), &mut renderer);
+        let point = iced::Point::new(30., 10.);
+        let cursor = mouse::Cursor::Available(point);
+        let start = iced::time::Instant::now();
+        let (state, _) = ui.update(
+            &window::Headless,
+            &shell::Waker::noop(),
+            &[iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: point,
+            })],
+            cursor,
+            &mut renderer,
+            &mut Vec::new(),
+        );
+        let user_interface::State::Updated {
+            redraw_request: window::RedrawRequest::At(deadline),
+            ..
+        } = state
+        else {
+            panic!("tooltip must schedule a timed redraw")
+        };
+        let delay = Duration::from_millis(400);
+        assert!(deadline >= start + delay && deadline <= iced::time::Instant::now() + delay);
+        let mut draw = |cursor| {
+            for _ in 0..2 {
+                let _ = ui.update(
+                    &window::Headless,
+                    &shell::Waker::noop(),
+                    &[iced::Event::Window(window::Event::RedrawRequested(
+                        iced::time::Instant::now(),
+                    ))],
+                    cursor,
+                    &mut renderer,
+                    &mut Vec::new(),
+                );
+            }
+            ui.draw(&mut renderer, &palette, &renderer::Style::default(), cursor);
+            renderer.screenshot(Size::new(360, 110), 1.0, iced::Color::BLACK)
+        };
+        let before = draw(cursor);
+        std::thread::sleep(
+            deadline.saturating_duration_since(iced::time::Instant::now())
+                + Duration::from_millis(5),
+        );
+        let open = draw(cursor);
+        let dismissed = draw(mouse::Cursor::Unavailable);
+        assert!(before != open, "no bubble after 400 ms");
+        assert!(before == dismissed, "bubble remained after leaving");
+    }
+}
+
+/// Run via scripts/sppid/verify_entry_parity.py with a disposable copy of the drawing.
+#[test]
+#[ignore = "requires a locally approved drawing, seed and a new evidence directory"]
+fn s05_replay_real_dxf() {
+    let _one = crate::headless_ui_lock();
+    let path = |key| PathBuf::from(std::env::var_os(key).expect("missing replay input"));
+    let drawing = path("OCS_REPLAY_DXF");
+    let seed = path("OCS_REPLAY_SEED");
+    let dir = path("OCS_REPLAY_DIR");
+    std::fs::create_dir(&dir).unwrap();
+    let out = dir.join("out");
+    let mut app = launched_default();
+    if std::env::var_os("OCS_REPLAY_DARK").is_some() {
+        send(&mut app, Message::ToggleTheme);
+    }
+    send(
+        &mut app,
+        Message::BatchConvert(Batch::PickedFiles(vec![drawing.clone()])),
+    );
+    send(
+        &mut app,
+        Message::BatchConvert(Batch::PickedSeedPid(Some(seed.clone()))),
+    );
+    send(
+        &mut app,
+        Message::BatchConvert(Batch::TogglePreviewOnly(true)),
+    );
+    let task = click(&mut app, "开始识别与转换 (1)");
+    assert!(app.pid_shell.batch_convert.running);
+    app.drive_headless_task(task).unwrap();
+    let rows = &app.pid_shell.batch_convert.results;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_exportable(), "{:?}", rows[0]);
+    capture(&app, &dir, "S02.png");
+    let task = click(&mut app, "去核对");
+    app.drive_headless_task(task).unwrap();
+    if app.missing_fonts.is_some() {
+        let task = app.update(AppMessage::MissingFontsDismiss);
+        app.drive_headless_task(task).unwrap();
+    }
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Review));
+    let ti = app.active_tab;
+    assert_eq!(app.tabs[ti].current_path.as_ref(), Some(&drawing));
+    let queue = review::collect_queue(&app.tabs[ti].scene.document);
+    let item = queue.first().expect("empty review queue");
+    send(
+        &mut app,
+        Message::Review(review::Message::SelectQueueItem(item.handle)),
+    );
+    assert_eq!(
+        app.pid_shell.review.selected_queue_handle,
+        Some(item.handle)
+    );
+    assert!(!app.tabs[ti].scene.selected_handles_in_order().is_empty());
+    capture(&app, &dir, "S03.png");
+    assert!(says(&app, "P&ID 属性") && says(&app, "识别来源与依据（只读）"));
+    let task = click(&mut app, "导出 .pid + XML");
+    app.drive_headless_task(task).unwrap();
+    assert!(app.pid_shell.export_modal.open);
+    for msg in [
+        Export::PickedOutDir(Some(out.clone())),
+        Export::PickedSeedFile(Some(seed)),
+        Export::ToggleWriteXml(true),
+        Export::ToggleWritePid(true),
+        Export::ToggleWritePdf(true),
+        Export::ToggleVerifyAb(true),
+    ] {
+        send(&mut app, Message::ExportModal(msg));
+    }
+    let pf = export_modal::compute_preflight(&app);
+    assert!(pf.can_export, "{pf:?}");
+    capture(&app, &dir, "S05.png");
+    assert!(says(&app, "SPPID 未验证"));
+    let task = click(&mut app, "开始导出");
+    assert!(app.pid_shell.export_modal.running);
+    render_once(&app);
+    app.drive_headless_task(task).unwrap();
+    let modal = &app.pid_shell.export_modal;
+    assert!(
+        modal.open && !modal.running && modal.error.is_none(),
+        "{:?}",
+        modal.error
+    );
+    let summary = modal.result.as_ref().unwrap();
+    assert_eq!(
+        (summary.files_written, summary.pid_files, summary.pdf_files),
+        (5, 1, 1)
+    );
+    assert!(summary.strict_vendor_ok && summary.a_b_verified);
+    assert_eq!(summary.inputs.len(), 1);
+    let files = summary.artifacts.clone();
+    capture(&app, &dir, "S05-result.png");
+    // Repeating into an occupied directory must fail in place without changing any file.
+    let task = click(&mut app, "开始导出");
+    app.drive_headless_task(task).unwrap();
+    let modal = &app.pid_shell.export_modal;
+    assert!(modal.open && !modal.running && modal.result.is_none());
+    assert!(modal.error.as_deref().is_some_and(|e| e.contains("已存在")));
+    assert!(says(&app, "导出失败"));
+    for (file, hash) in files {
+        assert_eq!(
+            crate::io::recovery::sha256_file(&file)
+                .unwrap()
+                .to_lowercase(),
+            hash.to_lowercase()
+        );
+    }
+}

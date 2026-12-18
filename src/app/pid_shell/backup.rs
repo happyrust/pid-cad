@@ -92,6 +92,8 @@ pub struct State {
     pub source_input: String,
     /// Export configuration dialogs and outcome drawers (`UI-7`, `UI-8`).
     pub export_ui: super::backup_export_ui::ExportUiState,
+    /// When true, opening a drawing from the backup package enters `图纸核对` instead of `P&ID 编辑器`.
+    pub pending_open_in_review: bool,
 }
 
 impl std::fmt::Debug for State {
@@ -189,6 +191,10 @@ pub enum Message {
     SelectDrawing(usize),
     /// Open the currently selected drawing in the P&ID editor (`UI-6`).
     OpenSelectedDrawing,
+    /// Open the currently selected drawing in `图纸核对` (`S03`).
+    OpenSelectedDrawingInReview,
+    /// Return to `SPPID 文件` unified empty view (`S06`).
+    ReturnToSppidHome,
     /// Switch the right-hand detail view mode.
     SelectDetailTab(DetailTab),
     /// Filter the selected drawing's items by `ModelItemType`.
@@ -346,7 +352,7 @@ pub(in crate::app) fn ensure_selected_drawing_items_loaded(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn open_drawing_at(app: &mut OpenCADStudio, drawing_idx: usize) -> Task<AppMessage> {
+fn open_drawing_at(app: &mut OpenCADStudio, drawing_idx: usize, in_review: bool) -> Task<AppMessage> {
     let Some(path) = app
         .pid_backup_browser
         .index()
@@ -355,11 +361,22 @@ fn open_drawing_at(app: &mut OpenCADStudio, drawing_idx: usize) -> Task<AppMessa
     else {
         return Task::none();
     };
+    app.pid_shell.backup.pending_open_in_review = in_review;
     if let Some(tab_idx) = app.tab_showing(&path) {
         app.pid_shell.backup.opening_drawing = None;
         app.pid_shell.backup.open_failures.remove(&path);
         let switch = app.update(AppMessage::TabSwitch(tab_idx));
-        let _ = app.show_pid_screen(PidScreen::Editor);
+        if in_review {
+            if crate::io::pid_convert::summarize_author_review(&app.tabs[tab_idx].scene.document)
+                .total_authored_symbols
+                == 0
+            {
+                let _ = app.dispatch_command("PIDPROMOTE");
+            }
+            let _ = app.show_pid_screen(PidScreen::Review);
+        } else {
+            let _ = app.show_pid_screen(PidScreen::Editor);
+        }
         return switch;
     }
     app.pid_shell.backup.opening_drawing = Some(path.clone());
@@ -496,7 +513,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             {
                 let items_task = ensure_drawing_items_loaded(app, idx);
                 if double_clicked {
-                    Task::batch([items_task, open_drawing_at(app, idx)])
+                    Task::batch([items_task, open_drawing_at(app, idx, false)])
                 } else {
                     items_task
                 }
@@ -527,12 +544,46 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 else {
                     return Task::none();
                 };
-                open_drawing_at(app, idx)
+                open_drawing_at(app, idx, false)
             }
             #[cfg(target_arch = "wasm32")]
             {
                 Task::none()
             }
+        }
+        Message::OpenSelectedDrawingInReview => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let Some(index) = app.pid_backup_browser.index().cloned() else {
+                    return Task::none();
+                };
+                let filtered = pid_backup_browser::filter_drawings(
+                    &index,
+                    app.pid_shell.backup.selected_group.as_deref(),
+                    &app.pid_shell.backup.drawing_filter,
+                );
+                let Some(idx) = app
+                    .pid_shell
+                    .backup
+                    .selected_drawing
+                    .filter(|i| filtered.contains(i))
+                    .or_else(|| filtered.first().copied())
+                else {
+                    return Task::none();
+                };
+                open_drawing_at(app, idx, true)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Task::none()
+            }
+        }
+        Message::ReturnToSppidHome => {
+            app.pid_shell.sppid_files.mode = super::sppid_files::SppidMode::Empty;
+            app.pid_shell.sppid_files.error = None;
+            app.pid_backup_browser.error = None;
+            app.pid_backup_browser.load = crate::ui::window::pid_backup_browser::LoadState::Idle;
+            Task::none()
         }
         Message::SelectDetailTab(tab) => {
             app.pid_shell.backup.detail_tab = tab;
@@ -886,6 +937,13 @@ fn package_header<'a>(
         super::backup_export_ui::header_export_buttons(app, theme),
         action_button(
             theme,
+            "sppid_home",
+            "返回",
+            false,
+            (!busy).then_some(Message::ReturnToSppidHome)
+        ),
+        action_button(
+            theme,
             "switch_zip",
             "切换 zip",
             false,
@@ -1093,7 +1151,7 @@ fn group_tree_pane<'a>(
     PosReport::owned(
         part_id("group_pane"),
         container(content)
-            .width(240)
+            .width(220)
             .height(Fill)
             .padding([12, 12])
             .style(move |_| container::Style {
@@ -1223,7 +1281,7 @@ fn drawing_list_pane<'a>(
     PosReport::owned(
         part_id("drawing_list_pane"),
         container(content)
-            .width(380)
+            .width(340)
             .height(Fill)
             .padding([12, 12])
             .style(move |_| container::Style {
@@ -1545,6 +1603,13 @@ fn detail_pane<'a>(
             Some(Message::SelectDetailTab(tab)),
         )
     };
+    let open_review_btn = action_button(
+        theme,
+        "open_drawing_review",
+        "在图纸核对中打开",
+        false,
+        (!entry.is_missing() && !is_opening).then_some(Message::OpenSelectedDrawingInReview),
+    );
     let open_btn = action_button(
         theme,
         "open_drawing",
@@ -1573,6 +1638,7 @@ fn detail_pane<'a>(
         tab_pill("detail_tab:all", "全部", DetailTab::All),
         tab_pill("detail_tab:props", "仅属性", DetailTab::Properties),
         tab_pill("detail_tab:items", "仅对象", DetailTab::Items),
+        open_review_btn,
         open_btn,
     ]
     .spacing(6)

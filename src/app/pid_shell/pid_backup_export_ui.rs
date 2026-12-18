@@ -26,7 +26,8 @@ fn app_on_backup() -> OpenCADStudio {
     app.drive_headless_task(first)
         .expect("first screen opens headlessly");
     let _ = app.update(AppMessage::WindowResized(WINDOW.width, WINDOW.height));
-    assert!(app.show_pid_screen(PidScreen::Backup));
+    app.pid_shell.sppid_files.mode = super::sppid_files::SppidMode::BackupPackage;
+    assert!(app.show_pid_screen(PidScreen::SppidFiles));
     app
 }
 
@@ -410,7 +411,7 @@ fn pid_backup_export_ui_ui8_running_exports_show_dual_banners_and_chrome_status_
     assert!(ed_bounds.contains_key("PID_CHROME:status:backup_export"));
     assert!(ed_bounds.contains_key("PID_CHROME:status:backup_pdf"));
     click_at(&mut app, ed_bounds["PID_CHROME:status:backup_pdf"].center());
-    assert_eq!(app.pid_shell.current(), Some(PidScreen::Backup));
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::SppidFiles));
 
     let _ = std::fs::remove_dir_all(&scratch);
 }

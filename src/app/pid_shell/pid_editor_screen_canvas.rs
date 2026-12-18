@@ -18,7 +18,7 @@ fn launched_with_mode(classic: bool, mode: crate::app::config::ModelSpaceMode) -
     app.sync_model_space_theme(false);
     let cfg = GuiConfig {
         classic,
-        new: classic,
+        new: true,
         ..GuiConfig::default()
     };
     let first = app.open_first_screen(&cfg);
@@ -105,7 +105,7 @@ fn the_default_theme_is_light_and_colortheme_switches_both_halves() {
 
 const PEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/docs/pid-platform/design/pid-platform.pen"
+    "/docs/pid-platform/design/pid-studio-v2.pen"
 );
 
 /// The first node with this id under `node`, descendants of an instance
@@ -130,7 +130,7 @@ fn node_with_id<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
 fn the_grid_is_drawn_the_way_the_design_draws_it() {
     let text = std::fs::read_to_string(PEN).unwrap_or_else(|e| panic!("{PEN}: {e}"));
     let pen: Value = serde_json::from_str(&text).expect("the design is JSON");
-    let drawn = node_with_id(&pen, "eSZiQ").expect("the editor's canvas");
+    let drawn = node_with_id(&pen, "e01_216cv").expect("the editor's canvas");
     // The vertical lines of the design's grid: where each is, and its fill.
     let mut lines: Vec<(f64, String)> = drawn["children"]
         .as_array()

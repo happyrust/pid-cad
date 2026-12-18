@@ -330,11 +330,18 @@ const PID_TAG_FALLBACK_RISE: f64 = 15.0;
 
 /// Highest block-local y of the symbol's own geometry, so the label sits
 /// clear of it whatever the symbol's size.
-fn symbol_top(document: &document::Document, block: &str) -> Option<f64> {
+fn symbol_top(document: &document::Document, block: &str, half_turn: bool) -> Option<f64> {
     document
         .entities_in_block(block)
         .filter(|entity| !matches!(entity, document::EntityType::Point(_)))
-        .map(|entity| entity.as_entity().bounding_box().max.y)
+        .map(|entity| {
+            let bounds = entity.as_entity().bounding_box();
+            if half_turn {
+                -bounds.min.y
+            } else {
+                bounds.max.y
+            }
+        })
         .filter(|y| y.is_finite())
         .reduce(f64::max)
 }
@@ -358,11 +365,17 @@ pub(crate) fn sync_pid_tag_attribute(document: &mut document::Document, handle: 
     };
     // ATTRIB geometry is stored in world coordinates, so the block-local
     // anchor is carried through the reference's own scale and rotation.
-    let rise = symbol_top(document, &insert.block_name)
+    // An inline fitting may face the opposite direction on a horizontal run.
+    // Keep its tag upright above the rotated body, without changing the INSERT.
+    let half_turn = author.topology == crate::pid::topology::ROLE_FITTING
+        && author.type_code == crate::pid::topology::TYPE_VALVE
+        && (insert.rotation.rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).abs() < 1e-10;
+    let rotation = if half_turn { 0.0 } else { insert.rotation };
+    let rise = symbol_top(document, &insert.block_name, half_turn)
         .map(|top| top + PID_TAG_GAP)
         .unwrap_or(PID_TAG_FALLBACK_RISE);
     let scale = insert.y_scale().abs();
-    let (sin, cos) = insert.rotation.sin_cos();
+    let (sin, cos) = rotation.sin_cos();
     let local_y = rise * scale;
     let at = Vector3::new(
         insert.insert_point.x - local_y * sin,
@@ -370,7 +383,6 @@ pub(crate) fn sync_pid_tag_attribute(document: &mut document::Document, handle: 
         insert.insert_point.z,
     );
     let height = PID_TAG_HEIGHT * scale;
-    let rotation = insert.rotation;
     let layer = insert.common.layer.clone();
     let Some(document::EntityType::Insert(insert)) = document.get_entity_mut(handle) else {
         return false;
@@ -580,9 +592,21 @@ impl OpenCADStudio {
     /// it). `SymbolDefinition` is the same source that definition is built from,
     /// so preview and placement cannot drift apart.
     fn start_pid_insert(&mut self, i: usize, symbol: ResolvedSymbol) -> Task<Message> {
-        let preview = self.pid_symbols.symbol(&symbol.block).map_or_else(Vec::new, |definition| {
-            self.tabs[i].scene.wires_for_entities(&definition.block_entities())
-        });
+        // Palette clicks and PIDINSERT must not create an unbound standalone
+        // Insert for symbols that explicitly require a pipe host.
+        if self.pid_symbols.inline_mm(&symbol.block).is_some() {
+            return self
+                .dispatch_pidpipe(&format!("PIDFITTING {}", symbol.block), i)
+                .unwrap_or_else(Task::none);
+        }
+        let preview = self
+            .pid_symbols
+            .symbol(&symbol.block)
+            .map_or_else(Vec::new, |definition| {
+                self.tabs[i]
+                    .scene
+                    .wires_for_entities(&definition.block_entities())
+            });
         let ports = self
             .pid_symbols
             .symbol(&symbol.block)

@@ -1,0 +1,248 @@
+{
+  "scope": "public synthetic fixtures only; not actual drawing or Smart P&ID acceptance",
+  "pid_cad_base": "94dc348082b4fe8b071d06ed48bfbdaa44e40c56",
+  "pid_parse": "fdb16db6744d2b38b004e5ae9423c53f2cdf56da",
+  "linux_cli_sha256": "e0b6af21782ae2150dd8973743748437cfb064d4eaf61dc2fad32b2fad14de54",
+  "schema": "lines and texts ordered DWG,DXF",
+  "runs": [
+    {
+      "fixture": "exploded-false",
+      "bindings": 14,
+      "xml_checked": 4,
+      "lines": [
+        14,
+        16
+      ],
+      "texts": [
+        9,
+        9
+      ],
+      "render_changed_px": 12689,
+      "pid_bytes": "unexplained_bytes",
+      "set_files": 17,
+      "manifest_sha256": "5abd7188416637075a87c121bd9c6cad5516dc80b6241adf6264032e92c3e59c"
+    },
+    {
+      "fixture": "exploded-true",
+      "bindings": 14,
+      "xml_checked": 4,
+      "lines": [
+        14,
+        16
+      ],
+      "texts": [
+        9,
+        9
+      ],
+      "render_changed_px": 12689,
+      "pid_bytes": "unexplained_bytes",
+      "set_files": 17,
+      "manifest_sha256": "2d84a45c9a0243b0e8d96d4731064dd308fc02f1982ef0d33f3d4791b42e11f2"
+    },
+    {
+      "fixture": "framed-false",
+      "bindings": 22,
+      "xml_checked": 4,
+      "lines": [
+        3,
+        5
+      ],
+      "texts": [
+        6,
+        6
+      ],
+      "render_changed_px": 9676,
+      "pid_bytes": "unexplained_bytes",
+      "set_files": 17,
+      "manifest_sha256": "eafcf4bdea2909a22cc425e258c62149f5be61c05ca724ba4ad534fe1c2eb1f8"
+    },
+    {
+      "fixture": "framed-true",
+      "bindings": 22,
+      "xml_checked": 4,
+      "lines": [
+        3,
+        5
+      ],
+      "texts": [
+        6,
+        6
+      ],
+      "render_changed_px": 9676,
+      "pid_bytes": "unexplained_bytes",
+      "set_files": 17,
+      "manifest_sha256": "23e29326f8d65198a5a5e5a7e6124fd5c3009e997741b9e49b707ddaedd6b758"
+    },
+    {
+      "fixture": "loading-false",
+      "bindings": 8,
+      "xml_checked": 4,
+      "lines": [
+        5,
+        5
+      ],
+      "texts": [
+        7,
+        7
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "522affa8be637bc8538b43c5384ad3d9c582315cb0889c61f5d664f1da58d2ab"
+    },
+    {
+      "fixture": "loading-true",
+      "bindings": 8,
+      "xml_checked": 4,
+      "lines": [
+        5,
+        5
+      ],
+      "texts": [
+        7,
+        7
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "89d964ee62a144c761ba3bff6addab28f16b111d199547186f32c294d1b584dc"
+    },
+    {
+      "fixture": "piped-false",
+      "bindings": 28,
+      "xml_checked": 4,
+      "lines": [
+        11,
+        11
+      ],
+      "texts": [
+        8,
+        8
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "4106e0d040107b38e0ec4d2c5967c51c3f5a6fb648da1fa97313a026892254ef"
+    },
+    {
+      "fixture": "piped-true",
+      "bindings": 28,
+      "xml_checked": 4,
+      "lines": [
+        11,
+        11
+      ],
+      "texts": [
+        8,
+        8
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "2de7f6995dba3f084d8e111e9a3f1107bfd50dc1d7b44b41fb4a43f498139478"
+    },
+    {
+      "fixture": "symbols-false",
+      "bindings": 14,
+      "xml_checked": 4,
+      "lines": [
+        2,
+        2
+      ],
+      "texts": [
+        12,
+        12
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "e4c435efe51a880ca986a89a99b54b3785a0b6bba0e11f48bb0072383b0acc5b"
+    },
+    {
+      "fixture": "symbols-true",
+      "bindings": 14,
+      "xml_checked": 4,
+      "lines": [
+        2,
+        2
+      ],
+      "texts": [
+        12,
+        12
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "36cc985b58fc8b709e1edfdbbeee355b5f5a237af30a00f1ba5d73ff571d74f7"
+    },
+    {
+      "fixture": "vent-false",
+      "bindings": 8,
+      "xml_checked": 4,
+      "lines": [
+        5,
+        5
+      ],
+      "texts": [
+        3,
+        3
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "cd6efe4d72ba40c75c2837024db0fa74166c4276a9839aa173a1cd33634fda76"
+    },
+    {
+      "fixture": "vent-true",
+      "bindings": 8,
+      "xml_checked": 4,
+      "lines": [
+        5,
+        5
+      ],
+      "texts": [
+        3,
+        3
+      ],
+      "render_changed_px": 0,
+      "pid_bytes": "only_observed_jsitedir_time_fields",
+      "set_files": 16,
+      "manifest_sha256": "f3cfa90715d71d1b368f37b473cc137e17872dde3ed539a1f813080b53c01325"
+    }
+  ],
+  "negative_controls": {
+    "cases": [
+      "duplicate_uid",
+      "dangling_relation",
+      "mixed_representation_dialect",
+      "duplicate_oid",
+      "wrong_oid",
+      "swapped_model_binding",
+      "same_endpoint",
+      "pipeline_owns_port",
+      "dual_owned_process_point",
+      "wrong_drawing",
+      "wrong_plant",
+      "wrong_file",
+      "wrong_revision_edge",
+      "reject_credentials",
+      "doctype_forbidden",
+      "duplicate_json_key",
+      "coverage_type_confusion",
+      "truncated_pdf",
+      "foreign_pid",
+      "broken_pid",
+      "sealed_report_changed",
+      "wrong_seal"
+    ],
+    "negative_cases_rejected": 22
+  },
+  "files": {
+    "README.zh-CN.md": "422ac1291139cf418a7196bf90a79104c68a0a244d4886511a05f023c3dc27cc",
+    "pair193.py": "b6aec2af75e29c606d3dafe9290a9b77b7342e11579a9d5eea783df3b54d6a3e",
+    "pid193_probe.rs": "42dccbc00e420067057f131c69a77d6c073fa3de9500ecb38dfc8777c26e8960",
+    "generate_synthetic_tail.rs": "6b13b0ce51475411b8cce5da4ff380fc04ff32e17963fe4eb02204a3703cc028",
+    "test_pair193.py": "d47ba7a6d56baa72eca6aadd4b74947a577570206148c70f0864291a34dbc4b6"
+  },
+  "same_tag_different_name": "detected as IObject.Name change"
+}

@@ -190,7 +190,7 @@ mod tests {
     const README: &str = include_str!("../../../assets/pid-fonts/README.md");
     const PEN: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/docs/pid-platform/design/pid-platform.pen"
+        "/docs/pid-platform/design/pid-studio-v2.pen"
     );
 
     fn sha256(bytes: &[u8]) -> String {

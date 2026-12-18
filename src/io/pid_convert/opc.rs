@@ -31,6 +31,16 @@ pub enum OpcStatus {
     MissingTarget,
 }
 
+/// Why an endpoint whose target matches open drawings still cannot navigate.
+/// This refines the legacy one_way_open aggregate without changing DRC or selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+enum OpenTargetIssue {
+    MultipleOpenDrawings { count: usize },
+    NoUniqueReciprocal,
+    NoReciprocal,
+}
+
 /// Resolved peer connector target on another open tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpcPeerRef {
@@ -64,6 +74,28 @@ pub struct OpcConnectorItem {
     pub status: OpcStatus,
     pub peer: Option<OpcPeerRef>,
     pub target_open_tab: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_target_issue: Option<OpenTargetIssue>,
+}
+
+impl OpcConnectorItem {
+    pub(crate) fn unresolved_explanation(&self) -> String {
+        let target = self.target_dwg_raw.as_deref().unwrap_or("");
+        match self.status {
+            OpcStatus::MissingTarget => "此连接符没有可识别的目标图号。".into(),
+            OpcStatus::ExternalUnopened => format!("已打开的其他图纸中没有匹配目标图号 {target} 的图纸。"),
+            OpcStatus::OneWayOpen => match self.open_target_issue {
+                Some(OpenTargetIssue::MultipleOpenDrawings { count }) =>
+                    format!("目标图号 {target} 匹配 {count} 张已打开的图纸，无法确定唯一目标图纸。"),
+                Some(OpenTargetIssue::NoUniqueReciprocal) =>
+                    format!("目标图纸 {target} 已打开，但无法确认唯一互逆对端；请核对连接符和管线标识。"),
+                Some(OpenTargetIssue::NoReciprocal) =>
+                    format!("目标图纸 {target} 已打开，但没有指回本图的互逆连接符。"),
+                None => format!("目标图号 {target} 匹配已打开图纸，但没有已确认的互逆对端。"),
+            },
+            OpcStatus::Paired => "配对记录缺少可定位的对端。".into(),
+        }
+    }
 }
 
 /// Multi-tab off-page connector audit report produced by `analyze_open_sheets_opc`.
@@ -73,7 +105,11 @@ pub struct WorkspaceOpcReport {
     pub total_connectors: usize,
     pub reciprocal_pairs: usize,
     pub paired_connectors: usize,
+    /// All unpaired endpoints matching at least one other open drawing (legacy total).
     pub one_way_open: usize,
+    /// Subset of one_way_open with more than one possible drawing or no unique mutual endpoint.
+    #[serde(default)]
+    pub ambiguous_open: usize,
     pub external_unopened: usize,
     pub missing_target: usize,
     pub connectors: Vec<OpcConnectorItem>,
@@ -198,28 +234,42 @@ fn parse_csv_handles(raw: &str) -> Vec<Handle> {
 }
 
 fn collect_sheet_codes(fallback_name: &str, rec: &SheetRecognition) -> (String, BTreeSet<String>) {
-    let mut codes = BTreeSet::new();
-    let stem = strip_known_ext(fallback_name);
-    let tb_code = rec
-        .title_block
-        .drawing_number
-        .as_deref()
+    if rec.unresolved_sheet_number {
+        return (String::new(), BTreeSet::new());
+    }
+    if let Some(code) = rec.title_block.drawing_number.as_deref()
         .map(norm_dwg_code)
-        .filter(|s| !s.is_empty());
-    if let Some(ref c) = tb_code {
-        codes.insert(c.clone());
+        .filter(|s| !s.is_empty())
+    {
+        // An export filename is not a second drawing number.
+        return (code.clone(), BTreeSet::from([code]));
     }
-    if let Some(lead) = extract_leading_dwg_token(stem) {
-        codes.insert(lead);
+    let stem = strip_known_ext(fallback_name);
+    let full = norm_dwg_code(stem);
+    let mut codes = BTreeSet::new();
+    if !full.is_empty() { codes.insert(full.clone()); }
+    let lead = extract_leading_dwg_token(stem);
+    if let Some(ref code) = lead { codes.insert(code.clone()); }
+    (lead.unwrap_or(full), codes)
+}
+
+#[cfg(test)]
+mod sheet_identity_route_tests {
+    use super::*;
+    #[test]
+    fn declared_or_conflicting_sheet_cannot_be_routed_via_a_filename_alias() {
+        let mut rec = SheetRecognition::default();
+        rec.title_block.drawing_number = Some("DWG-Q-401".into());
+        let file = "DWG-Z-401 sheet.dwg";
+        let (primary, codes) = collect_sheet_codes(file, &rec);
+        assert_eq!(primary, "DWG-Q-401");
+        assert_eq!(codes, BTreeSet::from(["DWG-Q-401".into()]));
+        rec.title_block.drawing_number = None;
+        rec.unresolved_sheet_number = true;
+        assert!(collect_sheet_codes(file, &rec).1.is_empty());
+        rec.unresolved_sheet_number = false;
+        assert!(collect_sheet_codes(file, &rec).1.contains("DWG-Z-401"));
     }
-    let full_norm = norm_dwg_code(stem);
-    if !full_norm.is_empty() {
-        codes.insert(full_norm.clone());
-    }
-    let primary = tb_code
-        .or_else(|| extract_leading_dwg_token(stem))
-        .unwrap_or(full_norm);
-    (primary, codes)
 }
 
 fn extract_sheet_connectors(
@@ -269,7 +319,13 @@ fn extract_sheet_connectors(
                 }
             }
             let (x, y) = entity_xy(ent).unwrap_or((0.0, 0.0));
-            let target_raw = pmap
+            let native = pmap.get("_source").and_then(Value::as_str) == Some("import:pid");
+            // A manual topology decision, including an explicitly cleared target, takes
+            // precedence on a re-opened native drawing.
+            let record = native.then(|| topo.connector_by_handle(h)).flatten();
+            let target_raw = if let Some(record) = record {
+                record.peer_drawing.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+            } else { pmap
                 .get("IOffpageConnector.ToFromText")
                 .or_else(|| pmap.get("ToFromText"))
                 .or_else(|| pmap.get("_to_from_text"))
@@ -279,12 +335,12 @@ fn extract_sheet_connectors(
                 .map(str::to_string)
                 .or_else(|| {
                     let t = auth.tag.trim();
-                    if t.to_ascii_uppercase().starts_with("DWG-") {
+                    if !native && t.to_ascii_uppercase().starts_with("DWG-") {
                         Some(t.to_string())
                     } else {
                         None
                     }
-                });
+                }) };
 
             let mut line_label = None;
             let mut best_d = 40.0_f64;
@@ -321,6 +377,7 @@ fn extract_sheet_connectors(
                 status: OpcStatus::MissingTarget,
                 peer: None,
                 target_open_tab: None,
+                open_target_issue: None,
             });
         }
 
@@ -363,6 +420,7 @@ fn extract_sheet_connectors(
                 status: OpcStatus::MissingTarget,
                 peer: None,
                 target_open_tab: None,
+                open_target_issue: None,
             });
         }
         return out;
@@ -411,6 +469,7 @@ fn extract_sheet_connectors(
             status: OpcStatus::MissingTarget,
             peer: None,
             target_open_tab: None,
+            open_target_issue: None,
         });
     }
     out
@@ -443,7 +502,22 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
         sheet_codes_by_pos.push(codes);
     }
 
-    let mut cand_pairs: Vec<(u8, usize, usize)> = Vec::new();
+    // A published drawing number is not an endpoint. Resolve a pair only when each
+    // end has a unique best reciprocal candidate; never break a tie by iteration order.
+    let open_targets: Vec<BTreeSet<usize>> = connectors.iter().enumerate().map(|(i, c)| {
+        c.expanded_targets.iter().flat_map(|t| code_to_tabs.get(t).into_iter().flatten())
+            .filter(|(pos, _)| *pos != conn_sheet_pos[i]).map(|(_, tab)| *tab).collect()
+    }).collect();
+    let mut has_return_reference = vec![false; connectors.len()];
+    let mut best: Vec<Option<(u8, Option<usize>)>> = vec![None; connectors.len()];
+    let consider = |current: &mut Option<(u8, Option<usize>)>, rank: u8, peer: usize| {
+        match *current {
+            None => *current = Some((rank, Some(peer))),
+            Some((old, _)) if rank < old => *current = Some((rank, Some(peer))),
+            Some((old, _)) if rank == old => *current = Some((rank, None)),
+            _ => {}
+        }
+    };
     for i in 0..connectors.len() {
         if connectors[i].expanded_targets.is_empty() {
             continue;
@@ -470,22 +544,28 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
                 .expanded_targets
                 .iter()
                 .any(|t| codes_i.contains(t));
+            // Observe declared return references for diagnostics only. Pair eligibility stays unchanged.
             if i_hits_j && j_hits_i {
+                has_return_reference[i] = true;
+                has_return_reference[j] = true;
+            }
+            if i_hits_j && j_hits_i && open_targets[i].len() == 1 && open_targets[j].len() == 1 {
                 let rank = match (&connectors[i].line_label, &connectors[j].line_label) {
-                    (Some(la), Some(lb)) if !la.is_empty() && la == lb => 0,
-                    (None, None) => 1,
-                    _ => 2,
+                    (Some(a), Some(b)) if !a.is_empty() && a == b => 0,
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => 2,
+                    _ => 1,
                 };
-                cand_pairs.push((rank, i, j));
+                consider(&mut best[i], rank, j);
+                consider(&mut best[j], rank, i);
             }
         }
     }
-    cand_pairs.sort_by_key(|&(rank, i, j)| (rank, i, j));
 
     let mut paired_mask = vec![false; connectors.len()];
     let mut reciprocal_pairs = 0usize;
-    for (_, i, j) in cand_pairs {
-        if paired_mask[i] || paired_mask[j] {
+    for i in 0..connectors.len() {
+        let Some((_, Some(j))) = best[i] else { continue };
+        if i >= j || !matches!(best[j], Some((_, Some(back))) if back == i) {
             continue;
         }
         paired_mask[i] = true;
@@ -522,6 +602,7 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
     }
 
     let mut one_way_open = 0usize;
+    let mut ambiguous_open = 0usize;
     let mut external_unopened = 0usize;
     let mut missing_target = 0usize;
     for (idx, item) in connectors.iter_mut().enumerate() {
@@ -533,17 +614,23 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
             missing_target += 1;
             continue;
         }
-        let open_hit = item.expanded_targets.iter().find_map(|t| {
-            code_to_tabs.get(t).and_then(|owners| {
-                owners
-                    .iter()
-                    .find(|&&(pos, _)| pos != conn_sheet_pos[idx])
-                    .map(|&(_, tab_idx)| tab_idx)
-            })
-        });
-        if let Some(other_tab) = open_hit {
+        let tabs = &open_targets[idx];
+        if !tabs.is_empty() {
             item.status = OpcStatus::OneWayOpen;
-            item.target_open_tab = Some(other_tab);
+            let reason = if tabs.len() > 1 {
+                OpenTargetIssue::MultipleOpenDrawings { count: tabs.len() }
+            } else {
+                item.target_open_tab = tabs.iter().next().copied();
+                if has_return_reference[idx] {
+                    OpenTargetIssue::NoUniqueReciprocal
+                } else {
+                    OpenTargetIssue::NoReciprocal
+                }
+            };
+            if reason != OpenTargetIssue::NoReciprocal {
+                ambiguous_open += 1;
+            }
+            item.open_target_issue = Some(reason);
             one_way_open += 1;
         } else {
             item.status = OpcStatus::ExternalUnopened;
@@ -557,6 +644,7 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
         reciprocal_pairs,
         paired_connectors: reciprocal_pairs * 2,
         one_way_open,
+        ambiguous_open,
         external_unopened,
         missing_target,
         connectors,

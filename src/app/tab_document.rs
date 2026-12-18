@@ -146,6 +146,10 @@ pub(super) struct DocumentTab {
     /// Stable identity across tab insert/remove operations. Background work
     /// must never target a tab by its transient vector index.
     pub(super) id: u64,
+    /// UI state belongs to a live drawing, not a file name or a tab position.
+    pub(super) pid_filters: super::pid_shell::DrawingFilters,
+    pub(super) pid_xml_override: Option<std::path::PathBuf>,
+    pub(super) pid_save_failure: Option<&'static str>,
     pub(super) scene: Scene,
     pub(super) table_grip: Option<super::visibility::TableGrip>,
     pub(super) current_path: Option<PathBuf>,
@@ -882,6 +886,9 @@ impl DocumentTab {
         scene.populate_new_drawing_defaults();
         Self {
             id: NEXT_DOCUMENT_TAB_ID.fetch_add(1, Ordering::Relaxed),
+            pid_filters: Default::default(),
+            pid_xml_override: None,
+            pid_save_failure: None,
             scene,
             current_path: None,
             #[cfg(not(target_arch = "wasm32"))]

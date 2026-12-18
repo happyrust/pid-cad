@@ -86,7 +86,7 @@ const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 /// The verify-and-deliver panel's buttons (`pid_verify`) joined the action
 /// names of execute's `action`.
 #[cfg(test)]
-const TOOL_SCHEMA_DIGEST: &str = "b11922060947dd16ab4e98105695e2a7b46c673a34ec32b8dfdbf0b09a80b0ce";
+const TOOL_SCHEMA_DIGEST: &str = "87063b503b07206ce46e6168f1b17596b07fcded13a00267227c1db4180bad3a";
 const MAX_REQUEST: usize = 1_048_576;
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 3_600_000;

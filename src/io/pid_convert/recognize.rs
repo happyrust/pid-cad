@@ -11,6 +11,15 @@ use super::class_map::{BlockResolution, LegendClassMap};
 use crate::io::pid_legend::guess_units_per_mm;
 use crate::io::pid_publish::format_nominal_diameter_attr;
 
+#[path = "legacy_headers.rs"]
+pub(super) mod legacy_headers;
+#[path = "reviewed_receiver.rs"]
+pub(super) mod reviewed_receiver;
+#[path = "recognize_sheet_number.rs"]
+mod sheet_number;
+pub(crate) use sheet_number::{title_block_fields, TITLEBLOCK_XRECORD_KEY};
+use sheet_number::{SheetNumber, TextOrigin};
+
 /// The 10 SPPID taggable symbol classes evaluated by `scripts/sppid/legend_vs_xml.py`.
 pub const TEN_SYMBOL_CLASSES: [&str; 10] = [
     "PIDProcessVessel",
@@ -158,6 +167,10 @@ pub struct SheetRecognition {
     pub range_tags: Vec<RangeTagHit>,
     #[serde(default)]
     pub title_block: TitleBlockInfo,
+    /// A native sheet lacking frame evidence or a document with contradictory
+    /// frame numbers cannot acquire a new routing identity merely by renaming it.
+    #[serde(skip)]
+    pub(super) unresolved_sheet_number: bool,
     pub confidence_summary: ConfidenceSummary,
 }
 
@@ -219,6 +232,7 @@ impl SheetRecognition {
 
 #[derive(Debug, Clone)]
 struct SheetText {
+    origin: TextOrigin,
     value: String,
     layer: String,
     anchor: (f64, f64),
@@ -802,6 +816,7 @@ pub fn recognise_sppid_sheet(
                     include_pt((x0, y0));
                     include_pt(center);
                     let st = SheetText {
+                        origin: TextOrigin::read(entity),
                         value: val.to_string(),
                         layer: layer.to_string(),
                         anchor: (x0, y0),
@@ -809,13 +824,7 @@ pub fn recognise_sppid_sheet(
                         handle: ent_handle,
                     };
                     if !ignore_layers.contains(&layer_upper) {
-                        texts.push(SheetText {
-                            value: st.value.clone(),
-                            layer: st.layer.clone(),
-                            anchor: st.anchor,
-                            center: st.center,
-                            handle: ent_handle,
-                        });
+                        texts.push(st.clone());
                     }
                     all_texts.push(st);
                 }
@@ -827,6 +836,7 @@ pub fn recognise_sppid_sheet(
                     let p = (mt.insertion_point.x, mt.insertion_point.y);
                     include_pt(p);
                     let st = SheetText {
+                        origin: TextOrigin::read(entity),
                         value: val.to_string(),
                         layer: layer.to_string(),
                         anchor: p,
@@ -834,13 +844,7 @@ pub fn recognise_sppid_sheet(
                         handle: ent_handle,
                     };
                     if !ignore_layers.contains(&layer_upper) {
-                        texts.push(SheetText {
-                            value: st.value.clone(),
-                            layer: st.layer.clone(),
-                            anchor: st.anchor,
-                            center: st.center,
-                            handle: ent_handle,
-                        });
+                        texts.push(st.clone());
                     }
                     all_texts.push(st);
                 }
@@ -1474,14 +1478,23 @@ pub fn recognise_sppid_sheet(
         if let Some(fused) = fuse_legacy_autocad_recognition(doc, map, thresholds) {
             symbols = fused.symbols;
             summary = fused.summary;
-            if let Some((segs, labels)) = fused.pipes {
+            if let Some((mut segs, mut labels)) = fused.pipes {
+                legacy_headers::recover(doc, &symbols, &mut segs, &mut labels, upm);
                 pipe_segments = segs;
                 pipe_labels = labels;
             }
         }
     }
 
-    let title_block = extract_title_block(&all_texts, sheet_bounds, upm);
+    let (mut title_block, observed) = extract_title_block(&all_texts, sheet_bounds, upm);
+    let number = match sheet_number::declared(doc) {
+        SheetNumber::Unstated => observed,
+        declared => declared,
+    };
+    let unresolved_sheet_number = matches!(number, SheetNumber::Unresolved);
+    if let SheetNumber::Confirmed(value) = number {
+        title_block.drawing_number = Some(value);
+    }
 
     SheetRecognition {
         units_per_mm: upm,
@@ -1491,6 +1504,7 @@ pub fn recognise_sppid_sheet(
         orphan_tags,
         range_tags,
         title_block,
+        unresolved_sheet_number,
         confidence_summary: summary,
     }
 }
@@ -1646,10 +1660,34 @@ fn fuse_legacy_autocad_recognition(
         return None;
     }
 
+    let before = fused_syms.len();
+    legacy_headers::refine_valves(doc, &mut fused_syms);
+    if before > fused_syms.len() {
+        fused_sum.high = fused_syms
+            .iter()
+            .filter(|s| s.tier == ConfidenceTier::High)
+            .count();
+        fused_sum.medium = fused_syms
+            .iter()
+            .filter(|s| s.tier == ConfidenceTier::Medium)
+            .count();
+        fused_sum.low = fused_syms
+            .iter()
+            .filter(|s| s.tier == ConfidenceTier::Low)
+            .count();
+    }
     let pipes = if !legacy.pipes.runs.is_empty() {
         let mut new_segs = Vec::new();
         let mut new_labels = Vec::new();
         for run in &legacy.pipes.runs {
+            if run.lines.is_empty()
+                && run.numbers.is_empty()
+                && (legacy_headers::instrument_stroke(&fused_syms, &run.path)
+                    || legacy_headers::actuator_control(doc, &fused_syms, &run.path)
+                    || legacy_headers::slope_arrow(doc, &run.path))
+            {
+                continue;
+            }
             let first_h = run.handles.first().map(|h| h.value());
             for w in run.path.windows(2) {
                 if (w[0].0 - w[1].0).hypot(w[0].1 - w[1].1) > 1e-6 {
@@ -1804,9 +1842,9 @@ fn extract_title_block(
     all_texts: &[SheetText],
     sheet_bounds: Option<(f64, f64, f64, f64)>,
     upm: f64,
-) -> TitleBlockInfo {
+) -> (TitleBlockInfo, SheetNumber) {
     let Some((min_x, min_y, max_x, max_y)) = sheet_bounds else {
-        return TitleBlockInfo::default();
+        return (TitleBlockInfo::default(), sheet_number::from_drawing(all_texts, &[]));
     };
     let w = (max_x - min_x).max(1.0);
     let h = (max_y - min_y).max(1.0);
@@ -1824,50 +1862,10 @@ fn extract_title_block(
         .collect();
 
     if tb_cands.is_empty() {
-        return TitleBlockInfo::default();
+        return (TitleBlockInfo::default(), sheet_number::from_drawing(all_texts, &[]));
     }
 
-    // 1. Drawing number: prefer `DWG-*`, else drawing-code token in lower-right corner.
-    let mut drawing_number: Option<String> = None;
-    for t in &tb_cands {
-        let v: String = t
-            .value
-            .trim()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if v.starts_with("DWG-") && v.chars().count() >= 6 {
-            drawing_number = Some(v);
-            break;
-        }
-    }
-    if drawing_number.is_none() {
-        for t in &tb_cands {
-            let v: String = t
-                .value
-                .trim()
-                .trim_end_matches('-')
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            let char_n = v.chars().count();
-            if (6..=28).contains(&char_n)
-                && !is_sppid_line_label(&t.value)
-                && v.chars().any(|c| c.is_ascii_digit())
-                && !v.ends_with("流程图")
-                && !v.ends_with("系统图")
-                && (v.contains('-') || (v.is_ascii() && char_n >= 7))
-                && v.chars().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(c, '-' | '_' | '.' | '/')
-                        || ('\u{4e00}'..='\u{9fff}').contains(&c)
-                })
-            {
-                drawing_number = Some(v);
-                break;
-            }
-        }
-    }
+    let number = sheet_number::from_drawing(all_texts, &tb_cands);
 
     // 2. Drawing title: prefer text ending in `流程图` / `系统图` / `P&ID` / `DIAGRAM`, optionally paired with unit prefix line.
     let is_title_noise = |s: &str| -> bool {
@@ -1975,12 +1973,15 @@ fn extract_title_block(
         }
     }
 
-    TitleBlockInfo {
-        drawing_number,
-        drawing_title,
-        revision,
-    }
+    (
+        TitleBlockInfo { drawing_number: None, drawing_title, revision },
+        number,
+    )
 }
+
+#[cfg(test)]
+#[path = "recognize_sheet_number_tests.rs"]
+mod opc_sheet_identity_tests;
 
 #[cfg(test)]
 mod tests {

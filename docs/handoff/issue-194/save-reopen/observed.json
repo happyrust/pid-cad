@@ -1,0 +1,91 @@
+{
+  "only_synthetic": true,
+  "snapshot_matches": 10,
+  "isolated_processes": 30,
+  "independent_negative_types": 14,
+  "negative_combinations": 140,
+  "actual_valves_approved": 0,
+  "auto_attach_ui_tested": false,
+  "cases": [
+    {
+      "group": "G1",
+      "deg": 0,
+      "nps": "1/2",
+      "format": "dwg",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G1",
+      "deg": 0,
+      "nps": "1/2",
+      "format": "dxf",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G1",
+      "deg": 180,
+      "nps": "1/2",
+      "format": "dwg",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G1",
+      "deg": 180,
+      "nps": "1/2",
+      "format": "dxf",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G1",
+      "deg": 270,
+      "nps": "3/4",
+      "format": "dwg",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G1",
+      "deg": 270,
+      "nps": "3/4",
+      "format": "dxf",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G2",
+      "deg": 0,
+      "nps": "2",
+      "format": "dwg",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G2",
+      "deg": 0,
+      "nps": "2",
+      "format": "dxf",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G2",
+      "deg": 270,
+      "nps": "3/4",
+      "format": "dwg",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    },
+    {
+      "group": "G2",
+      "deg": 270,
+      "nps": "3/4",
+      "format": "dxf",
+      "checks": 14,
+      "ids_and_model_reopened": true
+    }
+  ]
+}

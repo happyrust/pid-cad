@@ -1,6 +1,35 @@
-# #45 设计稿与程序实现并排对照与差别清单
+# 阶段一转换、核对与导出对照（#180 / #181，2026-12-18）
 
-- **对照基线**：`docs/pid-platform/design/pid-platform.pen`（画框 15–21 与新增状态板 33–36，含暗色与亮色实例） vs `OpenCADStudio` P&ID 外壳与编辑器（`src/app/pid_shell/chrome.rs`、`editor.rs`、`collab_ui.rs`）。
+现行视觉源为 docs/pid-platform/design/pid-studio-v2.pen（2.22，35 个顶层节点，37 个变量）。下面的图使用设计样例数据。应用的操作、输出文件与校验读数见阶段一 readings.md。
+
+## Pencil 原生图
+
+在 Pen 2.0.4 桌面端通过自带 Pencil MCP 打开临时副本。亮色副本与源文件字节相同。暗色优先用现成 S10a、S10b，其余在验收副本切换画板 mode、顶栏太阳图标和底栏主题文字，不改内容或几何。两种主题均展开实例遍历，检查每个节点的 bounds 与 problems，预览后以 1 倍原生导出 1600×1000 PNG。文件名、画板 ID、主题、尺寸、节点数、裁切数、源文件与 PNG 的 SHA-256 见 phase1/native-export.txt。
+
+| 界面 | 亮色与暗色原生图 | 核对要点 |
+|---|---|---|
+| S01 | phase1/S01-light.png、phase1/S01-dark.png | 智能转换 → 批量转换，可选 DWG、DXF 和文件夹 |
+| S02 | phase1/S02-light.png、phase1/S02-dark.png | 90 张中 82 张可导出、6 张待复核、2 张冲突，支持逐图核对与批量导出 |
+| S03 | phase1/S03-light.png、phase1/S03-dark.png | 采纳确认、驳回、定位，右栏分开显示可编辑 P&ID 属性及只读的识别来源与依据 |
+| S05 | phase1/S05-light.png、phase1/S05-dark.png | 单图冲突阻断、定位修复、已写和未写符号数及原因 |
+| S05b | phase1/S05b-light.png、phase1/S05b-dark.png | 批次部分导出及返回核对，已写和未写以图纸为单位 |
+| S06 | phase1/S06-light.png、phase1/S06-dark.png | SPPID 文件入口分开选择 .pid、目录和 .zip 备份包 |
+
+原生布局初检发现 S03 的 22 条水平网格线宽 1040 像素，超过 1020 像素的画布，S10b 继承此问题。修复后每个主题遍历 961 个节点，12 张图均无部分或完全裁切。逐图预览复核中文标识、冲突信息、目录及按钮。
+
+## 与程序对照
+
+- S03 程序通过复核队列定位图元。画板在选中对象旁也标出定位动作。S03、S05 展示手动收窄至 48 像素的导航，程序初次进入默认展开到 200 像素，随后记住手动选择。
+- S05 与 S05b 展示 640 像素宽的导出框、输出目录、种子模板、智能图纸与 XML 双产物、对照 PDF 和重读校验。设计样例已勾选 PDF，程序默认关闭，五件对账时需主动勾选。画板将选项分两栏，程序在可滚动的正文里排列。
+- 位号检查和可导出张数只说明当前图纸状态。第①关需要 XML 样本对照，阻断或仍在等待 XML 时显示未执行。第②关打开智能图纸和第③关发布结果比对分别显示“SPPID 未验证”。原生画板仅验证状态表达，厂商试开和发布另行验收。
+- 静态画板不含运行时的时间行为。按 03 交互规格核对了 S01 可选增强、S03 撤销与重做、S05 及 S05b 关闭图标的提示入口。它们共同使用 src/app/pid_shell/style.rs 中的 pid_tooltip，延迟设为 400 ms。
+- 运行时实测使用 1600×1000 亮暗窗口。400 ms 后重绘出现提示，移出后消失。S03 将一条核对项的多个图元作为一个对象展示，可查看 P&ID 属性和只读来源依据。两张图均通过 S05 导出、忙时状态、同名拒绝和原件保护复测。详见 docs/evidence/2026-12-18-issue-199/README.md。
+
+---
+
+## #45 历史对照（归档版协同编辑器，保留原验收记录）
+
+- **对照基线**：`docs/pid-platform/design/archive/pid-platform-v1-legacy.pen`（画框 15–21 与新增状态板 33–36，含暗色与亮色实例） vs `OpenCADStudio` P&ID 外壳与编辑器（`src/app/pid_shell/chrome.rs`、`editor.rs`、`collab_ui.rs`）。
 - **窗口与三栏尺寸**：双方严格一致——`1600×1000` 窗口、标题栏高 `44px`、左侧导航宽 `208px`、状态栏高 `26px`、工具条高 `44px`、左侧迷你调色板宽 `56px`、右侧检视面板宽 `300px`、图纸标签条高 `32px`（由 `pid_shell_chrome::the_three_bars_have_the_sizes_the_design_gives_them` 与 `pid_editor_screen::the_parts_of_the_editor_have_the_sizes_the_design_gives_them` 单元测试持续守门）。
 
 ## 并排图索引
@@ -28,7 +57,7 @@
 
 ## Pencil 桌面端实测与自动化验证记录
 
-- **设计工具实测**：已在本地 Pencil 桌面端（`E:\Program Files\Pen\Pen.exe`，通过 `pencil` MCP）打开 `docs/pid-platform/design/pid-platform.pen`，核对主题轴 `mode = [dark, light]`、变量数 `37`、顶层节点数 `73` 与离线解析完全一致，并由 Pencil 桌面端原生 `save` 存盘（格式 `version 2.22`，UTF-8 明文 JSON，离线可解析）。
+- **设计工具实测**：已在本地 Pencil 桌面端（`E:\Program Files\Pen\Pen.exe`，通过 `pencil` MCP）打开 `docs/pid-platform/design/archive/pid-platform-v1-legacy.pen`，核对主题轴 `mode = [dark, light]`、变量数 `37`、顶层节点数 `73` 与离线解析完全一致，并由 Pencil 桌面端原生 `save` 存盘（格式 `version 2.22`，UTF-8 明文 JSON，离线可解析）。
 - **逐帧裁切检查与修复**：在 Pencil 桌面端布局引擎对全部 22 张协同画框（15–21 与状态板 33–36，暗/亮各 11 张）执行溢出检查并原生导出 PNG 逐张目视复核：
   - 修复 `ClbB23`/`ClbL23` 两处真实裁切：底部导航 `Sync Label` 启用 `fixed-width` 自动折行消除末字「步」裁切，左下卡片标题精简为「不一致：库标识 / 修订领先」消除 `REVISION_AHEAD` 末字母 `D` 裁切；
   - 修复 `ClbB24`/`ClbL24` 拓扑示例人名格式统一为 `赵工（u3）` / `李工（u2）`；修复 `im68t`/`K0bHnY` 第 4 行列宽偏移；平衡 `ClbB25`/`ClbL25` 底部三提示卡片高度；

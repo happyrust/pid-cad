@@ -567,7 +567,7 @@ impl OpenCADStudio {
         if matches!(
             &msg,
             PidBackupMsg::Loaded(_) | PidBackupMsg::SourcePicked(Some(_))
-        ) && self.pid_shell.current() != Some(crate::app::pid_shell::PidScreen::Backup)
+        ) && self.pid_shell.current() != Some(crate::app::pid_shell::PidScreen::SppidFiles)
         {
             self.show_pid_backup_panel();
         }
@@ -637,7 +637,7 @@ impl OpenCADStudio {
                 .backup
                 .reset_for_loaded_package(drawing_count);
             if drawing_count > 0
-                && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Backup)
+                && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::SppidFiles)
             {
                 auto_items_task =
                     crate::app::pid_shell::backup::ensure_drawing_items_loaded(self, 0);

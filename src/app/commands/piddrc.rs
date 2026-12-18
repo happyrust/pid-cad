@@ -68,6 +68,7 @@ pub(in crate::app) const RULE_NOT_FOUND: &str = "RULE_NOT_FOUND";
 /// 要豁免的（规则号, 对象键）不在当前图最近一次检查的结果里，或者要取消的豁免图里没有
 /// （§3.8）。
 pub(in crate::app) const WAIVER_TARGET_NOT_FOUND: &str = "WAIVER_TARGET_NOT_FOUND";
+const WAIVER_ERROR_FORBIDDEN: &str = "WAIVER_ERROR_FORBIDDEN";
 
 /// 换项目包时写不了文件（`pid_check_rules_set`；`SPEC-pid-drc.md` §11.14 补的码）。
 const RULESET_IO_ERROR: &str = "RULESET_IO_ERROR";
@@ -126,13 +127,13 @@ impl Checked {
             .iter_mut()
             .filter(|result| result.object.drawing_id == drawing)
         {
-            result.waiver = now
+            let record = now
                 .iter()
                 .find(|waiver| {
                     waiver.rule_id == result.rule_id && waiver.object_key == result.object_key
                 })
                 .cloned();
-            result.waived = result.waiver.is_some();
+            result.attach_waiver(record);
         }
         let mut summary = Summary {
             errors: 0,
@@ -151,7 +152,7 @@ impl Checked {
             *count += 1;
         }
         report.summary = summary;
-        report.blocked = summary.errors > 0;
+        report.refresh_blocked();
         // 一模一样的两条豁免各算各的：`now` 里还有几条，就留几条。
         let mut left: Vec<&Waiver> = now.iter().collect();
         report.stale_waivers = self
@@ -750,35 +751,29 @@ impl OpenCADStudio {
         key: &str,
         reason: &str,
     ) -> Result<bool, (&'static str, String)> {
-        if rules.rule(rule_id).is_none() {
-            return Err((
+        let rule = rules.rule(rule_id).ok_or_else(|| {
+            (
                 RULE_NOT_FOUND,
                 format!("{RULE_NOT_FOUND}: 生效的规则里没有 {rule_id}。"),
-            ));
-        }
+            )
+        })?;
         let drawing = self.pidcheck_drawing_id(i);
-        let target = match self.pidcheck_covering(i, &drawing) {
-            None => Err("当前图还没有检查结果，先用 PIDCHECK 查一次".to_owned()),
-            Some(checked) => checked
-                .report
-                .results
-                .iter()
-                .any(|result| {
-                    result.object.drawing_id == drawing
-                        && result.rule_id == rule_id
-                        && result.object_key == key
-                })
-                .then_some(())
-                .ok_or_else(|| {
-                    format!(
-                        "当前图最近一次检查的结果里，这张图上没有 {rule_id} 对 {key} 的一条；只能豁免里面有的"
-                    )
-                }),
-        };
-        if let Err(why) = target {
-            return Err((
+        let checked = self.pidcheck_covering(i, &drawing).ok_or_else(|| {
+            (
                 WAIVER_TARGET_NOT_FOUND,
-                format!("{WAIVER_TARGET_NOT_FOUND}: {why}。"),
+                format!("{WAIVER_TARGET_NOT_FOUND}: 当前图还没有检查结果，先用 PIDCHECK 查一次。"),
+            )
+        })?;
+        let target = checked.report.results.iter().find(|result| {
+            result.object.drawing_id == drawing && result.rule_id == rule_id && result.object_key == key
+        }).ok_or_else(|| (
+            WAIVER_TARGET_NOT_FOUND,
+            format!("{WAIVER_TARGET_NOT_FOUND}: 当前图最近一次检查的结果里没有 {rule_id} 对 {key} 的记录。")
+        ))?;
+        if !target.severity.may_waive() || !rule.severity.may_waive() {
+            return Err((
+                WAIVER_ERROR_FORBIDDEN,
+                format!("{WAIVER_ERROR_FORBIDDEN}: {rule_id} 为严重错误，必须整改后重新校审。"),
             ));
         }
         let by = self.waiver_by();
@@ -1850,7 +1845,7 @@ mod tests {
         assert!(app.pid_checks.projects.is_empty());
     }
 
-    /// 磁盘上那张图里记着的豁免照样套上（§3.7）：读图时一起读出来的。规则包换了连接容差，
+    /// 磁盘图的历史错误豁免只用于审计（§3.7）：读图时一起读出来的。规则包换了连接容差，
     /// 没变的文件也重读一遍（摘要按规则包的容差做，§4.1），容差没再变就用缓存；`PIDINDEX`
     /// 照旧用默认容差。
     #[test]
@@ -1885,8 +1880,15 @@ mod tests {
             .filter(|result| result.waived)
             .map(|result| result.object.drawing_id.as_str())
             .collect();
-        assert_eq!(waived, ["PID-1102"], "{:#?}", report.results);
-        assert_eq!(report.summary.waived, 1);
+        assert!(waived.is_empty());
+        assert_eq!(report.summary.waived, 0);
+        assert!(
+            report.blocked
+                && report.results.iter().any(|r| r.rule_id == "DR-102"
+                    && r.object.drawing_id == "PID-1102"
+                    && !r.waived
+                    && r.waiver.as_ref().is_some_and(|w| w.reason == reason))
+        );
         assert!(
             report
                 .results
@@ -2223,97 +2225,86 @@ mod tests {
         );
     }
 
-    /// `PIDCHECK WAIVE <规则号> <对象键> <理由>` 豁免当前图最近一次结果里的一条（§3.7）：写进图、
-    /// 一个撤销步，留着的结果就地改——那条的 `waived`、`waiver`，计数和 `blocked` 立即变，不重新
-    /// 检查（序号不变）。对象键可以加双引号，理由去掉首尾空白。把错误逐条豁免完，`blocked` 变假。
-    /// 存盘再打开豁免还在；撤销一步，最后那条豁免从图里没了，结果也跟着退回；重做又回来。
-    #[test]
-    fn pidcheck_waive_changes_the_kept_result_at_once_and_stays_with_the_drawing() {
-        let scratch = Scratch::new();
-        let mut app = project(&scratch);
-        let ran = run(&mut app, "PIDCHECK");
-        assert_eq!(ran.error, None, "{}", ran.said);
-        let serial = kept(&app).serial;
-        let results = kept(&app).report.results.clone();
-        let before = kept(&app).report.summary;
-        assert!(kept(&app).report.blocked);
-        let mut errors: Vec<(String, String)> = Vec::new();
-        for result in &results {
-            let pair = (result.rule_id.clone(), result.object_key.clone());
-            if result.severity == drc::Severity::Error && !errors.contains(&pair) {
-                errors.push(pair);
-            }
-        }
-        assert!(
-            errors.iter().any(|(rule, _)| rule == "DR-014"),
-            "{results:#?}"
-        );
-        let counted = |done: &[(String, String)]| -> (usize, usize) {
-            let waived = |result: &&CheckResult| {
-                done.contains(&(result.rule_id.clone(), result.object_key.clone()))
-            };
-            let open = results
-                .iter()
-                .filter(|result| result.severity == drc::Severity::Error)
-                .filter(|result| !waived(result))
-                .count();
-            (open, before.waived + results.iter().filter(waived).count())
-        };
-        let i = app.active_tab;
-        app.tabs[i].dirty = false;
-        let steps = undo_steps(&app);
+    fn warning_project(scratch: &Scratch) -> OpenCADStudio {
+        let app = project(scratch);
+        let mut pack = project_pack();
+        pack["save_gate"] = json!("warn");
+        pack["rules"][0]["enabled"] = json!(true);
+        pack["rules"][1]["severity"] = json!("警告");
+        fs::write(scratch.path(PROJECT_PACK_FILE), pack.to_string()).unwrap();
+        app
+    }
 
-        for (n, (rule, key)) in errors.iter().enumerate() {
-            let line = format!("PIDCHECK WAIVE {rule} \"{key}\"  放空管，端部通大气 ");
-            let ran = run(&mut app, &line);
-            assert_eq!(ran.error, None, "{line}: {}", ran.said);
-            assert_eq!(kept(&app).serial, serial, "不重新检查");
-            let report = &kept(&app).report;
-            let (open, waived) = counted(&errors[..=n]);
-            assert_eq!(
-                (report.summary.errors, report.summary.waived),
-                (open, waived),
-                "{line}"
-            );
-            assert_eq!(report.blocked, open > 0, "{line}");
-        }
-        assert!(!kept(&app).report.blocked);
-        assert_eq!(undo_steps(&app), steps + errors.len());
-        assert!(app.tabs[i].dirty);
-        let result = kept(&app)
+    #[test]
+    fn issue228_refuse_errors_and_keep_warning_undo_redo_and_dwg_history() {
+        let scratch = Scratch::new();
+        let mut app = warning_project(&scratch);
+        let i = app.active_tab;
+        run(&mut app, "PIDCHECK");
+        let serial = kept(&app).serial;
+        let before = kept(&app).report.summary;
+        let errors: Vec<_> = kept(&app)
             .report
             .results
             .iter()
-            .find(|result| result.rule_id == "DR-014")
-            .expect("DR-014");
-        assert!(result.waived);
-        let waiver = result.waiver.as_ref().expect("挂着豁免");
-        assert_eq!(waiver.reason, "放空管，端部通大气");
-        assert!(waiver.at > 1_700_000_000, "{}", waiver.at);
-        let written = recorded(&app);
-        let pairs: Vec<(String, String)> = written
-            .iter()
-            .map(|waiver| (waiver.rule_id.clone(), waiver.object_key.clone()))
+            .filter(|r| r.severity == Severity::Error)
+            .map(|r| (r.rule_id.clone(), r.object_key.clone()))
             .collect();
-        assert_eq!(pairs, errors);
-
+        assert!(errors.iter().any(|(rule, _)| rule == "DR-014"));
+        app.tabs[i].dirty = false;
+        let steps = undo_steps(&app);
+        for (rule, key) in &errors {
+            let ran = run(&mut app, &format!("PIDCHECK WAIVE {rule} \"{key}\" 放空管"));
+            assert_eq!(
+                ran.code.as_deref(),
+                Some(WAIVER_ERROR_FORBIDDEN),
+                "{}",
+                ran.said
+            );
+            let denied = request(
+                &mut app,
+                json!({"op":"pid_check_waive","rule_id":rule,"object_key":key,"reason":"放空管"}),
+            );
+            assert_eq!(denied["code"], WAIVER_ERROR_FORBIDDEN, "{denied}");
+        }
+        assert!(!app.tabs[i].dirty && recorded(&app).is_empty());
+        assert_eq!(undo_steps(&app), steps);
+        assert_eq!(kept(&app).report.summary, before);
+        let history = Waiver::new(&errors[0].0, &errors[0].1, "历史理由", "复核人", 1234).unwrap();
+        drc::set_waivers(
+            &mut app.tabs[i].scene.document,
+            std::slice::from_ref(&history),
+        );
+        app.pidcheck_follow_waivers(i);
+        assert_eq!(kept(&app).report.summary, before);
+        let key = key_of(&kept(&app).report, "DR-201", "PID-1101");
+        let ran = run(
+            &mut app,
+            &format!("PIDCHECK WAIVE DR-201 \"{key}\"  放空管，端部通大气 "),
+        );
+        assert_eq!(ran.error, None, "{}", ran.said);
+        let report = &kept(&app).report;
+        assert_eq!(kept(&app).serial, serial);
+        assert!(report.blocked);
+        assert_eq!(report.summary.waived, 1);
+        assert_eq!(report.summary.errors, before.errors);
+        assert_eq!(report.summary.warnings + 1, before.warnings);
+        assert_eq!(undo_steps(&app), steps + 1);
+        assert!(app.tabs[i].dirty);
+        let written = recorded(&app);
+        assert_eq!(written[0], history);
+        assert_eq!(written[1].reason, "放空管，端部通大气");
+        assert!(written[1].at > 1_700_000_000);
         let path = scratch.path("PID-1101.dwg");
         save(&app, &path);
-        let reopened = crate::io::load_file(&path).expect("再打开");
-        assert_eq!(drc::waivers(&reopened), written, "存盘再打开豁免还在");
-
+        assert_eq!(drc::waivers(&crate::io::load_file(&path).unwrap()), written);
         undo(&mut app);
-        assert_eq!(recorded(&app), &written[..written.len() - 1]);
-        let (open, waived) = counted(&errors[..errors.len() - 1]);
-        let report = &kept(&app).report;
-        assert_eq!(
-            (report.summary.errors, report.summary.waived),
-            (open, waived)
-        );
-        assert!(report.blocked, "撤销一步，结果也退回");
+        assert_eq!(recorded(&app), [history]);
+        assert_eq!(kept(&app).report.summary, before);
         redo(&mut app);
         assert_eq!(recorded(&app), written);
-        assert!(!kept(&app).report.blocked);
+        assert_eq!(kept(&app).report.summary.waived, 1);
+        assert!(kept(&app).report.blocked);
     }
 
     /// 豁免不了时说为什么，连同错误码，图和撤销栈都不动：还没检查过、要豁免的不在最近一次的
@@ -2322,8 +2313,8 @@ mod tests {
     #[test]
     fn pidcheck_waive_says_why_it_cannot() {
         let scratch = Scratch::new();
-        let mut app = project(&scratch);
-        let ran = run(&mut app, "PIDCHECK WAIVE DR-014 PIPE_LINE|L-1 放空管");
+        let mut app = warning_project(&scratch);
+        let ran = run(&mut app, "PIDCHECK WAIVE DR-201 PIPE_LINE|L-1 放空管");
         assert_eq!(
             ran.code.as_deref(),
             Some(WAIVER_TARGET_NOT_FOUND),
@@ -2331,13 +2322,13 @@ mod tests {
             ran.said
         );
         run(&mut app, "PIDCHECK");
-        let key = key_of(&kept(&app).report, "DR-014", "PID-1101");
+        let key = key_of(&kept(&app).report, "DR-201", "PID-1101");
         let steps = undo_steps(&app);
         let long = "长".repeat(drc::WAIVER_REASON_LIMIT + 1);
         for (line, code) in [
             (format!("PIDCHECK WAIVE DR-999 {key} 理由"), RULE_NOT_FOUND),
             (
-                format!("PIDCHECK WAIVE DR-014 {key}-X 理由"),
+                format!("PIDCHECK WAIVE DR-201 {key}-X 理由"),
                 WAIVER_TARGET_NOT_FOUND,
             ),
             (
@@ -2345,15 +2336,15 @@ mod tests {
                 WAIVER_TARGET_NOT_FOUND,
             ),
             (
-                format!("PIDCHECK WAIVE DR-014 {key}"),
+                format!("PIDCHECK WAIVE DR-201 {key}"),
                 "WAIVER_REASON_REQUIRED",
             ),
             (
-                format!("PIDCHECK WAIVE DR-014 {key} \"  \""),
+                format!("PIDCHECK WAIVE DR-201 {key} \"  \""),
                 "WAIVER_REASON_REQUIRED",
             ),
             (
-                format!("PIDCHECK WAIVE DR-014 {key} {long}"),
+                format!("PIDCHECK WAIVE DR-201 {key} {long}"),
                 "WAIVER_REASON_TOO_LONG",
             ),
         ] {
@@ -2364,7 +2355,7 @@ mod tests {
         assert!(recorded(&app).is_empty());
 
         let exactly = "长".repeat(drc::WAIVER_REASON_LIMIT);
-        let ran = run(&mut app, &format!("PIDCHECK WAIVE DR-014 {key} {exactly}"));
+        let ran = run(&mut app, &format!("PIDCHECK WAIVE DR-201 {key} {exactly}"));
         assert_eq!(ran.error, None, "正好 200 字可以：{}", ran.said);
         assert_eq!(recorded(&app).len(), 1);
     }
@@ -2375,7 +2366,7 @@ mod tests {
     #[test]
     fn pidcheck_waive_after_a_project_check_marks_this_drawing_only() {
         let scratch = Scratch::new();
-        let mut app = project(&scratch);
+        let mut app = warning_project(&scratch);
         run(&mut app, "PIDCHECK");
         run(&mut app, "PIDCHECK PROJECT");
         let report = scratch.report(&app);
@@ -2394,20 +2385,17 @@ mod tests {
             })
             .map(|result| format!("{} {}", result.rule_id, result.object_key))
             .expect("只在 PID-1102 上的一条");
-        let is_error = |rule_id: &str| {
-            report
-                .results
-                .iter()
-                .any(|result| result.rule_id == rule_id && result.severity == drc::Severity::Error)
-        };
-        let errors = report.summary.errors - usize::from(is_error("DR-102"));
-        let pipe = key_of(&kept(&app).report, "DR-014", "PID-1101");
+        let errors = report.summary.errors;
+        let pipe = key_of(&kept(&app).report, "DR-201", "PID-1101");
         let tab_errors = kept(&app).report.summary.errors;
 
         let ran = run(
             &mut app,
             &format!("PIDCHECK WAIVE DR-102 {repeated} 同一台泵画在两张图上"),
         );
+        assert_eq!(ran.code.as_deref(), Some(WAIVER_ERROR_FORBIDDEN));
+        assert_eq!(scratch.report(&app).summary.errors, errors);
+        let ran = run(&mut app, &format!("PIDCHECK WAIVE DR-201 {pipe} 放空管"));
         assert_eq!(ran.error, None, "{}", ran.said);
         let report = scratch.report(&app);
         let waived: Vec<&str> = report
@@ -2420,15 +2408,13 @@ mod tests {
         assert_eq!(report.summary.errors, errors);
         assert_eq!(kept(&app).report.summary.errors, tab_errors);
 
-        let ran = run(&mut app, &format!("PIDCHECK WAIVE DR-014 {pipe} 放空管"));
-        assert_eq!(ran.error, None, "{}", ran.said);
-        assert_eq!(kept(&app).report.summary.errors, tab_errors - 1);
+        assert_eq!(kept(&app).report.summary.waived, 1);
         assert!(
             scratch
                 .report(&app)
                 .results
                 .iter()
-                .any(|result| result.rule_id == "DR-014"
+                .any(|result| result.rule_id == "DR-201"
                     && result.object.drawing_id == "PID-1101"
                     && result.waived),
             "{:#?}",
@@ -2442,7 +2428,10 @@ mod tests {
             "{}",
             ran.said
         );
-        assert_eq!(recorded(&app).len(), 2);
+        let stored = recorded(&app);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].rule_id, "DR-201");
+        assert_eq!(stored[0].object_key, pipe);
     }
 
     /// `PIDCHECK UNWAIVE <规则号> <对象键>` 取消当前图上的豁免：图里去掉、一个撤销步，结果就地
@@ -2451,11 +2440,11 @@ mod tests {
     #[test]
     fn pidcheck_unwaive_takes_a_waiver_away() {
         let scratch = Scratch::new();
-        let mut app = project(&scratch);
+        let mut app = warning_project(&scratch);
         let i = app.active_tab;
         let stale = [
             Waiver::new(
-                "DR-014",
+                "DR-201",
                 "PIPE_LINE|L-0000",
                 "管线早删了",
                 "tester",
@@ -2475,12 +2464,12 @@ mod tests {
         run(&mut app, "PIDCHECK");
         assert_eq!(kept(&app).report.stale_waivers, stale);
         let before = kept(&app).report.summary;
-        let key = key_of(&kept(&app).report, "DR-014", "PID-1101");
+        let key = key_of(&kept(&app).report, "DR-201", "PID-1101");
         let steps = undo_steps(&app);
 
-        run(&mut app, &format!("PIDCHECK WAIVE DR-014 {key} 放空管"));
+        run(&mut app, &format!("PIDCHECK WAIVE DR-201 {key} 放空管"));
         assert_ne!(kept(&app).report.summary, before);
-        let ran = run(&mut app, &format!("PIDCHECK UNWAIVE DR-014 {key}"));
+        let ran = run(&mut app, &format!("PIDCHECK UNWAIVE DR-201 {key}"));
         assert_eq!(ran.error, None, "{}", ran.said);
         assert_eq!(recorded(&app), stale);
         assert_eq!(kept(&app).report.summary, before);
@@ -2499,7 +2488,7 @@ mod tests {
         assert_eq!(recorded(&app), stale);
         assert_eq!(kept(&app).report.stale_waivers, stale);
 
-        let ran = run(&mut app, &format!("PIDCHECK UNWAIVE DR-014 {key}"));
+        let ran = run(&mut app, &format!("PIDCHECK UNWAIVE DR-201 {key}"));
         assert_eq!(
             ran.code.as_deref(),
             Some(WAIVER_TARGET_NOT_FOUND),
@@ -2769,8 +2758,8 @@ mod tests {
             &mut app,
             json!({"op": "pid_check_waive", "rule_id": "DR-102", "object_key": key, "reason": "同一台泵画在两张图上"}),
         );
-        assert_eq!(wrote["result"], json!({"waivers": 1}), "{wrote}");
-
+        assert_eq!(wrote["code"], WAIVER_ERROR_FORBIDDEN, "{wrote}");
+        assert!(recorded(&app).is_empty());
         let i = app.active_tab;
         let dxf = scratch.path("PID-1101.dxf");
         app.tabs[i].scene.document.source_path = Some(dxf.to_string_lossy().into_owned());
@@ -2783,13 +2772,13 @@ mod tests {
     #[test]
     fn pid_check_op_can_leave_out_the_waived_results() {
         let scratch = Scratch::new();
-        let mut app = project(&scratch);
+        let mut app = warning_project(&scratch);
         let answer = request(&mut app, json!({"op": "pid_check"}));
         assert_eq!(answer["ok"], true, "{answer}");
-        let key = key_of(&kept(&app).report, "DR-014", "PID-1101");
+        let key = key_of(&kept(&app).report, "DR-201", "PID-1101");
         let wrote = request(
             &mut app,
-            json!({"op": "pid_check_waive", "rule_id": "DR-014", "object_key": key, "reason": "放空管"}),
+            json!({"op": "pid_check_waive", "rule_id": "DR-201", "object_key": key, "reason": "放空管"}),
         );
         assert_eq!(wrote["result"], json!({"waivers": 1}), "{wrote}");
 
@@ -2802,7 +2791,7 @@ mod tests {
             .collect();
         assert!(!waived.is_empty(), "{all}");
         assert!(
-            waived.iter().all(|result| result["rule_id"] == "DR-014"
+            waived.iter().all(|result| result["rule_id"] == "DR-201"
                 && result["object_key"] == key.as_str()
                 && result["waiver"]["reason"] == "放空管"),
             "{all}"
@@ -3045,21 +3034,21 @@ mod tests {
     #[test]
     fn pid_check_waive_and_unwaive_ops_change_the_waivers_on_the_drawing() {
         let scratch = Scratch::new();
-        let mut app = project(&scratch);
+        let mut app = warning_project(&scratch);
         let early = request(
             &mut app,
-            json!({"op": "pid_check_waive", "rule_id": "DR-014", "object_key": "x", "reason": "r"}),
+            json!({"op": "pid_check_waive", "rule_id": "DR-201", "object_key": "x", "reason": "r"}),
         );
         assert_eq!(early["code"], WAIVER_TARGET_NOT_FOUND, "还没查过：{early}");
         let answer = request(&mut app, json!({"op": "pid_check"}));
         assert_eq!(answer["ok"], true, "{answer}");
         let serial = kept(&app).serial;
-        let key = key_of(&kept(&app).report, "DR-014", "PID-1101");
+        let key = key_of(&kept(&app).report, "DR-201", "PID-1101");
         let steps = undo_steps(&app);
 
         let wrote = request(
             &mut app,
-            json!({"op": "pid_check_waive", "rule_id": "dr-014", "object_key": key, "reason": " 放空管 "}),
+            json!({"op": "pid_check_waive", "rule_id": "dr-201", "object_key": key, "reason": " 放空管 "}),
         );
         assert_eq!(wrote["ok"], true, "{wrote}");
         assert_eq!(wrote["result"], json!({"waivers": 1}), "{wrote}");
@@ -3071,18 +3060,18 @@ mod tests {
                 now[0].object_key.as_str(),
                 now[0].reason.as_str()
             ),
-            ("DR-014", key.as_str(), "放空管")
+            ("DR-201", key.as_str(), "放空管")
         );
         assert_eq!(kept(&app).serial, serial, "不重新检查");
         assert!(kept(&app)
             .report
             .results
             .iter()
-            .any(|result| result.rule_id == "DR-014" && result.object_key == key && result.waived));
+            .any(|result| result.rule_id == "DR-201" && result.object_key == key && result.waived));
 
         let again = request(
             &mut app,
-            json!({"op": "pid_check_waive", "rule_id": "DR-014", "object_key": key, "reason": "端部通大气"}),
+            json!({"op": "pid_check_waive", "rule_id": "DR-201", "object_key": key, "reason": "端部通大气"}),
         );
         assert_eq!(again["result"], json!({"waivers": 1}), "{again}");
         assert_eq!(recorded(&app)[0].reason, "端部通大气");
@@ -3094,19 +3083,19 @@ mod tests {
                 RULE_NOT_FOUND,
             ),
             (
-                json!({"rule_id": "DR-014", "object_key": "没有这个", "reason": "r"}),
+                json!({"rule_id": "DR-201", "object_key": "没有这个", "reason": "r"}),
                 WAIVER_TARGET_NOT_FOUND,
             ),
             (
-                json!({"rule_id": "DR-014", "object_key": key, "reason": "  "}),
+                json!({"rule_id": "DR-201", "object_key": key, "reason": "  "}),
                 "WAIVER_REASON_REQUIRED",
             ),
             (
-                json!({"rule_id": "DR-014", "object_key": key, "reason": "长".repeat(201)}),
+                json!({"rule_id": "DR-201", "object_key": key, "reason": "长".repeat(201)}),
                 "WAIVER_REASON_TOO_LONG",
             ),
             (
-                json!({"rule_id": "DR-014", "object_key": key}),
+                json!({"rule_id": "DR-201", "object_key": key}),
                 "invalid_request",
             ),
             (json!({"object_key": key, "reason": "r"}), "invalid_request"),
@@ -3125,7 +3114,7 @@ mod tests {
 
         let removed = request(
             &mut app,
-            json!({"op": "pid_check_unwaive", "rule_id": "DR-014", "object_key": key}),
+            json!({"op": "pid_check_unwaive", "rule_id": "DR-201", "object_key": key}),
         );
         assert_eq!(removed["result"], json!({"waivers": 0}), "{removed}");
         assert!(recorded(&app).is_empty());
@@ -3137,10 +3126,10 @@ mod tests {
             .all(|result| !result.waived));
         for (ask, code) in [
             (
-                json!({"rule_id": "DR-014", "object_key": key}),
+                json!({"rule_id": "DR-201", "object_key": key}),
                 WAIVER_TARGET_NOT_FOUND,
             ),
-            (json!({"rule_id": "DR-014"}), "invalid_request"),
+            (json!({"rule_id": "DR-201"}), "invalid_request"),
         ] {
             let mut req = ask.clone();
             req["op"] = json!("pid_check_unwaive");
@@ -3155,26 +3144,27 @@ mod tests {
     #[test]
     fn pid_check_writes_are_refused_in_a_readonly_session() {
         let scratch = Scratch::new();
-        let mut app = project(&scratch);
+        let mut app = warning_project(&scratch);
         let answer = request(&mut app, json!({"op": "pid_check"}));
         assert_eq!(answer["ok"], true, "{answer}");
-        let key = key_of(&kept(&app).report, "DR-014", "PID-1101");
+        let key = key_of(&kept(&app).report, "DR-201", "PID-1101");
         let wrote = request(
             &mut app,
-            json!({"op": "pid_check_waive", "rule_id": "DR-014", "object_key": key, "reason": "放空管"}),
+            json!({"op": "pid_check_waive", "rule_id": "DR-201", "object_key": key, "reason": "放空管"}),
         );
         assert_eq!(wrote["ok"], true, "{wrote}");
+        let original = fs::read(scratch.path(PROJECT_PACK_FILE)).unwrap();
         app.collab.readonly = true;
         let steps = undo_steps(&app);
         for (op, ask) in [
             ("pid_check_rules_set", json!({"pack": project_pack()})),
             (
                 "pid_check_waive",
-                json!({"rule_id": "DR-014", "object_key": key, "reason": "换个理由"}),
+                json!({"rule_id": "DR-201", "object_key": key, "reason": "换个理由"}),
             ),
             (
                 "pid_check_unwaive",
-                json!({"rule_id": "DR-014", "object_key": key}),
+                json!({"rule_id": "DR-201", "object_key": key}),
             ),
         ] {
             let mut req = ask;
@@ -3192,7 +3182,7 @@ mod tests {
         assert_eq!(undo_steps(&app), steps);
         assert_eq!(recorded(&app).len(), 1);
         assert_eq!(recorded(&app)[0].reason, "放空管");
-        assert!(!scratch.path(PROJECT_PACK_FILE).exists());
+        assert_eq!(fs::read(scratch.path(PROJECT_PACK_FILE)).unwrap(), original);
         for op in ["pid_check", "pid_check_rules"] {
             let answer = request(&mut app, json!({ "op": op }));
             assert_eq!(answer["ok"], true, "{op}: {answer}");

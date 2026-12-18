@@ -1716,7 +1716,10 @@ mod tests {
 
     fn pid_app() -> OpenCADStudio {
         let mut app = OpenCADStudio::new_for_test();
-        let _ = app.open_first_screen(&crate::cli::GuiConfig::default());
+        let _ = app.open_first_screen(&crate::cli::GuiConfig {
+            new: true,
+            ..crate::cli::GuiConfig::default()
+        });
         app
     }
 

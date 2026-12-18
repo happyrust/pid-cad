@@ -29,7 +29,7 @@ use pid_parse::parsers::sheet_records::{
     parse_psm_header, PsmHeader, SheetChain, PSM_TYPE_CODE_IGSMARTFRAME, PSM_TYPE_CODE_JSHEET,
     PSM_TYPE_FLAG_NATIVE_SKIP,
 };
-use pid_parse::{PidPackage, PidWriter, WritePlan};
+use pid_parse::PidPackage;
 
 /// 根对象表里嵌入对象的站点记录。
 const TYPE_OLE_CLIENT_SITE: u16 = 0x004C;
@@ -450,10 +450,7 @@ pub(super) fn drop_sheet_frame(seed: &mut PidPackage, sheet_path: &str) -> Resul
     seed.storage_timestamps.retain(|path, _| !in_a_site(path));
     seed.state_bits.retain(|path, _| !in_a_site(path));
 
-    let bytes = PidWriter::write_to_bytes(seed, &WritePlan::default())
-        .map_err(|e| format!("serialize the drawing without its border frame: {e}"))?;
-    *seed = PidPackage::from_bytes(&bytes)
-        .map_err(|e| format!("reparse the drawing without its border frame: {e}"))?;
+    super::seed::refresh_seed(seed)?;
     Ok(frames.len())
 }
 
@@ -468,7 +465,7 @@ mod tests {
     use super::*;
     use pid_parse::parsers::psm_tables::parse_psm_space_map;
     use pid_parse::parsers::sheet_display_order::find_sheet_child_table;
-    use pid_parse::{PidDocument, RawStream};
+    use pid_parse::{PidDocument, PidWriter, RawStream, WritePlan};
 
     const SHEET: u32 = 6;
     const FRAME: u32 = 0x51;

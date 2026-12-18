@@ -7,6 +7,8 @@
 pub mod bom;
 pub mod cause_effect;
 pub mod class_map;
+#[cfg(not(target_arch = "wasm32"))]
+mod delivery;
 pub mod diff;
 pub mod drawing_index;
 pub mod drc;
@@ -168,7 +170,7 @@ pub use spec_check::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use loops::{extract_loops_from_batch_dir, write_pid_loops_file};
+pub use loops::{extract_loops_from_batch_dir, extract_loops_from_receipt, write_pid_loops_file};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use isolate::write_pid_isolation_file;
@@ -196,7 +198,7 @@ pub use loose::LooseCensus;
 pub use drc::{audit_sheet_drc, DrcFinding, DrcKind, DrcSeverity, DrcSummary, SheetDrcReport};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use bom::{extract_bom_from_batch_dir, write_bom_schedule_file};
+pub use bom::{extract_bom_from_batch_dir, extract_bom_from_receipt, write_bom_schedule_file};
 pub use bom::{
     extract_bom_from_documents, format_bom_delimited, format_bom_json, ingest_data_xml_into_bom,
     BomScheduleReport, BomScheduleRow, BomScheduleSummary, BomSheetInput, BOM_CSV_HEADERS,
@@ -222,15 +224,22 @@ pub use class_map::{
     BlockOverrideRule, BlockResolution, IgnoreReason, LegendClassMap, LegendMapRules, MappedBlock,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use delivery::{
+    check_sheet_names, check_targets, export_preview_bundle, export_selected_document,
+    preflight_conversion_files, save_authored_files, write_new_output, SheetReceipt,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use delivery::{export_checked_document, prepare_preview_bundle, SourceGuard};
+#[cfg(not(target_arch = "wasm32"))]
 pub use export::{
     convert_document_to_dual, convert_path_to_dir, export_author_document_to_dir,
     export_document_to_dir, save_cad_file_as_binary_dwg, verify_batch_dir_strict,
     verify_dual_bundle, verify_published_xml_pair, DualConvertBundle,
 };
 pub use export::{
-    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, ConvertOptions,
-    ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
-    DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus,
+    convert_document_to_publish, pair_cross_sheet_connectors, BatchConvertSummary, CheckOutcome,
+    ConvertOptions, ConvertSheetReport, CrossSheetOpcPair, CrossSheetOpcReport, DeadEndAttribution,
+    DualVerifyReport, OffpageConnectorEntry, PipeNetworkCensus, SheetChecks,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use external_props::load_external_property_table;

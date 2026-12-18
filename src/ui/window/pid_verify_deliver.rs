@@ -979,6 +979,8 @@ impl RowView {
             Some("not_on_this_drawing")
         } else if unwaive && !self.waived {
             Some("not_waived")
+        } else if !unwaive && !self.severity.may_waive() {
+            Some("error_not_waivable")
         } else if !unwaive && self.waived {
             Some("already_waived")
         } else {
@@ -1398,6 +1400,7 @@ pub fn grey_said(reason: &str) -> &'static str {
         "readonly" => "这个会话只读",
         "precondition" => "四个发布前提没有都满足，见上面的条件",
         "not_on_this_drawing" => "这条不在当前图上；到它所在的图上再改",
+        "error_not_waivable" => "严重错误必须整改，不能豁免",
         "already_waived" => "已经豁免了",
         "not_waived" => "没有豁免",
         _ => "现在按不了",
@@ -1958,7 +1961,7 @@ fn row_view(index: usize, result: &CheckResult, context: &Context) -> RowView {
             .as_ref()
             .map(|waiver| (waiver.reason.clone(), waiver.by.clone(), waiver.at)),
         here,
-        can_waive: context.writable && here && !result.waived,
+        can_waive: context.writable && here && !result.waived && result.severity.may_waive(),
         can_unwaive: context.writable && here && result.waived,
         located: false,
         reason: None,
@@ -2965,9 +2968,17 @@ fn result_row(row: &RowView, writable: bool) -> Element<'_, Message> {
     }
     if let Some((reason, by, at)) = &row.waiver {
         lines = lines.push(
-            text(format!("豁免：{reason}（{by}，{}）", utc_said(*at)))
-                .size(11)
-                .style(muted),
+            text(format!(
+                "{}：{reason}（{by}，{}）",
+                if row.waived {
+                    "豁免"
+                } else {
+                    "历史豁免未生效"
+                },
+                utc_said(*at)
+            ))
+            .size(11)
+            .style(muted),
         );
     }
     let located = row.located;
@@ -4615,7 +4626,7 @@ mod tests {
                 .map(|row| (row.index, row.can_waive))
                 .collect()
         };
-        assert_eq!(waivable(&in_front()), [(0, true), (1, false), (2, false)]);
+        assert_eq!(waivable(&in_front()), [(0, false), (1, false), (2, false)]);
         let read_only = Context {
             writable: false,
             ..in_front()
@@ -4687,7 +4698,7 @@ mod tests {
                 "message": "L-1001 不对",
                 "fields": ["管道等级"],
                 "waived": false,
-                "can_waive": true
+                "can_waive": false
             }])
         );
         assert_eq!(check["located"], Value::Null);
@@ -4870,16 +4881,17 @@ mod tests {
                 .filter_map(|row| Some((row.index, row.reason?)))
                 .collect()
         };
-        assert_eq!(open(1, 1, &in_front()), [(1, "另有联锁".to_owned())]);
+        assert!(open(1, 1, &in_front()).is_empty());
+        assert_eq!(open(1, 2, &in_front()), [(2, "另有联锁".to_owned())]);
         // Not under a row of another check, a waived row, or in a session
         // that may not write.
-        assert!(open(2, 1, &in_front()).is_empty());
+        assert!(open(2, 2, &in_front()).is_empty());
         assert!(open(1, 3, &in_front()).is_empty());
         let read_only = Context {
             writable: false,
             ..in_front()
         };
-        assert!(open(1, 1, &read_only).is_empty());
+        assert!(open(1, 2, &read_only).is_empty());
     }
 
     #[test]
@@ -5014,14 +5026,14 @@ mod tests {
             ("locate=0", PidVerifyMsg::Locate(0)),
             ("locate=3", PidVerifyMsg::Locate(3)),
             (
-                "waive=0:放空管",
-                PidVerifyMsg::Waive(0, "放空管".to_owned()),
+                "waive=2:放空管",
+                PidVerifyMsg::Waive(2, "放空管".to_owned()),
             ),
             // The waiver's entry refuses an empty reason, in the message bar.
             ("waive=4:", PidVerifyMsg::Waive(4, String::new())),
             (
-                "waive=1:见联锁表:第 3 行=甲",
-                PidVerifyMsg::Waive(1, "见联锁表:第 3 行=甲".to_owned()),
+                "waive=2:见联锁表:第 3 行=甲",
+                PidVerifyMsg::Waive(2, "见联锁表:第 3 行=甲".to_owned()),
             ),
             ("unwaive=3", PidVerifyMsg::Unwaive(3)),
         ] {
@@ -5083,6 +5095,7 @@ mod tests {
             (&read_only, "waive=9:放空管", "readonly"),
             (&elsewhere, "waive=0:放空管", "not_on_this_drawing"),
             (&elsewhere, "unwaive=1", "not_on_this_drawing"),
+            (&writable, "waive=0:放空管", "error_not_waivable"),
             (&writable, "waive=3:放空管", "already_waived"),
             (&writable, "unwaive=0", "not_waived"),
         ] {
@@ -7181,7 +7194,7 @@ mod tests {
         assert_eq!(
             greys(&viewed_in(true)),
             [
-                (0, None, Some("not_waived")),
+                (0, Some("error_not_waivable"), Some("not_waived")),
                 (1, Some("already_waived"), None),
                 (2, away, away),
                 (3, away, away),
@@ -7230,6 +7243,7 @@ mod tests {
             "precondition",
             "not_on_this_drawing",
             "already_waived",
+            "error_not_waivable",
             "not_waived",
         ];
         let said: BTreeSet<&str> = reasons.into_iter().map(grey_said).collect();
