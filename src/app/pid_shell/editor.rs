@@ -569,9 +569,9 @@ fn running(app: &OpenCADStudio) -> Option<Option<String>> {
 
 /// The block the running command is placing, when it is a placement.
 fn placing(app: &OpenCADStudio) -> Option<String> {
-    running(app)
-        .flatten()?
-        .strip_prefix("PIDINSERT ")
+    let line = running(app).flatten()?;
+    line.strip_prefix("PIDINSERT ")
+        .or_else(|| line.strip_prefix("PIDFITTING "))
         .map(str::to_owned)
 }
 

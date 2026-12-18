@@ -242,6 +242,10 @@ impl CadCommand for PidFittingCommand {
         "PIDFITTING"
     }
 
+    fn tool_line(&self) -> Option<String> {
+        Some(format!("PIDFITTING {}", self.block))
+    }
+
     fn prompt(&self) -> String {
         format!("PIDFITTING {}  在管段上指定插入点:", self.block)
     }

@@ -737,6 +737,138 @@ fn a_line_a_symbol_and_a_connector_from_the_editor_are_what_the_command_line_mak
     assert_eq!(topology["connectors"][0]["kind"], "pipe_out");
 }
 
+/// Drive the real card widget with a cursor and a button press/release. The
+/// deliberately asymmetric symbols are invented and use no customer data.
+#[cfg(debug_assertions)]
+#[test]
+fn editor_palette_click_194_finds_the_right_variant_and_joins_both_ports() {
+    use crate::pid::symbols::SymbolLibrary;
+
+    let _one = crate::headless_ui_lock();
+    let cases = [
+        ("G2", 0, "2\"", "二型"),
+        ("G2", 270, "3/4\"", "二型"),
+        ("G1", 0, "1/2\"", "一型"),
+        ("G1", 180, "1/2\"", "一型"),
+        ("G1", 270, "3/4\"", "一型"),
+    ];
+    let mut symbols = Vec::new();
+    let mut types = Vec::new();
+    let mut profiles = Vec::new();
+    for (family, angle, nps, label) in cases {
+        let id = format!("globe_{}_{angle}", family.to_ascii_lowercase());
+        let block = format!("PID_SYM_valve_{id}");
+        symbols.push(json!({
+            "id": id, "label":format!("合成截止阀{label} · {angle}° {nps}"),
+            "geometry":[{"kind":"line", "from":[-1,0], "to":[4,0]}],
+            "ports":[
+                {"name":"P1","at":[-1,0],"type":"equal","direction":"bidir"},
+                {"name":"P2","at":[4,0],"type":"equal","direction":"bidir"}
+            ]
+        }));
+        types.push(json!({"symbol":block,"types":["VALVE"]}));
+        profiles.push(json!({
+            "block":block, "family":family, "angle_deg":angle, "nominal":nps, "span_mm":5
+        }));
+    }
+    let lib = json!({
+        "standard":"QA194_SYNTHETIC_ONLY",
+        "categories":[{"id":"valve","label":"阀门","symbols":symbols}],
+        "symbol_type_map":types, "inline_mm":profiles
+    });
+    let library = SymbolLibrary::load(&lib.to_string()).unwrap();
+    let mut app = launched(false);
+    app.pid_symbols = library.clone();
+    let cards = |app: &OpenCADStudio| {
+        drawn(app)
+            .into_iter()
+            .filter_map(|(id, bounds)| {
+                Some((
+                    id.strip_prefix(&editor::part("symbol:"))?.to_owned(),
+                    bounds,
+                ))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(cards(&app).len(), 5);
+    let _ = editor::update(
+        &mut app,
+        editor::Message::SelectSymbolCategory(Some("valve".to_owned())),
+    );
+    for (query, count) in [
+        ("Globe Valve Type 2", 2),
+        ("  gLoBe VaLvE TyPe 1  ", 3),
+        ("截止阀二型", 2),
+        ("截止阀一型", 3),
+        ("阀门", 5),
+        ("G2", 2),
+        ("不存在的规格", 0),
+    ] {
+        let _ = editor::update(&mut app, editor::Message::SymbolQueryChanged(query.into()));
+        assert_eq!(cards(&app).len(), count, "{query}");
+    }
+    for (family, angle, nps, _) in cases {
+        let mut app = launched(false);
+        app.pid_symbols = library.clone();
+        run(&mut app, "SETVAR INSUNITS 4");
+        run(&mut app, "PIDPIPE");
+        feed(&mut app, &[[0., 0., 0.], [10., 0., 0.]]);
+        run(&mut app, "PIDPIPE run");
+        let host = if angle == 270 {
+            [[40., 0., 0.], [40., 100., 0.]]
+        } else {
+            [[0., 30., 0.], [100., 30., 0.]]
+        };
+        feed(&mut app, &host);
+        run(&mut app, &format!("PIDSETPROP L-1001-01 公称直径 {nps}"));
+        let before = drawing(&app).1;
+        assert_eq!(before["pipe_runs"][0]["props"]["公称直径"], nps);
+        let id = format!("globe_{}_{angle}", family.to_ascii_lowercase());
+        let block = format!("PID_SYM_valve_{id}");
+        let _ = editor::update(
+            &mut app,
+            editor::Message::SymbolQueryChanged(format!("{family} {angle}°")),
+        );
+        let found = cards(&app);
+        assert_eq!(found.len(), 1, "{family} {angle}");
+        let place = found[&block].center();
+        let messages = click(&mut app, place);
+        assert_eq!(running(&app), Some("PIDFITTING"), "{messages:?}");
+        assert!(editor::symbol_is_lit(&app, &block), "active card {block}");
+        assert!(editor::tool_is_lit(&app, &Tool::Place("valve".into())));
+        feed(&mut app, &[[40., 30., 0.]]);
+        assert!(!editor::symbol_is_lit(&app, &block));
+        let table = drawing(&app).1;
+        let fits = table["fittings"].as_array().unwrap();
+        assert_eq!(fits.len(), 1, "{family} {angle}: {table}");
+        let fit = &fits[0];
+        assert_eq!(fit["fitting_type"], id);
+        assert_eq!(fit["run_tag"], table["pipe_runs"][0]["tag"]);
+        assert_ne!(fit["ports"]["P1"], fit["ports"]["P2"]);
+        let segments = table["pipe_segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        let points = match angle {
+            0 => [[39., 30.], [44., 30.]],
+            180 => [[41., 30.], [36., 30.]],
+            270 => [[40., 31.], [40., 26.]],
+            _ => unreachable!(),
+        };
+        for (name, point) in ["P1", "P2"].into_iter().zip(points) {
+            let segment = segments
+                .iter()
+                .find(|s| s["handle"] == fit["ports"][name])
+                .unwrap();
+            let peer = format!("{}:{name}", fit["handle"].as_str().unwrap());
+            assert_eq!(segment["run_tag"], fit["run_tag"]);
+            assert!(["start", "end"].iter().any(|&end| {
+                segment[end]["point"] == json!(point) && segment[end]["peer"] == peer
+            }));
+        }
+        run(&mut app, "UNDO");
+        assert_eq!(drawing(&app).1, before);
+    }
+}
+
 // ── The inspector ────────────────────────────────────────────────────────
 
 /// The inspector shows the selected object as its records have it, and a
