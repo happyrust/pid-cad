@@ -210,7 +210,7 @@ impl SeedOidPool {
                 .max()
                 .map_or(1, |max| max + 1);
             let next_index = after_used.max(next_free_in.get(segment).copied().unwrap_or(1));
-            watermark = (segment << 13) + next_index;
+            watermark = (segment << 13).saturating_add(next_index);
         }
 
         // 5. Resolve Default and Labels layer OIDs on root `/`
@@ -274,6 +274,86 @@ impl SeedOidPool {
         &self.used_oids
     }
 
+    /// Count the consecutive segments the allocator can actually reach.
+    /// Gaps below the watermark stay reserved, even when the space map calls them free.
+    fn graphic_room(&self) -> usize {
+        let next = self.next_oid;
+        let end = if let Some(segments) = &self.graphic_segments {
+            let mut last = next >> 13;
+            if !segments.contains(&last) {
+                return 0;
+            }
+            while last < (u32::MAX >> 13) && segments.contains(&(last + 1)) {
+                last += 1;
+            }
+            (last << 13) | 0x1fff
+        } else {
+            u32::MAX
+        };
+        let start = next.max((next & !0x1fff) + 1);
+        let heads = (end >> 13) - (start >> 13);
+        let occupied = self
+            .used_oids
+            .range(start..=end)
+            .filter(|&&id| id & 0x1fff != 0)
+            .count();
+        ((end - start - heads) as usize + 1).saturating_sub(occupied)
+    }
+
+    pub(crate) fn check_capacity(&self, graphics: usize, attributes: usize) -> Result<(), String> {
+        let room = self.graphic_room();
+        let need = if self.attribute_segment.is_some() {
+            graphics
+        } else {
+            graphics.saturating_add(attributes)
+        };
+        if need > room {
+            return Err(format!(
+                "图形编号容量不足，请先分幅。图形需要 {graphics}，属性需要 {attributes}，图纸段 {:?} 可用 {room}，起始编号 {}",
+                self.graphic_segments.as_deref().unwrap_or_default(), self.next_oid
+            ));
+        }
+        if let Some(segment) = self.attribute_segment {
+            let room = 8191usize.saturating_sub(usize::from(
+                self.max_allocated_in_segment(segment).unwrap_or_default(),
+            ));
+            if attributes > room {
+                return Err(format!(
+                    "属性编号容量不足，请先分幅。需要 {attributes}，属性段 {segment} 可用 {room}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Honor preferred IDs in addition to the ordinary sequential budget.
+    /// A repeated or occupied preference falls back to a fresh ID in alloc_oid.
+    pub(super) fn check_preferred_capacity(
+        &self,
+        graphics: impl IntoIterator<Item = Option<u32>>,
+        attributes: usize,
+    ) -> Result<(), String> {
+        let graphics: Vec<_> = graphics.into_iter().collect();
+        let mut trial = self.clone();
+        if let Some(highest) = graphics.iter().flatten().max() {
+            trial.advance_watermark_past(*highest);
+        }
+        let mut automatic = 0;
+        for (i, preferred) in graphics.iter().enumerate() {
+            if preferred.is_none() {
+                automatic += 1;
+                continue;
+            }
+            trial.alloc_oid(*preferred).map_err(|why| {
+                format!(
+                    "图形 OID 容量预检失败（第 {}/{} 个，属性行 {}）。请按已核图幅拆分并重新导出。{}",
+                    i + 1, graphics.len(), attributes, why
+                )
+            })?;
+        }
+        trial.check_capacity(automatic, attributes)
+    }
+
     /// Advance `next_oid` strictly past `max_preferred` so subsequent `alloc_oid(None)`
     /// calls (e.g. cloned `JSite` IDs or auxiliary labels) cannot collide with caller-supplied
     /// `Some(preferred_oid)` values processed later in the same batch (`#139`).
@@ -320,7 +400,10 @@ impl SeedOidPool {
                 self.next_oid = self.next_oid.saturating_add(1);
                 return Ok(out);
             }
-            self.next_oid = self.next_oid.saturating_add(1);
+            self.next_oid = self
+                .next_oid
+                .checked_add(1)
+                .ok_or("图纸 OID 已到编号上限")?;
         }
     }
 
@@ -346,12 +429,11 @@ impl SeedOidPool {
     }
 
     pub fn max_allocated_in_segment(&self, segment: u32) -> Option<u16> {
+        let first = segment << 13;
         self.used_oids
-            .iter()
-            .copied()
-            .filter(|&id| (id >> 13) == segment)
-            .map(|id| (id & 0x1FFF) as u16)
-            .max()
+            .range(first..=(first | 0x1fff))
+            .next_back()
+            .map(|id| (id & 0x1fff) as u16)
     }
 }
 
@@ -499,6 +581,77 @@ mod tests {
         assert!(full.is_err(), "{full:?}");
         // 属性行有自己的段，不受影响
         assert_eq!(pool.alloc_attribute_oid(), Ok(0x600D));
+    }
+
+    #[test]
+    fn recovery_budget_respects_segment_end_and_seed_occupancy() {
+        let mut pool = SeedOidPool {
+            next_oid: 0x1ffe,
+            used_oids: BTreeSet::from([0x1ffd, 0x6001]),
+            targets: SheetLayerTargets {
+                sheet_stream_path: "/Sheet6".into(),
+                default_layer_oid: 8,
+                labels_layer_oid: 12,
+            },
+            graphic_segments: Some(vec![0]),
+            attribute_segment: Some(3),
+        };
+        let used = pool.used_oids.clone();
+        assert!(pool
+            .check_preferred_capacity([Some(0x1ffe), None], 1)
+            .is_ok());
+        assert!(pool
+            .check_preferred_capacity([Some(0x1ffe), None, None], 1)
+            .is_err());
+        assert!(pool.check_preferred_capacity([Some(0x2001)], 0).is_err());
+        assert!(pool
+            .check_preferred_capacity([Some(0x1ffd), Some(0x1ffe), None], 0)
+            .is_err());
+        assert_eq!(pool.next_oid, 0x1ffe);
+        assert_eq!(pool.used_oids, used);
+        pool.used_oids.insert(0x7ffe);
+        assert!(pool.check_preferred_capacity([], 1).is_ok());
+        assert!(pool.check_preferred_capacity([], 2).is_err());
+        pool.attribute_segment = None;
+        assert!(pool.check_preferred_capacity([None], 1).is_ok());
+        assert!(pool.check_preferred_capacity([None], 2).is_err());
+        pool.next_oid = u32::MAX;
+        pool.graphic_segments = None;
+        pool.used_oids.insert(u32::MAX);
+        assert!(pool.check_preferred_capacity([None], 0).is_err());
+    }
+
+    #[test]
+    fn preflight_respects_segment_heads_and_separate_attribute_storage() {
+        let mut pool = SeedOidPool::from_seed(&seed(Some(template_cluster_table())));
+        assert_eq!(pool.graphic_room(), 8192 - 187);
+        pool.next_oid = 8190;
+        pool.used_oids.insert(0x7ffe);
+        assert!(pool.check_capacity(2, 1).is_ok());
+        assert!(pool.check_capacity(3, 1).is_err());
+        assert!(pool.check_capacity(1, 2).is_err());
+        pool.next_oid = 8192;
+        assert!(pool.check_capacity(1, 0).is_err());
+        pool.next_oid = 0;
+        pool.used_oids = BTreeSet::from([42, 8193, 16382]);
+        assert!(pool.check_capacity(8190, 0).is_ok());
+        assert!(pool.check_capacity(8191, 0).is_err());
+        pool.graphic_segments = Some(vec![0, 1]);
+        pool.next_oid = 8191;
+        assert!(pool.check_capacity(8190, 0).is_ok());
+        assert!(pool.check_capacity(8191, 0).is_err());
+    }
+
+    #[test]
+    fn full_last_u32_segment_has_no_wrapped_ids() {
+        let last = u32::MAX >> 13;
+        let mut pkg = seed(Some(sample_cluster_table(&[("PSMcluster0", &[last])])));
+        pkg.replace_stream("/PSMspacemap/0xffffe000", segment_map(8192, &[]));
+        let bytes = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let mut pool = SeedOidPool::from_seed(&PidPackage::from_bytes(&bytes).unwrap());
+        assert_eq!(pool.next_graphic_oid(), u32::MAX);
+        assert_eq!(pool.graphic_room(), 0);
+        assert!(pool.alloc_oid(None).is_err());
     }
 
     #[test]
