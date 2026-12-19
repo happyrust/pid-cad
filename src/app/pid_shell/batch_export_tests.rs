@@ -1220,3 +1220,96 @@ fn mapping_unreadable_saved_file_blocks_only_affected_delivery() {
     assert!(pf.exclusions.iter().any(|x| x.contains("映射文件")));
     assert_eq!(fs::read(cfg).unwrap(), b"invalid-json");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "Requires the same frozen drawing pair and independently reviewed choices as mapping_private_pair"]
+fn mapping_private_ui_pair_rechecks_model_and_rejects_open_conflicts() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{bound, targets, Choice, Scope};
+    use std::collections::BTreeMap;
+    let _one = crate::headless_ui_lock();
+    let root = PathBuf::from(std::env::var_os("AUTOPID_MAPPING_CASE").expect("case"));
+    for format in ["dwg", "dxf"] {
+        let src = root.join(format).join(format!("sheet.{format}"));
+        let original = fs::read(&src).unwrap();
+        let expected: BTreeMap<u64, String> =
+            serde_json::from_slice(&fs::read(root.join(format!("{format}-choices.json"))).unwrap())
+                .unwrap();
+        assert!(!expected.is_empty());
+        for batch in [true, false] {
+            let dir = Scratch::new();
+            let path = dir.0.join(format!("drawing.{format}"));
+            fs::write(&path, &original).unwrap();
+            let mut app = launched_default();
+            let send = |app: &mut OpenCADStudio, msg: Map| {
+                let job = app.update(AppMessage::PidShell(Message::Mapping(msg)));
+                app.drive_headless_task(job).unwrap();
+            };
+            if batch {
+                recognize(&mut app, std::slice::from_ref(&path));
+                send(&mut app, Map::FromBatch);
+            } else {
+                review_first(&mut app, &path);
+                send(&mut app, Map::FromReview);
+            }
+            assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+            let catalogue = targets(&app.pid_symbols);
+            for (h, block) in &expected {
+                let idx = app
+                    .pid_shell
+                    .batch_convert
+                    .mapping_sources
+                    .iter()
+                    .position(|s| s.handle == *h)
+                    .expect("source");
+                let pick = catalogue
+                    .iter()
+                    .position(|t| t.block == *block)
+                    .expect("target");
+                send(&mut app, Map::Select(idx));
+                send(&mut app, Map::Range(Scope::One));
+                send(&mut app, Map::Pick(pick));
+                send(&mut app, Map::Preview);
+                assert!(says(&app, "确认应用"), "missing preview");
+                send(&mut app, Map::Commit);
+            }
+            let snap = app
+                .pid_shell
+                .mapping
+                .snapshot(&path)
+                .expect("mapping snapshot");
+            for (h, block) in &expected {
+                let choice = bound(&snap, *h).expect("binding").choice;
+                assert!(matches!(choice,Choice::Bound(t) if t.block==*block));
+                if !batch {
+                    assert_eq!(
+                        bound(&snap, *h),
+                        bound(&app.tabs[app.active_tab].scene.document, *h)
+                    );
+                }
+            }
+            send(&mut app, Map::Save);
+            let mode = if batch {
+                ExportScope::Batch
+            } else {
+                ExportScope::SingleTab(app.active_tab)
+            };
+            open_xml(&mut app, mode, &dir.0.join("must-not-publish"));
+            let pf = export_modal::compute_preflight(&app);
+            assert!(!pf.can_export && !pf.can_export_valid_only);
+            assert!(
+                pf.exclusions.iter().any(|m| m.contains("冲突"))
+                    || pf.strict_detail.contains("冲突"),
+                "wrong preflight cause: {pf:?}"
+            );
+            assert!(!dir.0.join("must-not-publish").exists());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            println!(
+                "format={format} batch={batch} reviewed={} unresolved conflicts blocked",
+                expected.len()
+            );
+        }
+        assert_eq!(fs::read(src).unwrap(), original);
+    }
+}
