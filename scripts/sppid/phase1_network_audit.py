@@ -369,6 +369,50 @@ def fresh(path):
     return path
 
 
+def lock_samples(previous, samples, resources):
+    """A resolved mismatch remains in the original regression cohort."""
+    by_id = {row["token"]: row for row in samples}
+    old = {row["token"]: row for row in previous["samples"]}
+    if (resources != previous["resources"] or old != by_id or len(by_id) != 9 or "A00" not in old
+            or len(samples) != 9 or len(previous["samples"]) != 9
+            or sum(bool(v.get("priority")) for v in samples) != 1):
+        raise ValueError("fixed sample identities, resources or first drawing changed")
+
+
+def fixed_scope(previous, current, sources, generated, native):
+    """Rebind the sealed object identities even when differences disappear.
+
+    Current screening remains independent and can add findings. A tag match
+    alone cannot replace the original source entity, frame or native binding.
+    """
+    for key in ("selection", "full", "rankings", "references", "excluded_invalid_xml"):
+        if previous[key] != current[key]:
+            raise ValueError("changed baseline " + key)
+    def fingerprints(report):
+        return {stem: (s["source"], s["dwg"], s["dxf"]) for stem, s in report["sources"].items()}
+    if fingerprints(previous) != fingerprints(current):
+        raise ValueError("changed source drawings")
+    fixed, seen = [], set()
+    for old in previous["cases"]:
+        stem, raw, ref = old["stem"], old["raw"], old["reference"]
+        key = (stem, raw["handle"])
+        originals = [v for v in sources if v["stem"] == stem and v["name"] == raw["name"]]
+        owners = [v for v in generated if v["stem"] == stem and v["name"] == raw["name"]]
+        rows = [r for r in native if r["reference_token"] == ref["reference_token"]
+                and r["name"] == raw["name"]]
+        if (key in seen or originals != [raw] or not ref["bound"] or rows != [ref]
+                or len(owners) != 1 or len(owners[0]["links"]) != 1
+                or owners[0]["links"][0][1] != owners[0]["uid"]):
+            raise ValueError("changed or ambiguous original, graphic or native identity")
+        seen.add(key)
+        fixed.append(dict(old, platform=owners[0], differences=mismatches(owners[0], ref)))
+    if not fixed:
+        raise ValueError("empty baseline")
+    current["new_conflicts"] = [row for row in current["cases"]
+                                if (row["stem"], row["raw"]["handle"]) not in seen]
+    current["cases"] = fixed
+
+
 def recover(args):
     import ezdxf
 
@@ -438,6 +482,8 @@ def recover(args):
               "excluded_invalid_xml": skipped, "probe_sha256": pair.fingerprint(args.probe),
               "full": pair.fingerprint(args.full), "selection": pair.fingerprint(args.selection),
               "engineering_approved": False}
+    if getattr(args, "baseline_scope", None):
+        fixed_scope(args.baseline_scope, report, sources, generated, native)
     pair.dump(out / "cases.json", report)
     print(json.dumps([counts, totals], sort_keys=True), "seal", seal(out))
 
@@ -569,6 +615,12 @@ def stable_scope(a, b):
         raise ValueError("changed native reference")
     if a["selection"] != b["selection"] or a["full"] != b["full"]:
         raise ValueError("changed sheet inventory")
+    if "new_conflicts" in a or "new_conflicts" in b:
+        def new_keys(report):
+            return [(case_key(x), x["raw"], x["reference"], x["platform"]["model"],
+                     x["platform"]["dn"]) for x in report["new_conflicts"]]
+        if new_keys(a) != new_keys(b):
+            raise ValueError("new conflicts differ across formats")
     ax, bx = {case_key(x): x for x in a["cases"]}, {case_key(x): x for x in b["cases"]}
     if ax.keys() != bx.keys() or len(ax) != len(a["cases"]) or len(bx) != len(b["cases"]):
         raise ValueError("candidate identities differ")
@@ -625,6 +677,24 @@ def verify_xml(out, checker, plant, drawings=1):
         raise ValueError("strict XML did not check all files")
 
 
+def check_refusal(attempt, message):
+    """Only a failed save with an empty output directory is a protected refusal."""
+    folder = checked(attempt / "bundle")
+    code = checked(attempt / "result.txt").read_text("ascii").strip()
+    if (code != "1" or "TAG_DUPLICATED_BLOCKS_SAVE" not in message
+            or "unexpected label changes" in message or "TAG_TEXT_UNRESOLVED" in message
+            or not folder.is_dir() or any(folder.iterdir())):
+        raise ValueError("invalid duplicate refusal or residual output")
+
+
+def control_drift(text, protected):
+    matches = re.findall(r"^CONTROL unexpected_labels=(0|[1-9][0-9]*) delta=1( repeat=0)?\r?$",
+                         text, re.MULTILINE)
+    if len(matches) != 1 or protected != (matches[0][0] == "0") or (protected and not matches[0][1]):
+        raise ValueError("missing or inconsistent unedited control")
+    return int(matches[0][0])
+
+
 def check_case_routes(case, trials, programs, checker, plant, controls):
     """Capture failed single-edit attempts separately from controls. Never waive their failure."""
     stem = safe_token(case["stem"])
@@ -656,17 +726,25 @@ def check_case_routes(case, trials, programs, checker, plant, controls):
                     if not failures:
                         raise ValueError("missing edit evidence")
                     changed = []
+                    protected = False
                     for log in failures:
                         msg = checked(log).read_text("utf-8", errors="replace")
-                        if ("unexpected label changes" not in msg
+                        if "TAG_DUPLICATED_BLOCKS_SAVE" in msg:
+                            check_refusal(log.parent, msg)
+                            if len(failures) != 1 or log.parent.name != "edit-00":
+                                raise ValueError("mixed replay failures")
+                            protected = True
+                        elif ("unexpected label changes" not in msg
                                 or (log.parent / "result.txt").read_text().strip() == "0"):
                             raise ValueError("unexpected replay failure")
                         changed.append({"handles": re.findall(r"Handle\(([0-9]+)\)", msg),
                                         "trace": pair.fingerprint(log)})
-                    result["status"] = "blocked_label_drift"
+                    result["status"] = "blocked_duplicate" if protected else "blocked_label_drift"
                     result["failures"] = changed
                     ctrl = controls / ("rep%d" % n) / stem / fmt
                     if not (ctrl / "edit.json").is_file():
+                        if protected:
+                            raise ValueError("missing duplicate save control")
                         routes.append(result)
                         continue
                     edit = load_json(ctrl / "edit.json")
@@ -676,17 +754,22 @@ def check_case_routes(case, trials, programs, checker, plant, controls):
                         raise ValueError("wrong control executable or input")
                     log = checked(ctrl / "control.log")
                     text = log.read_text("utf-8", errors="replace")
-                    match = re.search(r"CONTROL unexpected_labels=([1-9][0-9]*) delta=1\b", text)
-                    if not match:
-                        raise ValueError("missing unedited control")
-                    result["baseline_changes"] = int(match[1])
+                    result["baseline_changes"] = control_drift(text, protected)
+                    if protected:
+                        if edit["status"] != 1 or edit["old"] == edit["new"]:
+                            raise ValueError("unverified duplicate save control")
+                        check_refusal(ctrl, text)
+                        names = Counter(r["name"] for r in valve_rows(pair.data_xml(
+                            root / "out" / (stem + "_Data.xml"))))
+                        if names[edit["old"]] != 1 or names[edit["new"]]:
+                            raise ValueError("invalid control target")
                     result["control_log"] = pair.fingerprint(log)
                     result["control_input"] = edit
                     if edit["status"]:
                         if ("TAG_DUPLICATED_BLOCKS_SAVE" not in text
                                 or any((ctrl / "bundle" / "out").glob("*"))
-                                or not changed or any(len(item["handles"]) != result["baseline_changes"] + 1
-                                                       for item in changed)):
+                                or not changed or (not protected and any(
+                                    len(item["handles"]) != result["baseline_changes"] + 1 for item in changed))):
                             raise ValueError("unexplained control failure or partial delivery")
                         result["control_error"] = "duplicate_tag"
                         if any((ctrl / "bundle").iterdir()):
@@ -726,7 +809,8 @@ def verify_rounds(routes):
                     or a.get("baseline_changes") != b.get("baseline_changes")):
                 raise ValueError("trial identity or edit changed")
             for role in ("direct", "edited"):
-                if role not in a and role not in b and role == "edited" and a["status"] == "blocked_label_drift":
+                if (role not in a and role not in b and role == "edited"
+                        and a["status"] in ("blocked_label_drift", "blocked_duplicate")):
                     continue
                 if (role not in a or role not in b or round_stamp(a[role]) != round_stamp(b[role])
                         or a[role]["binding_count"] != b[role]["binding_count"]
@@ -817,6 +901,8 @@ def summarize(args):
     pair.dump(out / "index.json", {"evidence": summary, "input_manifest": pair.fingerprint(args.cases),
                                    "dwg": args.dwg_seal, "dxf": args.dxf_seal,
                                    "tools": cfg["programs"], "checker": pair.fingerprint(args.checker),
+                                   "baseline_seal": cfg.get("baseline_seal"),
+                                   "new_conflicts": reports[0].get("new_conflicts", []),
                                    "engineering_approved": False})
     print("cases", len(summary), "seal", seal(out))
 

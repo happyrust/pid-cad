@@ -73,10 +73,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut prior: Vec<_> = baseline.iter().map(|p| p.value()).collect();
     prior.sort_unstable();
     extra.sort_unstable();
-    if prior.is_empty() || prior != extra || changed.len() != prior.len() + 1 {
-        return Err("unexplained label changes or no baseline drift".into());
+    if prior != extra || changed.len() != prior.len() + 1 {
+        return Err("unexplained label changes".into());
     }
-    println!("CONTROL unexpected_labels={} delta=1", prior.len());
+    if !sync_paired_canvas_tag_texts(&mut doc).is_empty()
+        || !sync_paired_canvas_tag_texts(&mut control).is_empty()
+    {
+        return Err("label synchronization was not idempotent".into());
+    }
+    println!("CONTROL unexpected_labels={} delta=1 repeat=0", prior.len());
     let _ = sync_author_after_edit(&mut doc);
     fs::create_dir(&route)?;
     let modified = route.join(format!("saved.{ext}"));

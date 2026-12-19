@@ -394,3 +394,103 @@ def test_missing_control_fails_instead_of_becoming_an_edit_pass():
                  status="single_edit") for n in (1, 2) for fmt in ("dwg", "dxf")]
     with pytest.raises(ValueError):
         audit.verify_rounds(rows)
+
+
+def test_fixed_scope_preserves_resolved_cases_and_lists_new_findings():
+    raw = dict(stem="S", handle="AA", name="BV1010", revision="B")
+    ref = dict(reference_token="B1", name="BV1010", uid="V", bound=True, dn="1 in", model="Ball valve")
+    made = dict(stem="S", name="BV1010", uid="P", links=[[12, "P", "R"]], dn="25 mm", model="Ball valve")
+    sample = dict(stem="S", raw=raw, reference=ref, differences=["size"], priority=True)
+    prior = dict(cases=[sample], sources={"S": dict(source="P", dwg="D", dxf="X")},
+                 full="F", selection="L", references={"B1": "Z"}, rankings={}, excluded_invalid_xml=[])
+    novel = dict(sample, raw=dict(raw, handle="AB"))
+    report = dict(prior, cases=[novel])
+    audit.fixed_scope(prior, report, [raw], [made], [ref])
+    assert report["cases"] == [dict(sample, differences=[], platform=made)]
+    assert report["new_conflicts"] == [novel]
+    for sources, platform, native in [
+        ([], [made], [ref]), ([dict(raw, revision="C")], [made], [ref]),
+        ([dict(raw, handle="BA")], [made], [ref]), ([raw], [], [ref]),
+        ([raw], [made, made], [ref]), ([raw], [dict(made, links=[])], [ref]),
+        ([raw], [dict(made, uid="other")], [ref]), ([raw], [made], [dict(ref, uid="other")]),
+        ([raw], [made], [dict(ref, bound=False)]),
+    ]:
+        with pytest.raises(ValueError):
+            audit.fixed_scope(prior, dict(report), sources, platform, native)
+    for key in ("full", "selection", "rankings", "references", "excluded_invalid_xml"):
+        with pytest.raises(ValueError):
+            audit.fixed_scope(prior, dict(report, **{key: "other"}), [raw], [made], [ref])
+    with pytest.raises(ValueError):
+        audit.fixed_scope(prior, dict(report, sources={}), [raw], [made], [ref])
+
+
+def test_fixed_sample_set_rejects_replacements_and_resource_drift():
+    cases = [dict(token="A00")] + [dict(token=f"C{i}", priority=i == 7) for i in range(8)]
+    baseline = dict(samples=cases, resources="F")
+    audit.lock_samples(baseline, cases[::-1], "F")
+    for bad in (cases[1:], cases + cases[:1], cases[:-1] + [dict(token="X", priority=True)]):
+        with pytest.raises(ValueError):
+            audit.lock_samples(baseline, bad, "F")
+    with pytest.raises(ValueError):
+        audit.lock_samples(baseline, cases, "Z")
+
+
+def test_protected_save_is_distinct_from_drift_or_success(tmp_path):
+    msg = "TAG_DUPLICATED_BLOCKS_SAVE"
+    target = tmp_path / "bundle"
+    target.mkdir()
+    rc = tmp_path / "result.txt"
+    rc.write_text("1", encoding="ascii")
+    audit.check_refusal(tmp_path, msg)
+    assert audit.control_drift("CONTROL unexpected_labels=0 delta=1 repeat=0\n", True) == 0
+    assert audit.control_drift("CONTROL unexpected_labels=8 delta=1\n", False) == 8
+    for invalid in ("", "CONTROL unexpected_labels=8 delta=1 repeat=0",
+                    "CONTROL unexpected_labels=0 delta=1", "CONTROL unexpected_labels=0 delta=2 repeat=0"):
+        with pytest.raises(ValueError):
+            audit.control_drift(invalid, True)
+    for code, text in (("0", msg), ("2", msg), ("1", "other"), ("1", msg + " unexpected label changes")):
+        rc.write_text(code, encoding="ascii")
+        with pytest.raises(ValueError):
+            audit.check_refusal(tmp_path, text)
+    (target / "partial.pid").write_bytes(b"partial")
+    with pytest.raises(ValueError):
+        audit.check_refusal(tmp_path, msg)
+    runs = [dict(flow="ordinary", round=n, format=f, source=f, status="blocked_duplicate",
+                 baseline_changes=0, control_error="duplicate_tag",
+                 direct=dict(target=dict(state="absent"), hashes={}, binding_count=1, render="X"))
+            for f in ("dwg", "dxf") for n in (1, 2)]
+    assert audit.verify_rounds(runs) is False
+
+
+def test_pinned_run_seal_is_metadata_not_a_resource(monkeypatch, tmp_path):
+    import run_network_audit as runner
+
+    inputs = {key: tmp_path / key for key in ("corpus", "full", "selection", "references", "backups",
+              "programs", "dwg", "dxf", "fonts", "mapping", "symbols", "seed", "first-report",
+              "out", "baseline")}
+    inputs["full"] = tmp_path / "manifest" / "full.json"
+    flags = [v for key, path in inputs.items() for v in ("--" + key, str(path))]
+    inputs["out"].mkdir()
+    sample = dict(token="A00", stem="A00", name="BV1234", flows=["ordinary", "reviewed"])
+    first = {"inputs_sha256": {}, "receiver": "R", "plant": "P", "reviewed_new_receiver": True,
+             "routes": {"dwg": {"topology": {"valve_end_review": [
+                 {"model": "Ball valve", "owner_uid": "V", "diameter": "4 in",
+                  "bindings": [{"diameter": "100 mm"}, {"diameter": "150 mm"}]}]},
+                 "records": {"V": {"fields": {"IObject": {"Name": "BV1234"}}}}}}}
+    def fake_load(path):
+        return first if path == inputs["first-report"] else {"samples": [sample]}
+
+    manifest = {}
+    monkeypatch.setattr(runner, "load", fake_load)
+    monkeypatch.setattr(runner, "dump", lambda path, row: manifest.update(row))
+    monkeypatch.setattr(runner, "frozen", lambda *args: dict(resources="unchanged"))
+    monkeypatch.setattr(runner, "prepare", lambda *args: tmp_path)
+    monkeypatch.setattr(runner, "fresh_scope", lambda *args: ({}, ["a", "b"]))
+    monkeypatch.setattr(runner, "sample_list", lambda *args: [sample])
+    monkeypatch.setattr(runner, "trial", lambda *args: None)
+    for fn in ("verify", "stable_scope", "lock_samples", "check_sheets", "summarize", "seal"):
+        monkeypatch.setattr(audit, fn, lambda *args: None)
+    monkeypatch.setattr(audit, "private_inputs", lambda *args: {"samples": [sample]})
+    monkeypatch.setattr(audit, "fresh", lambda dest: dest)
+    runner.main([*flags, "--baseline-seal", "independent"])
+    assert manifest == dict(resources="unchanged", samples=[sample], baseline_seal="independent")

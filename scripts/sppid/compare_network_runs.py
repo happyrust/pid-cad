@@ -145,7 +145,9 @@ def inspect(folder, trusted):
     if len(result) != 9 or "A00" not in result or sum(bool(x["identity"].get("priority")) for x in result.values()) != 1:
         raise ValueError("expected eight candidates and a separate first drawing")
     return {"cases": result, "inputs": inputs, "loops": loops_in(folder), "programs": cases["programs"],
-            "resources": cases["resources"], "seal": trusted}
+            "resources": cases["resources"], "seal": trusted,
+            "baseline_seal": cases.get("baseline_seal"),
+            "new_conflicts": a.get("new_conflicts", [])}
 
 
 def local_signature(valve):
@@ -159,6 +161,8 @@ def compare(old, new):
     if (old["resources"] != new["resources"] or old["cases"].keys() != new["cases"].keys()
             or old.get("inputs") != new.get("inputs")):
         raise ValueError("incomparable runs")
+    if new.get("baseline_seal") and new["baseline_seal"] != old.get("seal"):
+        raise ValueError("wrong fixed baseline")
     changed, blocked, drift, lost, peer, numbers, incomplete = [], [], [], [], [], [], []
     for token, item in new["cases"].items():
         before = old["cases"][token]
@@ -194,7 +198,7 @@ def compare(old, new):
             "old_loops": sum(map(len, old["loops"].values())),
             "new_loops": sum(map(len, new["loops"].values())), "affected_drawings": len(new["loops"]),
             "peer_changes": peer, "port_number_changes": numbers, "unresolved": incomplete,
-            "engineering_approved": False}
+            "new_conflicts": len(new.get("new_conflicts", [])), "engineering_approved": False}
 
 
 def main():
@@ -212,7 +216,7 @@ def main():
           "blocked workflows", len(result["blocked"]), "different endpoints", len(result["route_drift"]),
           "seal", audit.seal(out))
     return int(any(result[k] for k in ("new_loops", "blocked", "route_drift", "peer_changes",
-                                       "port_number_changes", "unresolved")))
+                                       "port_number_changes", "unresolved", "new_conflicts")))
 
 
 if __name__ == "__main__":

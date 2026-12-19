@@ -143,7 +143,8 @@ def fresh_scope(args, work, inputs, sheets):
         out = work / label
         scan = argparse.Namespace(full=args.full, selection=args.selection, inputs=inputs,
                                   exports=batch / "out", probe=args.programs / "pid264_backup.exe",
-                                  index=inputs / "index.json", out=out)
+                                  index=inputs / "index.json", out=out,
+                                  baseline_scope=getattr(args, "baseline_scope", None))
         audit.recover(scan)
         stamps.append(digest(out / "manifest.json"))
         reports.append(load(out / "cases.json"))
@@ -200,6 +201,10 @@ def trial(args, work, inputs, stem, names, mode, extension, number):
             dump(folder / "edit.json", {"index": i, "old": old, "new": new})
             return
         text = (attempt / "trace.log").read_text("utf-8", errors="replace")
+        if "TAG_DUPLICATED_BLOCKS_SAVE" in text:
+            audit.check_refusal(attempt, text)
+            chosen = old, new
+            break
         if "unexpected label changes" not in text:
             raise ValueError("unclassified single-edit failure")
         if chosen is None:
@@ -233,7 +238,10 @@ def main(argv=None):
     for name in ("corpus", "full", "selection", "references", "backups", "programs", "dwg", "dxf",
                  "fonts", "mapping", "symbols", "seed", "first-report", "out"):
         p.add_argument("--" + name, required=True, type=Path)
-    p.add_argument("--aliases", type=Path)
+    prior = p.add_mutually_exclusive_group()
+    prior.add_argument("--aliases", type=Path)
+    prior.add_argument("--baseline", type=Path, help="sealed prior run retaining all original cases")
+    p.add_argument("--baseline-seal")
     args = p.parse_args(argv)
     for key, path in vars(args).items():
         if isinstance(path, Path):
@@ -246,6 +254,14 @@ def main(argv=None):
     for pth in (args.references, args.backups, args.full.parent, args.programs, args.fonts, args.symbols):
         if args.out == pth or pth in args.out.parents:
             raise ValueError("output overlaps inputs")
+    if bool(args.baseline) != bool(args.baseline_seal):
+        raise ValueError("both baseline and trusted digest required")
+    if args.baseline:
+        audit.verify(args.baseline, args.baseline_seal)
+        previous = audit.private_inputs(args.baseline / "cases.json")
+        args.baseline_scope = load(args.baseline / "sourceA/cases.json")
+        audit.stable_scope(args.baseline_scope, load(args.baseline / "sourceB/cases.json"))
+        args.aliases = args.baseline / "cases.json"
     first = load(args.first_report)
     args.expected = first["inputs_sha256"]
     args.receiver = first["receiver"]
@@ -268,7 +284,12 @@ def main(argv=None):
         aliases = {(c["stem"], c["handle"], c["reference"]): audit.safe_token(c["token"])
                    for c in load(args.aliases)["samples"] if c["stem"] != "A00"}
     samples = sample_list(report, args.expected, tag, aliases)
-    dump(work / "cases.json", dict(baseline, samples=samples))
+    manifest = dict(baseline, samples=samples)
+    if args.baseline:
+        audit.lock_samples(previous, samples, baseline["resources"])
+        manifest["baseline_seal"] = args.baseline_seal
+        audit.verify(args.baseline, args.baseline_seal)
+    dump(work / "cases.json", manifest)
     grouped = defaultdict(set)
     for c in samples:
         for flow in c["flows"]:
