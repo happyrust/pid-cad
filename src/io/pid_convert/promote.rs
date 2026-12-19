@@ -348,21 +348,26 @@ pub fn reject_author_handles(doc: &mut Document, handles: &[Handle]) -> (usize, 
 }
 
 fn set_text_entity_value(doc: &mut Document, h: Handle, desired: &str) -> bool {
-    let needs_update = match doc.get_entity(h) {
-        Some(EntityType::Text(t)) => t.value != desired,
-        Some(EntityType::MText(mt)) => mt.value != desired,
-        _ => false,
+    let value = match doc.get_entity(h) {
+        Some(EntityType::Text(t)) => &t.value,
+        Some(EntityType::MText(mt)) => &mt.value,
+        _ => return false,
     };
-    if !needs_update {
+    let underline = value
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("%%U"))
+        .unwrap_or_default();
+    let desired = format!("{underline}{desired}");
+    if value == &desired {
         return false;
     }
     match doc.get_entity_mut(h) {
         Some(EntityType::Text(t)) => {
-            t.value = desired.to_string();
+            t.value = desired;
             true
         }
         Some(EntityType::MText(mt)) => {
-            mt.value = desired.to_string();
+            mt.value = desired;
             true
         }
         _ => false,
@@ -378,6 +383,21 @@ pub fn sync_paired_canvas_tag_texts(doc: &mut Document) -> Vec<Handle> {
             continue;
         };
         let pmap = parse_props_map(&auth.props);
+        // Destination drawing numbers, underlining and source punctuation
+        // are not edits. Only rewrite a promoted row when its tag changes.
+        if auth.tag_status != "duplicated"
+            && pmap.get("_source_tag").and_then(|v| v.as_str()) == Some(auth.tag.as_str())
+            && auth.tag_source != "manual"
+        {
+            continue;
+        }
+        if matches!(
+            auth.topology.as_str(),
+            ROLE_CONNECTOR_IN | ROLE_CONNECTOR_OUT
+        ) && auth.tag.trim().is_empty()
+        {
+            continue;
+        }
         let Some(raw_th) = pmap.get("_tag_handles").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -568,7 +588,26 @@ pub fn promote_sheet_to_author(
     opts: &ConvertOptions,
 ) -> Result<PromoteReport, String> {
     let map = default_legend_class_map();
-    let rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let ordinary_count = rec.symbols.len();
+    if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
+        #[cfg(target_arch = "wasm32")]
+        return Err("审定设备仅支持桌面端。".into());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !opts.wants_dual_pid()
+                || opts
+                    .sym_library_dir
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                || opts.external_props_path.is_some()
+            {
+                return Err("审定设备须使用空白模板和项目符号库，不能叠加外部属性表。".into());
+            }
+            let catalog = resolve_effective_class_map(opts)?;
+            super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+        }
+    }
     let upm = rec.units_per_mm.max(1e-6);
 
     let mut report = PromoteReport::default();
@@ -577,7 +616,7 @@ pub fn promote_sheet_to_author(
     let mut promoted_syms: Vec<PromotedSym> = Vec::new();
     let mut symbol_member_handles: BTreeSet<Handle> = BTreeSet::new();
 
-    for sym in &rec.symbols {
+    for (index, sym) in rec.symbols.iter().enumerate() {
         if !sym.known || tier_rank(sym.tier) < tier_rank(opts.min_tier) {
             if !sym.known {
                 *report
@@ -623,6 +662,16 @@ pub fn promote_sheet_to_author(
         }
 
         let mut pmap = parse_props_map(&author.props);
+        if index >= ordinary_count {
+            pmap.insert(
+                "_reviewed_receiver".into(),
+                serde_json::json!(opts.reviewed_new_receiver),
+            );
+            pmap.insert(
+                "_reviewed_members".into(),
+                serde_json::json!(sym.member_handles),
+            );
+        }
         let already_confirmed = pmap
             .get("_confidence_tier")
             .and_then(|v| v.as_str())
@@ -666,6 +715,8 @@ pub fn promote_sheet_to_author(
             );
         }
         if !sym.tag_handles.is_empty() {
+            pmap.entry("_source_tag".to_string())
+                .or_insert_with(|| serde_json::json!(sym.tag.as_deref().unwrap_or_default()));
             let joined = sym
                 .tag_handles
                 .iter()
@@ -740,6 +791,11 @@ pub fn promote_sheet_to_author(
                 ROLE_CONNECTOR_OUT.to_string()
             };
             author.ports = "连接点1".to_string();
+        } else if index >= ordinary_count {
+            author.ports = (1..=sym.ports.len())
+                .map(|i| format!("连接点{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
         } else if author.ports.is_empty() && !sym.ports.is_empty() {
             author.ports = "连接点1,连接点2".to_string();
         }
@@ -1827,6 +1883,76 @@ fn entity_world_anchor(ent: &EntityType) -> Option<(f64, f64)> {
     }
 }
 
+/// Re-establish the author decision against the current drawing. A copied
+/// marker or a changed outline must never confer a nozzle on another object.
+#[cfg(not(target_arch = "wasm32"))]
+fn reviewed_draws(
+    doc: &Document,
+    opts: &ConvertOptions,
+) -> Result<BTreeMap<Handle, super::recognize::ConvertedSymbol>, String> {
+    let mut persisted = BTreeMap::new();
+    let mut decisions = BTreeSet::new();
+    for e in doc.model_space_entities() {
+        let h = e.common().handle;
+        let Some(a) = PidAuthor::load(doc, h) else {
+            continue;
+        };
+        let props = parse_props_map(&a.props);
+        let Some(tag) = props.get("_reviewed_receiver").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        decisions.insert(tag.to_owned());
+        persisted.insert(h, (a, props));
+    }
+    if decisions.is_empty() && opts.reviewed_new_receiver.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    let why = "审定设备、管口或源图已变化，请重新核对后升格。";
+    let tag = decisions.first().ok_or(why)?;
+    if decisions.len() != 1
+        || opts
+            .reviewed_new_receiver
+            .as_ref()
+            .is_some_and(|t| t != tag)
+        || !opts.wants_dual_pid()
+        || opts.external_props_path.is_some()
+    {
+        return Err(why.into());
+    }
+    let mut rec = recognise_sppid_sheet(doc, default_legend_class_map(), opts.thresholds);
+    let count = rec.symbols.len();
+    let catalog = resolve_effective_class_map(opts)?;
+    super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+    let mut checked = BTreeMap::new();
+    for sym in rec.symbols.into_iter().skip(count) {
+        let h = Handle::new(sym.entity_handle.ok_or(why)?);
+        let (a, props) = persisted.remove(&h).ok_or(why)?;
+        let bbox = props
+            .get("_bbox")
+            .and_then(|s| s.as_str())
+            .and_then(parse_quad_f64)
+            .ok_or(why)?;
+        if a.tag != sym.tag.as_deref().unwrap_or_default()
+            || props.get("_reviewed_members") != Some(&serde_json::json!(sym.member_handles))
+            || props.get("_sppid_class").and_then(|v| v.as_str()) != Some(sym.sppid_class.as_str())
+            || props.get("_variant_id").and_then(|v| v.as_str()) != sym.variant_id.as_deref()
+            || props.get("_symbol_path").and_then(|v| v.as_str()) != sym.symbol_path.as_deref()
+            || (bbox.0 - sym.bbox.0).abs() > 0.0001
+            || (bbox.1 - sym.bbox.1).abs() > 0.0001
+            || (bbox.2 - sym.bbox.2).abs() > 0.0001
+            || (bbox.3 - sym.bbox.3).abs() > 0.0001
+        {
+            return Err(why.into());
+        }
+        checked.insert(h, sym);
+    }
+    if !persisted.is_empty() {
+        return Err(why.into());
+    }
+    Ok(checked)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_pair_f64(raw: &str) -> Option<(f64, f64)> {
     let mut it = raw.split(',');
     let x = it.next()?.trim().parse::<f64>().ok()?;
@@ -1939,6 +2065,7 @@ pub fn save_author_document_to_dual(
     use pid_parse::{PidWriter, WritePlan};
 
     let upm = guess_units_per_mm(doc).max(1e-6);
+    let reviewed = reviewed_draws(doc, opts)?;
     let mut seed_opt = if opts.wants_dual_pid() {
         Some(load_configured_seed(doc, opts)?)
     } else {
@@ -2150,13 +2277,17 @@ pub fn save_author_document_to_dual(
                 let r = 4.0 * upm;
                 (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
             });
-        let ports = vec![
-            (bbox.0, at.1),
-            (bbox.2, at.1),
-            (at.0, bbox.1),
-            (at.0, bbox.3),
-            at,
-        ];
+        let ports = if let Some(sym) = reviewed.get(&h) {
+            sym.ports.clone()
+        } else {
+            vec![
+                (bbox.0, at.1),
+                (bbox.2, at.1),
+                (at.0, bbox.1),
+                (at.0, bbox.3),
+                at,
+            ]
+        };
         endpoints.push(SymbolEndpointRef {
             symbol_uid: uid,
             sppid_class: sppid_cls,
@@ -2187,7 +2318,8 @@ pub fn save_author_document_to_dual(
         dwg.items.push(item);
     }
 
-    let snap_tol = opts.snap_tol_mm * upm * 2.5;
+    // Match direct export. A larger radius merges both ends of short branches.
+    let snap_tol = opts.snap_tol_mm * upm;
     let bindings = ownership::export_bindings(
         doc,
         &topo,
@@ -2195,7 +2327,7 @@ pub fn save_author_document_to_dual(
         &seg_entities,
         sym_draws.iter().map(|draw| draw.entity),
         &mut endpoints,
-        opts.snap_tol_mm * upm,
+        snap_tol,
     );
     let mut piping_stats = crate::io::pid_publish::relations::synthesize_bound_network(
         &mut dwg,
@@ -2311,8 +2443,28 @@ pub fn save_author_document_to_dual(
             ..Default::default()
         };
 
+        let mut barrel = None;
+        let mut placed_faces = Vec::new();
         for sd in &sym_draws {
-            let pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
+            let mut pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
+            if let Some(sym) = reviewed.get(&sd.entity) {
+                use super::recognize::reviewed_receiver::placement;
+                let library = sym_dir.as_deref().ok_or("审定设备缺少符号库。")?;
+                if sym.sppid_class == "PIDProcessVessel" {
+                    barrel = Some(placement::fit(doc, sym, library, &layout, &mut pose)?);
+                } else {
+                    let port = *sym.ports.first().ok_or("缺少法兰外端。")?;
+                    placement::fit_nozzle(library, sym.bbox, port, &layout, &mut pose)?;
+                    let (a, b, c, d) = sym.bbox;
+                    let (left, low) = layout.map((a, b));
+                    let (right, high) = layout.map((c, d));
+                    placed_faces.push((
+                        (left, low, right, high),
+                        layout.map(port).1,
+                        pose.insertion_mm,
+                    ));
+                }
+            }
             inc.symbols.push(AddedSymbolSpec {
                 preferred_oid: Some(sd.graphic_oid),
                 symbol_rel_path: sd.sym_path.clone(),
@@ -2385,6 +2537,7 @@ pub fn save_author_document_to_dual(
         let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
             .made_from(&seg_entities)
             .scaled(layout.mm_per_unit());
+        let first_loose = inc.lines.len();
         loose = carry_loose(
             &loose_strokes,
             &Frame::of_template(seed_pkg, page_mm),
@@ -2394,6 +2547,9 @@ pub fn save_author_document_to_dual(
             line_style_id,
             oid_room(first_new, named),
         );
+        if let Some(barrel) = barrel {
+            barrel.align(&mut inc.lines[first_loose..], &placed_faces);
+        }
         // 管线一段一段照画它的那条原图线的粗细、虚实画；块引用里的、原图上也没有线顺着它的还是 Normal
         for (at, looks) in loose_strokes.run_looks().iter().enumerate() {
             if let Some(Some(look)) = looks.first() {
