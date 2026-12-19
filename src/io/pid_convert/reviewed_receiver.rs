@@ -4,6 +4,9 @@ use super::{parse_equipment_tag, ConfidenceTier, ConvertedSymbol, SheetRecogniti
 use crate::io::pid_publish::ClassMapSpec;
 use document::{Document, EntityType};
 
+#[path = "receiver_review.rs"]
+pub(crate) mod review;
+
 const SOURCE: &str = "reviewed-new-receiver";
 const SYMBOL: &str = r"Equipment\Vessels\Horizontal Drums\Pig Trap.sym";
 type Point = (f64, f64);

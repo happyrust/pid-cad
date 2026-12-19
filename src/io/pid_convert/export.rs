@@ -409,6 +409,9 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConvertSheetReport {
     pub drawing_name: String,
+    /// Source geometry for the explicitly reviewed receiver, never published as model ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_review: Option<super::recognize::reviewed_receiver::review::ReceiverReview>,
     pub doc_uid: String,
     pub plant: String,
     #[serde(default)]
@@ -1273,6 +1276,10 @@ fn build_core_conversion(
 
     let report = ConvertSheetReport {
         drawing_name: effective_doc_name,
+        receiver_review: opts.reviewed_new_receiver.as_ref().and_then(|_| {
+            let receiver = rec.symbols.last()?;
+            super::recognize::reviewed_receiver::review::inspect(doc, &receiver.member_handles)
+        }),
         doc_uid,
         plant: opts.plant.clone(),
         title_block: rec.title_block.clone(),

@@ -2253,6 +2253,7 @@ pub fn save_author_document_to_dual(
     let sym_total: usize = exported_by_class.values().sum();
     let mut report = ConvertSheetReport {
         drawing_name: doc_name.to_string(),
+        receiver_review: None,
         doc_uid: doc_uid.clone(),
         plant: opts.plant.clone(),
         title_block: TitleBlockInfo::default(),
