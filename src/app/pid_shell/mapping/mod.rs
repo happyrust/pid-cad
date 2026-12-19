@@ -1,0 +1,925 @@
+//! S11 · Review source instances before changing any author records.
+use super::{batch_convert, export_modal, review, Message as Shell, PidScreen};
+use crate::app::{Message as AppMessage, OpenCADStudio};
+use crate::io::pid_convert::mapping::*;
+use crate::pid::symbols::SymbolLibrary;
+use document::{Document, Handle};
+use iced::{Element, Task};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+mod view;
+pub(crate) use view::view;
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    FromReview,
+    FromBatch,
+    Select(usize),
+    Filter(String),
+    Query(String),
+    Pick(usize),
+    Range(Scope),
+    Intent(String),
+    Reason(String),
+    Zoom(f32),
+    Locate,
+    Preview,
+    Ignore,
+    Missing,
+    Restore,
+    Cancel,
+    Commit,
+    Undo,
+    Save,
+    Refresh,
+    Csv,
+    Preset,
+    UsePreset,
+    ClearPreset,
+    Reload,
+    Revert,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    batch: u64,
+    tab: u64,
+    inputs: u64,
+    versions: Vec<(u64, u64, u64, u64, bool)>,
+    catalogue: Vec<Target>,
+}
+fn stamp(app: &OpenCADStudio) -> Stamp {
+    Stamp {
+        batch: app.pid_shell.batch_convert.generation,
+        tab: app.tabs.get(app.active_tab).map_or(0, |t| t.id),
+        inputs: app.pid_shell.input_generation,
+        versions: app
+            .tabs
+            .iter()
+            .filter(|t| !t.is_start)
+            .map(|t| {
+                (
+                    t.id,
+                    t.edit_revision,
+                    t.scene.geometry_epoch,
+                    t.scene.block_epoch,
+                    t.dirty,
+                )
+            })
+            .collect(),
+        catalogue: targets(&app.pid_symbols),
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    rows: Vec<Source>,
+    book: Book,
+    store: Store,
+    ts: Vec<Target>,
+    project_choices: BTreeMap<String, Target>,
+    filter: String,
+    query: String,
+    pos: usize,
+    pick: Option<usize>,
+    scope: Option<Scope>,
+    intent: String,
+    reason: String,
+    zoom: f32,
+    note: String,
+    pending: Option<(Stamp, Preview)>,
+    undo: Option<Undo>,
+    versions: BTreeMap<PathBuf, String>,
+    documents: BTreeMap<PathBuf, Arc<Document>>,
+    pub(super) serial: u64,
+    pub(super) locate: Option<(PathBuf, u64)>,
+    generation: u64,
+    library_error: Option<String>,
+    restore_error: Option<String>,
+    batch: bool,
+}
+struct Undo {
+    book: Book,
+    documents: BTreeMap<PathBuf, Arc<Document>>,
+    originals: Vec<(usize, Document, bool)>,
+    stamp: Stamp,
+}
+impl State {
+    pub(super) fn invalidate(&mut self) {
+        *self = Self {
+            serial: self.serial.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+    fn rehydrate(&mut self, app: &OpenCADStudio) -> Result<(), String> {
+        let mut staged = BTreeMap::new();
+        let paths: BTreeSet<_> = self
+            .rows
+            .iter()
+            .filter(|s| self.book.get(s).is_some())
+            .map(|s| s.path.clone())
+            .collect();
+        for path in paths {
+            self.check(app, &path)?;
+            let mut doc = if let Some(i) = export_modal::matching_tab(app, &path) {
+                app.tabs[i].scene.document.clone()
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    batch_convert::load_version(
+                        &path,
+                        self.versions.get(&path).map(String::as_str),
+                    )?
+                    .0
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err("请打开图纸".into());
+                }
+            };
+            let updated = materialize(&mut doc, &path, &self.rows, &self.book, &app.pid_symbols)?;
+            if !updated.is_empty() {
+                staged.insert(path, Arc::new(doc));
+            }
+        }
+        self.documents = staged;
+        self.serial = self.serial.wrapping_add(1);
+        Ok(())
+    }
+
+    fn selected(&self) -> Option<&Source> {
+        self.rows.get(self.pos)
+    }
+    fn choose(&mut self, i: usize, lib: &SymbolLibrary) {
+        self.pos = i;
+        self.query.clear();
+        self.reason.clear();
+        self.intent.clear();
+        self.pending = None;
+        self.pick = None;
+        self.scope = Some(Scope::Sheet);
+        self.zoom = 1.;
+        let Some(s) = self.rows.get(i) else { return };
+        let key = s.id();
+        if let Some(d) = self.store.data.drafts.get(&key) {
+            self.intent = d.intent.clone();
+            self.reason = d.reason.clone();
+            self.pick = self.ts.iter().position(|t| Some(t) == d.choice.as_ref());
+            return;
+        }
+        if let Some(d) = self.book.get(s) {
+            self.reason = d.reason.clone();
+            match &d.choice {
+                Choice::Bound(t) => self.pick = self.ts.iter().position(|v| v == t),
+                Choice::Ignore(r) => self.reason = r.clone(),
+                Choice::ReviewAgain => {}
+                Choice::Missing { intent, reason } => {
+                    self.intent = intent.clone();
+                    self.reason = reason.clone();
+                }
+            }
+            if d.exception || matches!(d.choice, Choice::Ignore(_)) {
+                self.scope = Some(Scope::One)
+            }
+        } else {
+            self.intent = if s.family.is_empty() {
+                s.name.clone()
+            } else {
+                label(&s.family).into()
+            };
+            if let Some(t) = self.project_choices.get(&s.group()) {
+                self.pick = self.ts.iter().position(|candidate| candidate == t);
+                if self.pick.is_some() {
+                    return;
+                }
+            }
+            if status(s, None, lib, &self.ts) == "待确认" {
+                if let Some(top) = recommend(s, lib, &self.ts, "").first() {
+                    self.pick = self.ts.iter().position(|t| t == &top.target);
+                }
+            }
+        }
+    }
+    fn selected_scope(&self) -> Scope {
+        self.scope.unwrap_or(Scope::Sheet)
+    }
+    fn check(&self, app: &OpenCADStudio, path: &Path) -> Result<(), String> {
+        if let Some(hash) = self.versions.get(path) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if crate::io::recovery::sha256_file(path)? != *hash {
+                return Err("源文件已换版，请重新识别".into());
+            }
+        }
+        if let Some(i) = export_modal::matching_tab(app, path) {
+            let tab = &app.tabs[i];
+            if tab.history.pending.is_some() {
+                return Err("请先完成当前图纸编辑".into());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(fp) = &tab.disk_fingerprint {
+                if crate::io::edit_lock::FileFingerprint::capture(path)
+                    .ok()
+                    .as_ref()
+                    != Some(fp)
+                {
+                    return Err("图纸已换版，请重新打开".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn error(&self, app: &OpenCADStudio, path: &Path) -> Option<String> {
+        if !self.versions.contains_key(path)
+            || self.generation != app.pid_shell.batch_convert.generation
+        {
+            return None;
+        }
+        if let Some(error) = &self.restore_error {
+            return Some(error.clone());
+        }
+        let catalogue = targets(&app.pid_symbols);
+        let mut active = false;
+        for s in self.rows.iter().filter(|s| s.path == path) {
+            if self.book.get(s).is_none()
+                && !s.ignored
+                && status(s, None, &app.pid_symbols, &catalogue) == "冲突"
+            {
+                return Some(format!("图例映射 · {} 存在候选冲突，请定位并核对", s.name));
+            }
+            if let Some(d) = self.book.get(s) {
+                active = true;
+                if let Some(msg) = issue(s, d, &app.pid_symbols, &catalogue) {
+                    return Some(format!("图例映射 · {} · {msg}", s.name));
+                }
+                if let Choice::Bound(t) = &d.choice {
+                    if let Some(i) = export_modal::matching_tab(app, path) {
+                        let doc = &app.tabs[i].scene.document;
+                        if bound(doc, s.handle).as_ref() != Some(d)
+                            || crate::pid::persist::PidAuthor::load(doc, Handle::new(s.handle))
+                                .is_none_or(|a| a.type_code != t.kind)
+                        {
+                            return Some(format!(
+                                "{} 的图纸对象与映射版本不一致，请重新核对",
+                                s.name
+                            ));
+                        }
+                    } else if self.snapshot(path).is_none() {
+                        return Some("映射尚未应用到当前图纸，请重新核对".into());
+                    }
+                }
+            }
+        }
+        if active && self.library_error.is_some() {
+            return Some("元件库无法读取，请重试".into());
+        }
+        None
+    }
+    pub(super) fn warning(&self, path: &Path) -> Option<String> {
+        let count = self
+            .rows
+            .iter()
+            .filter(|s| {
+                s.path == path
+                    && self
+                        .book
+                        .get(s)
+                        .is_some_and(|d| matches!(d.choice, Choice::Missing { .. }))
+            })
+            .count();
+        (count > 0).then(|| format!("{count} 处待补库，保留原有交付语义"))
+    }
+    pub(super) fn snapshot(&self, path: &Path) -> Option<Arc<Document>> {
+        self.documents.get(path).cloned()
+    }
+    pub(super) fn retire(&mut self) {
+        self.pending = None;
+    }
+    fn writable(app: &OpenCADStudio) -> Result<(), String> {
+        if app.read_only || app.collab.readonly {
+            return Err("当前只读，请切换至可编辑会话".into());
+        }
+        if app.pid_shell.batch_convert.running || app.pid_shell.export_modal.running {
+            return Err("请等待识别或导出完成".into());
+        }
+        Ok(())
+    }
+    fn preview(&mut self, app: &OpenCADStudio, choice: Option<Choice>) -> Result<(), String> {
+        Self::writable(app)?;
+        if self.library_error.is_some() && matches!(choice, Some(Choice::Bound(_))) {
+            return Err("元件库读取失败，请重试或登记待补库".into());
+        }
+        let preview = self.book.preview(
+            &self.rows,
+            self.pos,
+            self.selected_scope(),
+            choice,
+            self.reason.clone(),
+        )?;
+        let now = stamp(app);
+        if self.ts != now.catalogue {
+            return Err("元件库已变更，请刷新元件库".into());
+        }
+        let mut paths = BTreeSet::new();
+        for &i in &preview.affected {
+            let s = &self.rows[i];
+            if let Some(d) = &preview.decision {
+                validate(s, d, &app.pid_symbols, &self.ts)?;
+            }
+            if paths.insert(&s.path) {
+                self.check(app, &s.path)?;
+            }
+        }
+        self.pending = Some((now, preview));
+        Ok(())
+    }
+    fn commit(&mut self, app: &mut OpenCADStudio) -> Result<(), String> {
+        Self::writable(app)?;
+        let (before, p) = self.pending.take().ok_or("请重新预览")?;
+        if before != stamp(app) {
+            return Err("图纸、批次或元件库已变更，请重新预览".into());
+        }
+        let mut next = self.book.clone();
+        next.apply(&self.rows, &p)?;
+        let affected: BTreeSet<_> = p
+            .affected
+            .iter()
+            .map(|&i| self.rows[i].path.clone())
+            .collect();
+        let mut staged = Vec::new();
+        for path in affected {
+            self.check(app, &path)?;
+            let ti = export_modal::matching_tab(app, &path);
+            let mut doc = if let Some(i) = ti {
+                app.tabs[i].scene.document.clone()
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    batch_convert::load_version(
+                        &path,
+                        self.versions.get(&path).map(String::as_str),
+                    )?
+                    .0
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err("请先打开图纸".into());
+                }
+            };
+            let mut restored = Vec::new();
+            for &idx in &p.affected {
+                let s = &self.rows[idx];
+                if s.path != path {
+                    continue;
+                }
+                let old = self.book.get(s);
+                if old.is_some_and(|d| matches!(d.choice, Choice::Ignore(_) | Choice::Bound(_)))
+                    && !next
+                        .get(s)
+                        .is_some_and(|d| matches!(d.choice, Choice::Bound(_) | Choice::Ignore(_)))
+                {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (mut base, _) = batch_convert::load_version(
+                            &path,
+                            self.versions.get(&path).map(String::as_str),
+                        )?;
+                        if !crate::io::pid_convert::promote::is_reviewed(&base) {
+                            crate::io::pid_convert::promote_sheet_to_author(
+                                &mut base,
+                                &Default::default(),
+                            )?;
+                        }
+                        let h = Handle::new(s.handle);
+                        if let Some(mut prior) = crate::pid::persist::PidAuthor::load(&base, h) {
+                            if let Some(current) = crate::pid::persist::PidAuthor::load(&doc, h) {
+                                if current.tag_source == "manual" {
+                                    prior.tag = current.tag;
+                                    prior.tag_source = current.tag_source;
+                                }
+                                let mut props =
+                                    serde_json::from_str::<serde_json::Value>(&prior.props)
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                if let Ok(serde_json::Value::Object(values)) =
+                                    serde_json::from_str(&current.props)
+                                {
+                                    for (k, v) in values {
+                                        if !k.starts_with('_') {
+                                            props[k] = v;
+                                        }
+                                    }
+                                }
+                                prior.props = props.to_string();
+                            }
+                            prior.store(&mut doc, h);
+                        } else {
+                            crate::io::pid_convert::reject_author_handles(&mut doc, &[h]);
+                        }
+                        restored.push(h);
+                    }
+                }
+            }
+            let mut changes = materialize(&mut doc, &path, &self.rows, &next, &app.pid_symbols)?;
+            changes.extend(restored);
+            staged.push((path, ti, doc, changes));
+        }
+        for (path, ..) in &staged {
+            self.check(app, path)?;
+        }
+        let mut undo = Undo {
+            book: self.book.clone(),
+            documents: self.documents.clone(),
+            originals: Vec::new(),
+            stamp: before,
+        };
+        for (path, ti, doc, changes) in staged {
+            if let Some(i) = ti {
+                if !changes.is_empty() {
+                    let dirty = app.tabs[i].dirty;
+                    let original = std::mem::replace(&mut app.tabs[i].scene.document, doc);
+                    undo.originals.push((i, original, dirty));
+                    app.tabs[i].scene.bump_geometry();
+                    app.tabs[i].dirty = true;
+                    self.documents
+                        .insert(path, Arc::new(app.tabs[i].scene.document.clone()));
+                }
+            } else if changes.is_empty() {
+                self.documents.remove(&path);
+            } else {
+                self.documents.insert(path, Arc::new(doc));
+            }
+        }
+        self.book = next;
+        self.serial += 1;
+        undo.stamp = stamp(app);
+        self.undo = Some(undo);
+        for &i in &p.affected {
+            self.store.data.drafts.remove(&self.rows[i].id());
+        }
+        app.refresh_properties();
+        self.note = format!(
+            "已处理 {} 处，保留 {} 处例外。可撤销或保存映射。",
+            p.affected.len(),
+            p.protected
+        );
+        self.filter.clear();
+        Ok(())
+    }
+    fn undo(&mut self, app: &mut OpenCADStudio) -> Result<(), String> {
+        Self::writable(app)?;
+        let old = self.undo.as_ref().ok_or("没有可撤销的映射")?;
+        if stamp(app) != old.stamp {
+            return Err("图纸或库已变更，不覆盖后续编辑".into());
+        }
+        let old = self.undo.take().unwrap();
+        for (i, doc, dirty) in old.originals {
+            app.tabs[i].scene.document = doc;
+            app.tabs[i].scene.bump_geometry();
+            app.tabs[i].dirty = dirty;
+        }
+        self.documents = old.documents;
+        self.book = old.book;
+        self.serial += 1;
+        self.choose(self.pos, &app.pid_symbols);
+        app.refresh_properties();
+        self.note = "已撤销整次映射".into();
+        Ok(())
+    }
+    fn open_file(&mut self) -> Result<(), String> {
+        let Some(first) = self.rows.first() else {
+            return Ok(());
+        };
+        let name = if self.batch {
+            ".autopid-batch-mapping.json".to_string()
+        } else {
+            format!(
+                "{}.mapping.json",
+                first.path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        };
+        let path = first.path.with_file_name(name);
+        self.store = Store::open(path)?;
+        self.book = self.store.data.book.clone();
+        self.restore_error = None;
+        Ok(())
+    }
+    fn save(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.restore_error {
+            return Err(error.clone());
+        }
+        let s = self.selected().ok_or("请先选择图纸")?;
+        let key = s.id();
+        if self.store.path.as_os_str().is_empty() {
+            return Err("请重新加载映射文件".into());
+        }
+        let mut file = self.store.data.clone();
+        file.drafts.insert(
+            key,
+            Draft {
+                choice: self.pick.and_then(|i| self.ts.get(i).cloned()),
+                intent: self.intent.clone(),
+                reason: self.reason.clone(),
+            },
+        );
+        if file.book != self.book {
+            file.history.push(file.book.clone());
+            file.book = self.book.clone();
+        }
+        self.store.save(file)?;
+        self.note = format!("已保存 · {}", self.store.path.display());
+        Ok(())
+    }
+}
+
+pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
+    let bc = &app.pid_shell.batch_convert;
+    let mut state = std::mem::take(&mut app.pid_shell.mapping);
+    let tab = &app.tabs[app.active_tab];
+    let current = tab.current_path.clone();
+    let handle = tab
+        .scene
+        .selected_handles_in_order()
+        .first()
+        .copied()
+        .or(app.pid_shell.review.selected_queue_handle);
+    let keep = state.generation == bc.generation
+        && !state.rows.is_empty()
+        && ((batch && state.batch)
+            || (!batch
+                && current
+                    .as_ref()
+                    .is_some_and(|p| state.versions.contains_key(p))));
+    if !keep {
+        state = State {
+            ts: targets(&app.pid_symbols),
+            batch,
+            generation: bc.generation,
+            serial: state.serial + 1,
+            ..Default::default()
+        };
+        if batch {
+            state.rows = bc.mapping_sources.clone();
+            state.versions = bc.source_versions.clone();
+        } else if !tab.is_start {
+            if let Some(path) = current.clone() {
+                #[cfg(not(target_arch = "wasm32"))]
+                match crate::io::recovery::sha256_file(&path) {
+                    Ok(hash) => {
+                        state.rows = scan(&tab.scene.document, &path, &hash);
+                        state.versions.insert(path, hash);
+                    }
+                    Err(e) => state.note = e,
+                }
+            } else {
+                state.note = "请将图纸保存为 DWG 或 DXF 后再建立映射".into();
+            }
+        }
+        if let Some(path) =
+            std::env::var_os(crate::pid::symbols::SYMBOLS_ENV).filter(|v| !v.is_empty())
+        {
+            if SymbolLibrary::from_path(Path::new(&path)).is_err() {
+                state.library_error =
+                    Some("配置的元件库无法读取，请检查后刷新。现有元件仅供查看。".into());
+            }
+        }
+        if let Err(e) = state.open_file() {
+            state.restore_error = Some(e.clone());
+            state.note = e
+        }
+        if !batch {
+            for s in &state.rows {
+                if let Some(d) = bound(&tab.scene.document, s.handle) {
+                    state.book.items.insert(s.id(), d);
+                }
+            }
+        }
+        if state.rows.iter().any(|s| state.book.get(s).is_some()) {
+            if let Err(e) = state.rehydrate(app) {
+                state.note = format!("已保存的映射需要复核 · {e}");
+            }
+        }
+        if let Some(root) = project_root(&state.rows) {
+            match Store::open(root.join("pid-legend-rules.json")) {
+                Ok(rules) => {
+                    state.project_choices =
+                        reusable_rules(&state.rows, &rules.data, &app.pid_symbols, &state.ts)
+                            .into_iter()
+                            .collect()
+                }
+                Err(e) => state.note = e,
+            }
+        }
+        state.choose(0, &app.pid_symbols);
+    }
+    if !batch {
+        if let Some(i) = state.rows.iter().position(|s| {
+            Some(&s.path) == current.as_ref()
+                && handle.is_some_and(|h| s.members.contains(&h.value()))
+        }) {
+            if state.pos != i {
+                state.filter.clear();
+                state.choose(i, &app.pid_symbols);
+            }
+        }
+    }
+    app.pid_shell.mapping = state;
+}
+
+/// Look for saved decisions when opening a preflight, even on the fast path.
+/// Leave documents with no mapping history on their existing conversion path.
+pub(super) fn prepare_export(app: &mut OpenCADStudio, scope: &export_modal::ExportScope) {
+    let batch = &app.pid_shell.batch_convert;
+    let state = &app.pid_shell.mapping;
+    match scope {
+        export_modal::ExportScope::Batch => {
+            if batch.running || batch.mapping_sources.is_empty() {
+                return;
+            }
+            let first = &batch.mapping_sources[0];
+            if state.generation == batch.generation && state.batch && !state.rows.is_empty() {
+                return;
+            }
+            if first
+                .path
+                .with_file_name(".autopid-batch-mapping.json")
+                .try_exists()
+                .unwrap_or(true)
+            {
+                from_current(app, true);
+            }
+        }
+        export_modal::ExportScope::SingleTab(i) if *i == app.active_tab => {
+            let Some(path) = app.tabs.get(*i).and_then(|t| t.current_path.as_deref()) else {
+                return;
+            };
+            if state.versions.contains_key(path) {
+                return;
+            }
+            let Some(name) = path.file_name() else { return };
+            let file = path.with_file_name(format!("{}.mapping.json", name.to_string_lossy()));
+            if file.try_exists().unwrap_or(true) {
+                from_current(app, false);
+                on_review(app);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn entered(app: &mut OpenCADStudio) {
+    let bc = &app.pid_shell.batch_convert;
+    let active = app
+        .tabs
+        .get(app.active_tab)
+        .and_then(|t| t.current_path.as_ref());
+    let switched = !app.pid_shell.mapping.batch
+        && active.is_some_and(|p| !app.pid_shell.mapping.versions.contains_key(p));
+    if app.pid_shell.mapping.rows.is_empty()
+        || bc.generation != app.pid_shell.mapping.generation
+        || switched
+    {
+        from_current(app, !bc.results.is_empty());
+    }
+}
+
+pub(super) fn on_review(app: &mut OpenCADStudio) {
+    let Some(tab) = app.tabs.get(app.active_tab) else {
+        return;
+    };
+    let Some(path) = tab.current_path.clone() else {
+        return;
+    };
+    let i = app.active_tab;
+    if let Some(doc) = app.pid_shell.mapping.snapshot(&path) {
+        if !app.read_only
+            && !app.collab.readonly
+            && app.pid_shell.mapping.generation == app.pid_shell.batch_convert.generation
+            && app.pid_shell.mapping.check(app, &path).is_ok()
+            && (!tab.dirty || matches!(batch_convert::review_source(app, i), Some(Some(_))))
+        {
+            app.tabs[i].scene.document = (*doc).clone();
+            app.tabs[i].scene.bump_geometry();
+            app.tabs[i].dirty = true;
+        }
+    }
+    if let Some((p, h)) = app.pid_shell.mapping.locate.take() {
+        if p == path {
+            review::select_and_focus_handle(app, Handle::new(h));
+        }
+    }
+}
+fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(), String> {
+    if app.pid_shell.batch_convert.generation != state.generation {
+        return Err("批次已变化，请重新进入图例映射".into());
+    }
+    if matches!(
+        m,
+        Message::Preview
+            | Message::Commit
+            | Message::Ignore
+            | Message::Missing
+            | Message::Restore
+            | Message::Undo
+            | Message::Save
+            | Message::Preset
+            | Message::ClearPreset
+            | Message::UsePreset
+            | Message::Revert
+    ) {
+        State::writable(app)?;
+    }
+    let lib = &app.pid_symbols;
+    match m {
+        Message::Select(i) => state.choose(i, lib),
+        Message::Filter(f) => {
+            state.filter = f;
+            if let Some(i) = state.rows.iter().position(|s| {
+                state.filter.is_empty()
+                    || status(s, state.book.get(s), lib, &state.ts) == state.filter
+            }) {
+                state.choose(i, lib)
+            } else {
+                state.pos = state.rows.len();
+                state.pending = None;
+            }
+        }
+        Message::Query(v) => {
+            state.query = v;
+            state.pending = None;
+        }
+        Message::Pick(i) => {
+            state.pick = Some(i);
+            state.pending = None;
+        }
+        Message::Range(v) => {
+            state.scope = Some(v);
+            state.pending = None;
+        }
+        Message::Reason(v) => {
+            state.reason = v;
+            state.pending = None;
+        }
+        Message::Intent(v) => {
+            state.intent = v;
+            state.pending = None;
+        }
+        Message::Zoom(z) => state.zoom = (state.zoom * z).clamp(0.25, 8.),
+        Message::Preview => {
+            let t = state
+                .pick
+                .and_then(|i| state.ts.get(i))
+                .ok_or("请选择具体元件及适用类型")?;
+            state.preview(app, Some(Choice::Bound(t.clone())))?
+        }
+        Message::Missing => state.preview(
+            app,
+            Some(Choice::Missing {
+                intent: state.intent.clone(),
+                reason: state.reason.clone(),
+            }),
+        )?,
+        Message::Ignore => state.preview(app, Some(Choice::Ignore(state.reason.clone())))?,
+        Message::Restore => state.preview(app, None)?,
+        Message::Cancel => state.pending = None,
+        Message::Commit => state.commit(app)?,
+        Message::Undo => state.undo(app)?,
+        Message::Save => {
+            State::writable(app)?;
+            state.save()?;
+        }
+        Message::Refresh => {
+            if let Some(p) = std::env::var_os(crate::pid::symbols::SYMBOLS_ENV) {
+                match SymbolLibrary::from_path(Path::new(&p)) {
+                    Ok(next) => app.pid_symbols = next,
+                    Err(e) => {
+                        state.library_error = Some(e.to_string());
+                        return Err("元件库无法读取，保留旧库，请重试".into());
+                    }
+                }
+            }
+            state.library_error = None;
+            state.ts = targets(&app.pid_symbols);
+            state.serial += 1;
+            state.choose(state.pos, &app.pid_symbols);
+            state.note = "已刷新，失效绑定及新增候选请逐项复核".into();
+        }
+        Message::Csv => {
+            let dir = state.store.path.parent().ok_or("尚无来源目录")?;
+            let path = dir.join(format!(
+                "缺件清单-{}.csv",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ));
+            let csv = missing_csv(&state.rows, &state.book, lib, &state.ts);
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(csv.as_bytes()))
+                .map_err(|e| e.to_string())?;
+            state.note = format!("已导出 · {}", path.display());
+        }
+        Message::Preset | Message::UsePreset | Message::ClearPreset => {
+            State::writable(app)?;
+            let root = project_root(&state.rows).ok_or("请先将图纸关联至同一个工程目录")?;
+            let mut project = Store::open(root.join("pid-legend-rules.json"))?;
+            let s = state.selected().ok_or("请选择符号")?;
+            let k = s.group();
+            match m {
+                Message::Preset => {
+                    let Some(Decision {
+                        choice: Choice::Bound(t),
+                        exception: false,
+                        ..
+                    }) = state.book.get(s)
+                    else {
+                        return Err("请先确认本图或本批同组映射".into());
+                    };
+                    if !state.ts.contains(t) {
+                        return Err("元件已失效".into());
+                    }
+                    let mut f = project.data.clone();
+                    f.rules.insert(k.clone(), t.clone());
+                    project.save(f)?;
+                    state.project_choices.insert(k, t.clone());
+                    state.note = "已明确保存到本项目".into()
+                }
+                Message::ClearPreset => {
+                    let mut f = project.data.clone();
+                    f.rules.remove(&k);
+                    project.save(f)?;
+                    state.project_choices.remove(&k);
+                    state.note = "已移除本组项目规则".into();
+                }
+                _ => {
+                    let target = project.data.rules.get(&k).ok_or("本组暂无项目预设")?;
+                    state.preview(app, Some(Choice::Bound(target.clone())))?;
+                }
+            }
+        }
+        Message::Reload => {
+            state.pending = None;
+            state.open_file()?;
+            state.rehydrate(app)?;
+            state.choose(state.pos, lib);
+        }
+        Message::Revert => {
+            State::writable(app)?;
+            let mut file = state.store.data.clone();
+            file.book = file.history.pop().ok_or("没有旧版映射记录")?;
+            state.store.save(file)?;
+            state.book = state.store.data.book.clone();
+            state.rehydrate(app)?;
+            state.note = "已恢复旧版记录，请复核后应用".into();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+pub(crate) fn update(app: &mut OpenCADStudio, m: Message) -> Task<AppMessage> {
+    if matches!(m, Message::FromReview | Message::FromBatch) {
+        from_current(app, matches!(m, Message::FromBatch));
+        app.show_pid_screen(PidScreen::LegendMapping);
+    } else if matches!(m, Message::Locate) {
+        let state = &mut app.pid_shell.mapping;
+        let Some(s) = state.selected().cloned() else {
+            return Task::none();
+        };
+        state.locate = Some((s.path.clone(), s.handle));
+        if let Some(i) = app
+            .pid_shell
+            .batch_convert
+            .results
+            .iter()
+            .position(|r| r.path == s.path)
+        {
+            return batch_convert::open_sheet_in_review(app, i);
+        }
+        if let Some(i) = export_modal::matching_tab(app, &s.path) {
+            let t = app.update(AppMessage::TabSwitch(i));
+            app.show_pid_screen(PidScreen::Review);
+            return t;
+        }
+    } else {
+        let mut state = std::mem::take(&mut app.pid_shell.mapping);
+        state.note.clear();
+        if let Err(msg) = operate(app, &mut state, m) {
+            state.note = msg
+        }
+        app.pid_shell.mapping = state;
+    }
+    Task::none()
+}
+
+#[derive(Clone)]
+pub(super) struct MappedDocument(pub Arc<Document>);
+impl std::fmt::Debug for MappedDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MappedDocument")
+    }
+}

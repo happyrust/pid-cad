@@ -608,6 +608,28 @@ pub fn promote_sheet_to_author(
         }
 
         let existing = PidAuthor::load(doc, handle);
+        if existing
+            .as_ref()
+            .is_some_and(|a| parse_props_map(&a.props).contains_key("_legend_mapping"))
+        {
+            // A manual binding still participates in topology reconstruction.
+            if let Some(author) = existing.as_ref() {
+                let props = parse_props_map(&author.props);
+                promoted_syms.push(PromotedSym {
+                    handle,
+                    sppid_class: props
+                        .get("_sppid_class")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or(&sym.sppid_class)
+                        .to_owned(),
+                    source_block: sym.source_block.clone(),
+                    tag: (!author.tag.is_empty()).then(|| author.tag.clone()),
+                    to_from_text: sym.to_from_text.clone(),
+                    ports: sym.ports.clone(),
+                });
+            }
+            continue;
+        }
         let is_update = existing.is_some();
         let mut author = existing.unwrap_or_default();
 
@@ -2006,6 +2028,9 @@ pub fn save_author_document_to_dual(
             continue;
         };
         let pmap = parse_props_map(&auth.props);
+        if pmap.contains_key("_mapping_blocked") {
+            return Err(format!("图例映射缺少交付变体，请核对对象 {:X}", h.value()));
+        }
 
         if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
             if let Some(raw_segs) = pmap.get("_segments").and_then(|v| v.as_str()) {
