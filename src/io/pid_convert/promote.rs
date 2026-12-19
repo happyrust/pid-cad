@@ -2318,7 +2318,8 @@ pub fn save_author_document_to_dual(
         dwg.items.push(item);
     }
 
-    // Match direct export. A larger radius merges both ends of short branches.
+    // Preserve the same junction tolerance as direct export. A widened radius
+    // can collect both ends of a short branch into one apparent crossing.
     let snap_tol = opts.snap_tol_mm * upm;
     let bindings = ownership::export_bindings(
         doc,
@@ -2543,6 +2544,10 @@ pub fn save_author_document_to_dual(
         let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
             .made_from(&seg_entities)
             .scaled(layout.mm_per_unit());
+        pool.check_capacity(
+            inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
+            inc.attributes.len(),
+        )?;
         let first_loose = inc.lines.len();
         loose = carry_loose(
             &loose_strokes,
@@ -2553,6 +2558,7 @@ pub fn save_author_document_to_dual(
             line_style_id,
             oid_room(first_new, named),
         );
+        super::export::check_loose_capacity(loose.no_room)?;
         if let Some(barrel) = barrel {
             barrel.align(&mut inc.lines[first_loose..], &placed_faces);
         }

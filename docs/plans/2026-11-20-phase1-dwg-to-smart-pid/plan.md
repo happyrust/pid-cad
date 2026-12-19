@@ -1,5 +1,19 @@
 # 阶段一总目录索引与可回溯推进台账（`2026-11-20-phase1-dwg-to-smart-pid`）
 
+> **2026-12-19 · [长期验收计划](10-phase1-acceptance.md)**　按同版候选分别验证图集、首图、界面和外部接收。新增 [#257 位号冲突](https://github.com/happyrust/pid-cad/issues/257) 与 [#258 浏览器回归](https://github.com/happyrust/pid-cad/issues/258)。
+
+> **2026-12-19 · 图号复验 89/89**　[分幅 #250](https://github.com/happyrust/pid-cad/issues/250) 与 [页间图号 #248](https://github.com/happyrust/pid-cad/issues/248) 已在 `73af4a275` 加本地改动上核对。104 幅清单一致，93 幅工艺候选中桌面预检通过 59 幅，另有 34 幅位号重号。详见[分幅和图签实测](readings.md)及[整改计划](09-phase1-connection-and-sheet-recovery.md)。
+
+> **2026-12-19 · 首图逐端核对**　#242 的唯一双端球阀有跨管线及公称口径冲突，优先核图。#243 的 4 处管口已定位，正式独立管口和信号仍为 0。#244 的网络分支与实物三通分列。详见[核对清单](09-phase1-connection-and-sheet-recovery.md)和[读数](readings.md)。
+
+> **2026-12-19 · 首图与大图复验**　`73af4a275` 加本地改动。首图双格式重跑，信号与管嘴仍缺，F04 图例缺字已定位。见[整改进度](09-phase1-connection-and-sheet-recovery.md)与[实测读数](readings.md)。#241–#248 继续开放。
+
+> **2026-12-18 · [首图工程关系与大图输出整改](09-phase1-connection-and-sheet-recovery.md)**　首图整改 [#241](https://github.com/happyrust/pid-cad/issues/241) 跟踪阀门、管口、三通与信号。全图集 [#240](https://github.com/happyrust/pid-cad/issues/240) 下分幅 #246、容量 #247、页间图号 #248 分开验收。
+
+> **2026-12-18 · 管路归属复验**　基于 `73af4a275` 的本地候选已在首图两种原始格式上核对升格、保存重开与 XML 重导。5 个阀门共 6 个连接端可追溯，尚需逐端工艺裁决。详见[读数账本](readings.md)的“管路归属、阀门端点与升格重导”。后续按 [#240](https://github.com/happyrust/pid-cad/issues/240) 区分直出与编辑重导，分别复核未连端和缺失管口。
+
+> **2026-12-18 · [首图基准](https://github.com/happyrust/pid-cad/issues/193)已结项。** 通过项按功能、格式及候选版本分别接续 [全图集验证 #240](https://github.com/happyrust/pid-cad/issues/240)。优先补管口、阀端、管段归属、信号和多图幅容量验证，与 [图例映射 #233](https://github.com/happyrust/pid-cad/issues/233) 并行。先验识别与导出，再验绘图编辑后重开和重导。基线 `5b3e20081` 上的本地复核修补及剩余门禁见 [读数账本](readings.md)。
+
 > 权威目录：`docs/plans/2026-11-20-phase1-dwg-to-smart-pid/`
 > 线上跟踪总单：[happyrust/pid-cad#106](https://github.com/happyrust/pid-cad/issues/106)
 > 维护规则：阶段一所有正在推进与已完成的任务，一律在本台账、同目录对应专项文档以及 `readings.md` 同步登记**日期、提交号、线上 Issue 编号与实测结论**，确保全链路可回溯。

@@ -403,7 +403,7 @@ fn verify_original_pair_after_promotion() {
             .iter()
             .filter(|f| f.ports.values().filter(|h| h.is_some()).count() == 2)
             .count();
-        println!("owner-evidence {ext} lines={} runs={} segments={} fittings={} bound={} pairs={} opc={} endpoints={} free={} published_ports={}",graph.pipe_lines.len(),graph.pipe_runs.len(),graph.pipe_segments.len(),graph.fittings.len(),linked,two,graph.connectors.len(),stats.endpoint_connections,ends.open_free_end,stats.piping_ports);
+        println!("owner-evidence {ext} lines={} runs={} segments={} fittings={} bound={} pairs={} opc={} endpoints={} free={} published_ports={} branch_points={}",graph.pipe_lines.len(),graph.pipe_runs.len(),graph.pipe_segments.len(),graph.fittings.len(),linked,two,graph.connectors.len(),stats.endpoint_connections,ends.open_free_end,stats.piping_ports, stats.piping_branch_points);
         assert!(
             two > 0 && linked >= 2,
             "the paired reference must keep a two-ended valve"
