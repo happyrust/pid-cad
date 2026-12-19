@@ -894,3 +894,20 @@ fn frame_preview_rejects_stale_completion_and_changed_source() {
     let _ = batch_convert::update(&mut app, Batch::RestoreOriginals);
     assert_eq!(app.pid_shell.batch_convert.inputs, vec![src]);
 }
+
+#[test]
+fn review_copy_is_not_a_way_to_export_an_unchecked_or_changed_batch() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let path = dir.drawing("source");
+    recognize(&mut app, std::slice::from_ref(&path));
+    app.pid_shell.batch_convert.results[0].duplicate_count = 1;
+    let out = dir.0.join("blocked");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    export(&mut app, Export::StartReviewCopies);
+    assert!(app.pid_shell.export_modal.error.is_some());
+    assert!(!out.exists());
+    assert!(!export_modal::compute_preflight(&app).can_export);
+}

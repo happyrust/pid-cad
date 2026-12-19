@@ -1669,7 +1669,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding(16)
     .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
-    let mut parts = column![stepper, configs_row, queue_card];
+    let mut parts = column![stepper, configs_row];
     #[cfg(not(target_arch = "wasm32"))]
     {
         let options: Element<'_, AppMessage> = if let Some(set) = &bc.prepared {
@@ -1752,6 +1752,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         parts = parts.push(options);
     }
 
+    parts = parts.push(queue_card);
     if let Some(reason) = &bc.status_error {
         parts = parts.push(text(reason).size(12).color(ColorToken::Danger.color(theme)));
     }
