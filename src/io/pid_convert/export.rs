@@ -1672,6 +1672,10 @@ pub fn convert_document_to_dual(
         } else {
             inc.attributes.len()
         };
+    pool.check_capacity(
+        inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
+        inc.attributes.len(),
+    )?;
     let first_loose_line = inc.lines.len();
     let loose = carry_loose(
         &loose_strokes,
@@ -1682,6 +1686,7 @@ pub fn convert_document_to_dual(
         line_style_id,
         oid_room(min_next_oid, named),
     );
+    check_loose_capacity(loose.no_room)?;
 
     if let Some(barrel) = barrel {
         barrel.align(&mut inc.lines[first_loose_line..]);
@@ -1721,6 +1726,16 @@ pub fn convert_document_to_dual(
         sources,
         loose,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn check_loose_capacity(no_room: usize) -> Result<(), String> {
+    if no_room > 0 {
+        return Err(format!(
+            "图纸编号余量不足，仍有 {no_room} 条散线或标注未写入。请按已核图幅拆分后重新导出。"
+        ));
+    }
+    Ok(())
 }
 
 /// 一条管线按笔分成几截：相邻两段的笔（线宽、虚实、颜色）一样的在同一截里。`pens` 一段一个，返回各截
@@ -2009,7 +2024,9 @@ pub fn verify_dual_bundle(
         b_level_pdf_on_page = Some(receipt.ledger.on_page);
     }
 
-    let sppid_native_c1_status = if std::env::var_os("OCS_PID_SPPID_RUNNER").is_some() {
+    let sppid_native_c1_status = if std::env::var_os("OCS_PID_SPPID_RUNNER")
+        .is_some_and(|runner| !runner.as_os_str().to_string_lossy().trim().is_empty())
+    {
         "runner_configured".to_string()
     } else {
         "unverified_no_sppid_runner".to_string()

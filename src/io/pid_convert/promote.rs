@@ -2445,6 +2445,10 @@ pub fn save_author_document_to_dual(
         let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
             .made_from(&seg_entities)
             .scaled(layout.mm_per_unit());
+        pool.check_capacity(
+            inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
+            inc.attributes.len(),
+        )?;
         loose = carry_loose(
             &loose_strokes,
             &Frame::of_template(seed_pkg, page_mm),
@@ -2454,6 +2458,7 @@ pub fn save_author_document_to_dual(
             line_style_id,
             oid_room(first_new, named),
         );
+        super::export::check_loose_capacity(loose.no_room)?;
         // 管线一段一段照画它的那条原图线的粗细、虚实画；块引用里的、原图上也没有线顺着它的还是 Normal
         for (at, looks) in loose_strokes.run_looks().iter().enumerate() {
             if let Some(Some(look)) = looks.first() {

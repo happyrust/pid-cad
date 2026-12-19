@@ -283,6 +283,39 @@ fn ensure_jsites_list_contains(existing: Option<&[u8]>, new_sites: &[u32]) -> Ve
     buf
 }
 
+fn symbol_key(path: &str) -> String {
+    path.trim()
+        .trim_start_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_uppercase()
+}
+
+fn matching_symbol_site(
+    seed: &PidPackage,
+    server_oid: u32,
+    key: &str,
+) -> Option<(u32, Option<u32>)> {
+    seed.parsed.jsites.iter().find_map(|js| {
+        let id = js.name.strip_prefix("JSite")?.parse::<u32>().ok()?;
+        if id == server_oid
+            || !js
+                .symbol_path
+                .as_ref()?
+                .replace('/', "\\")
+                .to_ascii_uppercase()
+                .ends_with(key)
+        {
+            return None;
+        }
+        Some((
+            id,
+            js.nested_geometry
+                .as_ref()
+                .and_then(|ng| ng.sheets.first().copied()),
+        ))
+    })
+}
+
 fn resolve_or_add_symbol_flavor(
     seed: &mut PidPackage,
     pool: &mut SeedOidPool,
@@ -294,47 +327,23 @@ fn resolve_or_add_symbol_flavor(
     new_flavor_records: &mut Vec<u8>,
     cloned_ids: &mut Vec<u32>,
 ) -> Result<(u32, u32, Option<Extent>), String> {
-    let norm_key = sym_rel_path
-        .trim()
-        .trim_start_matches(['\\', '/'])
-        .replace('/', "\\")
-        .to_ascii_uppercase();
+    let norm_key = symbol_key(sym_rel_path);
     if let Some(&hit) = cache.get(&norm_key) {
         return Ok(hit);
     }
 
-    // 在已有顶层符号 JSite 中复用匹配路径的条目
-    for js in &seed.parsed.jsites {
-        let Some(num_str) = js.name.strip_prefix("JSite") else {
-            continue;
-        };
-        let Ok(site_id) = num_str.parse::<u32>() else {
-            continue;
-        };
-        if site_id == server_doc.server_doc_oid {
-            continue;
-        }
-        if let Some(ref sp) = js.symbol_path {
-            if sp
-                .replace('/', "\\")
-                .to_ascii_uppercase()
-                .ends_with(&norm_key)
-            {
-                let def_sheet = existing_fm
-                    .get(&site_id)
-                    .and_then(|&(holder_oid, _)| server_doc.find_def_sheet_by_holder(holder_oid))
-                    .or_else(|| {
-                        js.nested_geometry
-                            .as_ref()
-                            .and_then(|ng| ng.sheets.first().copied())
-                    })
-                    .unwrap_or(6);
-                let extent = server_doc.symbol_extent_by_sheet(def_sheet);
-                let hit = (site_id, def_sheet, extent);
-                cache.insert(norm_key, hit);
-                return Ok(hit);
-            }
-        }
+    if let Some((site_id, nested_sheet)) =
+        matching_symbol_site(seed, server_doc.server_doc_oid, &norm_key)
+    {
+        let def_sheet = existing_fm
+            .get(&site_id)
+            .and_then(|&(holder_oid, _)| server_doc.find_def_sheet_by_holder(holder_oid))
+            .or(nested_sheet)
+            .unwrap_or(6);
+        let extent = server_doc.symbol_extent_by_sheet(def_sheet);
+        let hit = (site_id, def_sheet, extent);
+        cache.insert(norm_key, hit);
+        return Ok(hit);
     }
 
     // 分配顶层符号 JSite（与 `0x00EC` OID 相同），并在 `Server Document` 中写入定义子图
@@ -598,24 +607,44 @@ pub fn apply_increments_to_seed(
     increments: &PidWriteIncrements,
     sym_library_dir: Option<&Path>,
 ) -> Result<PidWriteStats, String> {
+    let mut pool = SeedOidPool::from_seed(seed);
+    let seed_oids: BTreeSet<u32> = pool.used_oids().clone();
+    let preferred = increments
+        .lines
+        .iter()
+        .map(|l| l.preferred_oid)
+        .chain(increments.polylines.iter().map(|p| p.preferred_oid))
+        .chain(increments.texts.iter().map(|t| t.preferred_oid))
+        .chain(increments.symbols.iter().map(|s| s.preferred_oid));
+    if let Some(highest) = preferred.clone().flatten().max() {
+        pool.advance_watermark_past(highest);
+    }
+    // Opening the server document reserves its own IDs but only reads the seed.
+    let mut server_doc = if increments.symbols.is_empty() {
+        None
+    } else {
+        Some(
+            ServerDocumentState::open_or_create(seed, &mut pool)
+                .map_err(|why| format!("图形 OID 容量预检失败（符号文档）。请先分幅。{why}"))?,
+        )
+    };
+    let new_sites = server_doc.as_ref().map_or(0, |sd| {
+        increments
+            .symbols
+            .iter()
+            .map(|s| symbol_key(&s.symbol_rel_path))
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .filter(|key| matching_symbol_site(seed, sd.server_doc_oid, key).is_none())
+            .count()
+    });
+    pool.check_preferred_capacity(
+        preferred.chain(std::iter::repeat_n(None, new_sites)),
+        increments.attributes.len(),
+    )?;
     if let Some(ref duid) = increments.doc_uid {
         let plant = increments.plant_name.as_deref().unwrap_or("P01");
         stamp_seed_drawing_identity(seed, duid, plant, increments.template_name.as_deref())?;
-    }
-
-    let mut pool = SeedOidPool::from_seed(seed);
-    let seed_oids: BTreeSet<u32> = pool.used_oids().clone();
-    let max_pref = increments
-        .lines
-        .iter()
-        .filter_map(|l| l.preferred_oid)
-        .chain(increments.polylines.iter().filter_map(|p| p.preferred_oid))
-        .chain(increments.texts.iter().filter_map(|t| t.preferred_oid))
-        .chain(increments.symbols.iter().filter_map(|s| s.preferred_oid))
-        .max()
-        .unwrap_or(0);
-    if max_pref > 0 {
-        pool.advance_watermark_past(max_pref);
     }
     let sheet_path = pool.targets().sheet_stream_path.clone();
     let default_layer = pool.targets().default_layer_oid;
@@ -666,11 +695,6 @@ pub fn apply_increments_to_seed(
     let mut incoming_edges: BTreeMap<u32, Vec<(u32, u16)>> = BTreeMap::new();
     let mut incoming_forms: BTreeMap<u32, u16> = BTreeMap::new();
     let mut sym_site_cache: BTreeMap<String, (u32, u32, Option<Extent>)> = BTreeMap::new();
-    let mut server_doc = if !increments.symbols.is_empty() {
-        Some(ServerDocumentState::open_or_create(seed, &mut pool)?)
-    } else {
-        None
-    };
     let existing_fm = seed
         .get_stream("/PSMcluster0")
         .map(|s| scan_flavor_managers(&s.data))
@@ -1298,6 +1322,49 @@ mod tests {
         let raw = PidPackage::new(None, streams, PidDocument::default());
         let bytes = PidWriter::write_to_bytes(&raw, &WritePlan::default()).unwrap();
         PidPackage::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn capacity_failure_preserves_identity_and_symbol_sites_for_retry() {
+        let mut pkg = minimal_seed();
+        pkg.replace_stream(
+            "/PSMclustertable",
+            super::super::oid::template_cluster_table(),
+        );
+        let symbol = AddedSymbolSpec {
+            preferred_oid: Some(8187),
+            symbol_rel_path: r"Piping\Valve.sym".into(),
+            insertion_mm: (10.0, 20.0),
+            rotation_rad: 0.0,
+            mirrored: false,
+            scale: 1.0,
+            style_ref: 1,
+        };
+        let mut second = symbol.clone();
+        second.preferred_oid = Some(8188);
+        second.symbol_rel_path = r"Piping\Other.sym".into();
+        let mut inc = PidWriteIncrements {
+            doc_uid: Some("11223344556677889900AABBCCDDEEFF".into()),
+            symbols: vec![symbol, second],
+            ..Default::default()
+        };
+        // Three IDs remain: two for Server Document and one for a new site.
+        let before = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let err = apply_increments_to_seed(&mut pkg, &inc, None).unwrap_err();
+        assert!(err.contains("图形编号容量不足"), "{err}");
+        assert_eq!(
+            PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap(),
+            before
+        );
+        inc.symbols[1].symbol_rel_path = "/PIPING/valve.sym".into();
+        let stats = apply_increments_to_seed(&mut pkg, &inc, None).unwrap();
+        assert_eq!(stats.cloned_jsite_ids, [8191]);
+        assert_eq!(stats.symbol_oids, [8187, 8188]);
+        let after = PidWriter::write_to_bytes(&pkg, &WritePlan::default()).unwrap();
+        let reparsed = load_seed_from_bytes(&after).unwrap();
+        assert!(verify_package_index_consistency(&reparsed)
+            .unwrap()
+            .is_consistent());
     }
 
     #[test]
