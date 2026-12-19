@@ -340,7 +340,7 @@ fn review_digest(doc: &document::Document) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PreflightState {
     pub scope_desc: String,
     pub strict_ok: bool,
@@ -425,6 +425,14 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                 }
             }
             let gate_err = gate_save(doc).err();
+            if let Some(message) = super::editor::flow::conflict(app, ti) {
+                return PreflightState {
+                    strict_detail: message.clone(),
+                    duplicate_detail: message,
+                    can_export: false,
+                    ..Default::default()
+                };
+            }
             let has_dup = gate_err.is_some() || !dup_tags.is_empty();
             let obj_count = if rev.total_authored_symbols > 0 {
                 rev.total_authored_symbols

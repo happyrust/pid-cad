@@ -891,16 +891,21 @@ impl OpenCADStudio {
             {
                 line.end = document::types::Vector3::new(inner_a[0], inner_a[1], 0.0);
             }
-            self.tabs[i]
-                .scene
-                .bump_entities(&[(first_handle, ChangeKind::Modified), (second, ChangeKind::Modified)]);
+            self.tabs[i].scene.bump_entities(&[
+                (first_handle, ChangeKind::Modified),
+                (second, ChangeKind::Modified),
+            ]);
         }
 
         if sheet_route(&self.tabs[i].scene.document) {
             self.tabs[i].scene.deselect_all();
             self.tabs[i].scene.select_entities(&[fitting_handle]);
         }
-        let fitting_tag = if own_tag { Some(view.tag.clone()) } else { None };
+        let fitting_tag = if own_tag {
+            Some(view.tag.clone())
+        } else {
+            None
+        };
         table.fittings.push(FittingRecord {
             handle: handle_text(fitting_handle),
             run_tag: run_tag.clone(),

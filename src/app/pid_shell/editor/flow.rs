@@ -391,3 +391,44 @@ pub(in crate::app::pid_shell) fn trace(app: &OpenCADStudio) -> Vec<Step> {
     }
     steps
 }
+
+pub(in crate::app) fn conflict(app: &OpenCADStudio, i: usize) -> Option<String> {
+    let tab = app.tabs.get(i)?;
+    if !standard(app, i) {
+        return None;
+    }
+    let doc = &tab.scene.document;
+    if let Err(err) = crate::pid::propagate::gate_save(doc) {
+        return Some(err.to_string());
+    }
+    if let Err(err) = crate::pid::drc::gate_save(doc, tab.current_path.as_deref()) {
+        return Some(err.to_string());
+    }
+    let table = TopologyTable::load(doc);
+    for c in &table.connectors {
+        let Some(h) = parse_handle(&c.handle) else {
+            return Some("页间连接符身份无效，请重新绑定".into());
+        };
+        if record(app, i, h).is_none() {
+            return Some(format!("连接符 {} 的宿主已变更，请重新绑定", c.line_tag));
+        }
+        if c.peer.is_some()
+            && c.peer_drawing.as_deref().is_some_and(|number| {
+                app.tabs.iter().any(|t| {
+                    !t.is_start
+                        && t.id != tab.id
+                        && super::super::review::read_title_block_override(&t.scene.document)
+                            .drawing_number
+                            .eq_ignore_ascii_case(number)
+                })
+            })
+            && peer(app, i, h).is_none()
+        {
+            return Some(format!(
+                "页间连接 {} 的图号、版次、方向或线号冲突，请核对或断开",
+                c.line_tag
+            ));
+        }
+    }
+    None
+}

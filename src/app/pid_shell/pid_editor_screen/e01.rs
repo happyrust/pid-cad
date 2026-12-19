@@ -521,3 +521,486 @@ fn e01_trace_requires_a_unique_peer_and_ignores_unconnected_objects() {
     send_editor(&mut app, E::JumpConnector(hb));
     assert_eq!(app.active_tab, b);
 }
+
+#[test]
+fn e01_duplicate_tag_never_changes_another_object_or_enters_history() {
+    use editor::Message as E;
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-TAG");
+    let mut make = |x| {
+        run(&mut app, "PIDINSERT vessel");
+        feed(&mut app, &[[x, 150., 0.]]);
+        last_symbol(&app)
+    };
+    let a = make(80.);
+    let b = make(220.);
+    let a0 = PidAuthor::load(doc(&app), a).unwrap();
+    let b0 = PidAuthor::load(doc(&app), b).unwrap();
+    assert_ne!(a0.tag, b0.tag);
+    select(&mut app, b);
+    let n = app.tabs[app.active_tab].history.undo_stack.len();
+    send_editor(
+        &mut app,
+        E::FieldInput {
+            handle: b,
+            field: "pid_tag".into(),
+            text: a0.tag.clone(),
+        },
+    );
+    send_editor(&mut app, E::FieldSubmit);
+    assert_eq!(PidAuthor::load(doc(&app), b).unwrap(), b0);
+    assert_eq!(PidAuthor::load(doc(&app), a).unwrap(), a0);
+    assert_eq!(app.tabs[app.active_tab].history.undo_stack.len(), n);
+    send_editor(
+        &mut app,
+        E::FieldInput {
+            handle: b,
+            field: "pid_props_设计压力".into(),
+            text: "1.8 MPa".into(),
+        },
+    );
+    send_editor(&mut app, E::FieldSubmit);
+    let b1 = PidAuthor::load(doc(&app), b).unwrap();
+    assert_ne!(b1.props, b0.props);
+    assert_eq!(app.tabs[app.active_tab].history.undo_stack.len(), n + 1);
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(PidAuthor::load(doc(&app), b).unwrap(), b0);
+    let _ = app.update(AppMessage::Redo);
+    assert_eq!(PidAuthor::load(doc(&app), b).unwrap(), b1);
+    assert_eq!(PidAuthor::load(doc(&app), a).unwrap(), a0);
+}
+
+#[test]
+fn e01_duplicate_custom_symbol_is_rejected_and_stock_is_immutable() {
+    use super::super::assets_studio::{self, Message as M};
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-SYM");
+    let id = app.tabs[app.active_tab].id;
+    let stock = app.pid_symbols.block_names();
+    for _ in 0..2 {
+        let _ = assets_studio::update(&mut app, M::OpenNewSymbol);
+        let _ = assets_studio::update(&mut app, M::DraftNameChanged("E01 试验符号".into()));
+        let _ = assets_studio::update(&mut app, M::SaveCustomSymbol);
+    }
+    assert_eq!(app.pid_symbols.block_names().len(), stock.len() + 1);
+    assert!(stock
+        .iter()
+        .all(|name| app.pid_symbols.symbol(name).is_some()));
+    assert!(app.pid_shell.assets_studio.editor_error.is_some());
+    assert_eq!(app.tabs[app.active_tab].id, id);
+    assert!(app.tabs[app.active_tab].history.undo_stack.is_empty());
+}
+
+#[test]
+fn e01_standard_symbol_roundtrip_conflicts_and_restart() {
+    use super::super::assets_studio::{self, Message as M, ShapePreset};
+    let _guard = crate::headless_ui_lock();
+    let root = std::env::temp_dir().join(format!("e01-local-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut app = launched(false);
+    app.pid_shell.assets_studio.restore_custom(Some(&root));
+    template(&mut app, "E01-SYNC");
+    let tag = "E01 测试泵";
+    let send = |app: &mut OpenCADStudio, m| {
+        let _ = assets_studio::update(app, m);
+    };
+    send(&mut app, M::OpenNewSymbol);
+    send(&mut app, M::DraftNameChanged(tag.into()));
+    send(&mut app, M::DraftCategoryChanged("equipment".into()));
+    send(
+        &mut app,
+        M::DraftPresetChanged(ShapePreset::CentrifugalPump),
+    );
+    send(&mut app, M::ToggleDraftTwoPorts(false));
+    send(&mut app, M::SaveCustomSymbol);
+    assert!(app.pid_shell.assets_studio.editor_error.is_none());
+    let block = app.pid_shell.assets_studio.selected_symbol.clone().unwrap();
+    run(&mut app, &format!("PIDINSERT {block}"));
+    feed(&mut app, &[[140., 110., 0.]]);
+    let h = last_symbol(&app);
+    let a = PidAuthor::load(doc(&app), h).unwrap();
+    let count = app.tabs[app.active_tab].history.undo_stack.len();
+    let previous = doc(&app).entities_in_block(&block).count();
+    let file = root.join("custom-symbols.json");
+    let initial = std::fs::read(&file).unwrap();
+    send(&mut app, M::EditCustomSymbol(block.clone()));
+    send(&mut app, M::ToggleDraftTwoPorts(true));
+    send(&mut app, M::SaveCustomSymbol);
+    assert!(app.pid_shell.assets_studio.editor_error.is_some());
+    assert_eq!(std::fs::read(&file).unwrap(), initial);
+    assert_eq!(app.tabs[app.active_tab].history.undo_stack.len(), count);
+    send(&mut app, M::ToggleDraftTwoPorts(false));
+    send(&mut app, M::DraftPresetChanged(ShapePreset::VerticalVessel));
+    send(&mut app, M::SaveCustomSymbol);
+    assert!(app.pid_shell.assets_studio.editor_error.is_none());
+    let after = doc(&app).entities_in_block(&block).count();
+    assert_ne!(previous, after);
+    assert_eq!(PidAuthor::load(doc(&app), h).unwrap(), a);
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(doc(&app).entities_in_block(&block).count(), previous);
+    let _ = app.update(AppMessage::Redo);
+    assert_eq!(doc(&app).entities_in_block(&block).count(), after);
+    let mut next = launched(false);
+    next.pid_shell.assets_studio.restore_custom(Some(&root));
+    next.pid_shell
+        .assets_studio
+        .install_custom(&mut next.pid_symbols);
+    let def = next.pid_symbols.symbol(&block).unwrap();
+    assert_eq!(def.label, tag);
+    assert_eq!(def.geometry, ShapePreset::VerticalVessel.geometry());
+    std::fs::remove_file(file).unwrap();
+    let _ = std::fs::remove_dir(root);
+}
+
+#[test]
+fn e01_revision_change_makes_connection_pending_and_blocks_export() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, _), (b, hb)] = sheet_pair(&mut app);
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: "E01-A".into(),
+        },
+    );
+    let mut title = review::read_title_block_override(&app.tabs[a].scene.document);
+    title.revision = "new".into();
+    review::store_title_block_override(&mut app.tabs[a].scene.document, &title);
+    assert!(editor::flow::peer(&app, b, hb).is_none());
+    assert!(editor::flow::conflict(&app, b).is_some());
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+S".into()));
+    assert!(app.pid_shell.editor.edit_error.is_some());
+    let _ = export_modal::open_for(&mut app, export_modal::ExportScope::SingleTab(b));
+    let pf = export_modal::compute_preflight(&app);
+    assert!(!pf.can_export);
+    assert!(app.tabs[b].dirty);
+}
+
+#[test]
+#[ignore = "requires a verified seed, private palette, and unique evidence directory"]
+fn e01_joint_export_after_cold_open() {
+    let _guard = crate::headless_ui_lock();
+    let root = std::path::PathBuf::from(std::env::var_os("E01_TEST_OUTPUT").unwrap());
+    let seed = std::path::PathBuf::from(std::env::var_os("E01_SEED").unwrap());
+    let path = root.join("E01-A.dwg");
+    let mut app = launched(false);
+    app.pid_symbols = crate::pid::symbols::SymbolLibrary::from_path(&std::path::PathBuf::from(
+        std::env::var_os("QA194_NATIVE_PALETTE").unwrap(),
+    ))
+    .unwrap();
+    let task = app.update(AppMessage::OpenRecent(path.clone()));
+    app.drive_headless_task(task).unwrap();
+    assert_eq!(app.tabs[app.active_tab].current_path.as_ref(), Some(&path));
+    let ti = app.active_tab;
+    let before = TopologyTable::load(doc(&app));
+    assert_eq!(before.fittings.len(), 1);
+    let h = crate::pid::topology::parse_handle(&before.fittings[0].handle).unwrap();
+    select(&mut app, h);
+    send_editor(
+        &mut app,
+        editor::Message::FieldInput {
+            handle: h,
+            field: "pid_props_设计压力".into(),
+            text: "1.8 MPa".into(),
+        },
+    );
+    send_editor(&mut app, editor::Message::FieldSubmit);
+    assert!(PidAuthor::load(doc(&app), h)
+        .unwrap()
+        .props
+        .contains("1.8 MPa"));
+    let task = app.update(AppMessage::ShortcutPressed("CTRL+S".into()));
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.tabs[ti].dirty, "Ctrl+S did not save");
+    let back = crate::io::load_file(&path).unwrap();
+    assert_eq!(TopologyTable::load(&back), before);
+    assert!(PidAuthor::load(&back, h).unwrap().props.contains("1.8 MPa"));
+    let out = root.join("five");
+    let _ = export_modal::open_for(&mut app, export_modal::ExportScope::SingleTab(ti));
+    let m = &mut app.pid_shell.export_modal;
+    m.out_dir = out.to_string_lossy().into_owned();
+    m.seed_path = seed.to_string_lossy().into_owned();
+    m.write_pid = true;
+    m.write_xml = true;
+    m.write_pdf = true;
+    m.verify_ab = true;
+    let task = app.update(AppMessage::PidShell(Message::ExportModal(
+        export_modal::Message::StartExport,
+    )));
+    app.drive_headless_task(task).unwrap();
+    let modal = &app.pid_shell.export_modal;
+    assert!(modal.error.is_none(), "{:?}", modal.error);
+    let result = modal.result.as_ref().unwrap();
+    assert!(result.failure.is_none(), "{:?}", result.failure);
+    assert_eq!(result.artifacts.len(), 5);
+    let coverage: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("E01-A_Coverage.json")).unwrap()).unwrap();
+    assert_eq!(coverage["title_block"]["drawing_number"], "E01-A");
+    assert_eq!(coverage["title_block"]["drawing_title"], "E01 test");
+    assert_eq!(coverage["piping_synthesis"]["pipelines"], 1);
+    assert_eq!(coverage["piping_synthesis"]["piping_branch_points"], 1);
+    assert_eq!(coverage["pipe_network_census"]["labeled_runs"], 2);
+    let xml = std::fs::read_to_string(out.join("E01-A_Data.xml")).unwrap();
+    assert!(xml.contains(&before.pipe_lines[0].tag));
+    assert!(
+        xml.matches("PipingConnectors").count() >= 4,
+        "every exported connector must reference its pipeline"
+    );
+    assert_eq!(
+        coverage["pipe_network_census"]["dead_end_attribution"]["snapped_to_tee"],
+        3
+    );
+    assert_eq!(
+        coverage["pipe_network_census"]["dead_end_attribution"]["open_free_end"],
+        3
+    );
+    assert!(xml.contains(&before.fittings[0].tag.clone().unwrap()));
+    let saved: Vec<_> = result
+        .artifacts
+        .iter()
+        .map(|(p, _)| (p.clone(), std::fs::read(p).unwrap()))
+        .collect();
+    let task = app.update(AppMessage::PidShell(Message::ExportModal(
+        export_modal::Message::StartExport,
+    )));
+    app.drive_headless_task(task).unwrap();
+    for (p, bytes) in saved {
+        assert_eq!(std::fs::read(p).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn e01_delete_and_cancel_do_not_leave_a_torn_route() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-DELETE");
+    e01_pipe(&mut app, Tool::Pipe, &[[10., 60., 0.], [270., 60., 0.]]);
+    let before = TopologyTable::load(doc(&app));
+    run(&mut app, "PIDFITTING gate_valve");
+    let _ = app.update(AppMessage::CommandEscape);
+    assert_eq!(TopologyTable::load(doc(&app)), before);
+    run(&mut app, "PIDFITTING gate_valve");
+    feed(&mut app, &[[120., 60., 0.]]);
+    let connected = TopologyTable::load(doc(&app));
+    let h = crate::pid::topology::parse_handle(&connected.fittings[0].handle).unwrap();
+    select(&mut app, h);
+    let task = app.update(AppMessage::DeleteSelected);
+    app.drive_headless_task(task).unwrap();
+    let after = TopologyTable::load(doc(&app));
+    assert!(doc(&app).get_entity(h).is_none());
+    assert!(after.fittings.is_empty());
+    assert!(after
+        .pipe_segments
+        .iter()
+        .all(|s| s.start.peer.is_none() && s.end.peer.is_none()));
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(TopologyTable::load(doc(&app)), connected);
+    let _ = app.update(AppMessage::Redo);
+    assert_eq!(TopologyTable::load(doc(&app)), after);
+}
+
+#[test]
+fn e01_different_lines_cross_without_a_branch_or_a_valve() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-X");
+    e01_pipe(&mut app, Tool::Pipe, &[[10., 100., 0.], [250., 100., 0.]]);
+    e01_pipe(&mut app, Tool::Pipe, &[[100., 10., 0.], [100., 200., 0.]]);
+    let before = TopologyTable::load(doc(&app));
+    assert_eq!(before.pipe_runs.len(), 2);
+    let depth = app.tabs[app.active_tab].history.undo_stack.len();
+    run(&mut app, "PIDFITTING gate_valve");
+    feed(&mut app, &[[100., 100., 0.]]);
+    assert_eq!(TopologyTable::load(doc(&app)), before);
+    assert_eq!(depth, app.tabs[app.active_tab].history.undo_stack.len());
+    e01_pipe(
+        &mut app,
+        Tool::Branch,
+        &[[100., 100., 0.], [100., 215., 0.]],
+    );
+    assert_eq!(TopologyTable::load(doc(&app)), before);
+    let h = crate::pid::topology::parse_handle(&before.pipe_segments[0].handle).unwrap();
+    select(&mut app, h);
+    assert!(editor::flow::trace(&app).is_empty());
+}
+
+#[test]
+#[ignore = "requires a private approved library and a new isolated output folder"]
+fn e01_same_sheet_through_eight_workflows() {
+    use super::super::assets_studio::{self, Message as Asset};
+    use editor::Message as E;
+    let _guard = crate::headless_ui_lock();
+    let root = std::path::PathBuf::from(std::env::var_os("E01_TEST_OUTPUT").unwrap());
+    let a_path = root.join("A.dwg");
+    let b_path = root.join("B.dwg");
+    let reference = root.join("reference.dxf");
+    std::fs::write(&reference,b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n10\n20\n50\n11\n50\n21\n50\n0\nENDSEC\n0\nEOF\n").unwrap();
+    let original = std::fs::read(&reference).unwrap();
+    let library = crate::pid::symbols::SymbolLibrary::from_path(&std::path::PathBuf::from(
+        std::env::var_os("QA194_NATIVE_PALETTE").unwrap(),
+    ))
+    .unwrap();
+    let mut app = launched(false);
+    app.pid_symbols = library.clone();
+    app.pid_shell.assets_studio.restore_custom(Some(&root));
+    let _ = app.update(AppMessage::ShortcutPressed("CTRL+N".into()));
+    send_editor(&mut app, E::TemplateDwgNoChanged("E01-A".into()));
+    send_editor(&mut app, E::TemplateDwgTitleChanged("E01 test".into()));
+    send_editor(&mut app, E::TemplateRevisionChanged("A".into()));
+    send_editor(&mut app, E::ToggleTemplateUnderlay(true));
+    send_editor(
+        &mut app,
+        E::ReferenceValue(0, reference.to_string_lossy().into_owned()),
+    );
+    send_editor(&mut app, E::ConfirmCreateFromTemplate);
+    assert!(doc(&app).layers.get("PID-REFERENCE").unwrap().flags.locked);
+    assert_eq!(doc(&app).header.insertion_units, 4);
+    let a = app.active_tab;
+    let block = app
+        .pid_symbols
+        .block_names()
+        .into_iter()
+        .find(|b| {
+            app.pid_symbols
+                .inline_mm(b)
+                .is_some_and(|p| p.angle_deg == 0 && !p.nominal.contains('/'))
+        })
+        .unwrap();
+    let nominal = app.pid_symbols.inline_mm(&block).unwrap().nominal.clone();
+    e01_pipe(&mut app, Tool::Pipe, &[[10., 30., 0.], [180., 30., 0.]]);
+    run(
+        &mut app,
+        &format!("PIDSETPROP L-1001-01 公称直径 {nominal}"),
+    );
+    e01_pipe(&mut app, Tool::Branch, &[[110., 30., 0.], [110., 85., 0.]]);
+    send_editor(&mut app, E::SelectSymbolCategory(Some("valve".into())));
+    send_editor(&mut app, E::SymbolQueryChanged("G2 0°".into()));
+    let rect = at(&drawn(&app), &format!("symbol:{block}"));
+    click(&mut app, rect.center());
+    feed(&mut app, &[[40., 30., 0.]]);
+    let t = TopologyTable::load(doc(&app));
+    assert_eq!(t.pipe_segments.len(), 3);
+    let valve = crate::pid::topology::parse_handle(&t.fittings[0].handle).unwrap();
+    let valve_tag = PidAuthor::load(doc(&app), valve).unwrap().tag;
+    e01_pipe(
+        &mut app,
+        Tool::Connector(ConnectorKind::parse("pipe_out").unwrap()),
+        &[[180., 30., 0.]],
+    );
+    let ca = TopologyTable::load(doc(&app)).connectors[0].clone();
+    let ha = crate::pid::topology::parse_handle(&ca.handle).unwrap();
+    template(&mut app, "E01-B");
+    let b = app.active_tab;
+    assert!(doc(&app).layers.get("PID-REFERENCE").is_none());
+    e01_pipe(&mut app, Tool::Pipe, &[[20., 130., 0.], [320., 130., 0.]]);
+    e01_pipe(
+        &mut app,
+        Tool::Connector(ConnectorKind::parse("pipe_in").unwrap()),
+        &[[20., 130., 0.]],
+    );
+    let hb =
+        crate::pid::topology::parse_handle(&TopologyTable::load(doc(&app)).connectors[0].handle)
+            .unwrap();
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        E::SetConnectorTarget {
+            handle: hb,
+            drawing: "E01-A".into(),
+        },
+    );
+    assert_eq!(editor::flow::peer(&app, a, ha), Some((b, hb)));
+    let _ = app.update(AppMessage::TabSwitch(a));
+    select(&mut app, valve);
+    for _ in 0..2 {
+        let path = editor::flow::trace(&app);
+        assert!(path
+            .iter()
+            .any(|s| s.tab == app.tabs[b].id && s.handle == hb));
+        let _ = app.update(AppMessage::ShortcutPressed("SHIFT+F10".into()));
+        assert!(app.pid_shell.editor.context_open);
+        send_editor(&mut app, E::TraceContext);
+        assert!(says(&app, "工艺流路追踪"));
+        let dest = app.tabs[b].id;
+        send_editor(&mut app, E::FocusTrace(dest, hb));
+        assert_eq!(app.active_tab, b);
+        send_editor(&mut app, E::ReturnFromTrace);
+        assert_eq!(app.active_tab, a);
+        assert!(app.tabs[a]
+            .scene
+            .selected_handles_in_order()
+            .contains(&valve));
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    }
+    let unchanged = TopologyTable::load(&app.tabs[b].scene.document);
+    send_editor(
+        &mut app,
+        E::FieldInput {
+            handle: valve,
+            field: "pid_props_设计压力".into(),
+            text: "1.8 MPa".into(),
+        },
+    );
+    send_editor(&mut app, E::FieldSubmit);
+    let changed = PidAuthor::load(doc(&app), valve).unwrap();
+    assert!(changed.props.contains("1.8 MPa"));
+    let _ = app.update(AppMessage::Undo);
+    assert_ne!(PidAuthor::load(doc(&app), valve).unwrap(), changed);
+    let _ = app.update(AppMessage::Redo);
+    assert_eq!(PidAuthor::load(doc(&app), valve).unwrap(), changed);
+    let old = app.tabs[a].history.undo_stack.len();
+    send_editor(&mut app, E::OpenAssetSymbols);
+    let _ = assets_studio::update(&mut app, Asset::DraftNameChanged("E01-S".into()));
+    let _ = assets_studio::update(&mut app, Asset::SaveCustomSymbol);
+    assert!(app.pid_shell.assets_studio.editor_error.is_none());
+    let _ = assets_studio::update(&mut app, Asset::GoToEditor);
+    assert_eq!(app.active_tab, a);
+    assert_eq!(app.tabs[a].history.undo_stack.len(), old);
+    assert_eq!(PidAuthor::load(doc(&app), valve).unwrap(), changed);
+    assert_eq!(TopologyTable::load(&app.tabs[b].scene.document), unchanged);
+    assert!(editor::flow::conflict(&app, a).is_none());
+    let expected = TopologyTable::load(doc(&app));
+    crate::io::save(doc(&app), &a_path).unwrap();
+    crate::io::save(&app.tabs[b].scene.document, &b_path).unwrap();
+    drop(app);
+    let mut app = launched(false);
+    app.pid_symbols = library;
+    app.pid_shell.assets_studio.restore_custom(Some(&root));
+    app.pid_shell
+        .assets_studio
+        .install_custom(&mut app.pid_symbols);
+    for path in [&b_path, &a_path] {
+        let task = app.update(AppMessage::OpenRecent(path.clone()));
+        app.drive_headless_task(task).unwrap();
+        if app.missing_fonts.is_some() {
+            let _ = app.update(AppMessage::MissingFontsDismiss);
+        }
+    }
+    let i = app.active_tab;
+    assert_eq!(TopologyTable::load(doc(&app)), expected);
+    assert_eq!(PidAuthor::load(doc(&app), valve).unwrap(), changed);
+    assert_eq!(PidAuthor::load(doc(&app), valve).unwrap().tag, valve_tag);
+    assert_eq!(std::fs::read(&reference).unwrap(), original);
+    assert!(editor::flow::peer(&app, i, ha).is_some());
+    let _ = export_modal::open_for(&mut app, export_modal::ExportScope::SingleTab(i));
+    let m = &mut app.pid_shell.export_modal;
+    m.out_dir = root.join("bundle").to_string_lossy().into_owned();
+    m.seed_path = std::env::var("E01_SEED").unwrap();
+    m.write_pid = true;
+    m.write_xml = true;
+    m.write_pdf = true;
+    m.verify_ab = true;
+    let task = app.update(AppMessage::PidShell(Message::ExportModal(
+        export_modal::Message::StartExport,
+    )));
+    app.drive_headless_task(task).unwrap();
+    let modal = &app.pid_shell.export_modal;
+    assert!(modal.error.is_none(), "{:?}", modal.error);
+    let result = modal.result.as_ref().unwrap();
+    assert!(result.failure.is_none(), "{:?}", result.failure);
+    assert_eq!(result.artifacts.len(), 5);
+}

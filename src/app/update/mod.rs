@@ -865,6 +865,79 @@ impl OpenCADStudio {
                 crate::entities::common::UnitContext::from_header(&tab.scene.document.header),
             );
         }
+        if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor) {
+            let i = self.active_tab;
+            let save = matches!(&msg,Message::Command(cmd) if matches!(cmd.trim().to_ascii_uppercase().as_str(),"QSAVE"|"SAVE"|"SAVEAS"))
+                || matches!(&msg,Message::ShortcutPressed(k) if k=="CTRL+S"||k=="CMD+S");
+            if save
+                && !self.pid_shell.editor.template_modal_open
+                && !self.pid_shell.command_palette.open
+                && !self.pid_shell.export_modal.open
+            {
+                if let Some(msg) = crate::app::pid_shell::editor::flow::conflict(self, i) {
+                    self.pid_shell.editor.edit_error = Some(msg);
+                    return Task::none();
+                }
+                self.pid_shell.editor.edit_error = None;
+            }
+            if self.pid_shell.editor.has_draft()
+                && !self.pid_shell.editor.template_modal_open
+                && !self.pid_shell.command_palette.open
+                && !self.pid_shell.export_modal.open
+                && !self.dialog_is_up()
+            {
+                if matches!(&msg, Message::CommandEscape)
+                    || matches!(&msg,Message::ShortcutPressed(k) if k=="ESCAPE")
+                {
+                    self.pid_shell.editor.cancel_draft();
+                    return Task::none();
+                }
+                if matches!(
+                    &msg,
+                    Message::DeleteSelected
+                        | Message::Undo
+                        | Message::Redo
+                        | Message::CommandBackspace
+                        | Message::CommandSpace
+                ) {
+                    return Task::none();
+                }
+            }
+        }
+        if matches!(&msg, Message::DeleteSelected)
+            && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+            && !self.pid_shell.editor.has_draft()
+            && !self.pid_shell.editor.template_modal_open
+            && !self.pid_shell.command_palette.open
+            && !self.pid_shell.export_modal.open
+            && !self.dialog_is_up()
+            && !self.read_only
+            && !self.collab.readonly
+        {
+            let i = self.active_tab;
+            if self.tabs[i].active_cmd.is_none()
+                && crate::app::pid_shell::editor::flow::standard(self, i)
+            {
+                let handles = self.tabs[i].scene.selected_handles_in_order().to_vec();
+                let table = crate::pid::topology::TopologyTable::load(&self.tabs[i].scene.document);
+                if !handles.is_empty()
+                    && handles.iter().all(|h| {
+                        !self.tabs[i].scene.is_layer_locked(*h)
+                            && (table
+                                .fittings
+                                .iter()
+                                .any(|r| crate::pid::topology::parse_handle(&r.handle) == Some(*h))
+                                || table.connector_by_handle(*h).is_some())
+                    })
+                {
+                    self.push_undo_snapshot(i, "删除管件或页间连接符");
+                    self.tabs[i].scene.erase_entities(&handles);
+                    self.tabs[i].dirty = true;
+                    self.refresh_properties();
+                    return Task::none();
+                }
+            }
+        }
         self.control_observe_user_message(&msg);
         let perf_started = crate::perf::enabled().then(Instant::now);
         let perf_label = perf_message_label(&msg);
@@ -985,7 +1058,8 @@ impl OpenCADStudio {
                     _ => {}
                 }
             } else if self.pid_shell.export_modal.open {
-                if matches!(&msg, Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE")) {
+                if matches!(&msg, Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE"))
+                {
                     return self.on_pid_shell(crate::app::pid_shell::Message::ExportModal(
                         crate::app::pid_shell::export_modal::Message::Close,
                     ));

@@ -2017,6 +2017,53 @@ pub fn sync_author_after_edit(doc: &mut Document) -> AuthorSyncReport {
     }
 }
 
+/// Split only the exported representation at a declared branch start. A crossing
+/// with no branch endpoint, or an endpoint on another line, stays disconnected.
+fn editor_spans(
+    table: &TopologyTable,
+    handle: document::Handle,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> Vec<((f64, f64), (f64, f64))> {
+    let Some(host) = table.segment_by_handle(handle) else {
+        return vec![(a, b)];
+    };
+    let Some(run) = table.pipe_runs.iter().find(|r| r.tag == host.run_tag) else {
+        return vec![(a, b)];
+    };
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length2 = dx * dx + dy * dy;
+    if length2 <= 1e-12 {
+        return vec![];
+    }
+    let mut cuts = vec![(0.0, a), (1.0, b)];
+    for sibling in table
+        .pipe_runs
+        .iter()
+        .filter(|r| r.line_tag == run.line_tag && r.tag != run.tag)
+    {
+        let Some(segment) = sibling.segments.first().and_then(|h| {
+            table
+                .pipe_segments
+                .iter()
+                .find(|s| &s.handle == h && s.run_tag == sibling.tag)
+        }) else {
+            continue;
+        };
+        if segment.start.peer.is_some() {
+            continue;
+        }
+        let [x, y] = segment.start.point;
+        let pos = ((x - a.0) * dx + (y - a.1) * dy) / length2;
+        if pos > 1e-9 && pos < 1. - 1e-9 && (x - a.0 - pos * dx).hypot(y - a.1 - pos * dy) < 1e-7 {
+            cuts.push((pos, (x, y)));
+        }
+    }
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cuts.dedup_by(|x, y| (x.0 - y.0).abs() < 1e-9);
+    cuts.windows(2).map(|v| (v[0].1, v[1].1)).collect()
+}
+
 /// Extract unified `ExportDrawing` + `DualConvertBundle` directly from `PID_AUTHOR` + `TopologyTable`
 /// and write synchronized `_Data.xml` + `_Meta.xml` + `.pid` (`M5` / `L2-7` / `L6-2`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -2092,6 +2139,8 @@ pub fn save_author_document_to_dual(
         })
         .collect();
 
+    let editor = crate::pid::graph_data::load(doc, "PID_E01_SHEET").is_some();
+    let editor_table = editor.then(|| TopologyTable::load(doc));
     for (h, blk_name, pt_opt, poly_segs) in handles_and_geom {
         let Some(auth) = PidAuthor::load(doc, h) else {
             continue;
@@ -2121,8 +2170,23 @@ pub fn save_author_document_to_dual(
                 let lbl = pmap
                     .get("_line_label")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                for (a, b) in poly_segs {
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let table = editor_table.as_ref()?;
+                        let seg = table.segment_by_handle(h)?;
+                        table
+                            .pipe_runs
+                            .iter()
+                            .find(|r| r.tag == seg.run_tag)
+                            .map(|r| r.line_tag.clone())
+                    });
+                let spans = poly_segs
+                    .into_iter()
+                    .flat_map(|(a, b)| match &editor_table {
+                        Some(table) => editor_spans(table, h, a, b),
+                        None => vec![(a, b)],
+                    });
+                for (a, b) in spans {
                     let goid = alloc.alloc_graphic_oid(None);
                     run_inputs.push(PipeRunInput {
                         start: a,
@@ -2279,7 +2343,7 @@ pub fn save_author_document_to_dual(
     )?;
 
     // Ensure lines in TopologyTable are also represented as PIDPipeline items
-    let topo = TopologyTable::load(doc);
+    let topo = editor_table.unwrap_or_else(|| TopologyTable::load(doc));
     let mut existing_pipes: BTreeSet<String> = dwg
         .items
         .iter()
@@ -2287,8 +2351,26 @@ pub fn save_author_document_to_dual(
         .filter_map(|i| i.name.clone())
         .collect();
     for pl in &topo.pipe_lines {
-        if let Some(parsed) = parse_sppid_line_number(&pl.tag) {
-            let pname = parsed.pipeline_name();
+        // The editor's assigned line number can be shorter than an imported SPPID label.
+        // Only accept the persisted, authored line with its own existing run.
+        let name = parse_sppid_line_number(&pl.tag)
+            .map(|n| n.pipeline_name())
+            .or_else(|| {
+                if !editor {
+                    return None;
+                }
+                let h = crate::pid::topology::parse_handle(&pl.handle)?;
+                let meta = PidAuthor::load(doc, h)?;
+                (meta.topology == crate::pid::topology::ROLE_PIPE_LINE
+                    && !pl.tag.trim().is_empty()
+                    && meta.tag == pl.tag
+                    && topo
+                        .pipe_runs
+                        .iter()
+                        .any(|run| run.line_tag == pl.tag && pl.runs.contains(&run.tag)))
+                .then(|| pl.tag.clone())
+            });
+        if let Some(pname) = name {
             if existing_pipes.insert(pname.clone()) {
                 let puid = pipeline_uid(&dwg.plant, &pname);
                 dwg.items.push(ExportItem {
@@ -2304,12 +2386,90 @@ pub fn save_author_document_to_dual(
 
     let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
 
+    let mut authored_title = TitleBlockInfo::default();
+    // A short editor line number is an explicit owner, not a parsed SPPID label.
+    // Attach only connectors created from this sheet's authored segments.
+    let mut authored_tees = 0usize;
+    if editor {
+        let line_uids: BTreeMap<_, _> = dwg
+            .items
+            .iter()
+            .filter(|item| item.class == "PIDPipeline")
+            .filter_map(|item| Some((item.name.clone()?, item.uid.clone())))
+            .collect();
+        let mut linked: BTreeSet<_> = dwg
+            .relations
+            .iter()
+            .filter(|r| r.def_uid == "PipingConnectors")
+            .map(|r| r.uid1.clone())
+            .collect();
+        let by_graphic: BTreeMap<_, _> = dwg
+            .items
+            .iter()
+            .filter(|item| item.class == "PIDPipingConnector")
+            .flat_map(|item| {
+                item.graphic_oids
+                    .iter()
+                    .map(move |oid| (*oid, item.uid.clone()))
+            })
+            .collect();
+        for span in &run_inputs {
+            let Some(connector) = span.graphic_oid.and_then(|oid| by_graphic.get(&oid)) else {
+                continue;
+            };
+            let Some(line) = span
+                .line_label
+                .as_ref()
+                .and_then(|name| line_uids.get(name))
+            else {
+                continue;
+            };
+            if linked.insert(connector.clone()) {
+                dwg.relations.push(crate::io::pid_publish::ExportRelation {
+                    def_uid: "PipingConnectors".into(),
+                    uid1: connector.clone(),
+                    uid2: line.clone(),
+                    order_value: None,
+                });
+            }
+        }
+        let tee_ids: BTreeSet<_> = dwg
+            .items
+            .iter()
+            .filter(|it| it.class == "PIDPipingBranchPoint")
+            .map(|it| it.uid.as_str())
+            .collect();
+        authored_tees = dwg
+            .relations
+            .iter()
+            .filter(|r| tee_ids.contains(r.uid1.as_str()) || tee_ids.contains(r.uid2.as_str()))
+            .count();
+    }
+    let port_count = if editor {
+        piping_stats
+            .endpoint_connections
+            .saturating_sub(authored_tees)
+    } else {
+        run_inputs.len() * 2
+    };
+    for (key, value) in super::recognize::title_block_fields(doc) {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "drawing_number" => authored_title.drawing_number = Some(value.to_owned()),
+            "drawing_title" => authored_title.drawing_title = Some(value.to_owned()),
+            "revision" => authored_title.revision = Some(value.to_owned()),
+            _ => {}
+        }
+    }
     let sym_total: usize = exported_by_class.values().sum();
     let mut report = ConvertSheetReport {
         drawing_name: doc_name.to_string(),
         doc_uid: doc_uid.clone(),
         plant: opts.plant.clone(),
-        title_block: TitleBlockInfo::default(),
+        title_block: authored_title,
         confidence_summary: ConfidenceSummary {
             high: sym_total,
             medium: 0,
@@ -2321,8 +2481,30 @@ pub fn save_author_document_to_dual(
         variant_resolution: VariantResolutionSummary::default(),
         piping_synthesis: piping_stats,
         pipe_network_census: PipeNetworkCensus {
+            labeled_runs: if editor {
+                topo.pipe_runs
+                    .iter()
+                    .filter(|r| !r.line_tag.trim().is_empty())
+                    .count()
+            } else {
+                0
+            },
+            unlabeled_runs: if editor {
+                topo.pipe_runs
+                    .iter()
+                    .filter(|r| r.line_tag.trim().is_empty())
+                    .count()
+            } else {
+                0
+            },
             dead_end_attribution: DeadEndAttribution {
-                snapped_to_port: run_inputs.len() * 2,
+                snapped_to_port: port_count,
+                snapped_to_tee: authored_tees,
+                open_free_end: if editor {
+                    (run_inputs.len() * 2).saturating_sub(port_count + authored_tees)
+                } else {
+                    0
+                },
                 ..Default::default()
             },
             ..Default::default()
