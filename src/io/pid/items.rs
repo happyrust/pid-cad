@@ -1,7 +1,7 @@
 // The plant items a drawing states for its own graphics: what each placed symbol stands for, read off the file with nothing published beside it.
 
 use pid_parse::publish::pid_load::{
-    load_publish_from_pid, PidLoadError, PidPublishItem, PidPublishRepresentation,
+    load_publish_from_reader, PidLoadError, PidPublishItem, PidPublishRepresentation,
 };
 
 use super::*;
@@ -12,7 +12,7 @@ use super::*;
 /// SmartPlant keeps a symbol's type and tag in its database, not on the
 /// graphic, and the drawing file carries a copy of the item behind each
 /// graphic: one `P&IDAttributes` row an item, and the graphic that draws
-/// it. `pid-parse` reads that copy (`load_publish_from_pid`, the reader the
+/// it. `pid-parse` reads that copy (`load_publish_from_reader`, the reader the
 /// backup panel's item tree uses). Measured on the 53 sheets of the plant
 /// test data with pid-parse `96ee00c`, it named the same item as the
 /// database for every placement the database has one for -- 9,218 of 9,225
@@ -72,13 +72,23 @@ impl SheetItems {
     /// that will not open a second time -- is still a drawing: it imports
     /// with no item on any symbol, and the log says why.
     pub(super) fn read(path: &Path) -> Self {
-        match load_publish_from_pid(path) {
+        // Read once so a concurrent replacement cannot join one drawing's
+        // representations to the next version's attribute stream.
+        let Ok(bytes) = std::fs::read(path) else {
+            log::info!("{}: cannot read plant items", path.display());
+            return Self::default();
+        };
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        match load_publish_from_reader(std::io::Cursor::new(&bytes), name) {
             Ok(drawing) => {
                 let mut items = Self::of(&drawing.items, &drawing.representations);
                 // The native publish reader builds names from smart labels.
                 // A generated drawing can also state ItemTag on its own symbol row.
                 if !items.by_graphic.is_empty() {
-                    if let Ok(pkg) = pid_parse::PidPackage::from_path(path) {
+                    if let Ok(pkg) = pid_parse::PidPackage::from_bytes(&bytes) {
                         if let Some(stream) = pkg.get_stream("/Unclustered Dynamic Attributes") {
                             items.fill_stated_tags(
                                 &drawing.drawing_uid,
@@ -114,12 +124,22 @@ impl SheetItems {
             attribute_rows::decode_attribute_row,
             sheet_records::{parse_live_psm_header, SheetChain},
         };
-        let expected: HashMap<_, _> = representations
-            .iter()
-            .map(|r| (r.graphic_oid, r.uid.as_str()))
-            .collect();
+        let mut expected = HashMap::new();
+        for r in representations {
+            expected
+                .entry(r.graphic_oid)
+                .and_modify(|uid| *uid = None)
+                .or_insert(Some(r.uid.as_str()));
+        }
         let mut tags: HashMap<u32, Option<String>> = HashMap::new();
-        for at in SheetChain::walk(bytes).starts {
+        let chain = SheetChain::walk(bytes);
+        if chain.end != chain.len
+            || chain.stop.is_some()
+            || chain.magic != Some(pid_parse::parsers::sheet_records::SHEET_STREAM_MAGIC)
+        {
+            return;
+        }
+        for at in chain.starts {
             let Some(header) = parse_live_psm_header(bytes, at) else {
                 continue;
             };
@@ -145,7 +165,11 @@ impl SheetItems {
             };
             let trusted = row.text("DrawingNo") == Some(drawing)
                 && row.text("ModelID") == Some(item.uid.as_str())
-                && row.text("DrawingID") == expected.get(&row.described).copied()
+                && expected
+                    .get(&row.described)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|uid| !uid.is_empty() && row.text("DrawingID") == Some(uid))
                 && row.text("ModelItemType") == Some(item.item_type.as_str());
             let tag = row
                 .text("ItemTag")
@@ -247,6 +271,77 @@ mod tests {
             item_uid: item_uid.map(str::to_string),
             graphic_oid,
         }
+    }
+
+    #[test]
+    fn fallback_tag_requires_one_complete_matching_identity() {
+        use crate::io::pid_write::encode_freeform_attr_row_record;
+        let row = |oid, doc: &str, model: &str, rep: &str, kind: &str| {
+            encode_freeform_attr_row_record(
+                oid,
+                25,
+                "P&IDAttributes",
+                &[
+                    ("DrawingNo", doc),
+                    ("ModelID", model),
+                    ("DrawingID", rep),
+                    ("ModelItemType", kind),
+                    ("DrawingItemType", "Symbol"),
+                    ("ItemTag", "BV-17"),
+                ],
+            )
+            .unwrap()
+        };
+        let valid = row(91, "D", "M", "R", "PipingComp");
+        let reps = [drawn_by("R", Some("M"), 25)];
+        let read = |records: &[Vec<u8>], rs: &[PidPublishRepresentation], extra: bool| {
+            let mut data = vec![0; 8];
+            data[..4].copy_from_slice(
+                &pid_parse::parsers::sheet_records::SHEET_STREAM_MAGIC.to_le_bytes(),
+            );
+            data[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+            for record in records {
+                data.extend(record)
+            }
+            if extra {
+                data.push(15)
+            }
+            let mut items = SheetItems::of(
+                &[item("M", "PipingComp", Some("PIDPipingComponent"), vec![])],
+                rs,
+            );
+            items.fill_stated_tags("D", rs, &data);
+            items.item_of(25).unwrap().name.clone()
+        };
+        assert_eq!(
+            read(std::slice::from_ref(&valid), &reps, false).as_deref(),
+            Some("BV-17")
+        );
+        for incorrect in [
+            row(91, "X", "M", "R", "PipingComp"),
+            row(91, "D", "X", "R", "PipingComp"),
+            row(91, "D", "M", "X", "PipingComp"),
+            row(91, "D", "M", "R", "Equipment"),
+        ] {
+            assert_eq!(read(&[incorrect], &reps, false), None)
+        }
+        assert_eq!(
+            read(
+                &[valid.clone(), row(92, "D", "M", "R", "PipingComp")],
+                &reps,
+                false
+            ),
+            None
+        );
+        assert_eq!(read(std::slice::from_ref(&valid), &reps, true), None);
+        assert_eq!(
+            read(
+                &[valid],
+                &[drawn_by("R", Some("M"), 25), drawn_by("S", Some("M"), 25)],
+                false
+            ),
+            None
+        );
     }
 
     /// A graphic is joined to the item its representation names: the item's
