@@ -135,3 +135,49 @@ def test_empty_report_cannot_hide_conflicts(tmp_path):
     with pytest.raises(SystemExit) as exc:
         main(args)
     assert exc.value.code == 2 and not Path(args[-1]).exists()
+
+
+def test_borrowed_bubbles_keep_their_own_text_and_remain_blocked():
+    rows = sample()
+    hits = rows[0]["groups"][0]["hits"]
+    for i, item in enumerate(hits):
+        item["labels"] = []
+        item["borrowed"] = [{"circle": 20 + i, "labels": [40 + 2 * i, 41 + 2 * i]}]
+    report = evaluate(rows)
+    assert report["groups"][0]["evidence"] == "borrowed_sources"
+    assert report["summary"]["blocked"] == 1
+    assert report["counts"]["S01.dwg"] == 2
+    assert report["groups"][0]["status"] == "review"
+    assert all(not h["labels"] for h in hits)
+    hits[1]["borrowed"][0]["labels"] = [40, 41]
+    assert evaluate(rows)["groups"][0]["evidence"] == "shared_bubble"
+    hits[1]["borrowed"][0]["labels"] = [42, 43]
+    hits[1]["borrowed"][0]["circle"] = 20
+    assert evaluate(rows)["groups"][0]["evidence"] == "shared_bubble"
+
+
+@pytest.mark.parametrize("source", [
+    {"circle": 0, "labels": [5, 6]},
+    {"circle": 3, "labels": [5, 5]},
+    {"circle": True, "labels": [6]},
+    {"circle": 3, "labels": [3]},
+    {"circle": 3, "labels": "bad"},
+])
+def test_invalid_borrowed_handles_cannot_establish_identity(source):
+    rows = sample()
+    rows[0]["groups"][0]["hits"][0]["borrowed"] = [source]
+    with pytest.raises(ValueError):
+        evaluate(rows)
+
+
+def test_missing_or_competing_bubble_sources_need_review():
+    rows = sample()
+    hit = rows[0]["groups"][0]["hits"][0]
+    hit["labels"] = []
+    hit["borrowed"] = [{"circle": 11, "labels": []}]
+    assert evaluate(rows)["groups"][0]["evidence"] == "incomplete"
+    hit["borrowed"] = [{"circle": 11, "labels": [21, 22]},
+                       {"circle": 12, "labels": [23, 24]}]
+    assert evaluate(rows)["groups"][0]["evidence"] == "ambiguous_bubble"
+    hit["borrowed"] = [{"circle": 11, "labels": [21, 22, 23]}]
+    assert evaluate(rows)["groups"][0]["evidence"] == "ambiguous_bubble"

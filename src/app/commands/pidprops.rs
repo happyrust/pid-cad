@@ -280,8 +280,14 @@ impl OpenCADStudio {
         let name = key.as_deref().unwrap_or(super::pidverify::TAG_NAME);
         self.pid_verify_highlight_filled(i, &edited, name, value);
         self.refresh_pid_tags(i, &edited);
-        let synced_texts =
-            crate::io::pid_convert::sync_paired_canvas_tag_texts(&mut self.tabs[i].scene.document);
+        let synced_texts = if key.is_none() {
+            crate::io::pid_convert::promote::sync_edited_canvas_tags(
+                &mut self.tabs[i].scene.document,
+                &edited,
+            )
+        } else {
+            Vec::new()
+        };
         if !synced_texts.is_empty() {
             let text_changes: Vec<_> = synced_texts
                 .into_iter()
@@ -621,11 +627,13 @@ impl OpenCADStudio {
             }
             "DEDUP" => {
                 self.push_undo_snapshot(i, "PIDREVIEW_DEDUP");
-                let renamed = crate::io::pid_convert::deduplicate_author_tags(
+                let owners = crate::io::pid_convert::promote::deduplicate_tag_owners(
                     &mut self.tabs[i].scene.document,
                 );
-                let synced_texts = crate::io::pid_convert::sync_paired_canvas_tag_texts(
+                let renamed = owners.len();
+                let synced_texts = crate::io::pid_convert::promote::sync_edited_canvas_tags(
                     &mut self.tabs[i].scene.document,
+                    &owners,
                 );
                 if renamed > 0 || !synced_texts.is_empty() {
                     let changes: Vec<_> = self.tabs[i]

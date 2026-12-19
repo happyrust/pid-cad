@@ -26,6 +26,24 @@ def load(path):
 
 
 def evidence(hits):
+    borrowed_sets = []
+    ambiguous = False
+    incomplete = False
+    for item in hits:
+        sources = item.get("borrowed", [])
+        require(isinstance(sources, list), "invalid bubble list")
+        ids = set()
+        for source in sources:
+            require(isinstance(source, dict), "invalid bubble source")
+            circle, text = source["circle"], source["labels"]
+            require(type(circle) is int and circle > 0 and isinstance(text, list) and
+                    all(type(h) is int and h > 0 for h in text) and
+                    len(set(text)) == len(text) and circle not in text, "invalid bubble handles")
+            ids.update([circle, *text])
+            incomplete |= not text
+            ambiguous |= len(text) != 2
+        ambiguous |= len(sources) > 1
+        borrowed_sets.append(ids)
     owners, labels, handles = [], [], []
     for obj in hits:
         xy = obj["at"]
@@ -39,7 +57,8 @@ def evidence(hits):
         handles.append(handle)
         owners.append(set(members) | ({handle} if handle else set()))
         labels.append(set(text))
-    if any(not x for x in owners + labels):
+    if (incomplete or any(not x for x in owners) or
+            any(not own and not bubble for own, bubble in zip(labels, borrowed_sets))):
         return "incomplete"
     primary = [h for h in handles if h is not None]
     if len(primary) > len(set(primary)):
@@ -50,6 +69,13 @@ def evidence(hits):
             if not seen.isdisjoint(group):
                 return reason
             seen.update(group)
+    if any(borrowed_sets):
+        for i, ids in enumerate(borrowed_sets):
+            if any(ids & other for other in borrowed_sets[:i]):
+                return "shared_bubble"
+            if any(ids & own for own in owners + labels):
+                return "overlap"
+        return "ambiguous_bubble" if ambiguous else "borrowed_sources"
     return "distinct_sources"
 
 

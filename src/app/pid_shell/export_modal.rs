@@ -273,9 +273,13 @@ impl ReviewSnapshot {
             source == Some(None) || crate::io::pid_convert::promote::is_reviewed(&t.scene.document);
         let use_memory = !matches!(source, Some(Some(_)));
         let doc = use_memory.then(|| Arc::new(t.scene.document.clone()));
-        let mut error = gate_save(&t.scene.document)
-            .err()
-            .map(|e| format!("位号重号 · {e}"));
+        let mut error = gate_save(&t.scene.document).err().map(|e| {
+            if e.code() == "TAG_TEXT_UNRESOLVED" {
+                e.to_string()
+            } else {
+                format!("位号重号 · {e}")
+            }
+        });
         #[cfg(not(target_arch = "wasm32"))]
         if let (Some(path), Some(saved)) = (&t.current_path, &t.disk_fingerprint) {
             if crate::io::edit_lock::FileFingerprint::capture(path)
@@ -431,7 +435,12 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
             } else {
                 doc.model_space_entities().count()
             };
-            let duplicate_detail = if has_dup {
+            let duplicate_detail = if let Some(error) = gate_err
+                .as_ref()
+                .filter(|e| e.code() == "TAG_TEXT_UNRESOLVED")
+            {
+                error.to_string()
+            } else if has_dup {
                 let list = if dup_tags.is_empty() {
                     gate_err
                         .as_ref()
@@ -605,6 +614,9 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
     let write_xml = modal.write_xml;
     let verify_ab = modal.write_pid && modal.verify_ab;
     let opts = ConvertOptions {
+        sym_library_dir: std::env::var("OCS_PID_SYM_DIR")
+            .ok()
+            .filter(|path| !path.trim().is_empty()),
         seed_pid_path: modal.write_pid.then(|| modal.seed_path.trim().to_owned()),
         external_props_path: (!bc.external_props_path.trim().is_empty())
             .then(|| bc.external_props_path.trim().to_owned()),
