@@ -876,6 +876,165 @@ fn retain_straight_labels(runs: &[ChainedRun], labels: &mut [Option<String>], up
     }
 }
 
+fn carry_valve_labels(
+    runs: &[ChainedRun],
+    valves: &[(super::promote::ownership::Faces, String)],
+    labels: &[PipeLabelHit],
+    names: &mut [Option<String>],
+    upm: f64,
+    snap: f64,
+) {
+    let mut proposals = BTreeMap::<usize, BTreeSet<String>>::new();
+    for (faces, size) in valves {
+        let mut ends = [Vec::new(), Vec::new()];
+        for (i, run) in runs.iter().enumerate() {
+            if run.points.len() < 2 {
+                continue;
+            }
+            let last = run.points.len() - 1;
+            for (side, contacts) in ends.iter_mut().enumerate() {
+                for (near, far) in [(0, 1), (last, last - 1)] {
+                    if faces.meets(side, run.points[near], run.points[far], snap) {
+                        contacts.push(i);
+                    }
+                }
+            }
+        }
+        let ([a], [b]) = (ends[0].as_slice(), ends[1].as_slice()) else {
+            continue;
+        };
+        if a == b || runs[*a].layer != runs[*b].layer {
+            continue;
+        }
+        for (&from, &to) in [(a, b), (b, a)] {
+            let Some(tag) = names[from].as_ref() else {
+                continue;
+            };
+            let points = &runs[to].points;
+            if names[to].is_some()
+                || points.len() != 2
+                || labels
+                    .iter()
+                    .any(|lb| point_to_segment_dist(lb.at, points[0], points[1]) <= 18.0 * upm)
+            {
+                continue;
+            }
+            if let Some(line) = parse_sppid_line_number(tag) {
+                if nominally_equal(size, &line.nominal_diameter_attr) {
+                    proposals.entry(to).or_default().insert(tag.clone());
+                }
+            }
+        }
+    }
+    for (index, choices) in proposals {
+        if choices.len() == 1 {
+            names[index] = choices.into_iter().next();
+        }
+    }
+}
+
+pub(super) fn nominally_equal(a: &str, b: &str) -> bool {
+    fn value(raw: &str) -> Option<u32> {
+        let s = raw.trim();
+        if let Some(mm) = s.strip_suffix(" mm") {
+            return mm.trim().parse().ok();
+        }
+        let n = s.strip_suffix(" in")?.trim();
+        Some(match n {
+            "1/2" | "0.5" => 15,
+            "3/4" | "0.75" => 20,
+            "1" => 25,
+            "1 1/4" | "1.25" => 32,
+            "1 1/2" | "1.5" => 40,
+            "2" => 50,
+            "2 1/2" | "2.5" => 65,
+            "3" => 80,
+            "4" => 100,
+            "5" => 125,
+            "6" => 150,
+            "8" => 200,
+            "10" => 250,
+            "12" => 300,
+            "14" => 350,
+            "16" => 400,
+            "18" => 450,
+            "20" => 500,
+            "22" => 550,
+            "24" => 600,
+            _ => return None,
+        })
+    }
+    value(a).is_some_and(|v| v > 0 && value(b) == Some(v))
+}
+
+#[cfg(test)]
+mod valve_label_tests {
+    use super::*;
+    use document::entities::Line;
+    use document::types::Vector3;
+
+    #[test]
+    fn inline_label_needs_matching_size_unique_ends_and_no_competing_label() {
+        let mut doc = document::Document::new();
+        let members = [
+            ((0., -1.), (0., 1.)),
+            ((4., -1.), (4., 1.)),
+            ((0., 1.), (4., -1.)),
+            ((0., -1.), (4., 1.)),
+        ]
+        .map(|(a, b)| {
+            doc.add_entity(document::EntityType::Line(Line::from_points(
+                Vector3::new(a.0, a.1, 0.),
+                Vector3::new(b.0, b.1, 0.),
+            )))
+            .unwrap()
+        });
+        let faces = super::super::promote::ownership::Faces::from_members(
+            &doc,
+            members.into_iter(),
+            (0., -1., 4., 1.),
+        )
+        .unwrap();
+        let tag = "100-PG-02011-B9-";
+        let run = |x, y| ChainedRun {
+            points: vec![(x, 0.), (y, 0.)],
+            layer: "11".into(),
+            entities: vec![Some(1)],
+        };
+        for reverse in [true, false] {
+            for mode in 0..7 {
+                let mut runs = vec![run(-45., 0.), run(4., 20.)];
+                let mut tags = vec![Some(tag.to_owned()), None];
+                let mut labels = vec![];
+                let mut size = "4 in";
+                match mode {
+                    1 => size = "6 in",
+                    2 => runs[1].layer = "other".into(),
+                    3 => {
+                        runs.push(run(4., 50.));
+                        tags.push(None);
+                    }
+                    4 => labels.push(PipeLabelHit {
+                        raw_text: "150-W-02101-B7-".into(),
+                        at: (14., 2.),
+                        layer: "11".into(),
+                    }),
+                    5 => runs[1].points[1] = (4., 12.),
+                    6 => size = "unknown",
+                    _ => (),
+                }
+                if reverse {
+                    for row in &mut runs {
+                        row.points.reverse();
+                    }
+                }
+                carry_valve_labels(&runs, &[(faces, size.into())], &labels, &mut tags, 1., 1.8);
+                assert_eq!(tags[1].as_deref(), (mode == 0).then_some(tag));
+            }
+        }
+    }
+}
+
 struct PlacedSymbolRef {
     sym_idx: usize,
     graphic_oid: u32,
@@ -1025,12 +1184,22 @@ fn build_core_conversion(
         *exported_by_class
             .entry(sym.sppid_class.clone())
             .or_default() += 1;
-        all_ports.extend(sym.ports.iter().copied());
+        let mut ports = sym.ports.clone();
+        if super::recognize::legacy_headers::valve_model(sym).is_some() && ports.len() == 5 {
+            let (x0, y0, x1, y1) = sym.bbox;
+            // Match the negative and positive axial faces used during promotion.
+            ports = if y1 - y0 > x1 - x0 {
+                vec![((x0 + x1) / 2., y0), ((x0 + x1) / 2., y1)]
+            } else {
+                vec![(x0, (y0 + y1) / 2.), (x1, (y0 + y1) / 2.)]
+            };
+        }
+        all_ports.extend(ports.iter().copied());
         endpoints.push(SymbolEndpointRef {
             symbol_uid: uid,
             sppid_class: sym.sppid_class.clone(),
             bbox: sym.bbox,
-            ports: sym.ports.clone(),
+            ports,
         });
         placed_symbols.push(PlacedSymbolRef {
             sym_idx: idx,
@@ -1067,6 +1236,31 @@ fn build_core_conversion(
         .collect();
 
     retain_straight_labels(&chained, &mut run_labels, upm);
+    let valves: Vec<_> = rec
+        .symbols
+        .iter()
+        .filter_map(|sym| {
+            super::recognize::legacy_headers::valve_model(sym)?;
+            let size = sym.nominal_diameter.as_ref()?;
+            let faces = super::promote::ownership::Faces::from_members(
+                doc,
+                sym.member_handles
+                    .iter()
+                    .copied()
+                    .map(document::Handle::new),
+                sym.bbox,
+            )?;
+            Some((faces, size.clone()))
+        })
+        .collect();
+    carry_valve_labels(
+        &chained,
+        &valves,
+        &rec.pipe_labels,
+        &mut run_labels,
+        upm,
+        opts.snap_tol_mm * upm,
+    );
     // Propagate unambiguous line label across shared junctions on the same layer (`L3-3`).
     let junc_tol = opts.snap_tol_mm * upm;
     for _pass in 0..2 {

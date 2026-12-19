@@ -518,7 +518,7 @@ fn refresh_duplicate_tag_statuses(doc: &mut Document) -> usize {
 }
 
 #[path = "promote_ownership.rs"]
-mod ownership;
+pub(super) mod ownership;
 
 /// Idempotently promote DWG/DXF recognition results on `doc` into `PID_AUTHOR` + `TopologyTable` (`M1..M3`).
 pub fn promote_sheet_to_author(
@@ -694,13 +694,12 @@ pub fn promote_sheet_to_author(
                 .or_insert_with(|| serde_json::Value::String(nd.clone()));
         }
         let model = super::recognize::legacy_headers::valve_model(sym);
-        let faces = model.and_then(|_| {
-            ownership::Faces::from_members(
-                doc,
-                sym.member_handles.iter().copied().map(Handle::new),
-                sym.bbox,
-            )
-        });
+        let members = sym.member_handles.iter().copied().map(Handle::new);
+        let faces = if ownership::is_control_valve(&sym.sppid_class, &pmap) {
+            ownership::Faces::control_valve(doc, members, sym.bbox)
+        } else {
+            model.and_then(|_| ownership::Faces::from_members(doc, members, sym.bbox))
+        };
         pmap.remove("_valve_model");
         if let Some(name) = model {
             pmap.insert("_valve_model".into(), serde_json::json!(name));
@@ -746,6 +745,7 @@ pub fn promote_sheet_to_author(
 
         promoted_syms.push(PromotedSym {
             handle,
+            nominal_diameter: sym.nominal_diameter.clone(),
             sppid_class: sym.sppid_class.clone(),
             source_block: sym.source_block.clone(),
             tag: if author.tag.is_empty() {
@@ -2058,7 +2058,6 @@ pub fn save_author_document_to_dual(
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
     let mut loose = LooseCensus::default();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
-    let mut seg_draws = Vec::new();
     // 每一段管线记在原图哪个实体名下，和 `seg_draws` 一一对应（一段就是一条只有一段的管线）
     let mut seg_entities: Vec<Vec<Option<u64>>> = Vec::new();
 
@@ -2101,7 +2100,6 @@ pub fn save_author_document_to_dual(
                             line_label: lbl_opt,
                             graphic_oid: Some(goid),
                         });
-                        seg_draws.push((goid, (ax, ay), (bx, by)));
                         seg_entities.push(vec![Some(h.value())]);
                     }
                 }
@@ -2118,7 +2116,6 @@ pub fn save_author_document_to_dual(
                         line_label: lbl.clone(),
                         graphic_oid: Some(goid),
                     });
-                    seg_draws.push((goid, a, b));
                     seg_entities.push(vec![Some(h.value())]);
                 }
             }
@@ -2274,7 +2271,7 @@ pub fn save_author_document_to_dual(
     // Preserve the same junction tolerance as direct export. A widened radius
     // can collect both ends of a short branch into one apparent crossing.
     let snap_tol = opts.snap_tol_mm * upm;
-    let bindings = ownership::export_bindings(
+    let mut bindings = ownership::export_bindings(
         doc,
         &topo,
         &mut run_inputs,
@@ -2283,6 +2280,11 @@ pub fn save_author_document_to_dual(
         &mut endpoints,
         snap_tol,
     );
+    ownership::rejoin_straight_runs(&mut run_inputs, &mut seg_entities, &mut bindings);
+    let seg_draws: Vec<_> = run_inputs
+        .iter()
+        .filter_map(|r| r.graphic_oid.map(|o| (o, r.start, r.end)))
+        .collect();
     let mut piping_stats = crate::io::pid_publish::relations::synthesize_bound_network(
         &mut dwg,
         &mut alloc,

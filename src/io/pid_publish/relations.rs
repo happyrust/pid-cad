@@ -603,8 +603,14 @@ pub(crate) fn synthesize_bound_network(
                 if let Some(existing) = created_ports.get(&(*symbol_idx, *port_idx)) {
                     return Ok(existing.clone());
                 }
-                let pnum = if bindings.is_some() && endpoints[*symbol_idx].ports.is_empty() {
-                    // Persisted port names have stable ordinals even on reversed segments.
+                let ep = &endpoints[*symbol_idx];
+                let pnum = if (bindings.is_some() && ep.ports.is_empty())
+                    || (ep.ports.len() == 2
+                        && matches!(
+                            ep.sppid_class.as_str(),
+                            "PIDPipingComponent" | "PIDInlineInstrument"
+                        )) {
+                    // A single linked face keeps its original ordinal as well.
                     (*port_idx + 1) as u32
                 } else {
                     let slot = next_port_num.entry(*symbol_idx).or_insert(1);
@@ -828,6 +834,22 @@ mod tests {
             .relations
             .iter()
             .any(|r| r.def_uid == "PipingEnd2Conn" && r.uid1 == "B"));
+    }
+
+    #[test]
+    fn ordered_faces_not_encounter_order_determine_port_names() {
+        let mut valve = candidate("PIDPipingComponent", &"C".repeat(32), 0., 0.);
+        valve.ports = vec![(-2., 0.), (2., 0.)];
+        let mut alloc = UidAllocator::new("P01", "ORDER");
+        let mut drawing = ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "ORDER");
+        let pipe = run((20., 0.), (2., 0.));
+        synthesize_piping_network(&mut drawing, &mut alloc, &[valve], &[pipe], 1.).unwrap();
+        let port = drawing
+            .items
+            .iter()
+            .find(|item| item.class == "PIDPipingPort")
+            .unwrap();
+        assert_eq!(port.name.as_deref(), Some("2"));
     }
 
     #[test]
