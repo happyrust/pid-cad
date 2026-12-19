@@ -97,6 +97,22 @@ def _fixture_runner(monkeypatch, case):
                 rows.insert(0, {"file": "A.pid", "published": False})
             if case == "wrong-name":
                 rows[0]["file"] = "B.pid"
+        if stage == "publish" and case in ("ok", "wrong-evidence", "wrong-log", "evidence-no-log"):
+            import hashlib
+            def sha(f):
+                return hashlib.sha256(f.read_bytes()).hexdigest()
+            log = out / "spf-publish.log"
+            log.write_bytes(b"test fixture exercising evidence binding")
+            receipt = {"source":"SPPID_SPF","run_id":"test-only", "log_sha256":sha(log),
+                       "pids":{f.name:sha(f) for f in src.glob("*.pid")},
+                       "outputs":{f.name:sha(f) for f in out.glob("*.xml")}}
+            if case == "wrong-evidence":
+                receipt["outputs"]["A_Meta.xml"] = "0"*64
+            if case == "wrong-log":
+                log.write_bytes(b"other log")
+            if case == "evidence-no-log":
+                log.unlink()
+            (out/"spf-evidence.json").write_text(json.dumps(receipt))
         payload = {"mode": mode, "files": rows}
         if case == "no-mode":
             del payload["mode"]
@@ -121,6 +137,7 @@ def _run(bundle, **kwargs):
 
 
 @pytest.mark.parametrize("case", [
+    "wrong-evidence", "wrong-log", "evidence-no-log",
     "dry", "mixed", "unknown", "no-mode", "duplicate", "no-publish-receipt", "fail-open",
     "unpublished", "numeric", "wrong-name", "extra-row", "bad-row", "wrong-meta-uid",
     "wrong-docname", "wrong-meta-file", "wrong-version", "wrong-plant", "wrong-project",

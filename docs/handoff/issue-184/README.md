@@ -24,3 +24,7 @@ python -B -m pytest -p no:cacheprovider scripts/sppid/test_owner_baseline.py --b
 - 直接映射按 MapClassToClass、MapClassMapProperties、MapPropertyToProperty 查找类和同名属性，不能证明发布时使用了该映射或命中了对应接口。没有直接路径的字段要再核插件派生、继承、层级或标识生成规则。带 @ 的值与本地变体表比对。数字和单位后缀按原文统计，不做单位换算。
 - 对照脚本只用两边同时唯一的类别和非空名称选取候选。排除图签、表示、连接点、工艺点及关系的名称配对。UID 和名称不计入属性差异；空值、缺失、多值分别处理。返回 0 表示已生成诊断，差异见 shape.csv、attributes.csv 和 details.private.csv。相同名称不自动等于同一工程对象。不得把手绘图和自主建模图的差异归因于发布插件。
 - 真正的发布对账要求在受管测试工程内登记同一自主候选，冻结备份和图纸身份，业主按批准流程还原与发布。核对实际生效配置、期间是否编辑或重存、Data 与 Meta 的身份和版本、关系引用及属性差异。原版受管试开、发布一致性及外部回执分开留证，见 #185、#189–192。
+
+## 业主专用候选
+
+双仓构建、原厂 Schema 校验、双文件严格对账、增量核对和现场发布证据见[候选复验说明](owner-candidate.md)。

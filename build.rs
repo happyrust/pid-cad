@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=OCS_SPF_PAIRED_BUILD");
+    if std::env::var("OCS_SPF_PAIRED_BUILD").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=spf_owner_candidate");
+    }
     let version = std::env::var("CARGO_PKG_VERSION").expect("Cargo package version");
     let parts: Vec<&str> = version.split('.').collect();
     let app_version = if parts.len() == 3 && parts[0].len() == 4 && parts[0].starts_with("20") {

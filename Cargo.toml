@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "autopid"
 path = "src/main.rs"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(spf_owner_candidate)"] }
+
 [workspace]
 exclude = ["vendor"]
 members = [

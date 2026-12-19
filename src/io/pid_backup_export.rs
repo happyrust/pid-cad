@@ -58,6 +58,8 @@ pub struct ExportRequest {
     /// A folder of `<drawing>_Data.xml` files to compare what is written
     /// with; `None` to compare with nothing.
     pub reference_dir: Option<PathBuf>,
+    /// Only an explicit command request enables a verified owner candidate.
+    pub owner_profile: Option<PathBuf>,
 }
 
 /// A drawing the index has something to say of.
@@ -341,6 +343,23 @@ pub fn in_the_restore(out_dir: &Path, restored: &Path) -> Option<String> {
 pub fn export(request: &ExportRequest) -> Result<ExportOutcome, ExportError> {
     export_with(request, |request, out_dir| {
         let reference = request.reference_dir.as_deref();
+        if let Some(config) = &request.owner_profile {
+            #[cfg(spf_owner_candidate)]
+            return pid_parse::publish::backup_package::publish_with_profile(
+                &request.package_dir,
+                out_dir,
+                &request.plant,
+                reference,
+                Some(config),
+            );
+            #[cfg(not(spf_owner_candidate))]
+            {
+                let _ = config;
+                return Err(BackupPublishError::Usage(
+                    "OwnerProfile requires a paired pid-parse candidate build".to_owned(),
+                ));
+            }
+        }
         publish_backup_package(&request.package_dir, out_dir, &request.plant, reference)
     })
 }
@@ -757,6 +776,7 @@ mod tests {
             out_dir: root.join("out"),
             plant: DEFAULT_PLANT.to_string(),
             reference_dir: None,
+            owner_profile: None,
         }
     }
 

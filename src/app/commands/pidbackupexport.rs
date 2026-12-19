@@ -2,7 +2,7 @@
 //! (`io::pid_backup_export`, SPEC-sppid-export §5.2).
 //!
 //! ```text
-//! PIDBACKUPEXPORT [Plant=<name>] [Ref=<folder>] <folder>
+//! PIDBACKUPEXPORT [Plant=<name>] [Ref=<folder>] [OwnerProfile=<file>] <folder>
 //!                        publish every drawing of the package PIDBACKUPOPEN
 //!                        holds into <folder>, with the plant name <name>
 //!                        (P01 when none is given), and compare what is
@@ -131,6 +131,7 @@ impl BackupExport {
 struct Asked<'a> {
     plant: Option<&'a str>,
     reference: Option<&'a str>,
+    owner_profile: Option<&'a str>,
     folder: &'a str,
 }
 
@@ -146,9 +147,11 @@ fn asked(rest: &str) -> Result<Asked<'_>, String> {
             (&mut asked.plant, "a plant name")
         } else if key.eq_ignore_ascii_case("Ref") {
             (&mut asked.reference, "a folder")
+        } else if key.eq_ignore_ascii_case("OwnerProfile") {
+            (&mut asked.owner_profile, "a profile path")
         } else {
             return Err(format!(
-                "{key}= is no option: the options are Plant= and Ref="
+                "{key}= is no option: the options are Plant=, Ref= and OwnerProfile="
             ));
         };
         if given.is_some() {
@@ -176,7 +179,9 @@ fn option(rest: &str) -> Result<Option<(&str, &str, &str)>, String> {
     if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphabetic()) {
         return Ok(None);
     }
-    let known = key.eq_ignore_ascii_case("Plant") || key.eq_ignore_ascii_case("Ref");
+    let known = key.eq_ignore_ascii_case("Plant")
+        || key.eq_ignore_ascii_case("Ref")
+        || key.eq_ignore_ascii_case("OwnerProfile");
     let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
     let Some(quote) = quote else {
         let (value, tail) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
@@ -207,6 +212,7 @@ fn request_for(
         out_dir: in_full(out_dir),
         plant: plant.to_string(),
         reference_dir: reference_dir.map(in_full),
+        owner_profile: None,
     }
 }
 
@@ -307,11 +313,22 @@ impl OpenCADStudio {
             .plant
             .unwrap_or(pid_backup_export::DEFAULT_PLANT)
             .to_string();
-        self.start_pid_backup_export_ui(
+        let mut request = self.check_pid_backup_export_ui(
             PathBuf::from(asked.folder),
-            plant,
+            &plant,
             asked.reference.map(PathBuf::from),
-        )
+        )?;
+        if let Some(path) = asked.owner_profile {
+            let index = self
+                .pid_backup_browser
+                .index()
+                .ok_or(ExportError::NoPackage)?;
+            request.owner_profile = Some(super::pidbackuppdf::resolve_folder_for(
+                index,
+                PathBuf::from(path),
+            ));
+        }
+        self.dispatch_backup_export(request)
     }
 
     /// The bare verb: for how long the export that runs has run, what the
@@ -408,6 +425,17 @@ impl OpenCADStudio {
         reference_dir: Option<PathBuf>,
     ) -> Result<Task<Message>, ExportError> {
         let request = self.check_pid_backup_export_ui(out_dir, &plant, reference_dir)?;
+        self.dispatch_backup_export(request)
+    }
+
+    fn dispatch_backup_export(
+        &mut self,
+        request: ExportRequest,
+    ) -> Result<Task<Message>, ExportError> {
+        if request.owner_profile.is_some() {
+            self.command_line
+                .push_output("SPF owner candidate / historical comparison only");
+        }
         self.command_line.push_output(&starting(&request));
         self.pid_backup_export.running = Some(Running {
             request: request.clone(),
@@ -959,6 +987,16 @@ mod tests {
     }
 
     #[test]
+    fn owner_profile_is_explicit_and_rejects_repetition() {
+        let opts = asked(r#"Plant=P01 OwnerProfile="a b/config.json" Ref=check output"#).unwrap();
+        assert_eq!(opts.owner_profile, Some("a b/config.json"));
+        assert_eq!(opts.folder, "output");
+        assert!(asked("OwnerProfile=one OwnerProfile=two out").is_err());
+        assert!(asked("OwnerProfile= out").is_err());
+        assert!(asked("out").unwrap().owner_profile.is_none());
+    }
+
+    #[test]
     fn the_options_and_the_folder_are_read_from_the_line_and_the_export_is_asked_for_once() {
         let scratch = Scratch::new("line");
         let mut app = app();
@@ -1005,6 +1043,7 @@ mod tests {
                 out_dir: out.clone(),
                 plant: plant.to_string(),
                 reference_dir: reference.map(Path::to_path_buf),
+                owner_profile: None,
             };
             assert_eq!(requests[round], asked, "{typed}");
             end(&mut app, &stand_in, export, Ok(outcome(&out)));
@@ -1033,7 +1072,7 @@ mod tests {
         let refused = [
             (
                 format!("PIDBACKUPEXPORT Plnt=P02 {o}"),
-                "Plnt= is no option: the options are Plant= and Ref=",
+                "Plnt= is no option: the options are Plant=, Ref= and OwnerProfile=",
             ),
             (
                 format!("PIDBACKUPEXPORT Plant= {o}"),
@@ -1721,6 +1760,11 @@ mod tests {
         if let Some(reference) = reference {
             typed += &format!(" Ref=\"{}\"", reference.display());
         }
+        if let Some(profile) =
+            std::env::var_os("OCS_PID_BACKUP_EXPORT_REAL_OWNER").map(PathBuf::from)
+        {
+            typed += &format!(" OwnerProfile=\"{}\"", profile.display());
+        }
         typed += &format!(" \"{}\"", folder.display());
         let clock = Instant::now();
         let task = start(app, &typed);
@@ -1792,7 +1836,16 @@ mod tests {
         reference: Option<&Path>,
     ) -> Vec<String> {
         let mut unmet = Vec::new();
-        let owed = [exporting(package, folder, plant, reference)];
+        let mut owed = vec![exporting(package, folder, plant, reference)];
+        if std::env::var_os("OCS_PID_BACKUP_EXPORT_REAL_OWNER")
+            .map(PathBuf::from)
+            .is_some()
+        {
+            owed.insert(
+                0,
+                Said::Line("SPF owner candidate / historical comparison only".into()),
+            );
+        }
         if export.started != owed {
             let started = &export.started;
             unmet.push(format!("the command said {started:?}, not {owed:?}"));
