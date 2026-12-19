@@ -154,53 +154,52 @@ def join_ports(origin, points, metadata, expected):
     return [output[n] for n in sorted(output)]
 
 
-def connections(data, sheet, expected):
-    """Locate the unique point-bearing view independently of the display view."""
-    with olefile.OleFileIO(io.BytesIO(data)) as doc:
-        available = [int(n[0][5:]) for n in doc.listdir()
-                     if len(n) == 1 and re.fullmatch(r"Sheet[0-9]+", n[0])]
-        if not doc.exists("SymbolInformationCluster"):
-            raise ValueError("unconfirmed origin")
-    if not expected:
-        origin, ports = read_sheet(data, sheet, 0)
-        return origin, ports, sheet
-    candidates = []
-    for page in available:
-        try:
-            origin, ports = read_sheet(data, page, expected)
-        except ValueError as exc:
-            if str(exc) != "connection count differs":
-                raise
+def decode_connections(streams, display, expected):
+    """Use object and sheet identifiers, including points stored in PSM clusters."""
+    origins, candidates, metadata = [], defaultdict(dict), defaultdict(list)
+    for name, records in streams:
+        page_name = re.fullmatch(r"Sheet([0-9]+)", name)
+        for k, record in records:
+            if k == 0xBD and not page_name:
+                if len(record) >= 38:
+                    origins.append(struct.unpack_from("<dd", record, 22))
+            elif k == 0x5E:
+                require(len(record) == 40, "malformed point")
+                oid, page = struct.unpack_from("<II", record, 6)
+                if page_name:
+                    require(page == int(page_name[1]), "inconsistent point sheet")
+                require(oid not in candidates[page], "duplicate point")
+                candidates[page][oid] = struct.unpack_from("<dd", record, 24)
+            elif k == 0x89 and b"_ConnectPoint\0" in record:
+                oid = struct.unpack_from("<I", record, 18)[0]
+                metadata[oid].append(record)
+    require(len(origins) == 1 and all(math.isfinite(v) for v in origins[0]), "unconfirmed origin")
+    origin = origins[0]
+    require(len(display) == 1 or (not expected and display), "unresolved view")
+    views = {}
+    for page, coords in candidates.items():
+        matched = [(oid, attributes(record)) for oid in coords for record in metadata[oid]]
+        if len(matched) != expected:
             continue
-        candidates.append((origin, ports, page))
-    # Prefer a complete, self-contained display view. Do not merge points across sheets.
-    direct = [c for c in candidates if c[2] == sheet]
-    if direct:
-        return direct[0]
-    require(len(candidates) == 1, "non-unique or missing connection view")
-    return candidates[0]
+        views[page] = join_ports(origin, coords, matched, expected)
+    if not expected:
+        require(not any(metadata[oid] for pts in candidates.values() for oid in pts), "undeclared points")
+        ports, page = [], None
+    else:
+        direct = display.intersection(views)
+        require(len(direct) == 1 or len(views) == 1, "non-unique or missing connection view")
+        page = next(iter(direct or views))
+        ports = views[page]
+    return [round(v * 1000, 10) for v in origin], ports, page
 
 
-def read_sheet(data, sheet, expected):
+def connections(data, sheets, expected):
     with olefile.OleFileIO(io.BytesIO(data)) as doc:
-        bases = [b for k, b in active(doc.openstream("SymbolInformationCluster").read()) if k == 0xBD]
-        require(len(bases) == 1 and len(bases[0]) >= 38, "unconfirmed origin")
-        origin = struct.unpack_from("<dd", bases[0], 22)
-        points, metadata = {}, []
-        for k, b in active(doc.openstream("Sheet" + str(sheet)).read()):
-            if k != 0x5E:
-                continue
-            oid, page = struct.unpack_from("<II", b, 6)
-            require(page == sheet and oid not in points and len(b) == 40, "invalid point")
-            points[oid] = struct.unpack_from("<dd", b, 24)
-        for name, in (n for n in doc.listdir() if len(n) == 1 and
-                      (n[0] == "Unclustered Dynamic Attributes" or re.fullmatch("PSMcluster[0-9]+", n[0]))):
-            for k, b in active(doc.openstream(name).read()):
-                if k == 0x89 and b"_ConnectPoint\0" in b:
-                    oid = struct.unpack_from("<I", b, 18)[0]
-                    if oid in points:
-                        metadata.append((oid, attributes(b)))
-        return [round(v * 1000, 10) for v in origin], join_ports(origin, points, metadata, expected)
+        names = [n[0] for n in doc.listdir() if len(n) == 1 and (
+            re.fullmatch(r"(Sheet|PSMcluster)[0-9]+", n[0])
+            or n[0] in ("SymbolInformationCluster", "Unclustered Dynamic Attributes"))]
+        return decode_connections(((name, active(doc.openstream(name).read())) for name in names),
+                                  sheets, expected)
 
 
 def extract_rules(text):
@@ -326,8 +325,7 @@ def assemble(z, primary, reader, out):
             sheets = {m["sheet_ref"] for m in marks}
             ports, origin, reason, port_sheet = [], None, None, None
             try:
-                require(len(sheets) == 1, "unresolved view")
-                origin, ports, port_sheet = connections(b, next(iter(sheets)), int(p.get("_ConnectPoints") or 0))
+                origin, ports, port_sheet = connections(b, sheets, int(p.get("_ConnectPoints") or 0))
             except (ValueError, KeyError, OSError, struct.error, TypeError) as exc:
                 reason = str(exc)
             code = TYPES.get(kind)
