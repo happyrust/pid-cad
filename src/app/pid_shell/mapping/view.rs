@@ -436,7 +436,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         }
     }
     if let Some(t) = st.pick.and_then(|i| st.ts.get(i)) {
-        if let Some(def) = lib.symbol(&t.block) {
+        if let Some(def) = lib.preview(&t.block) {
             let ports: Vec<_> = def.ports.iter().map(|p| (p.at[0], p.at[1])).collect();
             let directions = def
                 .ports
@@ -527,7 +527,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         };
         let t = &st.ts[i];
         let selected = st.pick == Some(i);
-        let def = lib.symbol(&t.block).unwrap();
+        let Some(def) = lib.preview(&t.block) else {
+            continue;
+        };
         let visual = crate::ui::window::pid_palette::symbol_icon(
             &def.geometry,
             36.,

@@ -607,6 +607,14 @@ pub fn promote_sheet_to_author(
             symbol_member_handles.insert(Handle::new(mh));
         }
 
+        let model = super::recognize::legacy_headers::valve_model(sym);
+        let faces = model.and_then(|_| {
+            ownership::Faces::from_members(
+                doc,
+                sym.member_handles.iter().copied().map(Handle::new),
+                sym.bbox,
+            )
+        });
         let existing = PidAuthor::load(doc, handle);
         if existing
             .as_ref()
@@ -616,6 +624,7 @@ pub fn promote_sheet_to_author(
             if let Some(author) = existing.as_ref() {
                 let props = parse_props_map(&author.props);
                 promoted_syms.push(PromotedSym {
+                    faces,
                     handle,
                     sppid_class: props
                         .get("_sppid_class")
@@ -625,7 +634,7 @@ pub fn promote_sheet_to_author(
                     source_block: sym.source_block.clone(),
                     tag: (!author.tag.is_empty()).then(|| author.tag.clone()),
                     to_from_text: sym.to_from_text.clone(),
-                    ports: sym.ports.clone(),
+                    ports: faces.map_or_else(|| sym.ports.clone(), |f| f.points.to_vec()),
                 });
             }
             continue;
@@ -727,14 +736,6 @@ pub fn promote_sheet_to_author(
             pmap.entry("公称直径".to_string())
                 .or_insert_with(|| serde_json::Value::String(nd.clone()));
         }
-        let model = super::recognize::legacy_headers::valve_model(sym);
-        let faces = model.and_then(|_| {
-            ownership::Faces::from_members(
-                doc,
-                sym.member_handles.iter().copied().map(Handle::new),
-                sym.bbox,
-            )
-        });
         pmap.remove("_valve_model");
         if let Some(name) = model {
             pmap.insert("_valve_model".into(), serde_json::json!(name));
