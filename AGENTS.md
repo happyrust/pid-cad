@@ -22,6 +22,18 @@
 - 门禁六项：`cargo test --offline --locked --lib`、双 `clippy`、`scripts\fmt-newhunks.ps1`、`python scripts/arch_check.py report`、`python -m pytest scripts/sppid`
 - 读数账本：`readings.md`（逐单一节，含先红后绿、真实图实测与门禁读数）
 
+## 阶段一与绘图任务的原生资料（PIDREF-01）
+
+- 开始、继续或接手阶段一及绘图编辑器（E01）任务时，先读 `happyrust/pid-cad` 对应 Issue 的正文和最新评论，查找 `PIDREF-01` 备注。未指定单号时从 #195 的当前分工定位。沿用原单的范围、分工和验收条件，不为查资料另开任务。
+- 在当前工作树用 PowerShell 读取本机共享索引，按单号或备注中的资料代号定位相关条目。独立取证任务先记录并固定原图判断，再查原生对照件。
+
+  ```powershell
+  Get-Content -LiteralPath (Join-Path (git rev-parse --path-format=absolute --git-common-dir) 'info/PIDREF-01.md') -Encoding UTF8
+  ```
+
+- 只读本单相关的原生资料，核对项目和版本，用来复核研究方向、实现逻辑与验收用例。不得用参照数据回填识别结果、推定实际连通或代替原厂试开、发布及接收证据。
+- 索引或资料缺失、版本不符时，说明缺口，继续能独立完成的工作，依赖该证据的结论保留待核。交接和验收时说明实际读取的代号、采纳或未采纳的依据及待核项。公开回填只写脱敏结论，私有索引、原件、工程标识、路径和摘要留在本机。
+
 ## 界面设计（Pencil 与阶段一二规范）
 
 - 设计目录总入口：`docs/pid-platform/design/README.md`（任何设计师或 Agent 进行界面设计、扩展 `pid-studio-v2.pen` 或修改 `src/app/pid_shell/` 前必读）。
