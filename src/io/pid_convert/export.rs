@@ -430,6 +430,10 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
 /// Structured per-sheet conversion & coverage report written to `<stem>_Coverage.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConvertSheetReport {
+    /// Evidence for an explicitly reviewed receiver. Geometry alone is not
+    /// proof of pipeline ownership or signal direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_review: Option<super::recognize::reviewed_receiver::review::ReceiverReview>,
     pub drawing_name: String,
     pub doc_uid: String,
     pub plant: String,
@@ -1299,6 +1303,13 @@ fn build_core_conversion(
     let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
 
     let report = ConvertSheetReport {
+        receiver_review: opts
+            .reviewed_new_receiver
+            .as_ref()
+            .and_then(|_| rec.symbols.last())
+            .and_then(|sym| {
+                super::recognize::reviewed_receiver::review::inspect(doc, &sym.member_handles)
+            }),
         drawing_name: effective_doc_name,
         doc_uid,
         plant: opts.plant.clone(),

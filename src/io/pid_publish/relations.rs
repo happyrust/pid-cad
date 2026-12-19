@@ -722,6 +722,30 @@ mod tests {
     }
 
     #[test]
+    fn recovery_short_side_branch_does_not_consume_its_far_end() {
+        let mut alloc = UidAllocator::new("P01", "SHORT");
+        let mut drawing = ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "SHORT");
+        let left = run((-9., 0.), (0., 0.));
+        let right = run((0., 0.), (9., 0.));
+        let short = run((0., 0.), (0., 2.63));
+        let lines = [left, right, short];
+        let stats = synthesize_bound_network(
+            &mut drawing,
+            &mut alloc,
+            &[],
+            &lines,
+            1.8,
+            Some(&[[EndBinding::Open; 2]; 3]),
+        )
+        .unwrap();
+        assert_eq!(stats.piping_branch_points, 1);
+        assert_eq!(stats.endpoint_connections, 3);
+        let crossing = run((0., -8.), (0., 0.));
+        let [l, r, v] = lines;
+        assert_eq!(trial(&[], &[l, r, v, crossing]).piping_branch_points, 0);
+    }
+
+    #[test]
     fn recovery_junction_needs_three_distinct_arms() {
         let l = run((-9., 0.), (0., 0.));
         let r = run((0., 0.), (9., 0.));
