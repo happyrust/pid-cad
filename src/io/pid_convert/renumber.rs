@@ -183,7 +183,10 @@ pub fn plan_or_apply_sheet_renumber(
         let Some(auth) = PidAuthor::load(plan_doc, h) else {
             continue;
         };
-        if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
+        if auth.topology == ROLE_PIPE_SEGMENT
+            || auth.type_code == TYPE_PIPE_SEGMENT
+            || super::promote::is_pipe_owner(&auth)
+        {
             continue;
         }
         if auth.tag.trim().is_empty() {
@@ -381,6 +384,16 @@ pub fn plan_or_apply_sheet_renumber(
             let Some(mut auth) = PidAuthor::load(doc, h) else {
                 continue;
             };
+            if super::promote::is_pipe_owner(&auth) {
+                if let Some(tag) =
+                    replace_case_insensitive(&auth.tag, &opts.from_pattern, &opts.to_pattern)
+                {
+                    auth.tag = tag;
+                    auth.store(doc, h);
+                    modified_handles.insert(h);
+                }
+                continue;
+            }
             if auth.topology != ROLE_PIPE_SEGMENT && auth.type_code != TYPE_PIPE_SEGMENT {
                 continue;
             }
@@ -437,6 +450,27 @@ pub fn plan_or_apply_sheet_renumber(
             }
         }
         if topo_changed {
+            let rename = |tag: &mut String| {
+                if let Some(new) =
+                    replace_case_insensitive(tag, &opts.from_pattern, &opts.to_pattern)
+                {
+                    *tag = new;
+                }
+            };
+            for line in &mut table.pipe_lines {
+                for run in &mut line.runs {
+                    rename(run);
+                }
+            }
+            for fitting in &mut table.fittings {
+                rename(&mut fitting.run_tag);
+            }
+            for connector in &mut table.connectors {
+                rename(&mut connector.line_tag);
+                if let Some(run) = &mut connector.upstream {
+                    rename(run);
+                }
+            }
             table.store(doc);
         }
     }

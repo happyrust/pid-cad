@@ -488,6 +488,86 @@ pub struct DualConvertBundle {
     pub loose: LooseCensus,
 }
 
+/// Count the links that will actually be published. Geometry can explain an
+/// unlinked end near an equipment shell, but can never turn it into a port.
+pub(super) fn published_endpoint_census(
+    dwg: &ExportDrawing,
+    endpoints: &[SymbolEndpointRef],
+    runs: &[PipeRunInput],
+    snap_tol: f64,
+) -> Result<(DeadEndAttribution, BTreeMap<String, String>), String> {
+    let classes: BTreeMap<_, _> = dwg
+        .items
+        .iter()
+        .map(|item| (item.uid.as_str(), item.class.as_str()))
+        .collect();
+    let mut connectors = BTreeMap::new();
+    for item in dwg.items.iter().filter(|i| i.class == "PIDPipingConnector") {
+        let [oid] = item.graphic_oids.as_slice() else {
+            return Err("管段缺少唯一的图形表示。".into());
+        };
+        if connectors.insert(*oid, item.uid.as_str()).is_some() {
+            return Err("同一图形表示对应多个管段。".into());
+        }
+    }
+    let mut linked = BTreeMap::new();
+    for rel in &dwg.relations {
+        let side = match rel.def_uid.as_str() {
+            "PipingEnd1Conn" => 0,
+            "PipingEnd2Conn" => 1,
+            _ => continue,
+        };
+        if linked
+            .insert((rel.uid2.as_str(), side), rel.uid1.as_str())
+            .is_some()
+        {
+            return Err("同一管段端点有多条连接关系。".into());
+        }
+    }
+
+    let mut ends = DeadEndAttribution::default();
+    let mut labels = BTreeMap::new();
+    for run in runs {
+        let uid = run
+            .graphic_oid
+            .and_then(|oid| connectors.remove(&oid))
+            .ok_or("导出管段与图形表示不一致。")?;
+        for (side, pt) in [run.start, run.end].into_iter().enumerate() {
+            if let Some(target) = linked.remove(&(uid, side)) {
+                match classes.get(target).copied() {
+                    Some("PIDPipingPort") => ends.snapped_to_port += 1,
+                    Some("PIDPipingBranchPoint") => ends.snapped_to_tee += 1,
+                    Some("PIDBranchPoint") => {
+                        ends.snapped_to_offpage += 1;
+                        if let Some(label) = &run.line_label {
+                            labels
+                                .entry(target.to_owned())
+                                .or_insert_with(|| label.clone());
+                        }
+                    }
+                    _ => return Err("管段端点指向未知或不兼容的对象。".into()),
+                }
+            } else if endpoints.iter().any(|ep| {
+                matches!(
+                    ep.sppid_class.as_str(),
+                    "PIDProcessVessel"
+                        | "PIDMechanicalEquipment"
+                        | "PIDProcessEquipment"
+                        | "PIDHeatTransferEquipment"
+                ) && point_in_bbox(pt, ep.bbox, 3.0 * snap_tol)
+            }) {
+                ends.touching_equipment_shell += 1;
+            } else {
+                ends.open_free_end += 1;
+            }
+        }
+    }
+    if !connectors.is_empty() || !linked.is_empty() {
+        return Err("存在未归属管段或端点关系。".into());
+    }
+    Ok((ends, labels))
+}
+
 fn tier_rank(t: ConfidenceTier) -> u8 {
     match t {
         ConfidenceTier::High => 2,
@@ -1156,108 +1236,8 @@ fn build_core_conversion(
         }
     }
 
-    // Compute conserved dead-end attribution (`2 * run_inputs.len()`) and off-page connector entries (`L3-3 / L3-4`).
-    let snap_tol = opts.snap_tol_mm * upm;
-    let mut dead_end_attribution = DeadEndAttribution::default();
-    let mut unsnapped_pts: Vec<(usize, bool, (f64, f64))> = Vec::new();
-    let mut opc_line_label: BTreeMap<String, String> = BTreeMap::new();
-
-    let classify_snap = |pt: (f64, f64)| -> Option<(bool, &str)> {
-        let mut best_opc: Option<(f64, &str)> = None;
-        let mut best_port: Option<(f64, &str)> = None;
-        for ep in &endpoints {
-            if ep.sppid_class == "PIDBranchPoint" {
-                for &sp in &ep.ports {
-                    let d = (pt.0 - sp.0).hypot(pt.1 - sp.1);
-                    if d <= snap_tol && best_opc.is_none_or(|(bd, _)| d < bd) {
-                        best_opc = Some((d, ep.symbol_uid.as_str()));
-                    }
-                }
-            } else if matches!(
-                ep.sppid_class.as_str(),
-                "PIDPipingComponent" | "PIDInlineInstrument" | "PIDNozzle" | "PIDProcessEquipment"
-            ) {
-                for &sp in &ep.ports {
-                    let d = (pt.0 - sp.0).hypot(pt.1 - sp.1);
-                    if d <= snap_tol && best_port.is_none_or(|(bd, _)| d < bd) {
-                        best_port = Some((d, ep.symbol_uid.as_str()));
-                    }
-                }
-            }
-        }
-        match (best_opc, best_port) {
-            (Some((do_, ouid)), Some((dp, puid))) => {
-                if do_ <= dp {
-                    Some((true, ouid))
-                } else {
-                    Some((false, puid))
-                }
-            }
-            (Some((_, ouid)), None) => Some((true, ouid)),
-            (None, Some((_, puid))) => Some((false, puid)),
-            (None, None) => None,
-        }
-    };
-
-    for (ri, r) in run_inputs.iter().enumerate() {
-        for (is_end2, pt) in [(false, r.start), (true, r.end)] {
-            if let Some((is_opc, uid_str)) = classify_snap(pt) {
-                if is_opc {
-                    dead_end_attribution.snapped_to_offpage += 1;
-                    if let Some(ref lbl) = r.line_label {
-                        opc_line_label
-                            .entry(uid_str.to_string())
-                            .or_insert_with(|| lbl.clone());
-                    }
-                } else {
-                    dead_end_attribution.snapped_to_port += 1;
-                }
-            } else {
-                unsnapped_pts.push((ri, is_end2, pt));
-            }
-        }
-    }
-
-    let mut used_un = vec![false; unsnapped_pts.len()];
-    for i in 0..unsnapped_pts.len() {
-        if used_un[i] {
-            continue;
-        }
-        let anchor = unsnapped_pts[i].2;
-        let mut group = vec![i];
-        used_un[i] = true;
-        for j in (i + 1)..unsnapped_pts.len() {
-            if !used_un[j]
-                && (unsnapped_pts[j].2 .0 - anchor.0).hypot(unsnapped_pts[j].2 .1 - anchor.1)
-                    <= snap_tol
-            {
-                used_un[j] = true;
-                group.push(j);
-            }
-        }
-        let distinct_runs: BTreeSet<usize> = group.iter().map(|&gi| unsnapped_pts[gi].0).collect();
-        if distinct_runs.len() >= 3 {
-            dead_end_attribution.snapped_to_tee += group.len();
-        } else {
-            for &gi in &group {
-                let pt = unsnapped_pts[gi].2;
-                let near_eq = endpoints.iter().any(|ep| {
-                    matches!(
-                        ep.sppid_class.as_str(),
-                        "PIDProcessVessel"
-                            | "PIDMechanicalEquipment"
-                            | "PIDProcessEquipment"
-                            | "PIDHeatTransferEquipment"
-                    ) && point_in_bbox(pt, ep.bbox, 3.0 * snap_tol)
-                });
-                if near_eq {
-                    dead_end_attribution.touching_equipment_shell += 1;
-                } else {
-                    dead_end_attribution.open_free_end += 1;
-                }
-            }
-        }
-    }
+    let (dead_end_attribution, opc_line_label) =
+        published_endpoint_census(&dwg, &endpoints, &run_inputs, opts.snap_tol_mm * upm)?;
 
     let mut offpage_connectors: Vec<OffpageConnectorEntry> = Vec::new();
     for ps in &placed_symbols {

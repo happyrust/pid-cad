@@ -81,6 +81,19 @@ enum SnappedTarget {
     TeeCluster(usize),
 }
 
+// A stored, reciprocal link takes precedence over proximity. An explicitly
+// open end may still meet a tee, but it must not pick a nearby valve.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum EndBinding {
+    #[default]
+    Infer,
+    Open,
+    Connected {
+        symbol: usize,
+        port: usize,
+    },
+}
+
 /// Synthesize SPPID piping objects (`PIDPipeline`, `PIDPipingConnector`,
 /// `PIDProcessPoint`, `PIDPipingPort`, `PIDPipingBranchPoint`) and relations
 /// (`EquipmentComponentComposition`, `PipingConnectors`, `ProcessPointCollection`,
@@ -92,6 +105,20 @@ pub fn synthesize_piping_network(
     runs: &[PipeRunInput],
     snap_tol: f64,
 ) -> Result<PipingSynthesisStats, String> {
+    synthesize_bound_network(dwg, alloc, endpoints, runs, snap_tol, None)
+}
+
+pub(crate) fn synthesize_bound_network(
+    dwg: &mut ExportDrawing,
+    alloc: &mut UidAllocator,
+    endpoints: &[SymbolEndpointRef],
+    runs: &[PipeRunInput],
+    snap_tol: f64,
+    bindings: Option<&[[EndBinding; 2]]>,
+) -> Result<PipingSynthesisStats, String> {
+    if bindings.is_some_and(|ends| ends.len() != runs.len()) {
+        return Err("管段与端点记录数量不一致。".into());
+    }
     let tol = snap_tol.max(1e-6);
     let mut stats = PipingSynthesisStats::default();
 
@@ -119,22 +146,27 @@ pub fn synthesize_piping_network(
         if ep.sppid_class != "PIDNozzle" {
             continue;
         }
-        let mut best: Option<(f64, &str)> = None;
-        for &ei in &equip_indices {
-            let gap = bbox_gap(ep.bbox, endpoints[ei].bbox);
-            if gap <= tol * 18.0 && best.is_none_or(|(bg, _)| gap < bg) {
-                best = Some((gap, endpoints[ei].symbol_uid.as_str()));
-            }
+        if dwg
+            .relations
+            .iter()
+            .any(|r| r.def_uid == "EquipmentComponentComposition" && r.uid1 == ep.symbol_uid)
+        {
+            continue;
         }
-        if best.is_none() {
-            for &ei in &equip_indices {
-                let gap = bbox_gap(ep.bbox, endpoints[ei].bbox);
-                if gap <= tol * 180.0 && best.is_none_or(|(bg, _)| gap < bg) {
-                    best = Some((gap, endpoints[ei].symbol_uid.as_str()));
-                }
-            }
-        }
-        if let Some((_, eq_uid)) = best {
+        // A short neck must face a connection point on the equipment.
+        // Do not widen the search until it finds an arbitrary owner.
+        let mut hosts = equip_indices.iter().filter_map(|&ei| {
+            let eq = &endpoints[ei];
+            let gap = bbox_gap(ep.bbox, eq.bbox);
+            let (x0, y0, x1, y1) = ep.bbox;
+            let aligned = eq.ports.iter().any(|&(x, y)| {
+                let lateral = ((x0..=x1).contains(&x) && (y < y0 || y > y1))
+                    || ((y0..=y1).contains(&y) && (x < x0 || x > x1));
+                lateral && bbox_gap(ep.bbox, (x, y, x, y)) <= tol * 18.0
+            });
+            (gap <= tol || (gap <= tol * 18.0 && aligned)).then_some(eq.symbol_uid.as_str())
+        });
+        if let (Some(eq_uid), None) = (hosts.next(), hosts.next()) {
             let key = (
                 "EquipmentComponentComposition".to_string(),
                 ep.symbol_uid.clone(),
@@ -285,49 +317,94 @@ pub fn synthesize_piping_network(
 
     // 3. Snap run endpoints to symbol ports (`PIDPipingPort` / `PIDBranchPoint`) or tee clusters (`PIDPipingBranchPoint`).
     let snap_symbol = |pt: (f64, f64)| -> Option<SnappedTarget> {
-        let mut best_branch: Option<(f64, &str)> = None;
-        let mut best_port: Option<(f64, usize, usize)> = None;
+        let mut best: Option<(f64, usize, usize)> = None;
+        let mut tied = false;
         for (si, ep) in endpoints.iter().enumerate() {
-            if ep.sppid_class == "PIDBranchPoint" {
-                for &sp in &ep.ports {
-                    let d = (pt.0 - sp.0).hypot(pt.1 - sp.1);
-                    if d <= tol && best_branch.is_none_or(|(bd, _)| d < bd) {
-                        best_branch = Some((d, ep.symbol_uid.as_str()));
-                    }
+            let branch = ep.sppid_class == "PIDBranchPoint";
+            if !branch && !can_own_piping_port(&ep.sppid_class) {
+                continue;
+            }
+            for (pi, &sp) in ep.ports.iter().enumerate() {
+                let distance = (pt.0 - sp.0).hypot(pt.1 - sp.1);
+                if !distance.is_finite() || distance > tol {
+                    continue;
                 }
-            } else if can_own_piping_port(&ep.sppid_class) {
-                for (pi, &sp) in ep.ports.iter().enumerate() {
-                    let d = (pt.0 - sp.0).hypot(pt.1 - sp.1);
-                    if d <= tol && best_port.is_none_or(|(bd, _, _)| d < bd) {
-                        best_port = Some((d, si, pi));
+                let slot = if branch { 0 } else { pi };
+                match best {
+                    Some((old, s, p)) if (old - distance).abs() <= 1e-8 => {
+                        tied |= (s, p) != (si, slot);
+                    }
+                    Some((old, _, _)) if old < distance => (),
+                    _ => {
+                        best = Some((distance, si, slot));
+                        tied = false;
                     }
                 }
             }
         }
-        match (best_branch, best_port) {
-            (Some((db, buid)), Some((dp, si, pi))) => {
-                if db <= dp {
-                    Some(SnappedTarget::BranchSymbol(buid.to_string()))
-                } else {
-                    Some(SnappedTarget::PortSymbol {
-                        symbol_idx: si,
-                        port_idx: pi,
-                    })
-                }
-            }
-            (Some((_, buid)), None) => Some(SnappedTarget::BranchSymbol(buid.to_string())),
-            (None, Some((_, si, pi))) => Some(SnappedTarget::PortSymbol {
-                symbol_idx: si,
-                port_idx: pi,
-            }),
-            (None, None) => None,
+        let (_, symbol_idx, port_idx) = best.filter(|_| !tied)?;
+        let ep = &endpoints[symbol_idx];
+        if ep.sppid_class == "PIDBranchPoint" {
+            Some(SnappedTarget::BranchSymbol(ep.symbol_uid.clone()))
+        } else {
+            Some(SnappedTarget::PortSymbol {
+                symbol_idx,
+                port_idx,
+            })
         }
     };
 
-    let mut end1_targets: Vec<Option<SnappedTarget>> =
-        runs.iter().map(|r| snap_symbol(r.start)).collect();
-    let mut end2_targets: Vec<Option<SnappedTarget>> =
-        runs.iter().map(|r| snap_symbol(r.end)).collect();
+    let resolve =
+        |i: usize, side: usize, pt| match bindings.map_or(EndBinding::Infer, |b| b[i][side]) {
+            EndBinding::Infer => snap_symbol(pt),
+            EndBinding::Open => None,
+            EndBinding::Connected { symbol, port } => {
+                let ep = endpoints.get(symbol)?;
+                if ep.sppid_class == "PIDBranchPoint" {
+                    Some(SnappedTarget::BranchSymbol(ep.symbol_uid.clone()))
+                } else if can_own_piping_port(&ep.sppid_class) {
+                    Some(SnappedTarget::PortSymbol {
+                        symbol_idx: symbol,
+                        port_idx: port,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+    let mut end1_targets: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| resolve(i, 0, r.start))
+        .collect();
+    let mut end2_targets: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| resolve(i, 1, r.end))
+        .collect();
+
+    // Do not publish a second reference to an already claimed logical port.
+    let mut claims = BTreeMap::new();
+    for target in end1_targets.iter().chain(&end2_targets).flatten() {
+        if let SnappedTarget::PortSymbol {
+            symbol_idx,
+            port_idx,
+        } = target
+        {
+            *claims.entry((*symbol_idx, *port_idx)).or_insert(0usize) += 1;
+        }
+    }
+    for target in end1_targets.iter_mut().chain(&mut end2_targets) {
+        if let Some(SnappedTarget::PortSymbol {
+            symbol_idx,
+            port_idx,
+        }) = target
+        {
+            if claims[&(*symbol_idx, *port_idx)] != 1 {
+                *target = None;
+            }
+        }
+    }
 
     // Cluster unsnapped run endpoints to detect 3-way (or more) pipe junctions (`PIDPipingBranchPoint`).
     #[derive(Clone, Copy)]
@@ -377,7 +454,31 @@ pub fn synthesize_piping_network(
         // Distinct runs meeting at this junction
         let distinct_runs: BTreeSet<usize> =
             members.iter().map(|&m| free_ends[m].run_idx).collect();
-        if distinct_runs.len() >= 3 {
+        // Crossings, repeated rays and short self-loops do not establish a tee.
+        if distinct_runs.len() != 3 || members.len() != 3 {
+            continue;
+        }
+        let mut directions = Vec::<(f64, f64)>::new();
+        let distinct_arms = members.iter().all(|&m| {
+            let end = &free_ends[m];
+            let run = &runs[end.run_idx];
+            let far = if end.is_end2 { run.start } else { run.end };
+            let (x, y) = (far.0 - end.pt.0, far.1 - end.pt.1);
+            let length = x.hypot(y);
+            if !length.is_finite() || length <= tol {
+                return false;
+            }
+            let ray = (x / length, y / length);
+            if directions
+                .iter()
+                .any(|d| d.0 * ray.0 + d.1 * ray.1 > 0.9999)
+            {
+                return false;
+            }
+            directions.push(ray);
+            true
+        });
+        if distinct_arms {
             let owner_ri = distinct_runs
                 .iter()
                 .copied()
@@ -456,7 +557,10 @@ pub fn synthesize_piping_network(
                 if let Some(existing) = created_ports.get(&(*symbol_idx, *port_idx)) {
                     return Ok(existing.clone());
                 }
-                let pnum = {
+                let pnum = if bindings.is_some() && endpoints[*symbol_idx].ports.is_empty() {
+                    // Persisted port names have stable ordinals even on reversed segments.
+                    (*port_idx + 1) as u32
+                } else {
                     let slot = next_port_num.entry(*symbol_idx).or_insert(1);
                     let current = *slot;
                     *slot = slot.saturating_add(1);
@@ -543,6 +647,126 @@ mod tests {
     use crate::io::pid_publish_check::{
         check_publish_xml_bytes, default_publish_spec, CheckOptions, PublishXmlKind,
     };
+
+    fn candidate(class: &str, uid: &str, x: f64, y: f64) -> SymbolEndpointRef {
+        SymbolEndpointRef {
+            symbol_uid: uid.into(),
+            sppid_class: class.into(),
+            bbox: (x - 0.5, y - 0.5, x + 0.5, y + 0.5),
+            ports: vec![(x, y)],
+        }
+    }
+
+    fn run(a: (f64, f64), b: (f64, f64)) -> PipeRunInput {
+        PipeRunInput {
+            start: a,
+            end: b,
+            line_label: None,
+            graphic_oid: None,
+        }
+    }
+
+    fn trial(symbols: &[SymbolEndpointRef], lines: &[PipeRunInput]) -> PipingSynthesisStats {
+        let mut alloc = UidAllocator::new("P01", "TOPO");
+        let mut drawing = ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "TOPO");
+        for ep in symbols {
+            drawing.items.push(ExportItem {
+                class: ep.sppid_class.clone(),
+                uid: ep.symbol_uid.clone(),
+                ..Default::default()
+            });
+        }
+        synthesize_piping_network(&mut drawing, &mut alloc, symbols, lines, 1.).unwrap()
+    }
+
+    #[test]
+    fn recovery_nozzle_requires_unique_local_equipment() {
+        let port = candidate("PIDNozzle", &"A".repeat(32), 0., 0.);
+        let left = candidate("PIDProcessVessel", &"B".repeat(32), -1., 0.);
+        let right = candidate("PIDMechanicalEquipment", &"C".repeat(32), 1., 0.);
+        let far = candidate("PIDProcessVessel", &"D".repeat(32), 100., 0.);
+        assert_eq!(
+            trial(&[port.clone(), left.clone()], &[]).equipment_nozzle_links,
+            1
+        );
+        assert_eq!(trial(&[port.clone(), far], &[]).equipment_nozzle_links, 0);
+        assert_eq!(
+            trial(&[port.clone(), right.clone(), left.clone()], &[]).equipment_nozzle_links,
+            0
+        );
+        assert_eq!(trial(&[port, left, right], &[]).equipment_nozzle_links, 0);
+    }
+
+    #[test]
+    fn recovery_no_invented_valve_peer_on_tie_reuse_or_self_loop() {
+        let a = candidate("PIDPipingComponent", &"A".repeat(32), 0., 0.);
+        let b = candidate("PIDPipingComponent", &"B".repeat(32), 0., 0.);
+        let left = run((-5., 0.), (0., 0.));
+        let right = run((0., 0.), (5., 0.));
+        assert_eq!(
+            trial(&[a.clone(), b.clone()], std::slice::from_ref(&left)).endpoint_connections,
+            0
+        );
+        assert_eq!(
+            trial(&[b, a.clone()], std::slice::from_ref(&left)).endpoint_connections,
+            0
+        );
+        assert_eq!(
+            trial(std::slice::from_ref(&a), &[left, right]).endpoint_connections,
+            0
+        );
+        assert_eq!(
+            trial(&[a], &[run((-0.2, 0.), (0.2, 0.))]).endpoint_connections,
+            0
+        );
+    }
+
+    #[test]
+    fn recovery_short_side_branch_does_not_consume_its_far_end() {
+        let mut alloc = UidAllocator::new("P01", "SHORT");
+        let mut drawing = ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "SHORT");
+        let left = run((-9., 0.), (0., 0.));
+        let right = run((0., 0.), (9., 0.));
+        let short = run((0., 0.), (0., 2.63));
+        let lines = [left, right, short];
+        let stats = synthesize_bound_network(
+            &mut drawing,
+            &mut alloc,
+            &[],
+            &lines,
+            1.8,
+            Some(&[[EndBinding::Open; 2]; 3]),
+        )
+        .unwrap();
+        assert_eq!(stats.piping_branch_points, 1);
+        assert_eq!(stats.endpoint_connections, 3);
+        let crossing = run((0., -8.), (0., 0.));
+        let [l, r, v] = lines;
+        assert_eq!(trial(&[], &[l, r, v, crossing]).piping_branch_points, 0);
+    }
+
+    #[test]
+    fn recovery_junction_needs_three_distinct_arms() {
+        let l = run((-9., 0.), (0., 0.));
+        let r = run((0., 0.), (9., 0.));
+        let v = run((0., 0.), (0., 8.));
+        assert_eq!(
+            trial(&[], &[l.clone(), r.clone(), v]).piping_branch_points,
+            1
+        );
+        assert_eq!(
+            trial(&[], &[l.clone(), r.clone(), r]).piping_branch_points,
+            0
+        );
+        assert_eq!(
+            trial(
+                &[],
+                &[l, run((0., 0.), (0.25, 0.)), run((0., 0.), (0., 10.))]
+            )
+            .piping_branch_points,
+            0
+        );
+    }
 
     #[test]
     fn synthesizes_pipelines_connectors_ports_tees_nozzles_and_passes_strict_validator() {

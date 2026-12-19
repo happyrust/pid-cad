@@ -245,6 +245,9 @@ fn collect_authored_hits(
             continue;
         }
 
+        if super::promote::is_pipe_owner(&auth) {
+            continue;
+        }
         let cand_tag = if !auth.tag.trim().is_empty() {
             auth.tag.trim().to_string()
         } else if let Some(tf) = pmap.get("_to_from_text").and_then(Value::as_str) {
