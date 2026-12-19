@@ -64,6 +64,8 @@ impl SheetItem {
 #[derive(Debug, Default)]
 pub(super) struct SheetItems {
     by_graphic: HashMap<u32, SheetItem>,
+    drawing_uid: Option<String>,
+    representations: HashMap<u32, Option<String>>,
 }
 
 impl SheetItems {
@@ -85,6 +87,8 @@ impl SheetItems {
         match load_publish_from_reader(std::io::Cursor::new(&bytes), name) {
             Ok(drawing) => {
                 let mut items = Self::of(&drawing.items, &drawing.representations);
+                items.drawing_uid =
+                    Some(drawing.drawing_uid.clone()).filter(|s| !s.trim().is_empty());
                 // The native publish reader builds names from smart labels.
                 // A generated drawing can also state ItemTag on its own symbol row.
                 if !items.by_graphic.is_empty() {
@@ -212,10 +216,71 @@ impl SheetItems {
                 .entry(representation.graphic_oid)
                 .or_insert_with(|| SheetItem::of(item));
         }
-        Self { by_graphic }
+        let mut ids = HashMap::new();
+        for rep in representations {
+            ids.entry(rep.graphic_oid)
+                .and_modify(|id| *id = None)
+                .or_insert_with(|| Some(rep.uid.clone()));
+        }
+        Self {
+            by_graphic,
+            representations: ids,
+            drawing_uid: None,
+        }
     }
 
     /// The item the graphic `graphic_oid` draws, where the file states one.
+    /// Graphic numbers are local to one sheet. Do not let an unrelated
+    /// companion override native identities merely by reusing those numbers.
+    pub(super) fn accepts_companion(&self, index: &PidSemanticIndex) -> bool {
+        let Some(uid) = self.drawing_uid.as_deref() else {
+            return true;
+        };
+        let Some(path) = index.source() else {
+            return true;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(xml) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        let Ok(tree) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')) else {
+            return false;
+        };
+        let stated = tree.root_element().attribute("DocUID");
+        self.matches_published(uid, stated, index)
+    }
+
+    fn matches_published(&self, uid: &str, stated: Option<&str>, index: &PidSemanticIndex) -> bool {
+        if stated.is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case(uid)) {
+            return false;
+        }
+        let mut matched = false;
+        for object in index.objects() {
+            let oid = object.record_oid;
+            let Some(expected) = self.representations.get(&oid) else {
+                continue;
+            };
+            if !expected.as_deref().is_some_and(|r| {
+                !r.is_empty() && r.eq_ignore_ascii_case(&object.representation_uid)
+            }) {
+                return false;
+            }
+            if let (Some(item), Some(owner)) =
+                (self.by_graphic.get(&oid), object.owner_uid.as_deref())
+            {
+                if !item.uid.eq_ignore_ascii_case(owner) {
+                    return false;
+                }
+            }
+            matched = true;
+        }
+        matched
+            || self.representations.is_empty()
+            || stated.is_some_and(|s| s.trim().eq_ignore_ascii_case(uid))
+    }
+
     pub(super) fn item_of(&self, graphic_oid: u32) -> Option<&SheetItem> {
         self.by_graphic.get(&graphic_oid)
     }
@@ -232,6 +297,7 @@ impl SheetItems {
     pub(super) fn stating(stated: impl IntoIterator<Item = (u32, SheetItem)>) -> Self {
         Self {
             by_graphic: stated.into_iter().collect(),
+            ..Self::default()
         }
     }
 }
@@ -271,6 +337,30 @@ mod tests {
             item_uid: item_uid.map(str::to_string),
             graphic_oid,
         }
+    }
+
+    #[test]
+    fn an_oid_collision_cannot_bind_a_foreign_companion() {
+        let items = SheetItems::of(
+            &[item("M", "PipingComp", Some("PIDPipingComponent"), vec![])],
+            &[drawn_by("R", Some("M"), 25)],
+        );
+        let read = |drawing: &str, model: &str, rep: &str| {
+            let xml = format!(
+                r#"<Container DocUID="{drawing}">
+                <PIDPipingComponent><IObject UID="{model}" Name="V-1"/></PIDPipingComponent>
+                <PIDRepresentation><IObject UID="{rep}"/><IDrawingRepresentation GraphicOID="25"/></PIDRepresentation>
+                <Rel><IRel DefUID="DwgRepresentationComposition" UID1="{model}" UID2="{rep}"/></Rel>
+                </Container>"#
+            );
+            let index = PidSemanticIndex::from_xml(&xml, &pid_parse::PidDocument::default());
+            assert_eq!(index.len(), 1);
+            items.matches_published("D", Some(drawing), &index)
+        };
+        assert!(read("D", "M", "R"));
+        assert!(!read("X", "M", "R"));
+        assert!(!read("D", "X", "R"));
+        assert!(!read("D", "M", "X"));
     }
 
     #[test]

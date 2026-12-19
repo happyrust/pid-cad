@@ -508,11 +508,19 @@ pub fn load_pid_with(path: &Path, options: &PidImportOptions) -> Result<PidImpor
 
     let mut doc = prepare_document(&parsed);
     let mut library = discover_symbol_library(path);
-    let styles = resolve_styles(&parsed, &geometry, path, &mut doc, paper_style_scale);
+    let mut styles = resolve_styles(&parsed, &geometry, path, &mut doc, paper_style_scale);
     let unit = ImportUnit::read(&geometry, path);
     // What each placed symbol stands for, as the file itself states it: the
     // plant item behind the graphic (plan 2026-11-20-pid-symbol-identity).
     let items = SheetItems::read(path);
+    if styles
+        .semantics
+        .as_ref()
+        .is_some_and(|index| !items.accepts_companion(index))
+    {
+        log::warn!("Ignoring published XML whose drawing or representation identity conflicts with the PID");
+        styles.semantics = None;
+    }
     // And what each label of the sheet hangs on, off the records the parse
     // above already holds.
     let labels = SheetLabels::read(&parsed);
