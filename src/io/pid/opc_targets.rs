@@ -124,26 +124,100 @@ mod tests {
     }
 
     #[test]
+    fn workspace_separates_navigation_from_controlled_line_candidates() {
+        use crate::io::pid_convert::{analyze_open_sheets_opc, OpcSheetInput};
+        use crate::pid::topology::TopologyTable;
+        use document::objects::XRecordEntry;
+        let sheet = |number: &str, target: &str, line: &str| {
+            let mut doc = native_sheet(&[Some(target)]);
+            let h = doc.header.model_space_block_handle;
+            doc.ensure_xrecord(h, "PID_TITLEBLOCK");
+            doc.xrecord_mut(h, "PID_TITLEBLOCK")
+                .unwrap()
+                .entries
+                .push(XRecordEntry::string(1, format!("drawing_number={number}")));
+            let mut graph = TopologyTable::load(&doc);
+            graph.connectors[0].line_tag = line.into();
+            graph.store(&mut doc);
+            doc
+        };
+        let a = sheet("DWG-A", "DWG-B", "P-1");
+        for (line, expected) in [("P-1", 1), ("P-2", 0), ("", 0)] {
+            let b = sheet("DWG-B", "DWG-A", line);
+            let mut inputs = [
+                OpcSheetInput {
+                    tab_index: 2,
+                    fallback_name: "other.dwg",
+                    document: &a,
+                },
+                OpcSheetInput {
+                    tab_index: 7,
+                    fallback_name: "renamed.dwg",
+                    document: &b,
+                },
+            ];
+            for _ in 0..2 {
+                let rep = analyze_open_sheets_opc(&inputs);
+                assert_eq!(rep.reciprocal_pairs, 1);
+                assert_eq!(rep.mutual_reference_endpoints, 2);
+                assert_eq!(rep.same_line_candidates, expected);
+                assert_eq!(rep.confirmed_connections, 0);
+                inputs.reverse();
+            }
+        }
+    }
+
+    #[test]
     fn wave41_opc_pairs_only_unique_reciprocal_ends_not_duplicate_owners_or_codes() {
         use crate::io::pid_convert::{analyze_open_sheets_opc, OpcSheetInput};
         let a = native_sheet(&[Some("DWG-B")]);
         let b = native_sheet(&[Some("DWG-A")]);
         let b_twice = native_sheet(&[Some("DWG-A"), Some("DWG-A")]);
-        let audit = |b: &document::Document| analyze_open_sheets_opc(&[
-            OpcSheetInput { tab_index: 0, fallback_name: "DWG-A.dwg", document: &a },
-            OpcSheetInput { tab_index: 1, fallback_name: "DWG-B.dwg", document: b },
-        ]);
-        assert_eq!(audit(&b).reciprocal_pairs, 1);
+        let audit = |b: &document::Document| {
+            analyze_open_sheets_opc(&[
+                OpcSheetInput {
+                    tab_index: 0,
+                    fallback_name: "DWG-A.dwg",
+                    document: &a,
+                },
+                OpcSheetInput {
+                    tab_index: 1,
+                    fallback_name: "DWG-B.dwg",
+                    document: b,
+                },
+            ])
+        };
+        let navigation = audit(&b);
+        assert_eq!(navigation.reciprocal_pairs, 1);
+        assert_eq!(navigation.same_line_candidates, 0);
+        assert_eq!(navigation.confirmed_connections, 0);
         let ambiguous = audit(&b_twice);
         assert_eq!(ambiguous.reciprocal_pairs, 0);
         assert!(ambiguous.connectors.iter().all(|c| c.peer.is_none()));
         let same_name = analyze_open_sheets_opc(&[
-            OpcSheetInput { tab_index: 0, fallback_name: "DWG-A.dwg", document: &a },
-            OpcSheetInput { tab_index: 1, fallback_name: "DWG-B.dwg", document: &b },
-            OpcSheetInput { tab_index: 2, fallback_name: "DWG-B.dwg", document: &b },
+            OpcSheetInput {
+                tab_index: 0,
+                fallback_name: "DWG-A.dwg",
+                document: &a,
+            },
+            OpcSheetInput {
+                tab_index: 1,
+                fallback_name: "DWG-B.dwg",
+                document: &b,
+            },
+            OpcSheetInput {
+                tab_index: 2,
+                fallback_name: "DWG-B.dwg",
+                document: &b,
+            },
         ]);
         assert!(same_name.connectors.iter().all(|c| c.peer.is_none()));
-        assert!(same_name.connectors.iter().find(|c| c.tab_index == 0).unwrap().target_open_tab.is_none());
+        assert!(same_name
+            .connectors
+            .iter()
+            .find(|c| c.tab_index == 0)
+            .unwrap()
+            .target_open_tab
+            .is_none());
     }
-
 }

@@ -233,62 +233,28 @@ pub struct CrossSheetOpcReport {
     pub one_way_in_batch: usize,
     pub external_target_dwg: usize,
     pub without_target_dwg: usize,
+    /// Both drawing numbers point back, including missing or conflicting lines.
+    #[serde(default)]
+    pub mutual_reference_endpoints: usize,
+    /// No source currently verifies the flow direction independently.
+    #[serde(default)]
+    pub confirmed_connections: usize,
     pub pairs: Vec<CrossSheetOpcPair>,
 }
 
-fn norm_dwg_code(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches('-')
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_uppercase()
-}
-
-fn expand_target_dwg_codes(raw: &str) -> Vec<String> {
-    let clean = norm_dwg_code(raw);
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    if !clean.contains('/') {
-        return vec![clean];
-    }
-    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return Vec::new();
-    }
-    let first = parts[0].to_string();
-    let mut out = vec![first.clone()];
-    if let Some((prefix, _)) = first.rsplit_once('-') {
-        for &suffix in &parts[1..] {
-            if suffix.starts_with("DWG-") || suffix.contains('-') {
-                out.push(suffix.to_string());
-            } else {
-                out.push(format!("{prefix}-{suffix}"));
-            }
-        }
-    }
-    out
-}
-
-/// Pair off-page connectors across a batch of converted sheet reports (`L3-4` / `#133`).
+/// Return unique same-line references separately from verified flow connections.
 pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetOpcReport {
-    let mut dwg_to_sheets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut sheet_dwg_code: Vec<String> = Vec::with_capacity(sheets.len());
-
-    for (si, sh) in sheets.iter().enumerate() {
-        let code = sh
-            .title_block
-            .drawing_number
-            .as_deref()
-            .map(norm_dwg_code)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| norm_dwg_code(&sh.drawing_name));
-        if !code.is_empty() {
-            dwg_to_sheets.entry(code.clone()).or_default().push(si);
-        }
-        sheet_dwg_code.push(code);
-    }
+    use super::opc::{expand_target_dwg_codes, match_references, norm_dwg_code, Reference};
+    let sheet_dwg_code: Vec<_> = sheets
+        .iter()
+        .map(|sh| {
+            sh.title_block
+                .drawing_number
+                .as_deref()
+                .map(norm_dwg_code)
+                .unwrap_or_default()
+        })
+        .collect();
 
     #[derive(Clone)]
     struct FlatOpc {
@@ -322,42 +288,21 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
     let total_offpage_connectors = flat.len();
     let with_target_dwg = total_offpage_connectors.saturating_sub(without_target_dwg);
 
-    // Build candidate reciprocal pairs: i < j where i targets j's sheet AND j targets i's sheet.
-    let mut cand_pairs: Vec<(u8, usize, usize)> = Vec::new();
-    for i in 0..flat.len() {
-        if flat[i].targets.is_empty() {
-            continue;
-        }
-        let code_i = &sheet_dwg_code[flat[i].sheet_idx];
-        if code_i.is_empty() {
-            continue;
-        }
-        for j in (i + 1)..flat.len() {
-            if flat[i].sheet_idx == flat[j].sheet_idx || flat[j].targets.is_empty() {
-                continue;
-            }
-            let code_j = &sheet_dwg_code[flat[j].sheet_idx];
-            if code_j.is_empty() {
-                continue;
-            }
-            let i_to_j = flat[i].targets.iter().any(|t| t == code_j);
-            let j_to_i = flat[j].targets.iter().any(|t| t == code_i);
-            if i_to_j && j_to_i {
-                let rank = match (&flat[i].line_label, &flat[j].line_label) {
-                    (Some(la), Some(lb)) if !la.is_empty() && la == lb => 0,
-                    (None, None) => 1,
-                    _ => 2,
-                };
-                cand_pairs.push((rank, i, j));
-            }
-        }
-    }
-    cand_pairs.sort_by_key(|&(rank, i, j)| (rank, i, j));
-
+    let refs: Vec<_> = flat
+        .iter()
+        .map(|opc| Reference {
+            sheet: opc.sheet_idx,
+            targets: &opc.targets,
+            line: opc.line_label.as_deref(),
+        })
+        .collect();
+    let matched = match_references(&sheet_dwg_code, &refs);
+    let target_sheets = matched.targets;
     let mut paired_mask = vec![false; flat.len()];
     let mut pairs = Vec::new();
-    for (_, i, j) in cand_pairs {
-        if paired_mask[i] || paired_mask[j] {
+    for (i, &peer) in matched.peers.iter().enumerate() {
+        let Some(j) = peer else { continue };
+        if i >= j {
             continue;
         }
         paired_mask[i] = true;
@@ -382,12 +327,7 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
         if paired_mask[idx] || opc.targets.is_empty() {
             continue;
         }
-        let in_batch = opc.targets.iter().any(|t| {
-            dwg_to_sheets
-                .get(t)
-                .is_some_and(|owners| owners.iter().any(|&si| si != opc.sheet_idx))
-        });
-        if in_batch {
+        if !target_sheets[idx].is_empty() {
             one_way_in_batch += 1;
         } else {
             external_target_dwg += 1;
@@ -398,6 +338,8 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
         total_offpage_connectors,
         with_target_dwg,
         reciprocal_paired_connectors: pairs.len() * 2,
+        mutual_reference_endpoints: matched.mutual.iter().filter(|&&v| v).count(),
+        confirmed_connections: 0,
         one_way_in_batch,
         external_target_dwg,
         without_target_dwg,
@@ -3088,6 +3030,94 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recovery_rejects_partial_loose_geometry() {
+        assert!(check_loose_capacity(0).is_ok());
+        assert!(check_loose_capacity(13).unwrap_err().contains("13"));
+    }
+
+    #[test]
+    fn recovery_filenames_and_conflicting_line_numbers_are_not_evidence() {
+        let sheet =
+            |file: &str, drawing: Option<&str>, target: &str, line: &str| ConvertSheetReport {
+                drawing_name: file.to_owned(),
+                title_block: TitleBlockInfo {
+                    drawing_number: drawing.map(str::to_owned),
+                    ..Default::default()
+                },
+                offpage_connectors: vec![OffpageConnectorEntry {
+                    uid: file.to_owned(),
+                    target_dwg_number: Some(target.into()),
+                    line_label: Some(line.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        let a = sheet("A", None, "B", "P-1");
+        let b = sheet("B", None, "A", "P-1");
+        assert!(pair_cross_sheet_connectors(&[a, b]).pairs.is_empty());
+        let a = sheet("Q1", Some("A"), "B", "P-1");
+        let b = sheet("Q2", Some("B"), "A", "P-2");
+        assert!(pair_cross_sheet_connectors(&[a.clone(), b])
+            .pairs
+            .is_empty());
+        let b = sheet("Q2", Some("B"), "A", "P-1");
+        assert_eq!(
+            pair_cross_sheet_connectors(&[a.clone(), b.clone()])
+                .pairs
+                .len(),
+            1
+        );
+        // A filename-only hint must not shadow the controlled number.
+        let hint = sheet("B", None, "A", "P-1");
+        for batch in [[hint.clone(), a.clone(), b.clone()], [b.clone(), a, hint]] {
+            assert_eq!(pair_cross_sheet_connectors(&batch).pairs.len(), 1);
+        }
+        // A second target remains unresolved even if only one target is loaded.
+        let multi = sheet("Q1", Some("A"), "B/C", "P-1");
+        assert!(pair_cross_sheet_connectors(&[multi, b]).pairs.is_empty());
+    }
+
+    #[test]
+    fn batch_opc_keeps_equal_candidates_and_duplicate_drawing_numbers_unpaired() {
+        let sheet = |name: &str, target: &str, uids: &[&str]| ConvertSheetReport {
+            drawing_name: name.into(),
+            title_block: TitleBlockInfo {
+                drawing_number: Some(name.into()),
+                ..Default::default()
+            },
+            offpage_connectors: uids
+                .iter()
+                .map(|uid| OffpageConnectorEntry {
+                    uid: (*uid).into(),
+                    target_dwg_number: Some(target.into()),
+                    line_label: Some("PIPE-1".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for ids in [["b1", "b2"], ["b2", "b1"]] {
+            let a = sheet("A", "B", &["a"]);
+            let b = sheet("B", "A", &ids);
+            for sheets in [[a.clone(), b.clone()], [b, a]] {
+                let report = pair_cross_sheet_connectors(&sheets);
+                assert!(report.pairs.is_empty());
+                assert_eq!(report.one_way_in_batch, 3);
+            }
+        }
+        let duplicate = [
+            sheet("A", "B", &["a"]),
+            sheet("B", "A", &["b"]),
+            sheet("B", "C", &["other"]),
+        ];
+        let report = pair_cross_sheet_connectors(&duplicate);
+        assert!(report.pairs.is_empty());
+        assert_eq!(report.one_way_in_batch, 2);
+        assert_eq!(report.external_target_dwg, 1);
+    }
+
+    #[test]
     fn pairs_reciprocal_one_way_and_external_offpage_connectors_across_sheets() {
         let s1 = ConvertSheetReport {
             drawing_name: "SHEET_A".to_string(),
@@ -3137,6 +3167,8 @@ pub(crate) mod tests {
         let paired = pair_cross_sheet_connectors(&[s1, s2]);
         assert_eq!(paired.total_offpage_connectors, 4);
         assert_eq!(paired.reciprocal_paired_connectors, 2);
+        assert_eq!(paired.mutual_reference_endpoints, 3);
+        assert_eq!(paired.confirmed_connections, 0);
         assert_eq!(paired.one_way_in_batch, 1);
         assert_eq!(paired.external_target_dwg, 1);
         assert_eq!(paired.pairs.len(), 1);

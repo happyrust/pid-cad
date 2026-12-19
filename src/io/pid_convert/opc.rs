@@ -103,8 +103,18 @@ impl OpcConnectorItem {
 pub struct WorkspaceOpcReport {
     pub open_sheets: usize,
     pub total_connectors: usize,
+    /// Unique destinations for inspection, including unresolved filename hints.
     pub reciprocal_pairs: usize,
+    /// Subset with controlled drawing numbers and one common line label.
+    #[serde(default)]
+    pub same_line_candidates: usize,
     pub paired_connectors: usize,
+    /// Both drawing numbers point back, including missing or conflicting lines.
+    #[serde(default)]
+    pub mutual_reference_endpoints: usize,
+    /// No source currently verifies the flow direction independently.
+    #[serde(default)]
+    pub confirmed_connections: usize,
     /// All unpaired endpoints matching at least one other open drawing (legacy total).
     pub one_way_open: usize,
     /// Subset of one_way_open with more than one possible drawing or no unique mutual endpoint.
@@ -115,7 +125,77 @@ pub struct WorkspaceOpcReport {
     pub connectors: Vec<OpcConnectorItem>,
 }
 
-fn norm_dwg_code(raw: &str) -> String {
+/// Compare only controlled drawing numbers. A reciprocal reference can still
+/// lack a unique line or verified flow direction.
+pub(super) struct Reference<'a> {
+    pub sheet: usize,
+    pub targets: &'a [String],
+    pub line: Option<&'a str>,
+}
+
+pub(super) struct Pairing {
+    pub peers: Vec<Option<usize>>,
+    pub mutual: Vec<bool>,
+    pub targets: Vec<BTreeSet<usize>>,
+}
+
+pub(super) fn match_references(codes: &[String], refs: &[Reference<'_>]) -> Pairing {
+    let mut drawings = BTreeMap::<&str, Vec<usize>>::new();
+    for (i, code) in codes.iter().enumerate() {
+        if !code.is_empty() {
+            drawings.entry(code).or_default().push(i);
+        }
+    }
+    let targets: Vec<BTreeSet<usize>> = refs
+        .iter()
+        .map(|r| {
+            r.targets
+                .iter()
+                .filter_map(|code| drawings.get(code.as_str()))
+                .flatten()
+                .copied()
+                .filter(|&other| other != r.sheet)
+                .collect()
+        })
+        .collect();
+    let mut mutual = vec![false; refs.len()];
+    let mut choices = vec![None; refs.len()];
+    let mut tied = vec![false; refs.len()];
+    for (i, a) in refs.iter().enumerate() {
+        let [target] = a.targets else { continue };
+        let Some(&[dest]) = drawings.get(target.as_str()).map(Vec::as_slice) else {
+            continue;
+        };
+        if dest == a.sheet || drawings.get(codes[a.sheet].as_str()).map(Vec::len) != Some(1) {
+            continue;
+        }
+        for (j, b) in refs.iter().enumerate().skip(i + 1) {
+            if b.sheet != dest || b.targets.len() != 1 || b.targets[0] != codes[a.sheet] {
+                continue;
+            }
+            mutual[i] = true;
+            mutual[j] = true;
+            if matches!((a.line, b.line), (Some(x), Some(y))
+                if !x.trim().is_empty() && x.trim().eq_ignore_ascii_case(y.trim()))
+            {
+                tied[i] |= choices[i].replace(j).is_some();
+                tied[j] |= choices[j].replace(i).is_some();
+            }
+        }
+    }
+    let peers = choices
+        .iter()
+        .enumerate()
+        .map(|(i, peer)| peer.filter(|&j| !tied[i] && !tied[j] && choices[j] == Some(i)))
+        .collect();
+    Pairing {
+        peers,
+        mutual,
+        targets,
+    }
+}
+
+pub(super) fn norm_dwg_code(raw: &str) -> String {
     raw.trim()
         .trim_end_matches('-')
         .chars()
@@ -144,7 +224,7 @@ fn extract_leading_dwg_token(stem: &str) -> Option<String> {
     }
 }
 
-fn expand_target_dwg_codes(raw: &str) -> Vec<String> {
+pub(super) fn expand_target_dwg_codes(raw: &str) -> Vec<String> {
     let clean = norm_dwg_code(raw);
     if clean.is_empty() {
         return Vec::new();
@@ -166,6 +246,8 @@ fn expand_target_dwg_codes(raw: &str) -> Vec<String> {
                 out.push(format!("{prefix}-{suffix}"));
             }
         }
+    } else {
+        out.extend(parts[1..].iter().map(|s| s.to_string()));
     }
     out
 }
@@ -324,39 +406,53 @@ fn extract_sheet_connectors(
             // precedence on a re-opened native drawing.
             let record = native.then(|| topo.connector_by_handle(h)).flatten();
             let target_raw = if let Some(record) = record {
-                record.peer_drawing.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-            } else { pmap
-                .get("IOffpageConnector.ToFromText")
-                .or_else(|| pmap.get("ToFromText"))
-                .or_else(|| pmap.get("_to_from_text"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    let t = auth.tag.trim();
-                    if !native && t.to_ascii_uppercase().starts_with("DWG-") {
-                        Some(t.to_string())
-                    } else {
-                        None
-                    }
-                }) };
+                record
+                    .peer_drawing
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                pmap.get("IOffpageConnector.ToFromText")
+                    .or_else(|| pmap.get("ToFromText"))
+                    .or_else(|| pmap.get("_to_from_text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let t = auth.tag.trim();
+                        if !native && t.to_ascii_uppercase().starts_with("DWG-") {
+                            Some(t.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            };
 
-            let mut line_label = None;
-            let mut best_d = 40.0_f64;
-            for seg in &topo.pipe_segments {
-                let d0 = (seg.start.point[0] - x).hypot(seg.start.point[1] - y);
-                let d1 = (seg.end.point[0] - x).hypot(seg.end.point[1] - y);
-                let d = d0.min(d1);
-                if d <= best_d {
-                    if let Some(lt) = run_to_line.get(&seg.run_tag).filter(|s| !s.is_empty()) {
-                        best_d = d;
-                        line_label = Some(lt.clone());
+            let mut line_label = topo
+                .connector_by_handle(h)
+                .map(|c| c.line_tag.trim())
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned);
+            // A promoted connector with no unique host must stay unresolved.
+            let converted = pmap.get("_source").and_then(Value::as_str) == Some("convert:dxf");
+            if line_label.is_none() && !converted {
+                let mut best_d = 40.0_f64;
+                for seg in &topo.pipe_segments {
+                    let d0 = (seg.start.point[0] - x).hypot(seg.start.point[1] - y);
+                    let d1 = (seg.end.point[0] - x).hypot(seg.end.point[1] - y);
+                    let d = d0.min(d1);
+                    if d <= best_d {
+                        if let Some(lt) = run_to_line.get(&seg.run_tag).filter(|s| !s.is_empty()) {
+                            best_d = d;
+                            line_label = Some(lt.clone());
+                        }
                     }
                 }
-            }
-            if line_label.is_none() {
-                line_label = nearest_rec_line_label(rec, (x, y));
+                if line_label.is_none() {
+                    line_label = nearest_rec_line_label(rec, (x, y));
+                }
             }
 
             let expanded_targets = target_raw
@@ -480,7 +576,7 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
     let class_map = default_legend_class_map();
     let thresholds = ConfidenceThresholds::default();
 
-    let mut sheet_codes_by_pos: Vec<BTreeSet<String>> = Vec::with_capacity(sheets.len());
+    let mut controlled = Vec::with_capacity(sheets.len());
     let mut code_to_tabs: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let mut connectors: Vec<OpcConnectorItem> = Vec::new();
     let mut conn_sheet_pos: Vec<usize> = Vec::new();
@@ -499,73 +595,81 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
             connectors.push(item);
             conn_sheet_pos.push(pos);
         }
-        sheet_codes_by_pos.push(codes);
+        controlled.push(if rec.unresolved_sheet_number {
+            String::new()
+        } else {
+            rec.title_block
+                .drawing_number
+                .as_deref()
+                .map(norm_dwg_code)
+                .unwrap_or_default()
+        });
     }
 
-    // A published drawing number is not an endpoint. Resolve a pair only when each
-    // end has a unique best reciprocal candidate; never break a tie by iteration order.
-    let open_targets: Vec<BTreeSet<usize>> = connectors.iter().enumerate().map(|(i, c)| {
-        c.expanded_targets.iter().flat_map(|t| code_to_tabs.get(t).into_iter().flatten())
-            .filter(|(pos, _)| *pos != conn_sheet_pos[i]).map(|(_, tab)| *tab).collect()
-    }).collect();
-    let mut has_return_reference = vec![false; connectors.len()];
-    let mut best: Vec<Option<(u8, Option<usize>)>> = vec![None; connectors.len()];
-    let consider = |current: &mut Option<(u8, Option<usize>)>, rank: u8, peer: usize| {
-        match *current {
-            None => *current = Some((rank, Some(peer))),
-            Some((old, _)) if rank < old => *current = Some((rank, Some(peer))),
-            Some((old, _)) if rank == old => *current = Some((rank, None)),
-            _ => {}
-        }
-    };
-    for i in 0..connectors.len() {
-        if connectors[i].expanded_targets.is_empty() {
+    let refs: Vec<_> = connectors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Reference {
+            sheet: conn_sheet_pos[i],
+            targets: &c.expanded_targets,
+            line: c.line_label.as_deref(),
+        })
+        .collect();
+    let matched = match_references(&controlled, &refs);
+    let mutual_reference_endpoints = matched.mutual.iter().filter(|&&v| v).count();
+    let mut has_return_reference = matched.mutual;
+    // Keep filename hints for diagnostics. A hint must never displace a numbered drawing.
+    let open_targets: Vec<BTreeSet<usize>> = connectors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if !matched.targets[i].is_empty() {
+                return matched.targets[i]
+                    .iter()
+                    .map(|&pos| sheets[pos].tab_index)
+                    .collect();
+            }
+            c.expanded_targets
+                .iter()
+                .flat_map(|t| code_to_tabs.get(t).into_iter().flatten())
+                .filter(|(pos, _)| *pos != conn_sheet_pos[i])
+                .map(|(_, tab)| *tab)
+                .collect()
+        })
+        .collect();
+    // Navigation is also useful for comparing a mismatched pipe specification.
+    // Keep this fallback out of the export and same-line counts.
+    let mut hints = vec![Vec::new(); connectors.len()];
+    for (i, a) in connectors.iter().enumerate() {
+        if open_targets[i].is_empty() {
             continue;
         }
-        let pos_i = conn_sheet_pos[i];
-        let codes_i = &sheet_codes_by_pos[pos_i];
-        if codes_i.is_empty() {
-            continue;
-        }
-        for j in (i + 1)..connectors.len() {
-            let pos_j = conn_sheet_pos[j];
-            if pos_i == pos_j || connectors[j].expanded_targets.is_empty() {
+        for (j, b) in connectors.iter().enumerate().skip(i + 1) {
+            if !open_targets[i].contains(&b.tab_index) || !open_targets[j].contains(&a.tab_index) {
                 continue;
             }
-            let codes_j = &sheet_codes_by_pos[pos_j];
-            if codes_j.is_empty() {
-                continue;
-            }
-            let i_hits_j = connectors[i]
-                .expanded_targets
-                .iter()
-                .any(|t| codes_j.contains(t));
-            let j_hits_i = connectors[j]
-                .expanded_targets
-                .iter()
-                .any(|t| codes_i.contains(t));
-            // Observe declared return references for diagnostics only. Pair eligibility stays unchanged.
-            if i_hits_j && j_hits_i {
-                has_return_reference[i] = true;
-                has_return_reference[j] = true;
-            }
-            if i_hits_j && j_hits_i && open_targets[i].len() == 1 && open_targets[j].len() == 1 {
-                let rank = match (&connectors[i].line_label, &connectors[j].line_label) {
-                    (Some(a), Some(b)) if !a.is_empty() && a == b => 0,
-                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => 2,
-                    _ => 1,
-                };
-                consider(&mut best[i], rank, j);
-                consider(&mut best[j], rank, i);
+            has_return_reference[i] = true;
+            has_return_reference[j] = true;
+            if a.expanded_targets.len() == 1
+                && b.expanded_targets.len() == 1
+                && open_targets[i].len() == 1
+                && open_targets[j].len() == 1
+            {
+                hints[i].push(j);
+                hints[j].push(i);
             }
         }
     }
-
     let mut paired_mask = vec![false; connectors.len()];
     let mut reciprocal_pairs = 0usize;
-    for i in 0..connectors.len() {
-        let Some((_, Some(j))) = best[i] else { continue };
-        if i >= j || !matches!(best[j], Some((_, Some(back))) if back == i) {
+    for (i, &peer) in matched.peers.iter().enumerate() {
+        let Some(j) = peer.or_else(|| match hints[i].as_slice() {
+            &[j] if hints[j].as_slice() == [i] => Some(j),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if i >= j {
             continue;
         }
         paired_mask[i] = true;
@@ -643,6 +747,9 @@ pub fn analyze_open_sheets_opc(sheets: &[OpcSheetInput<'_>]) -> WorkspaceOpcRepo
         total_connectors: connectors.len(),
         reciprocal_pairs,
         paired_connectors: reciprocal_pairs * 2,
+        same_line_candidates: matched.peers.iter().flatten().count() / 2,
+        mutual_reference_endpoints,
+        confirmed_connections: 0,
         one_way_open,
         ambiguous_open,
         external_unopened,
