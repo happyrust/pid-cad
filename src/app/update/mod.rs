@@ -877,6 +877,33 @@ impl OpenCADStudio {
         });
         // v2 P&ID 壳层：全局 Ctrl+K 面板、模态 Esc 关闭、图纸核对页单键操作。
         if self.pid_shell.current().is_some() {
+            if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+                && !self.pid_shell.editor.template_modal_open
+                && !self.pid_shell.command_palette.open
+                && !self.pid_shell.export_modal.open
+                && !self.dialog_is_up()
+            {
+                use crate::app::pid_shell::editor::{CanvasOverlay, Message as Editor};
+                if matches!(&msg, Message::ShortcutPressed(k) if k=="SHIFT+F10") {
+                    self.pid_shell.editor.context_open = true;
+                    return Task::none();
+                }
+                if matches!(&msg, Message::CommandEscape)
+                    || matches!(&msg, Message::ShortcutPressed(k) if k=="ESCAPE")
+                {
+                    if self.pid_shell.editor.context_open {
+                        self.pid_shell.editor.context_open = false;
+                        return Task::none();
+                    }
+                    if self.tabs[self.active_tab].active_cmd.is_none()
+                        && self.pid_shell.editor.active_overlay == Some(CanvasOverlay::Flow)
+                    {
+                        return self.on_pid_shell(crate::app::pid_shell::Message::Editor(
+                            Editor::ToggleOverlay(CanvasOverlay::Flow),
+                        ));
+                    }
+                }
+            }
             if self.pid_shell.editor.template_modal_open
                 && matches!(&msg, Message::ShortcutPressed(k) if matches!(k.as_str(), "CTRL+K" | "CTRL+B" | "CMD+K" | "CMD+B"))
             {
@@ -6958,6 +6985,17 @@ impl OpenCADStudio {
                     return Task::none();
                 }
                 let was_click = !sel.input.right_dragging;
+                if was_click
+                    && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+                    && self.tabs[i].active_cmd.is_none()
+                    && !self.tabs[i].scene.selected_handles_in_order().is_empty()
+                {
+                    sel.input.right_down = false;
+                    sel.input.right_press_pos = None;
+                    drop(sel);
+                    self.pid_shell.editor.context_open = true;
+                    return Task::none();
+                }
                 // How long the button was held, for the time-sensitive mode.
                 let held_ms = sel
                     .input

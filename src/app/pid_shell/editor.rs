@@ -40,6 +40,7 @@
 //! and Start page are not part of this screen; every general command is
 //! still there on the command line at the foot of the drawing.
 
+pub(in crate::app) mod flow;
 pub(super) mod template;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -213,6 +214,10 @@ pub struct State {
     pub inspector_tab: InspectorTab,
     /// Active overlay badge on canvas top-right.
     pub active_overlay: Option<CanvasOverlay>,
+    trace: Vec<flow::Step>,
+    pub(super) trace_origin: Option<(u64, document::Handle)>,
+    pub(in crate::app) context_open: bool,
+    pub(super) connection_notice: Option<String>,
     /// E01b 新建标准图幅与参考底图弹窗状态。
     pub template_modal_open: bool,
     pub template_size: &'static str,
@@ -241,6 +246,8 @@ impl State {
         self.editing = None;
         *self.paired.get_mut() = None;
         self.history_open = false;
+        self.context_open = false;
+        self.connection_notice = None;
         self.template_modal_open = false;
         self.reference.ticket = self.reference.ticket.wrapping_add(1);
     }
@@ -256,6 +263,10 @@ impl Default for State {
             symbol_category: None,
             inspector_tab: InspectorTab::Properties,
             active_overlay: None,
+            trace: Vec::new(),
+            trace_origin: None,
+            context_open: false,
+            connection_notice: None,
             template_modal_open: false,
             template_size: "A1",
             template_dwg_no: String::new(),
@@ -315,6 +326,9 @@ pub enum Message {
     DismissToast(u64),
     /// Jump from a page connector to its paired peer drawing/line (#64).
     JumpConnector(document::Handle),
+    FocusTrace(u64, document::Handle),
+    TraceContext,
+    ReturnFromTrace,
     /// Fill a placed connector's target drawing and ask the server to pair it (#92).
     SetConnectorTarget {
         handle: document::Handle,
@@ -423,7 +437,41 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             app.pid_shell.editor.inspector_tab = tab;
             Task::none()
         }
+        Message::TraceContext => {
+            app.pid_shell.editor.context_open = false;
+            if app.pid_shell.editor.active_overlay == Some(CanvasOverlay::Flow) {
+                app.pid_shell.editor.active_overlay = None;
+            }
+            update(app, Message::ToggleOverlay(CanvasOverlay::Flow))
+        }
+        Message::FocusTrace(tab, h) => {
+            flow::focus(app, tab, h);
+            Task::none()
+        }
+        Message::ReturnFromTrace => {
+            if let Some((tab, h)) = app.pid_shell.editor.trace_origin.take() {
+                flow::focus(app, tab, h);
+            }
+            app.pid_shell.editor.active_overlay = None;
+            app.pid_shell.editor.trace.clear();
+            Task::none()
+        }
         Message::ToggleOverlay(ov) => {
+            if ov == CanvasOverlay::Flow
+                && app.pid_shell.editor.active_overlay != Some(ov)
+                && has_drawing(app)
+            {
+                let tab = &app.tabs[app.active_tab];
+                app.pid_shell.editor.trace_origin = tab
+                    .scene
+                    .selected_handles_in_order()
+                    .first()
+                    .map(|h| (tab.id, *h));
+                app.pid_shell.editor.trace = flow::trace(app);
+            } else {
+                app.pid_shell.editor.trace.clear();
+                app.pid_shell.editor.trace_origin = None;
+            }
             app.pid_shell.editor.active_overlay = if app.pid_shell.editor.active_overlay == Some(ov)
             {
                 None
@@ -546,11 +594,39 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::JumpConnector(handle) => {
             let i = app.active_tab;
-            let _ = app.jump_to_connector_peer(i, Some(handle));
+            if flow::standard(app, i) {
+                if let Some((dest, h)) = flow::peer(app, i, handle) {
+                    let id = app.tabs[dest].id;
+                    app.pid_shell.editor.trace_origin = Some((app.tabs[i].id, handle));
+                    flow::focus(app, id, h);
+                } else {
+                    app.pid_shell.editor.connection_notice =
+                        Some("连接待核，请检查图号、版次、线号和方向".into());
+                }
+            } else {
+                let _ = app.jump_to_connector_peer(i, Some(handle));
+            }
             Task::none()
         }
         Message::SetConnectorTarget { handle, drawing } => {
             let i = app.active_tab;
+            if flow::standard(app, i) {
+                let message = match flow::bind(app, handle, &drawing) {
+                    Ok(()) => {
+                        app.pid_shell.editor.editing = None;
+                        app.refresh_properties();
+                        if drawing.trim().is_empty() {
+                            "已断开，重新指定图号可恢复"
+                        } else {
+                            "已确认双向连接"
+                        }
+                    }
+                    Err(reason) => reason,
+                };
+                app.pid_shell.editor.connection_notice = Some(message.to_owned());
+                app.pid_shell.editor.trace.clear();
+                return Task::none();
+            }
             if let Err(err) = app.set_connector_target(i, handle, &drawing) {
                 app.command_line.push_error(&err);
             }
@@ -1753,6 +1829,14 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
         .align_y(alignment::Vertical::Bottom);
 
     let mut out: Vec<Element<'a, AppMessage>> = vec![top_right.into(), bottom_center.into()];
+    if app.pid_shell.editor.context_open {
+        out.push(
+            container(button(text("追踪工艺流路").size(12)).on_press(send(Message::TraceContext)))
+                .center_x(Fill)
+                .center_y(Fill)
+                .into(),
+        );
+    }
     if active_ov == Some(CanvasOverlay::Flow) {
         out.push(flow_trace_drawer(app));
     }
@@ -1762,7 +1846,6 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
 /// E01c：按需从底部滑出的 72px 工艺流路追踪抽屉（默认收起，仅开启 Flow 叠加层时渲染）。
 fn flow_trace_drawer<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
     let theme = app.pid_shell.theme;
-    let radius = NumberToken::RadiusSm.value(theme);
     let md_radius = NumberToken::RadiusMd.value(theme);
     let interactive = !app.dialog_is_up();
 
@@ -1775,52 +1858,23 @@ fn flow_trace_drawer<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
-    let mut count = 0usize;
-    if has_drawing(app) {
-        let doc = &app.tabs[app.active_tab].scene.document;
-        for ent in doc.model_space_entities() {
-            let h = ent.common().handle;
-            let Some(author) = PidAuthor::load(doc, h) else {
-                continue;
-            };
-            if count > 0 {
-                nodes_row = nodes_row.push(
-                    text("→")
-                        .size(11)
-                        .color(ColorToken::TextMuted.color(theme)),
-                );
-            }
-            let tag = if author.tag.trim().is_empty() {
-                class_name(&author.type_code)
-                    .unwrap_or(&author.type_code)
-                    .to_owned()
-            } else {
-                author.tag.clone()
-            };
-            nodes_row = nodes_row.push(
-                button(
-                    container(
-                        text(tag)
-                            .size(11)
-                            .font(mono(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextPrimary.color(theme)),
-                    )
-                    .padding([4, 8])
-                    .style(move |_| {
-                        filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
-                    }),
-                )
-                .padding(0)
-                .style(bare)
-                .on_press_maybe(interactive.then(|| send(Message::SelectOutlineHandle(h)))),
-            );
-            count += 1;
-            if count >= 8 {
-                break;
-            }
+    for (idx, step) in app.pid_shell.editor.trace.iter().enumerate() {
+        if idx > 0 {
+            nodes_row = nodes_row.push(text(" · ").size(11));
         }
+        nodes_row = nodes_row.push(
+            button(text(step.label.clone()).size(11))
+                .style(bare)
+                .on_press_maybe(
+                    interactive.then_some(send(Message::FocusTrace(step.tab, step.handle))),
+                ),
+        );
     }
-    if count == 0 {
+    if app.pid_shell.editor.trace_origin.is_some() {
+        nodes_row = nodes_row
+            .push(button(text("返回起点").size(11)).on_press(send(Message::ReturnFromTrace)));
+    }
+    if app.pid_shell.editor.trace.is_empty() {
         nodes_row = nodes_row.push(
             text("当前图纸暂无可追踪的工艺连接节点")
                 .size(11.5)
@@ -3169,6 +3223,25 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ];
             if let Some(connector) = &object.connector {
                 blocks = blocks.push(hairline(theme));
+                if flow::standard(app, app.active_tab) {
+                    if let Some(msg) = &app.pid_shell.editor.connection_notice {
+                        blocks = blocks.push(note(theme, msg.clone()));
+                    }
+                    if writable(app) {
+                        blocks = blocks.push(button(text("断开页间连接").size(12)).on_press(send(
+                            Message::SetConnectorTarget {
+                                handle: connector.handle,
+                                drawing: String::new(),
+                            },
+                        )));
+                    }
+                    if app.pid_shell.editor.trace_origin.is_some() {
+                        blocks = blocks.push(
+                            button(text("返回原图").size(12))
+                                .on_press(send(Message::ReturnFromTrace)),
+                        );
+                    }
+                }
                 let draft = app
                     .pid_shell
                     .editor

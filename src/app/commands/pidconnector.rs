@@ -163,6 +163,66 @@ fn find_line_at(doc: &document::Document, point: DVec3) -> Option<LineHit> {
 }
 
 /// 点到线段的距离（平面）。
+
+fn routed_endpoint(
+    doc: &document::Document,
+    point: DVec3,
+    kind: ConnectorKind,
+) -> Option<(LineHit, document::Handle, DVec3)> {
+    let table = TopologyTable::load(doc);
+    let mut hits = vec![];
+    for ent in doc.model_space_entities() {
+        let document::EntityType::Line(l) = ent else {
+            continue;
+        };
+        let h = ent.common().handle;
+        let Some(meta) = PidAuthor::load(doc, h) else {
+            continue;
+        };
+        let tag = if kind.host_role() == crate::pid::topology::ROLE_SIGNAL_LINE {
+            if meta.topology != kind.host_role() {
+                continue;
+            }
+            meta.tag
+        } else {
+            let Some(seg) = table.segment_by_handle(h) else {
+                continue;
+            };
+            let Some(run) = table.pipe_runs.iter().find(|r| r.tag == seg.run_tag) else {
+                continue;
+            };
+            run.line_tag.clone()
+        };
+        for (start, p) in [(true, l.start), (false, l.end)] {
+            let pt = DVec3::new(p.x, p.y, 0.);
+            if pt.distance(point) > CONNECTOR_PICK_TOLERANCE {
+                continue;
+            }
+            if let Some(s) = table.segment_by_handle(h) {
+                if (if start { &s.start } else { &s.end }).peer.is_some() {
+                    return None;
+                }
+            }
+            if table.connectors.iter().filter_map(|c|parse_handle(&c.handle)).any(|ch|{
+                matches!(doc.get_entity(ch),Some(document::EntityType::Circle(v)) if (v.center.x-pt.x).abs()<1e-6&&(v.center.y-pt.y).abs()<1e-6)
+            }){return None}
+            hits.push((
+                LineHit {
+                    tag: tag.clone(),
+                    role: kind.host_role().to_owned(),
+                },
+                h,
+                pt,
+            ));
+        }
+    }
+    if hits.len() == 1 {
+        hits.pop()
+    } else {
+        None
+    }
+}
+
 fn distance_to_segment(a: DVec3, b: DVec3, p: DVec3) -> f64 {
     let ab = b - a;
     let length_sq = ab.length_squared();
@@ -191,7 +251,16 @@ impl OpenCADStudio {
         let point = DVec3::new(request.point[0], request.point[1], request.point[2]);
         let document = &self.tabs[i].scene.document;
 
-        let Some(hit) = find_line_at(document, point) else {
+        let standard = crate::app::pid_shell::editor::flow::standard(self, i);
+        let (host, point, hit) = if standard {
+            match routed_endpoint(document, point, request.kind) {
+                Some((hit, host, point)) => (handle_text(host), point, Some(hit)),
+                None => (String::new(), point, None),
+            }
+        } else {
+            (String::new(), point, find_line_at(document, point))
+        };
+        let Some(hit) = hit else {
             self.command_line.push_error_coded(
                 CONNECTOR_NO_LINE,
                 "PIDCONNECTOR: 落点不在任何管线或信号线上。",
@@ -273,6 +342,7 @@ impl OpenCADStudio {
             tag_source: "auto".to_string(),
             tag_status: "ok".to_string(),
             topology: request.kind.role().to_string(),
+            owner: host,
             connector_peer: peer.clone().unwrap_or_default(),
             props: "{}".to_string(),
             ..PidAuthor::default()

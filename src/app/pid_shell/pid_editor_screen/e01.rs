@@ -385,3 +385,139 @@ fn e01_native_route_from_card_reopens() {
         PidAuthor::load(doc(&app), handle).unwrap().tag
     );
 }
+
+fn sheet_pair(app: &mut OpenCADStudio) -> [(usize, document::Handle); 2] {
+    let mut add = |num: &str, kind: ConnectorKind, at: f64| {
+        template(app, num);
+        e01_pipe(app, Tool::Pipe, &[[20., 80., 0.], [220., 80., 0.]]);
+        e01_pipe(app, Tool::Connector(kind), &[[at, 80., 0.]]);
+        let t = TopologyTable::load(doc(app));
+        assert_eq!(
+            t.connectors.len(),
+            1,
+            "connector should land on the actual run"
+        );
+        (
+            app.active_tab,
+            crate::pid::topology::parse_handle(&t.connectors[0].handle).unwrap(),
+        )
+    };
+    [
+        add("E01-A", ConnectorKind::PipeOut, 220.),
+        add("E01-B", ConnectorKind::PipeIn, 20.),
+    ]
+}
+
+#[test]
+fn e01_cross_sheet_bind_is_reciprocal_and_survives_reverse_open() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, ha), (b, hb)] = sheet_pair(&mut app);
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: "E01-A".into(),
+        },
+    );
+    let peer = |app: &OpenCADStudio, i: usize| {
+        TopologyTable::load(&app.tabs[i].scene.document).connectors[0]
+            .peer
+            .clone()
+    };
+    assert!(peer(&app, a).is_some() && peer(&app, b).is_some());
+    let dir = std::env::temp_dir().join(format!("e01-opc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path_a = dir.join("unrelated-a.dwg");
+    let path_b = dir.join("unknown-b.dwg");
+    for (i, dest) in [(a, &path_a), (b, &path_b)] {
+        crate::io::save(&app.tabs[i].scene.document, dest).unwrap();
+    }
+    drop(app);
+    let mut app = launched(false);
+    for dest in [&path_b, &path_a] {
+        let task = app.update(AppMessage::OpenRecent(dest.clone()));
+        app.drive_headless_task(task).unwrap();
+    }
+    let i = app.active_tab;
+    assert_eq!(
+        review::read_title_block_override(doc(&app)).drawing_number,
+        "E01-A"
+    );
+    select(&mut app, ha);
+    send_editor(&mut app, editor::Message::JumpConnector(ha));
+    assert_ne!(i, app.active_tab);
+    assert_eq!(
+        review::read_title_block_override(doc(&app)).drawing_number,
+        "E01-B"
+    );
+    assert!(app.tabs[app.active_tab]
+        .scene
+        .selected_handles_in_order()
+        .contains(&hb));
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: String::new(),
+        },
+    );
+    assert!(peer(&app, app.active_tab).is_none());
+    let back = app.active_tab;
+    send_editor(&mut app, editor::Message::JumpConnector(hb));
+    assert_eq!(app.active_tab, back);
+    let _ = app.update(AppMessage::Undo);
+    send_editor(&mut app, editor::Message::JumpConnector(hb));
+    assert_eq!(app.active_tab, i);
+    drop(app);
+    for f in [path_a, path_b] {
+        std::fs::remove_file(f).unwrap();
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+#[test]
+fn e01_trace_requires_a_unique_peer_and_ignores_unconnected_objects() {
+    use editor::Message as E;
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, ha), (b, hb)] = sheet_pair(&mut app);
+    let bind = |app: &mut OpenCADStudio, num: &str| {
+        send_editor(
+            app,
+            E::SetConnectorTarget {
+                handle: hb,
+                drawing: num.into(),
+            },
+        )
+    };
+    bind(&mut app, "missing");
+    assert!(editor::flow::peer(&app, b, hb).is_none());
+    bind(&mut app, "E01-A");
+    assert_eq!(editor::flow::peer(&app, b, hb), Some((a, ha)));
+    run(&mut app, "PIDINSERT vessel");
+    feed(&mut app, &[[360., 260., 0.]]);
+    let unrelated = last_symbol(&app);
+    select(&mut app, hb);
+    let steps = editor::flow::trace(&app);
+    assert!(steps
+        .iter()
+        .any(|step| step.tab == app.tabs[a].id && step.handle == ha));
+    assert!(!steps
+        .iter()
+        .any(|step| step.tab == app.tabs[b].id && step.handle == unrelated));
+    let old = app.tabs[b].history.undo_stack.len();
+    send_editor(&mut app, E::ToggleOverlay(editor::CanvasOverlay::Flow));
+    send_editor(&mut app, E::JumpConnector(hb));
+    assert_eq!(app.active_tab, a);
+    send_editor(&mut app, E::ReturnFromTrace);
+    assert_eq!(app.active_tab, b);
+    assert_eq!(app.tabs[b].history.undo_stack.len(), old);
+    template(&mut app, "E01-A");
+    assert!(editor::flow::peer(&app, b, hb).is_none());
+    assert!(editor::flow::peer(&app, a, ha).is_none());
+    let _ = app.update(AppMessage::TabSwitch(b));
+    send_editor(&mut app, E::JumpConnector(hb));
+    assert_eq!(app.active_tab, b);
+}

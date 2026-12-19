@@ -320,6 +320,7 @@ pub(super) fn create(app: &mut OpenCADStudio) -> Task<AppMessage> {
         size,
         app.pid_shell.asset_frames.applied_margin,
     );
+    super::flow::initialize(&mut tab.scene.document);
     super::super::review::store_title_block_override(&mut tab.scene.document, &title);
     tab.dirty = true;
     if let Some(reference) = reference {
