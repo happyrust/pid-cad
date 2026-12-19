@@ -32,3 +32,15 @@ cargo test --offline --locked --lib library_ -- --include-ignored --test-threads
 - 样图用于独立复核。自动回读数量、单位、连接点和文件身份不授予工程准入。按具体用途补工程审批和实窗回执。
 - 图纸身份、库存、引用次数和几何数量分别统计。依据 S1、S2、D2、P1、M1 核对资源；参照图不输入原图识别。R1 中的关系和复制值保留原始字段，解析成功不等于业务规则已启用。
 - 接管继续限已验收的两型五组。未验证多通、仪表、跨页和方向组合不得借用直通件准入。原厂版本、真实试开、发布及接收另由相关工作线验收。
+
+## 逐件复核与完整重建
+
+先打开 [逐件核验表](review/index.html)，按用途或证据状态筛选。可从每条补样打开 DXF，使用 [核验表格](review/review.csv) 的副本填写独立结论、复核人和证据编号。另见 [关系清单](review/rules/relations.csv) 与 [一致性条件](review/rules/conditions.csv)。规则编号用于对照两表，原始状态值不授予自动复制或接管权限。上述链接从生成包打开时有效。
+
+在已核验的非系统盘环境使用下面的命令，一次生成目录、补样、两类核验表和复核结果。目标的父目录必须已存在，目标本身需为新的仓库外目录。工具在同盘的临时目录分别建两份，比较结果并独立核对后才交付。失败保留上次交付。请勿把业务原件或本机证据加入版本控制。
+
+~~~powershell
+python -B scripts/issue194/package_engineering.py --media $media --primary $primary --alternate $alternate --reader $reader --comparison $comparison --out $newDelivery
+~~~
+
+每次迭代用新目录重建，旧的人工复核表单独保留。项目库变更后按条目身份和来源重新核验。候选库存量和自动测试结果不代替工程批准。
