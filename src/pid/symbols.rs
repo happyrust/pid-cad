@@ -214,6 +214,8 @@ pub enum PortKind {
     Reducing,
     /// 盲端。
     Blind,
+    Signal,
+    Unknown,
 }
 
 /// 端口流向。
@@ -439,8 +441,8 @@ pub(crate) struct InlineStroke {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InlineSource {
-    archive_sha256: String,
-    symbol_sha256: String,
+    pub(crate) archive_sha256: String,
+    pub(crate) symbol_sha256: String,
     view: u32,
     evidence_sha256: String,
     definition_sha256: String,
@@ -563,12 +565,14 @@ struct SymbolLibraryWire {
 /// 符号库：分类 + 符号定义 + 双向映射 + 当前图例标准。
 #[derive(Debug, Clone)]
 pub struct SymbolLibrary {
-    standard: String,
+    pub(crate) standard: String,
     categories: Vec<SymbolCategory>,
     symbols: HashMap<String, SymbolDefinition>,
     type_to_symbols: HashMap<String, Vec<String>>,
     symbol_to_types: HashMap<String, Vec<String>>,
     inline_mm: HashMap<String, InlineMm>,
+    pub(crate) engineering: Option<std::sync::Arc<super::engineering::Catalogue>>,
+    pub(crate) unavailable: Option<String>,
 }
 
 /// 块名约定：`PID_SYM_<category>_<symbol>`。
@@ -587,6 +591,13 @@ fn valid_id(id: &str) -> bool {
 impl SymbolLibrary {
     /// 从 JSON 文本构造并校验。任何一条校验失败都返回 `Err`，不做部分写入。
     pub fn load(json: &str) -> Result<Self, PidError> {
+        if json.contains("\"schema\"") && json.contains("autopid.library.") {
+            return super::engineering::load(json).map_err(PidError::InvalidJson);
+        }
+        Self::load_palette(json)
+    }
+
+    pub(crate) fn load_palette(json: &str) -> Result<Self, PidError> {
         let wire: SymbolLibraryWire =
             serde_json::from_str(json).map_err(|e| PidError::InvalidJson(e.to_string()))?;
         if wire.standard.trim().is_empty() {
@@ -704,6 +715,8 @@ impl SymbolLibrary {
             }
         }
         Ok(Self {
+            engineering: None,
+            unavailable: None,
             inline_mm,
             standard: wire.standard,
             categories: wire.categories,
@@ -755,7 +768,16 @@ impl SymbolLibrary {
         self.symbols.get(block)
     }
 
+    /// Includes read-only references. Never use this for block creation.
+    pub fn preview(&self, block: &str) -> Option<&SymbolDefinition> {
+        self.symbol(block)
+            .or_else(|| self.reference(block).map(|r| &r.preview))
+    }
+
     pub(crate) fn matches_alias(&self, block: &str, query: &str) -> bool {
+        if let Some(item) = self.reference(block) {
+            return item.search.contains(&query.to_lowercase());
+        }
         self.inline_mm(block).is_some_and(|profile| {
             profile.family.as_deref().is_some_and(|family| {
                 let number = family.trim_start_matches('G');
@@ -818,6 +840,11 @@ impl SymbolLibrary {
         symbol: SymbolDefinition,
         types: &[&str],
     ) -> Result<String, PidError> {
+        if self.engineering.is_some() || self.unavailable.is_some() {
+            return Err(PidError::InvalidJson(
+                "项目标准库已锁定，请另建修订版".into(),
+            ));
+        }
         if !valid_id(category_id) {
             return Err(PidError::InvalidId {
                 id: category_id.to_owned(),
@@ -939,7 +966,10 @@ impl SymbolLibrary {
         if self.standard == target {
             return Ok(());
         }
-        if self.symbol_instance_count(doc) > 0 {
+        if self.engineering.is_some()
+            || self.unavailable.is_some()
+            || self.symbol_instance_count(doc) > 0
+        {
             return Err(PidError::LegendStandardLocked {
                 current: self.standard.clone(),
                 target: target.to_string(),
