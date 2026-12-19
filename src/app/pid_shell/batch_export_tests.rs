@@ -863,3 +863,34 @@ fn s03_multi_stroke_queue_selection_shows_only_its_own_inspector() {
     app.tabs[i].scene.select_entities(&[owner, member]);
     assert!(!says(&app, "P&ID 属性"));
 }
+
+#[test]
+fn frame_preview_rejects_stale_completion_and_changed_source() {
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let src = dir.drawing("cad");
+    app.pid_shell.batch_convert.inputs = vec![src.clone()];
+    app.pid_shell.batch_convert.output_dir = dir.0.to_string_lossy().into_owned();
+    let old = batch_convert::update(&mut app, Batch::PrepareFrames);
+    let _ = batch_convert::update(&mut app, Batch::CancelBatch);
+    let next = batch_convert::update(&mut app, Batch::PrepareFrames);
+    app.drive_headless_task(old).unwrap();
+    assert!(app.pid_shell.batch_convert.preparing.is_some());
+    app.drive_headless_task(next).unwrap();
+    let bc = &app.pid_shell.batch_convert;
+    assert!(bc.prepared.is_some(), "{:?}", bc.status_error);
+    assert_ne!(bc.inputs[0], src);
+    fs::write(&src, b"modified after preview").unwrap();
+    let _ = batch_convert::update(&mut app, Batch::StartBatch);
+    assert!(!app.pid_shell.batch_convert.running);
+    assert!(app
+        .pid_shell
+        .batch_convert
+        .status_error
+        .as_ref()
+        .unwrap()
+        .contains("换版"));
+    let _ = batch_convert::update(&mut app, Batch::RestoreOriginals);
+    assert_eq!(app.pid_shell.batch_convert.inputs, vec![src]);
+}

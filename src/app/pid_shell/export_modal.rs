@@ -552,6 +552,27 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
+    if app.pid_shell.export_modal.open && !app.pid_shell.export_modal.running {
+        let scope = &app.pid_shell.export_modal.scope;
+        if let Some(plan) = &app.pid_shell.batch_convert.prepared {
+            let belongs = match scope {
+                ExportScope::Batch => true,
+                ExportScope::SingleTab(i) => app
+                    .tabs
+                    .get(*i)
+                    .and_then(|t| t.current_path.as_ref())
+                    .is_some_and(|p| plan.snapshots.contains_key(p)),
+            };
+            if belongs {
+                if let Err(err) = plan.verify_sources() {
+                    let modal = &mut app.pid_shell.export_modal;
+                    modal.error = Some(err);
+                    modal.result = None;
+                    return Task::none();
+                }
+            }
+        }
+    }
     let pf = compute_preflight(app);
     let modal = &mut app.pid_shell.export_modal;
     if !modal.open || modal.running {

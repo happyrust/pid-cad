@@ -220,3 +220,137 @@ fn s05_replay_real_dxf() {
         );
     }
 }
+
+/// Exercise the actual queue and export task with a private drawing root.
+#[test]
+#[ignore = "requires local drawings, seed, symbols and a new evidence directory"]
+fn s01_replay_frame_batch() {
+    let _one = crate::headless_ui_lock();
+    let path = |key| PathBuf::from(std::env::var_os(key).expect("missing replay input"));
+    let dir = path("OCS_REPLAY_DIR");
+    std::fs::create_dir(&dir).unwrap();
+    let first = path("OCS_FRAME_SOURCE");
+    let seed = path("OCS_REPLAY_SEED");
+    let mut app = launched_default();
+    if std::env::var_os("OCS_REPLAY_DARK").is_some() {
+        send(&mut app, Message::ToggleTheme);
+    }
+    let mut paths = std::fs::read_dir(&first)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg")))
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for msg in [
+        Batch::PickedFiles(paths),
+        Batch::PickedSeedPid(Some(seed.clone())),
+        Batch::PickedOutputDir(Some(dir.clone())),
+        Batch::FilterProcess(true),
+    ] {
+        send(&mut app, Message::BatchConvert(msg));
+    }
+    let task = click(&mut app, "自动分幅预览");
+    app.drive_headless_task(task).unwrap();
+    let bc = &app.pid_shell.batch_convert;
+    let prepared = bc
+        .prepared
+        .as_ref()
+        .expect("split preview did not complete");
+    prepared.verify_sources().unwrap();
+    let count = prepared.paths.len();
+    assert!(count > 0);
+    assert_eq!(bc.inputs, prepared.paths);
+    capture(&app, &dir, "frames.png");
+    let task = click(&mut app, &format!("开始识别与转换 ({count})"));
+    app.drive_headless_task(task).unwrap();
+    assert_eq!(app.pid_shell.batch_convert.results.len(), count);
+    let statuses: Vec<_> = app
+        .pid_shell
+        .batch_convert
+        .results
+        .iter()
+        .map(|row| {
+            serde_json::json!({"name":row.file_name, "duplicates":row.duplicate_count,
+            "strict":row.strict_ok,"error":row.error,"number":row.drawing_number})
+        })
+        .collect();
+    std::fs::write(
+        dir.join("recognized.json"),
+        serde_json::to_vec_pretty(&statuses).unwrap(),
+    )
+    .unwrap();
+    capture(&app, &dir, "recognized.png");
+    send(&mut app, Message::BatchConvert(Batch::OpenBatchExport));
+    for msg in [
+        Export::PickedOutDir(Some(dir.join("out"))),
+        Export::PickedSeedFile(Some(seed)),
+        Export::ToggleWriteXml(true),
+        Export::ToggleWritePid(true),
+        Export::ToggleWritePdf(true),
+        Export::ToggleVerifyAb(true),
+    ] {
+        send(&mut app, Message::ExportModal(msg));
+    }
+    let pf = export_modal::compute_preflight(&app);
+    std::fs::write(
+        dir.join("exclusions.json"),
+        serde_json::to_vec_pretty(&pf.exclusions).unwrap(),
+    )
+    .unwrap();
+    capture(&app, &dir, "preflight.png");
+    if pf.can_export {
+        send(&mut app, Message::ExportModal(Export::StartExport));
+    } else if pf.can_export_valid_only {
+        send(&mut app, Message::ExportModal(Export::StartExportValidOnly));
+    } else {
+        panic!("no eligible sheets {pf:?}");
+    }
+    let modal = &app.pid_shell.export_modal;
+    assert!(!modal.running);
+    let sum = modal
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("export error {:?}", modal.error));
+    let evidence = serde_json::json!({"selected":count,"eligible":pf.valid_batch_count,"excluded":pf.exclusions,"items":sum.items_written,
+        "files":sum.files_written,"pdf":sum.pdf_files,"pid":sum.pid_files,
+        "artifacts":sum.artifacts,"failure":sum.failure,"strict":sum.strict_vendor_ok,
+        "readback":sum.a_b_verified,"skipped":sum.skipped_items});
+    std::fs::write(
+        dir.join("actual.json"),
+        serde_json::to_vec_pretty(&evidence).unwrap(),
+    )
+    .unwrap();
+    capture(&app, &dir, "receipt.png");
+    assert!(sum.strict_vendor_ok && sum.a_b_verified);
+    assert!(sum.failure.is_none(), "{:?}", sum.failure);
+    // A valid-only export must cover every eligible drawing and no blocked one.
+    let eligible = pf.valid_batch_count;
+    assert!(eligible > 0);
+    assert_eq!(eligible + pf.exclusions.len(), count);
+    assert_eq!(sum.files_written, 5 * eligible);
+    assert_eq!(sum.pid_files, eligible);
+    assert_eq!(sum.pdf_files, eligible);
+    let files: std::collections::BTreeSet<_> = std::fs::read_dir(dir.join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files.len(), eligible * 5);
+    for row in &app.pid_shell.batch_convert.results {
+        let stem = row.path.file_stem().unwrap().to_str().unwrap();
+        let ready = row.error.is_none() && row.strict_ok && row.duplicate_count == 0;
+        for suffix in [
+            ".pid",
+            ".pidplot.pdf",
+            "_Data.xml",
+            "_Meta.xml",
+            "_Coverage.json",
+        ] {
+            assert_eq!(
+                files.contains(&format!("{stem}{suffix}")),
+                ready,
+                "{stem}{suffix}"
+            );
+        }
+    }
+}

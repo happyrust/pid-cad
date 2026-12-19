@@ -1404,6 +1404,15 @@ pub fn convert_document_to_dual(
         });
     }
 
+    if doc.model_space_entities().take(8193).count() > 8192 {
+        let plan = super::sheet_split::analyze(doc);
+        if plan.sheets.len() > 1 {
+            return Err(format!(
+                "检测到 {} 个图框。为防止编号耗尽和跨幅误连，请先自动分幅，再逐张导出。",
+                plan.sheets.len()
+            ));
+        }
+    }
     let (mut seed_pkg, inferred_tpl) = load_configured_seed(doc, opts)?;
     // 图框和标题栏用谁的、页面多大：原图自己画了图框的，模板自带的图框这就从种子包里拿掉
     let paper = SourcePaper::of(doc);

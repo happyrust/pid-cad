@@ -35,6 +35,8 @@ pub mod relief;
 pub mod renumber;
 #[cfg(not(target_arch = "wasm32"))]
 mod sheet_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sheet_split;
 pub mod spec_check;
 pub mod specialty;
 pub mod tie_in;

@@ -32,6 +32,10 @@ use OpenCADStudio::io::pid_convert::{
 };
 
 struct CliArgs {
+    sheet_workspace: Option<PathBuf>,
+    process_only: bool,
+    prepare_only: bool,
+    derived_dxf: bool,
     input: PathBuf,
     out_dir: Option<PathBuf>,
     diff_with: Option<PathBuf>,
@@ -65,6 +69,11 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
+    let mut split_sheets = false;
+    let mut sheet_workspace = None;
+    let mut process_only = false;
+    let mut prepare_only = false;
+    let mut derived_dxf = false;
     let mut input: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut plant = "P01".to_string();
@@ -98,6 +107,35 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
+        if arg == "--split-sheets" {
+            if split_sheets {
+                return Err("duplicate --split-sheets".into());
+            }
+            split_sheets = true;
+            continue;
+        }
+        if arg == "--process-only" {
+            process_only = true;
+            continue;
+        }
+        if arg == "--prepare-only" {
+            prepare_only = true;
+            continue;
+        }
+        if arg == "--derived-dxf" {
+            derived_dxf = true;
+            continue;
+        }
+        if arg == "--sheet-workspace" {
+            if sheet_workspace.is_some() {
+                return Err("duplicate --sheet-workspace".into());
+            }
+            sheet_workspace = Some(PathBuf::from(
+                it.next()
+                    .ok_or("--sheet-workspace requires a new directory")?,
+            ));
+            continue;
+        }
         match arg.as_str() {
             "--out" => {
                 out_dir = Some(PathBuf::from(
@@ -303,7 +341,25 @@ fn parse_args() -> Result<CliArgs, String> {
     {
         return Err("reviewed receiver requires one CAD file, --out, --sym-dir and --seed-pid without auxiliary inputs".into());
     }
+    if split_sheets != sheet_workspace.is_some()
+        || (!split_sheets && (process_only || prepare_only || derived_dxf))
+    {
+        return Err("use --split-sheets --sheet-workspace NEW_DIR [--process-only] [--derived-dxf] [--prepare-only]".into());
+    }
+    if split_sheets
+        && (out_dir.is_none()
+            || reviewed_new_receiver.is_some()
+            || save_dwg.is_some()
+            || diff_with.is_some()
+            || export_package.is_some())
+    {
+        return Err("sheet splitting requires --out and does not support reviewed receiver, save or diff modes".into());
+    }
     Ok(CliArgs {
+        sheet_workspace,
+        process_only,
+        prepare_only,
+        derived_dxf,
         input,
         out_dir,
         diff_with,
@@ -338,7 +394,7 @@ fn parse_args() -> Result<CliArgs, String> {
 }
 
 fn main() {
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -396,6 +452,44 @@ fn main() {
     if args.diff_out.is_some() && args.diff_with.is_none() {
         eprintln!("error: --diff-out requires --diff-with");
         std::process::exit(2);
+    }
+    if let Some(work) = args.sheet_workspace.as_ref() {
+        if auxiliary.len() > usize::from(args.summary_json.is_some())
+            || (args.prepare_only && args.summary_json.is_some())
+        {
+            eprintln!("error: auxiliary exports must be run on prepared drawings");
+            std::process::exit(2);
+        }
+        let result = (|| -> Result<PathBuf, String> {
+            use OpenCADStudio::io::pid_convert::sheet_split;
+            let files = sheet_split::inputs(&args.input)?;
+            let abs = std::path::absolute(work).map_err(|e| e.to_string())?;
+            if args.input.is_dir()
+                && abs.starts_with(std::path::absolute(&args.input).map_err(|e| e.to_string())?)
+            {
+                return Err("workspace must be outside the input directory".into());
+            }
+            let set =
+                sheet_split::prepare(&files, work, args.process_only, args.derived_dxf, || Ok(()))?;
+            println!(
+                "sheets={} excluded={} warnings={} manifest={}",
+                set.paths.len(),
+                set.excluded,
+                set.warnings,
+                set.manifest.display()
+            );
+            Ok(work.join("drawings"))
+        })();
+        match result {
+            Ok(path) => args.input = path,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+        if args.prepare_only {
+            return;
+        }
     }
     if let Err(err) = preflight_conversion_files(
         &args.input,
