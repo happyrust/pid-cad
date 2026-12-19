@@ -1003,4 +1003,120 @@ fn e01_same_sheet_through_eight_workflows() {
     let result = modal.result.as_ref().unwrap();
     assert!(result.failure.is_none(), "{:?}", result.failure);
     assert_eq!(result.artifacts.len(), 5);
+    let bundle = root.join("bundle");
+    let coverage_path = std::fs::read_dir(&bundle)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|f| f.path())
+        .find(|p| p.to_string_lossy().ends_with("_Coverage.json"))
+        .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&coverage_path).unwrap()).unwrap();
+    assert_eq!(
+        report["offpage_connectors"][0]["target_dwg_number"],
+        "E01-B"
+    );
+    assert_eq!(report["offpage_connectors"][0]["line_label"], "L-1001");
+    assert_eq!(report["piping_synthesis"]["piping_branch_points"], 1);
+    assert_eq!(
+        report["pipe_network_census"]["dead_end_attribution"]["snapped_to_offpage"],
+        1
+    );
+    let data = std::fs::read_to_string(
+        coverage_path
+            .to_string_lossy()
+            .replace("_Coverage.json", "_Data.xml"),
+    )
+    .unwrap();
+    assert!(data.contains("PIDBranchPoint") && data.contains("ToFromText=\"E01-B\""));
+    assert_eq!(report["pid_verification"]["xml_rep_count"], 6);
+}
+
+#[test]
+fn e01_rebinding_and_removal_never_bridge_the_old_sheet() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, ha), (b, hb)] = sheet_pair(&mut app);
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: "E01-A".into(),
+        },
+    );
+    assert_eq!(editor::flow::peer(&app, a, ha), Some((b, hb)));
+    template(&mut app, "E01-C");
+    let c = app.active_tab;
+    e01_pipe(&mut app, Tool::Pipe, &[[20., 90., 0.], [220., 90., 0.]]);
+    e01_pipe(
+        &mut app,
+        Tool::Connector(ConnectorKind::parse("pipe_in").unwrap()),
+        &[[20., 90., 0.]],
+    );
+    let hc =
+        crate::pid::topology::parse_handle(&TopologyTable::load(doc(&app)).connectors[0].handle)
+            .unwrap();
+    let _ = app.update(AppMessage::TabSwitch(a));
+    select(&mut app, ha);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: ha,
+            drawing: "E01-C".into(),
+        },
+    );
+    assert_eq!(editor::flow::peer(&app, a, ha), Some((c, hc)));
+    assert!(editor::flow::peer(&app, b, hb).is_none());
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(editor::flow::peer(&app, b, hb), Some((a, ha)));
+    assert!(editor::flow::peer(&app, c, hc).is_none());
+    let _ = app.update(AppMessage::Redo);
+    select(&mut app, ha);
+    let _ = app.update(AppMessage::DeleteSelected);
+    assert!(editor::flow::peer(&app, c, hc).is_none());
+    assert!(TopologyTable::load(doc(&app)).connectors.is_empty());
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(editor::flow::peer(&app, c, hc), Some((a, ha)));
+}
+
+#[test]
+fn e01_signal_peer_is_separate_from_process_lines() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let mut make = |number: &str, kind: &str| {
+        template(&mut app, number);
+        e01_pipe(&mut app, Tool::Signal, &[[10., 150., 0.], [240., 150., 0.]]);
+        e01_pipe(
+            &mut app,
+            Tool::Connector(ConnectorKind::parse(kind).unwrap()),
+            &[[240., 150., 0.]],
+        );
+        let t = TopologyTable::load(doc(&app));
+        (
+            app.active_tab,
+            crate::pid::topology::parse_handle(&t.connectors[0].handle).unwrap(),
+        )
+    };
+    let (a, ha) = make("SIG-A", "signal_out");
+    let (b, hb) = make("SIG-B", "signal_in");
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: "SIG-A".into(),
+        },
+    );
+    assert_eq!(editor::flow::peer(&app, a, ha), Some((b, hb)));
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: String::new(),
+        },
+    );
+    assert!(editor::flow::peer(&app, a, ha).is_none());
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(editor::flow::peer(&app, b, hb), Some((a, ha)));
 }

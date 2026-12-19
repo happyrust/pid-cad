@@ -2141,6 +2141,7 @@ pub fn save_author_document_to_dual(
 
     let editor = crate::pid::graph_data::load(doc, "PID_E01_SHEET").is_some();
     let editor_table = editor.then(|| TopologyTable::load(doc));
+    let mut editor_opcs = Vec::new();
     for (h, blk_name, pt_opt, poly_segs) in handles_and_geom {
         let Some(auth) = PidAuthor::load(doc, h) else {
             continue;
@@ -2208,11 +2209,22 @@ pub fn save_author_document_to_dual(
         let Some(at) = stored_at.or(pt_opt) else {
             continue;
         };
+        let connector = editor_table
+            .as_ref()
+            .and_then(|table| table.connector_by_handle(h))
+            .filter(|c| {
+                c.kind_of().is_some_and(|kind| {
+                    kind.role() == auth.topology && kind.type_code() == auth.type_code
+                })
+            });
         let explicit_cls = pmap
             .get("_sppid_class")
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let (sppid_cls, default_vid) = match explicit_cls {
+            _ if connector.is_some() => {
+                ("PIDBranchPoint".to_owned(), "PIDBranchPoint#01".to_owned())
+            }
             Some(c) => {
                 let vid = format!("{c}#01");
                 (c, vid)
@@ -2236,7 +2248,24 @@ pub fn save_author_document_to_dual(
                     .variants
                     .iter()
                     .find(|v| v.class == sppid_cls && v.variant_id == variant_id)
-                    .and_then(|v| v.symbol_paths.first().cloned())
+                    .and_then(|v| {
+                        if let Some(c) = connector {
+                            let signal =
+                                c.kind_of()?.host_role() == crate::pid::topology::ROLE_SIGNAL_LINE;
+                            v.symbol_paths
+                                .iter()
+                                .find(|p| {
+                                    p.starts_with(if signal {
+                                        "Instrumentation\\"
+                                    } else {
+                                        "Piping\\"
+                                    })
+                                })
+                                .cloned()
+                        } else {
+                            v.symbol_paths.first().cloned()
+                        }
+                    })
             })
             .unwrap_or_else(|| format!("Symbols\\{blk_name}.sym"));
 
@@ -2244,11 +2273,26 @@ pub fn save_author_document_to_dual(
         let goid = alloc.alloc_graphic_oid(None);
 
         let mut attrs: BTreeMap<(String, String), String> = BTreeMap::new();
-        let tf_txt = pmap
-            .get("对端图号")
-            .or_else(|| pmap.get("_to_from_text"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let tf_txt = if let Some(c) = connector {
+            // A declared destination is a label, never a proof of connectivity.
+            let target = c
+                .peer_drawing
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            editor_opcs.push(super::export::OffpageConnectorEntry {
+                uid: uid.clone(),
+                target_dwg_number: target.clone(),
+                description: None,
+                line_label: Some(c.line_tag.clone()),
+            });
+            target
+        } else {
+            pmap.get("对端图号")
+                .or_else(|| pmap.get("_to_from_text"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
         if sppid_cls == "PIDBranchPoint" {
             if let Some(ref tf) = tf_txt {
                 attrs.insert(
@@ -2445,10 +2489,19 @@ pub fn save_author_document_to_dual(
             .filter(|r| tee_ids.contains(r.uid1.as_str()) || tee_ids.contains(r.uid2.as_str()))
             .count();
     }
+    let offpage_ends = dwg
+        .relations
+        .iter()
+        .filter(|r| {
+            editor_opcs
+                .iter()
+                .any(|c| c.uid == r.uid1 || c.uid == r.uid2)
+        })
+        .count();
     let port_count = if editor {
         piping_stats
             .endpoint_connections
-            .saturating_sub(authored_tees)
+            .saturating_sub(authored_tees + offpage_ends)
     } else {
         run_inputs.len() * 2
     };
@@ -2500,8 +2553,9 @@ pub fn save_author_document_to_dual(
             dead_end_attribution: DeadEndAttribution {
                 snapped_to_port: port_count,
                 snapped_to_tee: authored_tees,
+                snapped_to_offpage: offpage_ends,
                 open_free_end: if editor {
-                    (run_inputs.len() * 2).saturating_sub(port_count + authored_tees)
+                    (run_inputs.len() * 2).saturating_sub(port_count + authored_tees + offpage_ends)
                 } else {
                     0
                 },
@@ -2509,7 +2563,7 @@ pub fn save_author_document_to_dual(
             },
             ..Default::default()
         },
-        offpage_connectors: Vec::new(),
+        offpage_connectors: editor_opcs,
         total_items_written: dwg.items.len(),
         total_relations_written: dwg.relations.len(),
         skipped_items: Vec::new(),
