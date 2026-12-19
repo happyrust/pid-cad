@@ -192,3 +192,12 @@ F04 的错误为 `the sheet's oid segment is full: no oid left before 10637 for 
 - [阶段一实施方案](智能PID平台-阶段一实施方案.md) 第 3 节与 L0 至 L6、LX 分工，[外部平台规程](04-external-platform-protocol.md)，[读数账本](readings.md)。
 - [首图复验记录](https://github.com/happyrust/pid-cad/issues/193#issuecomment-7837924894) 与 [资料核对](https://github.com/happyrust/pid-cad/issues/212#issuecomment-7837913121) 记录本次扩测可用的通过项及未决范围。[历史配对 #120](https://github.com/happyrust/pid-cad/issues/120) 与 [历史出图 #131](https://github.com/happyrust/pid-cad/issues/131) 可复用方法。历史数量相同不足以确认文件相同，也不能抵扣原始 DWG 的验收范围。
 - 可从 `scripts/sppid/corpus_index.py`、`corpus_correspondence.py`、`xml_spec_check.py`、`xml_diff.py`、`render_vs_pdf.py` 核对工具版本。按候选实际包含的 #193 双路核对和 #199 入口对账工具补齐。仅回填脱敏读数，工程名、图号、路径、原件、完整摘要和截图留在授权环境。
+
+## 240 第二轮复核顺序
+
+1. 在非系统盘独立目录固定原始资料、手绘对照和同级备份。先执行 `python scripts/sppid/freeze_sheet_corpus.py --originals ORIGINALS --references REFERENCES --backups BACKUPS --out SOURCE.json`。复测时改用 `--verify SOURCE.json`。备份只用于结果比对。
+2. 用 `pid_convert INPUT --split-sheets --sheet-workspace NEW --derived-dxf --plant P01 --seed-pid SEED --sym-dir SYMBOLS --class-map MAP --verify-plot --summary-json SUMMARY --out OUTPUT`。输入为仅含原图的只读副本目录。保留分幅、图签、跨界、共享、未定位和外部引用记录。按原图版次、图框与实体归属核对每一幅。两种输入各跑两轮，使用新的输出和回执路径。单列失败、显式跳过、跨格式差异和五件一致。
+3. 使用 `--process-only` 获取工艺队列。用 #257 独立清单比对各图输入摘要和超出首个对象的次数。正式范围仅含预检通过项。重复位号保留拦截，诊断生成的副本仅在独立目录查看。
+4. 桌面回放 `s01_replay_frame_batch --ignored --test-threads=1` 需要 `OCS_FRAME_SOURCE`、`OCS_REPLAY_SEED`、`OCS_REPLAY_DIR`、`OCS_PID_SYM_DIR` 和 `PID_PLOT_FONTS`。默认仅导出通过预检的项。`OCS_REPLAY_REVIEW_COPIES` 只用于单独核对副本。亮暗主题各自使用新目录。该入口只覆盖无窗口控件回放。
+5. 用相同配置在 CLI 新目录的 `in/` 放入清单通过项的原字节副本，输出到同级 `out/` 和 `summary.json`。执行 `python scripts/sppid/verify_split_exports.py --manifest SHEETS.json --ledger REVIEW.json --desktop DESKTOP --cli CLI`，复算原图、分幅及 CLI 输入和实际产物的摘要，按图核对拦截名单，核实两端回执与实际文件集合。分别执行 `python scripts/sppid/xml_spec_check.py --plant P01 OUT`。把程序、种子、映射、字体与符号库摘要随回执保存在本地。
+6. #253 在相同源码及资源的发布程序上独立验证 Windows 实窗。分开记录取消、部分导出、重开和编辑结果。#251 的工艺裁决、#252 的原始字节、原厂 SPPID 的试开和重新发布各有独立判据。

@@ -20,6 +20,7 @@
 | `06-lx-compliance-and-codelist-audit.md` | `LX-6 / LX-7 / #117`（[#137](https://github.com/happyrust/pid-cad/issues/137)）备份包分级来源全包实查、`.pid` 保留流够用性台账与书面合规边界确认 | **已完成** |
 | `07-phase1-status-summary-2026-11-23.md` | 阶段一 2026-11-23 进度与各项现状全景梳理（已做/未做/功能成熟度/手动验收指引） | **已于 2026-12-01 追加后续专项断点对账** |
 | [08-phase1-full-set-validation.md](08-phase1-full-set-validation.md) | [#240](https://github.com/happyrust/pid-cad/issues/240) 原始 DWG 全图集验证，复杂图小批、逐幅复验与跨图校审 | 2026-12-18 从 main@077c14d62 独立规划，104 个候选图幅，90 个文件检查一致、10 个跨格式差异、3 个有跳过、1 个出图失败。工程交付暂缓 |
+| [图集第二轮复核](08-phase1-full-set-validation.md#240-第二轮复核顺序) | #249–#253 分幅清单、名单核对及工艺与双格式复验 | 调试和发布读数分列，见读数账本 |
 | `智能PID平台-内部模型合一分析.md` | `PID_SEMANTICS` 与 `PID_AUTHOR` 升格合一方案及与并行分支 `pid-symbol-identity` 的衔接边界 | **已完成引擎与属性面板双分组落地（见 `promote.rs`、`pidprops.rs`）** |
 | `智能PID平台-资料清单.md` | `RES-01`–`RES-17` 资料清点、环境变量约定与缺口降级策略（`L0-1`） | **已完成清点登记** |
 | `readings.md` | 阶段一门禁基线与各单先红后绿、真实样本实测读数账本 | **持续更新（已记 §1–§67）** |

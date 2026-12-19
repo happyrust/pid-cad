@@ -11,6 +11,10 @@
 
 **2026-12-18 增补**　[#240 原始 DWG 全图集验证](https://github.com/happyrust/pid-cad/issues/240) 独立挂在 [#106](https://github.com/happyrust/pid-cad/issues/106)，列入 [#195](https://github.com/happyrust/pid-cad/issues/195)。计划基线 main@077c14d62，初盘 4 个原始 DWG、1 个原始 PDF 和 94 组手绘对照。按 #193 已通过项并行扩测，同级 SPPID 备份辅助核验导出。分幅 104 个候选图幅，90 个满足文件检查，14 个有差异、跳过或失败，整文件 OID 问题与工程核对仍待处理，详见[专项计划](08-phase1-full-set-validation.md)。
 
+<!-- p240-1219-local -->
+**2026-12-19 图集复核**　[#249 基线](https://github.com/happyrust/pid-cad/issues/249) 和 [#250 分幅与导出](https://github.com/happyrust/pid-cad/issues/250) 已验证 104 幅清单与 93 幅工艺队列。项目配置下按预检通过名单核了 59 幅、295 件。34 幅继续由 [#257](https://github.com/happyrust/pid-cad/issues/257) 拦截。#251 和 #252 分别接收 #264 与 #265 的差异定位。#253 单列实窗与同版复验。#246 缺字、#247 编号和 #248 页间关系分别跟踪，工程未放行。
+
+
 ## 目录
 
 - [A. 阶段 0 基线与语料](#a-阶段-0-基线与语料)
