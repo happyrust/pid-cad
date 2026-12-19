@@ -5,6 +5,31 @@ use pid_parse::{PidPackage, SummaryPropertyValue};
 use serde_json::json;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let p = std::env::args_os().nth(1).ok_or("requires a PID path")?;
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--import")) {
+        use OpenCADStudio::io::{
+            pid::load_pid,
+            pid_identity::{labels_of, lettering, symbol_identity},
+        };
+        let loaded = load_pid(std::path::Path::new(&p))?;
+        let doc = &loaded.document;
+        let mut items = Vec::new();
+        for e in doc.model_space_entities() {
+            if let Some(id) = symbol_identity(e) {
+                let labels = id
+                    .graphic
+                    .map(|g| {
+                        labels_of(doc, g)
+                            .into_iter()
+                            .filter_map(lettering)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                items.push(json!({"oid":id.graphic,"uid":id.item,"class":id.class,"tag":id.tag,"symbol":id.symbol,"labels":labels,"source":format!("{:?}",id.tag_source)}));
+            }
+        }
+        println!("{}", json!({"items":items}));
+        return Ok(());
+    }
     let f = PidPackage::from_path(p)?;
     let id = f
         .parsed

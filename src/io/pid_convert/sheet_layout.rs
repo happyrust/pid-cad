@@ -879,9 +879,89 @@ impl Lettering {
             .enumerate()
             .map(|(index, letter)| (letter.handle, index))
             .collect();
+        Self::fit_instrument_rows(doc, &mut letters);
         Self { letters, by_handle }
     }
 
+    /// Keep the lower row inside its source bubble when the substitute font
+    /// measures wider than the drafting font. Unrelated table text stays put.
+    fn fit_instrument_rows(doc: &Document, letters: &mut [SourceLetter]) {
+        let circles: Vec<_> = doc
+            .model_space_entities()
+            .filter_map(|entity| {
+                let EntityType::Circle(c) = entity else {
+                    return None;
+                };
+                let common = entity.common();
+                (!common.invisible
+                    && !common.layer.eq_ignore_ascii_case("Defpoints")
+                    && !doc
+                        .layers
+                        .get(&common.layer)
+                        .is_some_and(|l| !l.is_visible() || !l.is_plottable)
+                    && c.radius.is_finite()
+                    && c.radius > 0.)
+                    .then_some((c.center.x, c.center.y, c.radius))
+            })
+            .collect();
+        let mut edits = std::collections::BTreeMap::new();
+        for (x, y, r) in circles {
+            let mut upper = Vec::new();
+            let mut lower = Vec::new();
+            for (i, l) in letters.iter().enumerate() {
+                if !l.shown
+                    || l.within.is_some()
+                    || !l.more.is_empty()
+                    || l.rotation.abs() > 0.02
+                    || !(0.32..=0.66).contains(&(l.height / r))
+                {
+                    continue;
+                }
+                let (left, right) = match l.anchor {
+                    TextAnchor::Left => (-1.22, 0.05),
+                    TextAnchor::Centre => (-0.24, 0.24),
+                    TextAnchor::Right => (-0.05, 1.22),
+                };
+                let dx = (l.at.0 - x) / r;
+                let dy = (l.at.1 - y) / r;
+                if !(left..=right).contains(&dx) {
+                    continue;
+                }
+                if (0.05..0.68).contains(&dy)
+                    && (2..=5).contains(&l.value.len())
+                    && l.value.bytes().all(|c| c.is_ascii_uppercase())
+                {
+                    upper.push(i)
+                }
+                if (-0.68..0.01).contains(&dy)
+                    && (6..=10).contains(&l.value.len())
+                    && l.value.bytes().all(|c| c.is_ascii_alphanumeric())
+                    && l.value.bytes().filter(|c| c.is_ascii_digit()).count() >= 5
+                {
+                    lower.push(i)
+                }
+            }
+            if let ([u], [v]) = (upper.as_slice(), lower.as_slice()) {
+                for (index, sign) in [(*u, 1.), (*v, -1.)] {
+                    edits
+                        .entry(index)
+                        .and_modify(|a| *a = None)
+                        .or_insert(Some((x, y, r, sign)));
+                }
+            }
+        }
+        for (i, change) in edits {
+            let Some((x, y, r, sign)) = change else {
+                continue;
+            };
+            let l = &mut letters[i];
+            l.anchor = TextAnchor::Centre;
+            l.at = (x, y + sign * 0.34 * r);
+            l.height = l.height.min(0.41 * r);
+            let width = if l.width > 0. { l.width } else { 1. };
+            l.width = width.min(1.47 * r / (l.value.len() as f64 * 0.74 * l.height));
+        }
+    }
     pub(super) fn by_handle(&self, handle: u64) -> Option<&SourceLetter> {
         self.by_handle
             .get(&handle)
@@ -917,6 +997,7 @@ impl Lettering {
 #[derive(Debug, Clone)]
 pub(super) struct PlacedLabel {
     pub spec: AddedTextSpec,
+    pub owner: Option<u32>,
     /// 照着写的那处原图文字；原图里没找到对应的字时为空。
     pub handle: Option<u64>,
     /// 原图里的位置：照着写的是那处字所在的点，否则是识别给的定位点。图纸单位。
@@ -938,7 +1019,8 @@ pub(super) struct LabelWriter<'a> {
     /// 已经有符号照原图的字写过的位号。
     said: BTreeSet<String>,
     /// 原图里没有自己的字的位号和符号的定位点，等符号都过完再定写不写。
-    unlettered: Vec<(String, (f64, f64))>,
+    unlettered: Vec<(String, (f64, f64), Option<u32>)>,
+    owner: Option<u32>,
 }
 
 impl<'a> LabelWriter<'a> {
@@ -957,6 +1039,7 @@ impl<'a> LabelWriter<'a> {
             labels: Vec::new(),
             said: BTreeSet::new(),
             unlettered: Vec::new(),
+            owner: None,
         }
     }
 
@@ -1001,6 +1084,7 @@ impl<'a> LabelWriter<'a> {
             .chain(letter.more.iter().map(|(text, at)| (text, *at)));
         for (text, at) in lines {
             self.labels.push(PlacedLabel {
+                owner: self.owner,
                 spec: AddedTextSpec {
                     preferred_oid: None,
                     text: text.clone(),
@@ -1052,6 +1136,18 @@ impl<'a> LabelWriter<'a> {
         (self.labels.len() - before, left_out)
     }
 
+    pub(super) fn owned_symbol_label(
+        &mut self,
+        oid: u32,
+        handles: &[u64],
+        label: Option<&str>,
+        at: (f64, f64),
+    ) {
+        self.owner = Some(oid);
+        self.symbol_label(handles, label, at);
+        self.owner = None;
+    }
+
     /// 一个符号的位号（或去向）文字。`handles` 是原图里属于它的实体：识别时配给它的位号文字，
     /// 和画它的那些实体（圆圈仪表的位号就写在圈里）；不是文字的不管。`at` 是符号的定位点。
     /// 原图里有这些字就照原图一处一处写；没有的按内容就近找；还找不到的留到 [`Self::finish`] 再定。
@@ -1077,7 +1173,46 @@ impl<'a> LabelWriter<'a> {
             self.said.insert(label.to_string());
             return;
         }
-        self.unlettered.push((label.to_string(), at));
+        // An actuator may borrow the two rows in an adjacent bubble. Only
+        // suppress the synthetic tag when exactly one local pair explains it.
+        if let Some((prefix, number)) = label.split_once('-') {
+            let mut pairs = Vec::new();
+            for upper in lettering.letters.iter().filter(|l| {
+                l.value == prefix
+                    && self.legible(l)
+                    && l.within.is_none()
+                    && !self.lettered.contains(&l.handle)
+            }) {
+                let h = upper.height;
+                if h <= 0.
+                    || (upper.at.0 - at.0).hypot(upper.at.1 - at.1) > 6. * h
+                    || upper.rotation.abs() > 0.02
+                {
+                    continue;
+                }
+                for lower in lettering.letters.iter().filter(|l| {
+                    l.value == number
+                        && self.legible(l)
+                        && l.within.is_none()
+                        && !self.lettered.contains(&l.handle)
+                }) {
+                    if (upper.at.0 - lower.at.0).abs() <= 2. * h
+                        && (0.6 * h..=2.5 * h).contains(&(upper.at.1 - lower.at.1))
+                        && lower.rotation.abs() <= 0.02
+                        && (lower.height - h).abs() <= 0.3 * h
+                    {
+                        pairs.push((upper, lower));
+                    }
+                }
+            }
+            if let [(upper, lower)] = pairs.as_slice() {
+                self.as_drawn(upper);
+                self.as_drawn(lower);
+                self.said.insert(label.to_owned());
+                return;
+            }
+        }
+        self.unlettered.push((label.to_string(), at, self.owner));
     }
 
     /// 一条管线的线号，`at` 是识别时取的位置。原图上一处线号可以管好几段管线，这处字只写一次：
@@ -1091,6 +1226,7 @@ impl<'a> LabelWriter<'a> {
             return;
         }
         self.labels.push(PlacedLabel {
+            owner: self.owner,
             spec: AddedTextSpec {
                 preferred_oid: None,
                 text: text.to_string(),
@@ -1108,12 +1244,14 @@ impl<'a> LabelWriter<'a> {
     /// 写完。原图里没有自己的字的位号在这里定：阀门的位号是从旁边的仪表圆圈借来的，
     /// 圆圈的字已经照原图写了，就不再另写；哪个符号的字都没写过这个位号，才写在符号上方。
     pub(super) fn finish(mut self) -> Vec<PlacedLabel> {
-        for (label, at) in std::mem::take(&mut self.unlettered) {
+        for (label, at, owner) in std::mem::take(&mut self.unlettered) {
+            self.owner = owner;
             if self.said.contains(&label) {
                 continue;
             }
             let above = self.layout.map(at);
             self.labels.push(PlacedLabel {
+                owner: self.owner,
                 spec: AddedTextSpec {
                     preferred_oid: None,
                     text: label,
@@ -1867,6 +2005,86 @@ pub(super) mod tests {
     /// 位号照原图的字写：两行拼成的位号一行一处，各在原图的位置上；两个符号共用的字只写一次；
     /// 位号是借来的、那处字已经写过的不另写；原图里哪儿都没有的位号写在符号上方。
     /// 线号按内容找原图里最近的那处字，一处字管几段管线也只写一次。
+    #[test]
+    fn a_two_row_bubble_is_bounded_but_an_unpaired_number_is_kept() {
+        use document::entities::{Circle, Text};
+        use document::types::Vector3;
+        let mut doc = Document::new();
+        doc.add_entity(EntityType::Circle(Circle::from_coords(50., 50., 0., 4.)))
+            .unwrap();
+        for (v, x, y) in [
+            ("PT", 49., 50.5),
+            ("12345678", 46., 47.6),
+            ("23456789", 100., 47.6),
+        ] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(v, Vector3::new(x, y, 0.)).with_height(2.),
+            ))
+            .unwrap();
+        }
+        let lettering = Lettering::of(&doc);
+        let get = |val: &str| lettering.letters.iter().find(|l| l.value == val).unwrap();
+        let n = get("12345678");
+        assert_eq!((n.anchor, n.at.0), (TextAnchor::Centre, 50.));
+        assert!(n.height < 2. && n.width < 1. && n.at.1 < 50.);
+        assert_eq!(
+            (get("23456789").anchor, get("23456789").height),
+            (TextAnchor::Left, 2.)
+        );
+    }
+
+    #[test]
+    fn a_hidden_or_ambiguous_pair_cannot_own_a_split_label() {
+        use document::entities::Text;
+        use document::types::Vector3;
+        for ambiguous in [false, true] {
+            let mut doc = Document::new();
+            for (v, x, y, hidden) in [
+                ("ESDV", 54., 54., false),
+                ("102A", 54., 51.5, !ambiguous),
+                ("102A", 55., 51.5, !ambiguous),
+            ] {
+                let mut t = Text::with_value(v, Vector3::new(x, y, 0.)).with_height(2.);
+                t.common.invisible = hidden;
+                doc.add_entity(EntityType::Text(t)).unwrap();
+            }
+            let lettering = Lettering::of(&doc);
+            let paper = SourcePaper::of(&doc);
+            let layout = SheetLayout::new(&paper, (420., 297.));
+            let mut w = LabelWriter::new(&lettering, &layout, (420., 297.), 1);
+            w.owned_symbol_label(42, &[], Some("ESDV-102A"), (60., 54.));
+            assert!(w.labels.is_empty());
+            assert_eq!(w.unlettered.len(), 1);
+        }
+    }
+
+    #[test]
+    fn split_tag_next_to_an_actuator_does_not_create_a_second_overlapping_label() {
+        use document::entities::Text;
+        use document::types::Vector3;
+        let mut doc = Document::new();
+        for (label, x, y) in [("ESDV", 54., 54.), ("102A", 54., 51.5), ("102A", 90., 51.)] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(label, Vector3::new(x, y, 0.)).with_height(2.),
+            ))
+            .unwrap();
+        }
+        let lettering = Lettering::of(&doc);
+        let paper = SourcePaper::of(&doc);
+        let layout = SheetLayout::new(&paper, (420., 297.));
+        let mut writer = LabelWriter::new(&lettering, &layout, (420., 297.), 1);
+        writer.symbol_label(&[], Some("ESDV-102A"), (60., 54.));
+        let actual = writer.finish();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|s| s.spec.text.as_str())
+                .collect::<Vec<_>>(),
+            ["ESDV", "102A"]
+        );
+        assert!(actual.iter().all(|s| s.handle.is_some()));
+    }
+
     #[test]
     fn labels_are_written_where_and_as_the_drawing_letters_them() {
         use document::entities::Text;

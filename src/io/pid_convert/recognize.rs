@@ -1479,6 +1479,9 @@ pub fn recognise_sppid_sheet(
             symbols = fused.symbols;
             summary = fused.summary;
             if let Some((mut segs, mut labels)) = fused.pipes {
+                let index = symbols.len();
+                legacy_headers::recover_fittings(doc, &mut symbols, &mut segs, upm);
+                summary.high += symbols.len() - index;
                 legacy_headers::recover(doc, &symbols, &mut segs, &mut labels, upm);
                 pipe_segments = segs;
                 pipe_labels = labels;
@@ -1525,6 +1528,53 @@ struct LegacyFusion {
     symbols: Vec<ConvertedSymbol>,
     summary: ConfidenceSummary,
     pipes: Option<(Vec<PipeSegmentHit>, Vec<PipeLabelHit>)>,
+}
+
+fn field_instrument(tag: Option<&str>) -> Option<&'static str> {
+    let (prefix, seq) = tag?.split_once('-')?;
+    if !seq.as_bytes().first()?.is_ascii_digit() || !seq.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(match prefix {
+        "PT" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Pressure\PT-Pressure Transmitter.sym"
+        }
+        "TG" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Temperature\TG-Temperature Gauge.sym"
+        }
+        "TT" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Temperature\TT-Temperature Transmitter.sym"
+        }
+        "ZSC" | "ZSO" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Single Function\Disc Single-Func Field Mounted.sym"
+        }
+        _ => return None,
+    })
+}
+
+#[test]
+fn field_bubbles_use_their_own_class_and_not_the_default_pressure_gauge() {
+    for (prefix, stem) in [
+        ("PT", "PT-Pressure"),
+        ("TG", "TG-Temperature"),
+        ("TT", "TT-Temperature"),
+        ("ZSO", "Disc Single"),
+        ("ZSC", "Disc Single"),
+    ] {
+        let tag = format!("{prefix}-123A");
+        let file = field_instrument(Some(&tag)).unwrap();
+        assert!(file.contains(stem));
+        assert!(crate::io::pid_publish::default_class_map()
+            .variants
+            .iter()
+            .any(
+                |v| v.variant_id == "PIDInstrument#01" && v.symbol_paths.iter().any(|p| p == file)
+            ));
+    }
+    for t in ["PT", "PT-", "PT-ABC", "PT-11-12", "PG-123", "PIA-100"] {
+        assert_eq!(field_instrument(Some(t)), None);
+    }
 }
 
 fn fuse_legacy_autocad_recognition(
@@ -1645,10 +1695,27 @@ fn fuse_legacy_autocad_recognition(
             ConfidenceTier::Low => fused_sum.low += 1,
         }
 
+        // The legacy "bubble" rule names a generic gauge. Prefer the
+        // matching field instrument only when the source prefix and the
+        // standard mapping agree. Leave custom mappings untouched.
+        let field = if ls.class == "bubble"
+            && ov.class == "PIDInstrument"
+            && ov.symbol_path.as_deref()
+                == Some(
+                    r"Instrumentation\Off-Line\Without Implied Components\Pressure\PG-Pressure Gauge.sym",
+                ) {
+            field_instrument(tag.as_deref())
+        } else {
+            None
+        };
         fused_syms.push(ConvertedSymbol {
             sppid_class: ov.class.clone(),
-            variant_id: Some(ov.variant_id.clone()),
-            symbol_path: ov.symbol_path.clone(),
+            variant_id: Some(if field.is_some() {
+                "PIDInstrument#01".into()
+            } else {
+                ov.variant_id.clone()
+            }),
+            symbol_path: field.map(str::to_owned).or_else(|| ov.symbol_path.clone()),
             source_block: ls.source.clone(),
             layer: ls.class.clone(),
             at: ls.at,
