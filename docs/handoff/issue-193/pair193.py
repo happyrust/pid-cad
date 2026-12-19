@@ -218,47 +218,75 @@ def reference_diff(data, ref):
                                if x["fields"].get(k) != y["fields"].get(k)]
         out.append(stamp)
     return {"reference_profile": ref["profile"], "reference_doc_name": ref["header"]["DocName"],
-            "same_drawing_not_asserted": True, "rows": out}
+            "same_drawing_not_asserted": True, "rows": out,
+            "signal_evidence": signal_evidence(ref)}
 
 
-def signal_review(data):
-    """Reject invalid signal domains and keep unresolved engineering evidence visible."""
+def signal_evidence(data):
+    """Index both signal ends and all taps without inferring direction or matching drawings."""
     kinds = data["kinds"]
-    owners, ends = {}, defaultdict(dict)
-    notes = []
+    owners, ends, taps = {}, defaultdict(dict), defaultdict(set)
+    notes, rows = [], []
+    used = Counter()
     for key, a, b in data["edges"]:
+        x, y = kinds.get(a), kinds.get(b)
         if key == "SignalPortComposition":
-            require(kinds.get(a) == "PIDSignalPort" and kinds.get(b) in
-                    {"PIDInstrument", "PIDControlSystemFunction", "PIDInlineInstrument",
-                     "PIDNozzle", "PIDSignalBranchPoint"}, "cross-domain signal port owner")
+            require(x == "PIDSignalPort" and y in
+                    {"PIDInstrument", "PIDControlSystemFunction", "PIDInlineInstrument", "PIDNozzle"},
+                    "cross-domain signal port owner")
             require(a not in owners, "duplicate signal owner")
             owners[a] = b
-        if key in ("SignalEnd1Conn", "SignalEnd2Conn"):
-            require(kinds.get(a) in {"PIDSignalPort", "PIDSignalBranchPoint"} and
-                    kinds.get(b) == "PIDSignalConnector", "cross-domain signal endpoint")
-            require(key not in ends[b], "duplicate signal endpoint")
-            ends[b][key] = a
-    used = Counter()
+        if key in ("SignalEnd1Conn", "SignalEnd2Conn", "SignalTapOrFitting"):
+            require(y == "PIDSignalConnector" and
+                    (x in {"PIDSignalPort", "PIDSignalBranchPoint"} or
+                     (key == "SignalEnd2Conn" and x == "PIDBranchPoint")),
+                    "cross-domain signal endpoint")
+            if key == "SignalTapOrFitting":
+                require(a not in taps[b], "duplicate signal tap")
+                taps[b].add(a)
+            else:
+                end = "1" if key == "SignalEnd1Conn" else "2"
+                require(end not in ends[b], "duplicate signal endpoint")
+                ends[b][end] = a
+        if key in ("PipingEnd1Conn", "PipingEnd2Conn", "PipingTapOrFitting") and x == "PIDSignalPort":
+            require(y == "PIDPipingConnector", "invalid piping target for signal port")
+            used[a] += 1
+            notes.append(["check_signal_port_on_piping", b, a, key])
+
+    def point(port):
+        parent = owners.get(port)
+        return {"uid": port, "class": kinds[port], "owner_uid": parent, "owner_class": kinds.get(parent)}
+
     for uid, kind in sorted(kinds.items()):
         if kind != "PIDSignalConnector":
             continue
-        pair = list(ends[uid].values())
-        require(len(set(pair)) == len(pair), "same signal endpoint")
-        for port in pair:
+        pair = ends[uid]
+        require(len(set(pair.values())) == len(pair), "same signal endpoint")
+        require(taps[uid].isdisjoint(pair.values()), "signal endpoint reused as a tap")
+        for port in sorted(set(pair.values()) | taps[uid]):
             if kinds[port] == "PIDSignalPort":
                 used[port] += 1
                 if port not in owners:
                     notes.append(["signal_port_missing_owner", uid, port])
         if len(pair) != 2:
             notes.append(["signal_missing_end", uid, len(pair)])
-        elif owners.get(pair[0], pair[0]) == owners.get(pair[1], pair[1]):
+        elif owners.get(pair["1"], pair["1"]) == owners.get(pair["2"], pair["2"]):
             notes.append(["signal_same_owner", uid])
         else:
             notes.append(["confirm_signal_direction_and_loop", uid])
-    for port in sorted(owners):
-        if used[port] != 1:
+        fields = data.get("records", {}).get(uid, {}).get("fields", {})
+        direction = fields.get("IConnector", {}).get("FlowDirection", "").strip()
+        rows.append({"uid": uid, "ends": {k: point(v) for k, v in sorted(pair.items())},
+                     "taps": [point(t) for t in sorted(taps[uid])], "flow_direction": direction or None,
+                     "source_geometry": "pending", "loop": "pending", "direction_verified": False})
+    for port, kind in sorted(kinds.items()):
+        if kind == "PIDSignalPort" and used[port] != 1:
             notes.append(["signal_port_usage", port, used[port]])
-    return notes
+    return {"rows": rows, "review": notes}
+
+
+def signal_review(data):
+    return signal_evidence(data)["review"]
 
 
 def topology(data, receiver=None):
@@ -267,7 +295,9 @@ def topology(data, receiver=None):
     require(data["profile"] == "current", "cannot infer candidate topology from reference dialect")
     endpoints, ports, pipes, nozzles = defaultdict(dict), {}, {}, {}
     process_points = {}
-    review = signal_review(data)
+    signals = signal_evidence(data)
+    review = signals["review"]
+    signal_rows = {row["uid"]: row for row in signals["rows"]}
     for key, a, b in data["edges"]:
         x, y = kinds[a], kinds[b]
         match = re.fullmatch(r"(Piping|Signal)End([12])Conn", key)
@@ -277,7 +307,7 @@ def topology(data, receiver=None):
                     "end relation source type")
             require(match[2] not in endpoints[b], "ambiguous end relation")
             endpoints[b][match[2]] = a
-            if x.startswith("PIDSignal") != (match[1] == "Signal"):
+            if match[1] == "Piping" and x.startswith("PIDSignal"):
                 review.append(["cross_domain_endpoint", b, a])
         if key in ("PipingPortComposition", "SignalPortComposition"):
             require(x == ("PIDPipingPort" if key.startswith("Piping") else "PIDSignalPort"), "port relation direction")
@@ -300,7 +330,8 @@ def topology(data, receiver=None):
     require(Counter(process_points.values()) == Counter(uid for uid, kind in kinds.items() if kind == "PIDPipingConnector"),
             "expected a unique process point per connector")
     rows = {"Piping": [], "Signal": []}
-    port_usage = Counter()
+    port_usage = Counter(a for key, a, _ in data["edges"]
+                         if key in ("SignalTapOrFitting", "PipingTapOrFitting") and kinds[a].endswith("Port"))
     for uid, cls in sorted(kinds.items()):
         if cls not in ("PIDPipingConnector", "PIDSignalConnector"):
             continue
@@ -321,11 +352,15 @@ def topology(data, receiver=None):
                 port_usage[endpoint] += 1
                 dn = name_row(data, endpoint)["fields"].get("IPipeCrossSectionItem.NominalDiameter")
                 output["dn"] = dn
-                if t == "Piping" and dn and line_dn and dn != line_dn:
+                if (t == "Piping" and dn and line_dn and dn != line_dn
+                        and compare_nominal_size(dn, line_dn) != "equivalent"):
                     review.append(["check_nominal_diameter", uid, k, endpoint, line_dn, dn])
                 if parent:
                     output.update(owner_class=kinds[parent], owner_label=ident(name_row(data, parent)))
             result["ends"][k] = output
+        if t == "Signal":
+            evidence = signal_rows[uid]
+            result.update({key: value for key, value in evidence.items() if key not in ("uid", "ends")})
         rows[t].append(result)
     for uid, kind in kinds.items():
         if kind in ("PIDPipingPort", "PIDSignalPort"):
@@ -350,7 +385,8 @@ def topology(data, receiver=None):
                 review.append(["check_component_fields", uid, missing])
         if row["class"] == "PIDProcessVessel":
             links = sorted(n for n, parent in nozzles.items() if parent == uid)
-            through = {n: sorted([p for p, parent in ports.items() if parent == n and port_usage[p]]) for n in links}
+            through = {n: sorted(p for p, parent in ports.items()
+                                 if parent == n and kinds[p] == "PIDPipingPort" and port_usage[p]) for n in links}
             vessels.append({"uid": uid, "item_tag": row["item_tag"], "name": row["name"],
                             "nozzles_and_linked_ports": through, "fields": fields})
             if not links or not all(through.values()):
@@ -449,6 +485,108 @@ def verify_counts(data, cv, sm, pdf):
         require(fp.read().rstrip().endswith(b"%%EOF"), "PDF truncated")
 
 
+def branch_review(pipes):
+    """Count network endpoints only. Physical fittings need separate source evidence."""
+    points = defaultdict(list)
+    for segment in pipes:
+        for side, end in segment["ends"].items():
+            if end["class"] == "PIDPipingBranchPoint":
+                points[end["uid"]].append((segment["uid"], side, segment["line_uid"]))
+    rows = []
+    for point, ends in sorted(points.items()):
+        count = len({item[0] for item in ends})
+        rows.append({"uid": point, "ends": sorted(ends), "distinct_connectors": count,
+                     "status": "three_way_candidate" if len(ends) == count == 3 else "review",
+                     "physical_fitting_confirmed": False})
+    return rows
+
+
+# Subset of the ASME B36.10M NPS / DN designations. Neither number is a measured length.
+NOMINAL_DN = {"1/2": 15, "3/4": 20, "1": 25, "1 1/4": 32, "1 1/2": 40, "1.5": 40,
+              "2": 50, "2 1/2": 65, "2.5": 65, "3": 80, "4": 100, "5": 125, "6": 150,
+              "8": 200, "10": 250, "12": 300, "14": 350, "16": 400, "18": 450,
+              "20": 500, "22": 550, "24": 600}
+
+
+def nominal_dn(raw):
+    value = " ".join((raw or "").strip().lower().split())
+    if value.startswith("nps"):
+        return NOMINAL_DN.get(value[3:].strip())
+    if value.endswith(" in"):
+        return NOMINAL_DN.get(value[:-3].strip())
+    match = re.fullmatch(r"(?:dn\s*([0-9]{1,3})|([0-9]{1,3})\s*mm)", value)
+    if match:
+        size = int(match[1] or match[2])
+        if size in NOMINAL_DN.values():
+            return size
+    return None
+
+
+def compare_nominal_size(a, b):
+    left, right = nominal_dn(a), nominal_dn(b)
+    if left is None or right is None:
+        return "unverified"
+    return "equivalent" if left == right else "conflict"
+
+
+def valve_end_review(data, topology_report, binary):
+    """Keep recorded valve-port connections distinct from unresolved, uncreated sides."""
+    graphics = defaultdict(list)
+    for graphic in binary["geometry"]:
+        graphics[graphic[1]].append(graphic)
+    by_owner = defaultdict(list)
+    for oid, owner, _ in data["links"].values():
+        by_owner[owner].append(oid)
+    claimed = defaultdict(list)
+    for segment in topology_report["segments"]["Piping"]:
+        for side, point in segment["ends"].items():
+            if point.get("owner_class") != "PIDPipingComponent":
+                continue
+            claimed[point["owner_uid"]].append({
+                "port": point["uid"], "connector": segment["uid"], "pipe_end": side,
+                "pipeline": segment["line_uid"], "diameter": point.get("dn"),
+                "segment_diameter": segment.get("dn")})
+    rows = []
+    for component in topology_report["components"]:
+        owner = component["uid"]
+        fields = data["records"][owner]["fields"]
+        model = fields.get("IPipingComponent", {}).get("PipModelCode")
+        if model not in ("Ball valve", "Globe valve"):
+            continue
+        oids = sorted(by_owner[owner])
+        bindings = sorted(claimed[owner], key=lambda e: (e["port"], e["connector"], e["pipe_end"]))
+        lines = {e["pipeline"] for e in bindings if e["pipeline"]}
+        issues = []
+        if len(oids) != 1 or len(graphics[oids[0]]) != 1 or graphics[oids[0]][0][2] != "SYMBOL":
+            issues.append("ambiguous_representation")
+        if len({e["port"] for e in bindings}) < len(bindings):
+            issues.append("repeated_port")
+        if len({e["connector"] for e in bindings}) < len(bindings):
+            issues.append("same_segment")
+        if len(lines) > 1:
+            issues.append("different_pipelines")
+        if any(not e["pipeline"] for e in bindings):
+            issues.append("missing_pipeline")
+        if any(e["diameter"] and e["segment_diameter"] and e["diameter"] != e["segment_diameter"]
+               and compare_nominal_size(e["diameter"], e["segment_diameter"]) != "equivalent"
+               for e in bindings):
+            issues.append("diameter_conflict")
+        diameter = fields.get("IPipeCrossSectionItem", {}).get("NominalDiameter")
+        for binding in bindings:
+            binding["valve_size_check"] = compare_nominal_size(diameter, binding["diameter"])
+        if any(e["valve_size_check"] == "conflict" for e in bindings):
+            issues.append("valve_diameter_conflict")
+        if len(bindings) > 2 or len(component["port_uids"]) > 2:
+            issues.append("too_many_ports")
+        if set(component["port_uids"]) != {e["port"] for e in bindings}:
+            issues.append("unaccounted_port")
+        rows.append({"owner_uid": owner, "model": model, "diameter": diameter,
+                     "graphic_oids": oids, "bindings": bindings,
+                     "unresolved_sides": None if issues else 2 - len(bindings),
+                     "issues": issues, "source_side_confirmed": False})
+    return rows
+
+
 def read_route(directory, name, plant, probe, env, receiver=None, ref=None):
     directory = Path(directory)
     files = {suffix: directory / "out" / (name + suffix) for suffix in
@@ -469,6 +607,8 @@ def read_route(directory, name, plant, probe, env, receiver=None, ref=None):
     verify_counts(data, cv, sm, files[".pidplot.pdf"])
     binary = binary_probe(files[".pid"], data, probe, env)
     topo = topology(data, receiver)
+    topo["valve_end_review"] = valve_end_review(data, topo, binary)
+    topo["branch_review"] = branch_review(topo["segments"]["Piping"])
     if binary["extra_model_links"]:
         topo["review"].append(["extra_model_links_outside_xml", len(binary["extra_model_links"])])
     result = {"header": hdr, "records": data["records"], "meta": meta, "coverage": cv, "summary": sm,
@@ -591,14 +731,73 @@ def build_diff(a, b, image, delta=None):
     return parts
 
 
+def signal_table(rows):
+    if not rows:
+        return "<p>未观察到信号连接，仍待核对原图。</p>"
+
+    def describe(point):
+        if not point:
+            return "缺端"
+        return " / ".join(str(v) for v in (point["class"], point["uid"],
+                          point.get("owner_class"), point.get("owner_uid")) if v)
+
+    return table(["连接 UID", "端 1 / 宿主", "端 2 / 宿主", "分接 / 宿主", "方向原值", "原图、方向和回路"],
+                 [(row["uid"], describe(row["ends"].get("1")), describe(row["ends"].get("2")),
+                   "、".join(map(describe, row["taps"])) or "无", row["flow_direction"] or "缺失", "待核")
+                  for row in rows])
+
+
+def esc(v):
+    return escape(str(v), quote=True)
+
+
+def row(*cols):
+    return "<tr>" + "".join("<td>" + esc(x) + "</td>" for x in cols) + "</tr>"
+
+
+def table(headers, rows):
+    return "<table><thead><tr>" + "".join("<th>" + esc(x) + "</th>" for x in headers) + "</tr></thead><tbody>" + \
+        "".join(row(*r) for r in rows) + "</tbody></table>"
+
+
+def valve_table(rows):
+    if not rows:
+        return ""
+    labels = {"ambiguous_representation": "表示不唯一", "repeated_port": "端口复用",
+              "same_segment": "同一管段", "different_pipelines": "跨管线", "missing_pipeline": "缺管线",
+              "diameter_conflict": "端口与管段口径不符", "valve_diameter_conflict": "阀门与端口口径不符",
+              "too_many_ports": "端口超数", "unaccounted_port": "端口待查"}
+    status = {"unverified": "缺证", "equivalent": "相符", "conflict": "冲突"}
+    details = []
+    for v in rows:
+        for b in v["bindings"] or [None]:
+            fields = [b["port"], b["connector"], b["pipe_end"], b["pipeline"] or "缺少",
+                      b["diameter"] or "缺少", b["segment_diameter"] or "缺少",
+                      status[b["valve_size_check"]]] if b else ["—"] * 7
+            details.append([compact(v["graphic_oids"]), v["owner_uid"], v["model"], v["diameter"] or "缺少",
+                            *fields, v["unresolved_sides"] if v["unresolved_sides"] is not None else "待核",
+                            "、".join(labels[i] for i in v["issues"]) or "需对照原图"])
+    return ("<h4>已识别球阀与截止阀逐端核对</h4><p>端序属于管段。阀门两侧的实际位置和允许开放条件须对照原图。"
+            "阀门与端口按公称口径对照。缺少单位或无对照值时保留缺证。</p>" +
+            table(["图形 OID", "阀门 UID", "类型", "阀门口径", "端口", "管段", "端序", "管线", "端口口径",
+                   "管段口径", "阀与端口", "全阀未见端数", "待核事项"], details))
+
+
+def receiver_table(review):
+    if not review:
+        return ""
+    rows = review["candidates"]
+    title = "<h4>审定设备的管口候选</h4><p>按原图坐标定位。根部、双法兰与外接线仅作几何核对，入口另待核。未授予模型管口或正式连接。</p>"
+    if not rows:
+        return title + "<p>没有满足条件的候选，需回看原图。</p>"
+    return title + table(["根部坐标", "筒壁 / 短接", "两道法兰", "管侧坐标", "同轴外接线", "归属及连接"],
+                         [(compact(r["root"]), compact([r["wall_handle"], r["neck_handle"]]),
+                           compact(r["flange_handles"]), compact(r["pipe_side"]),
+                           r["outward_handle"] if r["outward_handle"] is not None else
+                           ("多条竞争" if r["outward_candidates"] else "缺少"), "待核") for r in rows])
+
+
 def html_report(report, dest):
-    def esc(v):
-        return escape(str(v), quote=True)
-    def row(*cols):
-        return "<tr>" + "".join("<td>" + esc(x) + "</td>" for x in cols) + "</tr>"
-    def table(headers, rows):
-        return "<table><thead><tr>" + "".join("<th>" + esc(x) + "</th>" for x in headers) + "</tr></thead><tbody>" + \
-            "".join(row(*r) for r in rows) + "</tbody></table>"
     draw = report["drawing"]
     routes = report["routes"]
     diff = report["differences"]
@@ -663,6 +862,18 @@ th{background:#e8f3f5}summary,a{color:#056380}img{max-width:100%;border:1px soli
             html.append("<details><summary>查看待核记录和定位 UID</summary>" +
                         table(["待核类型", "对象或说明"], [(q[0], compact(q[1:])) for q in t["review"]]) + "</details>")
         ref = routes[ext]["reference"]
+        html.append(valve_table(t["valve_end_review"]))
+        if t["branch_review"]:
+            html.append("<h4>网络分支</h4><p>三路连接不能证明存在实物三通。清管三通和根部阀需分别核图。</p>" +
+                        table(["分支 UID", "不同管段数", "管段、端序和管线", "状态"],
+                              [(q["uid"], q["distinct_connectors"], compact(q["ends"]),
+                                "三路候选" if q["status"] == "three_way_candidate" else "待核")
+                               for q in t["branch_review"]]))
+        html.append(receiver_table(routes[ext]["coverage"].get("receiver_review")))
+        html.append("<h4>平台信号连接</h4>" + signal_table(t["segments"]["Signal"]))
+        if ref:
+            html.append("<details><summary>手绘信号逐项对照（端序不代表流向）</summary>" +
+                        signal_table(ref["signal_evidence"]["rows"]) + "</details>")
         if ref:
             html.append("<details><summary>手绘参照：" + esc(ref["reference_doc_name"]) + "（仅候选对照，不作为正确答案）</summary>" +
                         table(["标签或名称", "对照状态", "字段差异条数"], [(z["label"] or "无名", z["status"],
