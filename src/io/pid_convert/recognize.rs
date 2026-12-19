@@ -1479,6 +1479,9 @@ pub fn recognise_sppid_sheet(
             symbols = fused.symbols;
             summary = fused.summary;
             if let Some((mut segs, mut labels)) = fused.pipes {
+                let index = symbols.len();
+                legacy_headers::recover_fittings(doc, &mut symbols, &mut segs, upm);
+                summary.high += symbols.len() - index;
                 legacy_headers::recover(doc, &symbols, &mut segs, &mut labels, upm);
                 pipe_segments = segs;
                 pipe_labels = labels;
