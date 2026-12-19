@@ -146,6 +146,10 @@ struct AutoReview {
     original_hash: Option<String>,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "batch_tag_audit_tests.rs"]
+mod batch_tag_audit_tests;
+
 #[derive(Debug)]
 pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
