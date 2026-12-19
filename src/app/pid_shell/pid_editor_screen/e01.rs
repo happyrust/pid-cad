@@ -235,3 +235,153 @@ fn e01_pdf_cold_reopen_and_missing_reference() {
     }
     let _ = std::fs::remove_dir(dir);
 }
+
+fn e01_pipe(app: &mut OpenCADStudio, tool: Tool, path: &[[f64; 3]]) {
+    send_editor(app, editor::Message::Tool(tool));
+    feed(app, path);
+}
+
+#[test]
+fn e01_route_has_real_segments_and_branch_uses_the_hit_line() {
+    let _ui = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-A");
+    e01_pipe(
+        &mut app,
+        Tool::Pipe,
+        &[[20., 30., 0.], [220., 30., 0.], [220., 30., 0.]],
+    );
+    let a = TopologyTable::load(doc(&app));
+    assert_eq!(
+        (a.pipe_lines.len(), a.pipe_runs.len(), a.pipe_segments.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(app.tabs[app.active_tab].history.undo_stack.len(), 1);
+    e01_pipe(&mut app, Tool::Pipe, &[[20., 150., 0.], [220., 150., 0.]]);
+    e01_pipe(&mut app, Tool::Branch, &[[100., 30., 0.], [100., 95., 0.]]);
+    let b = TopologyTable::load(doc(&app));
+    assert_eq!(b.pipe_runs.len(), 3);
+    assert_eq!(b.pipe_runs[2].line_tag, a.pipe_lines[0].tag);
+    e01_pipe(
+        &mut app,
+        Tool::Branch,
+        &[[555., 200., 0.], [555., 280., 0.]],
+    );
+    assert_eq!(TopologyTable::load(doc(&app)), b);
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(TopologyTable::load(doc(&app)).pipe_runs.len(), 2);
+    let _ = app.update(AppMessage::Redo);
+    assert_eq!(TopologyTable::load(doc(&app)), b);
+}
+
+#[test]
+fn e01_fitting_reciprocal_and_geometry_survive_save_and_undo() {
+    let _ui = crate::headless_ui_lock();
+    for (a, b, mid) in [
+        ([50., 100., 0.], [300., 100., 0.], [150., 100., 0.]),
+        ([300., 100., 0.], [50., 100., 0.], [150., 100., 0.]),
+        ([150., 50., 0.], [150., 300., 0.], [150., 100., 0.]),
+    ] {
+        let mut app = launched(false);
+        template(&mut app, "E01-PIPE");
+        e01_pipe(&mut app, Tool::Pipe, &[a, b]);
+        let original = TopologyTable::load(doc(&app));
+        run(&mut app, "PIDFITTING gate_valve");
+        feed(&mut app, &[mid]);
+        let after = TopologyTable::load(doc(&app));
+        assert_eq!(after.pipe_segments.len(), 2);
+        let f = &after.fittings[0];
+        for (name, peer) in &f.ports {
+            let segment = after
+                .pipe_segments
+                .iter()
+                .find(|s| Some(&s.handle) == peer.as_ref())
+                .unwrap();
+            let target = format!("{}:{name}", f.handle);
+            assert!([&segment.start, &segment.end]
+                .iter()
+                .any(|e| e.peer.as_deref() == Some(target.as_str())));
+        }
+        let _ = app.update(AppMessage::Undo);
+        assert_eq!(TopologyTable::load(doc(&app)), original);
+        let _ = app.update(AppMessage::Redo);
+        assert_eq!(TopologyTable::load(doc(&app)), after);
+        let file = std::env::temp_dir().join(format!("pipe-{}.dwg", std::process::id()));
+        crate::io::save(doc(&app), &file).unwrap();
+        assert_eq!(
+            TopologyTable::load(&crate::io::load_file(&file).unwrap()),
+            after
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires an independently verified private valve profile"]
+fn e01_native_route_from_card_reopens() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let path = std::path::PathBuf::from(std::env::var_os("QA194_NATIVE_PALETTE").unwrap());
+    app.pid_symbols = crate::pid::symbols::SymbolLibrary::from_path(&path).unwrap();
+    template(&mut app, "E01-A");
+    let block = app
+        .pid_symbols
+        .block_names()
+        .into_iter()
+        .find(|b| {
+            app.pid_symbols
+                .inline_mm(b)
+                .is_some_and(|p| p.angle_deg == 0 && !p.nominal.contains('/'))
+        })
+        .unwrap();
+    let nominal = app.pid_symbols.inline_mm(&block).unwrap().nominal.clone();
+    e01_pipe(&mut app, Tool::Pipe, &[[10., 30., 0.], [180., 30., 0.]]);
+    run(
+        &mut app,
+        &format!("PIDSETPROP L-1001-01 公称直径 {nominal}"),
+    );
+    e01_pipe(&mut app, Tool::Branch, &[[110., 30., 0.], [110., 85., 0.]]);
+    send_editor(
+        &mut app,
+        editor::Message::SelectSymbolCategory(Some("valve".to_owned())),
+    );
+    send_editor(&mut app, editor::Message::SymbolQueryChanged("G2".into()));
+    let rect = at(&drawn(&app), &format!("symbol:{block}"));
+    click(&mut app, rect.center());
+    assert_eq!(running(&app), Some("PIDFITTING"));
+    feed(&mut app, &[[40., 30., 0.]]);
+    let table = TopologyTable::load(doc(&app));
+    assert_eq!(table.fittings.len(), 1, "{table:?}");
+    assert_eq!(table.pipe_segments.len(), 3);
+    let handle = crate::pid::topology::parse_handle(&table.fittings[0].handle).unwrap();
+    let document::EntityType::Insert(insert) = doc(&app).get_entity(handle).unwrap() else {
+        panic!("expected fitting")
+    };
+    let ports = crate::pid::symbols::placed_ports(doc(&app), insert);
+    assert_eq!(ports.len(), 2);
+    for (n, (x, y)) in ports.into_iter().enumerate() {
+        let name = format!("连接点{}", n + 1);
+        let seg = table.fittings[0].ports[&name].as_ref().unwrap();
+        let host = table
+            .pipe_segments
+            .iter()
+            .find(|s| &s.handle == seg)
+            .unwrap();
+        assert!([&host.start, &host.end].iter().any(|e| e.peer.as_ref()
+            == Some(&format!("{}:{name}", table.fittings[0].handle))
+            && (e.point[0] - x).abs() < 1e-7
+            && (e.point[1] - y).abs() < 1e-7));
+    }
+    let _ = app.update(AppMessage::Undo);
+    assert!(TopologyTable::load(doc(&app)).fittings.is_empty());
+    let _ = app.update(AppMessage::Redo);
+    let dir = std::path::PathBuf::from(std::env::var_os("E01_TEST_OUTPUT").unwrap());
+    let path = dir.join("E01-A.dwg");
+    crate::io::save(doc(&app), &path).unwrap();
+    let back = crate::io::load_file(&path).unwrap();
+    assert_eq!(TopologyTable::load(&back), table);
+    assert_eq!(
+        PidAuthor::load(&back, handle).unwrap().tag,
+        PidAuthor::load(doc(&app), handle).unwrap().tag
+    );
+}

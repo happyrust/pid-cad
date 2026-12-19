@@ -488,6 +488,27 @@ impl TopologyTable {
             run.segments.retain(|h| segment_handles.contains(h));
         }
 
+        let fitting_handles: std::collections::BTreeSet<_> =
+            self.fittings.iter().map(|f| f.handle.as_str()).collect();
+        for segment in &mut self.pipe_segments {
+            for end in [&mut segment.start, &mut segment.end] {
+                if end
+                    .peer
+                    .as_deref()
+                    .and_then(|s| s.split_once(':'))
+                    .is_some_and(|(h, _)| !fitting_handles.contains(h) && !exists(h))
+                {
+                    end.peer = None;
+                }
+            }
+        }
+        for fitting in &mut self.fittings {
+            for link in fitting.ports.values_mut() {
+                if link.as_ref().is_some_and(|s| !segment_handles.contains(s)) {
+                    *link = None;
+                }
+            }
+        }
         let after = self.pipe_lines.len()
             + self.pipe_runs.len()
             + self.pipe_segments.len()

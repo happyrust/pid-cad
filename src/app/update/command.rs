@@ -572,6 +572,20 @@ impl OpenCADStudio {
                 return self.focus_cmd_input();
             }
         }
+        if self.command_line.input.is_empty()
+            && self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .is_some_and(|c| c.name() == "PIDPIPE")
+        {
+            if let Some(result) = self.tabs[i]
+                .active_cmd
+                .as_mut()
+                .and_then(|c| c.on_undo_step())
+            {
+                return self.apply_cmd_result(result);
+            }
+        }
         self.command_line.input.pop();
         self.command_line.autocomplete_cursor = None;
         self.command_line.cancel_history_navigation();

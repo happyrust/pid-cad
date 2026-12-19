@@ -65,6 +65,7 @@ pub struct PidInsertCommand {
     scale: f64,
     /// The point the user has picked, once they have.
     point: Option<DVec3>,
+    host_spans: Vec<([f64; 2], [f64; 2])>,
     /// Preview rotation, radians. `SPACE` adds a quarter turn
     /// (`VAL-DRAW-015`); the placement is committed with the same angle the
     /// preview showed.
@@ -90,6 +91,7 @@ impl PidInsertCommand {
             author_type: type_code,
             scale: 1.0,
             point: None,
+            host_spans: Vec::new(),
             rotation: 0.0,
             anchors: vec![DVec3::ZERO],
             anchor_index: 0,
@@ -312,6 +314,19 @@ impl CadCommand for PidInsertCommand {
         let Some(point) = self.point else {
             return CmdResult::NeedPoint;
         };
+        if self.host_spans.iter().any(|(a, b)| {
+            let a = DVec3::new(a[0], a[1], 0.);
+            let ab = DVec3::new(b[0], b[1], 0.) - a;
+            let t = ((point - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0., 1.);
+            point.distance(a + ab * t) <= 1.
+        }) {
+            use crate::pid::topology::{FittingRequest, PipeCommit};
+            return CmdResult::PidPipeCommit(Box::new(PipeCommit::Fitting(FittingRequest {
+                symbol: self.block.clone(),
+                block: self.block.clone(),
+                point: point.to_array(),
+            })));
+        }
         CmdResult::CommitAndExit(document::EntityType::Insert(self.insert_at(point)))
     }
 }
@@ -618,10 +633,21 @@ impl OpenCADStudio {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let command = PidInsertCommand::new(symbol.block, symbol.label, symbol.type_code)
+        let inline = super::pidpipe::sheet_route(&self.tabs[i].scene.document)
+            && symbol.author_type == crate::pid::topology::TYPE_VALVE
+            && ports.len() == 2;
+        let mut command = PidInsertCommand::new(symbol.block, symbol.label, symbol.type_code)
             .placing(symbol.author_type, symbol.scale)
             .with_anchors(ports)
             .with_preview(preview);
+        if inline {
+            command.host_spans =
+                crate::pid::topology::TopologyTable::load(&self.tabs[i].scene.document)
+                    .pipe_segments
+                    .into_iter()
+                    .map(|s| (s.start.point, s.end.point))
+                    .collect();
+        }
         let prompt = command.prompt();
         self.reset_command_start_state(i);
         self.command_line.push_info(&prompt);
