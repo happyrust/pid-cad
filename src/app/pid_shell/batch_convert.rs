@@ -1675,8 +1675,8 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         let options: Element<'_, AppMessage> = if let Some(set) = &bc.prepared {
             row![
                 text(format!(
-                    "已分幅 · 本次可选 {} 幅 · 待核 {} 幅 · 排除 {} 幅",
-                    set.paths.len(),
+                    "已选 {} 幅 · 原清单待核 {} 幅 · 筛选排除 {} 幅",
+                    bc.inputs.len(),
                     set.warnings,
                     set.excluded
                 ))

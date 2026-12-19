@@ -1487,20 +1487,19 @@ pub fn recognise_sppid_sheet(
     }
 
     let (mut title_block, observed) = extract_title_block(&all_texts, sheet_bounds, upm);
-    #[cfg(not(target_arch = "wasm32"))]
-    let observed = if all_texts.iter().all(|s| s.origin == TextOrigin::Legacy) {
-        if let Some((id, rev)) = super::sheet_split::project_header(doc) {
-            if rev.is_some() {
-                title_block.revision = rev;
-            }
-            SheetNumber::Confirmed(id)
-        } else {
-            observed
-        }
-    } else {
-        observed
-    };
     let number = match sheet_number::declared(doc) {
+        #[cfg(not(target_arch = "wasm32"))]
+        SheetNumber::Unstated if all_texts.iter().all(|t| t.origin == TextOrigin::Legacy) => {
+            match super::sheet_split::project_header(doc) {
+                Some((number, revision)) => {
+                    if revision.is_some() {
+                        title_block.revision = revision;
+                    }
+                    SheetNumber::Confirmed(number)
+                }
+                None => observed,
+            }
+        }
         SheetNumber::Unstated => observed,
         declared => declared,
     };
