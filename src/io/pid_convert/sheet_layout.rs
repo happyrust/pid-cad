@@ -879,9 +879,89 @@ impl Lettering {
             .enumerate()
             .map(|(index, letter)| (letter.handle, index))
             .collect();
+        Self::fit_instrument_rows(doc, &mut letters);
         Self { letters, by_handle }
     }
 
+    /// Keep the lower row inside its source bubble when the substitute font
+    /// measures wider than the drafting font. Unrelated table text stays put.
+    fn fit_instrument_rows(doc: &Document, letters: &mut [SourceLetter]) {
+        let circles: Vec<_> = doc
+            .model_space_entities()
+            .filter_map(|entity| {
+                let EntityType::Circle(c) = entity else {
+                    return None;
+                };
+                let common = entity.common();
+                (!common.invisible
+                    && !common.layer.eq_ignore_ascii_case("Defpoints")
+                    && !doc
+                        .layers
+                        .get(&common.layer)
+                        .is_some_and(|l| !l.is_visible() || !l.is_plottable)
+                    && c.radius.is_finite()
+                    && c.radius > 0.)
+                    .then_some((c.center.x, c.center.y, c.radius))
+            })
+            .collect();
+        let mut edits = std::collections::BTreeMap::new();
+        for (x, y, r) in circles {
+            let mut upper = Vec::new();
+            let mut lower = Vec::new();
+            for (i, l) in letters.iter().enumerate() {
+                if !l.shown
+                    || l.within.is_some()
+                    || !l.more.is_empty()
+                    || l.rotation.abs() > 0.02
+                    || !(0.32..=0.66).contains(&(l.height / r))
+                {
+                    continue;
+                }
+                let (left, right) = match l.anchor {
+                    TextAnchor::Left => (-1.22, 0.05),
+                    TextAnchor::Centre => (-0.24, 0.24),
+                    TextAnchor::Right => (-0.05, 1.22),
+                };
+                let dx = (l.at.0 - x) / r;
+                let dy = (l.at.1 - y) / r;
+                if !(left..=right).contains(&dx) {
+                    continue;
+                }
+                if (0.05..0.68).contains(&dy)
+                    && (2..=5).contains(&l.value.len())
+                    && l.value.bytes().all(|c| c.is_ascii_uppercase())
+                {
+                    upper.push(i)
+                }
+                if (-0.68..0.01).contains(&dy)
+                    && (6..=10).contains(&l.value.len())
+                    && l.value.bytes().all(|c| c.is_ascii_alphanumeric())
+                    && l.value.bytes().filter(|c| c.is_ascii_digit()).count() >= 5
+                {
+                    lower.push(i)
+                }
+            }
+            if let ([u], [v]) = (upper.as_slice(), lower.as_slice()) {
+                for (index, sign) in [(*u, 1.), (*v, -1.)] {
+                    edits
+                        .entry(index)
+                        .and_modify(|a| *a = None)
+                        .or_insert(Some((x, y, r, sign)));
+                }
+            }
+        }
+        for (i, change) in edits {
+            let Some((x, y, r, sign)) = change else {
+                continue;
+            };
+            let l = &mut letters[i];
+            l.anchor = TextAnchor::Centre;
+            l.at = (x, y + sign * 0.34 * r);
+            l.height = l.height.min(0.41 * r);
+            let width = if l.width > 0. { l.width } else { 1. };
+            l.width = width.min(1.47 * r / (l.value.len() as f64 * 0.74 * l.height));
+        }
+    }
     pub(super) fn by_handle(&self, handle: u64) -> Option<&SourceLetter> {
         self.by_handle
             .get(&handle)
@@ -1925,6 +2005,59 @@ pub(super) mod tests {
     /// 位号照原图的字写：两行拼成的位号一行一处，各在原图的位置上；两个符号共用的字只写一次；
     /// 位号是借来的、那处字已经写过的不另写；原图里哪儿都没有的位号写在符号上方。
     /// 线号按内容找原图里最近的那处字，一处字管几段管线也只写一次。
+    #[test]
+    fn a_two_row_bubble_is_bounded_but_an_unpaired_number_is_kept() {
+        use document::entities::{Circle, Text};
+        use document::types::Vector3;
+        let mut doc = Document::new();
+        doc.add_entity(EntityType::Circle(Circle::from_coords(50., 50., 0., 4.)))
+            .unwrap();
+        for (v, x, y) in [
+            ("PT", 49., 50.5),
+            ("12345678", 46., 47.6),
+            ("23456789", 100., 47.6),
+        ] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(v, Vector3::new(x, y, 0.)).with_height(2.),
+            ))
+            .unwrap();
+        }
+        let lettering = Lettering::of(&doc);
+        let get = |val: &str| lettering.letters.iter().find(|l| l.value == val).unwrap();
+        let n = get("12345678");
+        assert_eq!((n.anchor, n.at.0), (TextAnchor::Centre, 50.));
+        assert!(n.height < 2. && n.width < 1. && n.at.1 < 50.);
+        assert_eq!(
+            (get("23456789").anchor, get("23456789").height),
+            (TextAnchor::Left, 2.)
+        );
+    }
+
+    #[test]
+    fn a_hidden_or_ambiguous_pair_cannot_own_a_split_label() {
+        use document::entities::Text;
+        use document::types::Vector3;
+        for ambiguous in [false, true] {
+            let mut doc = Document::new();
+            for (v, x, y, hidden) in [
+                ("ESDV", 54., 54., false),
+                ("102A", 54., 51.5, !ambiguous),
+                ("102A", 55., 51.5, !ambiguous),
+            ] {
+                let mut t = Text::with_value(v, Vector3::new(x, y, 0.)).with_height(2.);
+                t.common.invisible = hidden;
+                doc.add_entity(EntityType::Text(t)).unwrap();
+            }
+            let lettering = Lettering::of(&doc);
+            let paper = SourcePaper::of(&doc);
+            let layout = SheetLayout::new(&paper, (420., 297.));
+            let mut w = LabelWriter::new(&lettering, &layout, (420., 297.), 1);
+            w.owned_symbol_label(42, &[], Some("ESDV-102A"), (60., 54.));
+            assert!(w.labels.is_empty());
+            assert_eq!(w.unlettered.len(), 1);
+        }
+    }
+
     #[test]
     fn split_tag_next_to_an_actuator_does_not_create_a_second_overlapping_label() {
         use document::entities::Text;
