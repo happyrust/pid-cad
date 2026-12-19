@@ -26,6 +26,7 @@ pub mod line_list;
 pub mod loops;
 #[cfg(not(target_arch = "wasm32"))]
 mod loose;
+pub mod mapping;
 pub mod nozzle;
 pub mod opc;
 pub mod package;

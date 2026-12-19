@@ -140,6 +140,7 @@ pub(crate) fn breadcrumb(app: &OpenCADStudio, screen: PidScreen) -> String {
                 format!("批量转换 / {}", app.pid_shell.batch_convert.batch_label)
             }
         }
+        PidScreen::LegendMapping => "图例映射".to_owned(),
         PidScreen::Review => {
             let tab = &app.tabs[app.active_tab];
             if tab.is_start {
@@ -774,6 +775,7 @@ fn title_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppMe
 fn nav_icon(screen: PidScreen) -> &'static [u8] {
     match screen {
         PidScreen::BatchConvert => include_bytes!("../../../assets/icons/ui/import.svg"),
+        PidScreen::LegendMapping => include_bytes!("../../../assets/icons/ui/preview.svg"),
         PidScreen::Review => include_bytes!("../../../assets/icons/ui/verify.svg"),
         PidScreen::SppidFiles => include_bytes!("../../../assets/icons/ui/folder.svg"),
         PidScreen::Editor => include_bytes!("../../../assets/icons/pid_palette.svg"),

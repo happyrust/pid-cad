@@ -47,10 +47,11 @@ pub mod color_rules;
 pub mod drawings;
 pub mod editor;
 pub(crate) mod local_settings;
+pub mod mapping;
 pub mod masterdata;
-pub mod project_index;
 pub mod palette;
 pub mod permissions;
+pub mod project_index;
 pub mod properties;
 pub mod symbol_editor;
 pub mod symbols;
@@ -125,6 +126,8 @@ pub type NavGroup = PidWorkspace;
 pub enum PidScreen {
     /// S01/S01a/S01b/S02 批量转换.
     BatchConvert,
+    /// S11 · 图例映射。
+    LegendMapping,
     /// S03/S04 图纸核对.
     Review,
     /// S06/S07/S08 SPPID 文件.
@@ -146,8 +149,9 @@ pub enum PidScreen {
 }
 
 impl PidScreen {
-    pub const ALL: [PidScreen; 10] = [
+    pub const ALL: [PidScreen; 11] = [
         PidScreen::BatchConvert,
+        PidScreen::LegendMapping,
         PidScreen::Review,
         PidScreen::SppidFiles,
         PidScreen::Editor,
@@ -162,6 +166,7 @@ impl PidScreen {
     pub const fn id(self) -> &'static str {
         match self {
             PidScreen::BatchConvert => "batch-convert",
+            PidScreen::LegendMapping => "legend-mapping",
             PidScreen::Review => "review",
             PidScreen::SppidFiles => "sppid-files",
             PidScreen::Editor => "editor",
@@ -177,6 +182,7 @@ impl PidScreen {
     pub const fn title(self) -> &'static str {
         match self {
             PidScreen::BatchConvert => "批量转换",
+            PidScreen::LegendMapping => "图例映射",
             PidScreen::Review => "图纸核对",
             PidScreen::SppidFiles => "SPPID 文件",
             PidScreen::Editor => "P&ID 编辑器",
@@ -191,9 +197,10 @@ impl PidScreen {
 
     pub const fn workspace(self) -> PidWorkspace {
         match self {
-            PidScreen::BatchConvert | PidScreen::Review | PidScreen::SppidFiles => {
-                PidWorkspace::Convert
-            }
+            PidScreen::BatchConvert
+            | PidScreen::LegendMapping
+            | PidScreen::Review
+            | PidScreen::SppidFiles => PidWorkspace::Convert,
             PidScreen::Editor
             | PidScreen::Properties
             | PidScreen::Validation
@@ -220,6 +227,7 @@ impl PidScreen {
     pub(crate) fn view_fn(self) -> Option<ViewFn> {
         match self {
             PidScreen::BatchConvert => Some(batch_convert::view),
+            PidScreen::LegendMapping => Some(mapping::view),
             PidScreen::Review => Some(review::view),
             PidScreen::SppidFiles => Some(sppid_files::view),
             PidScreen::Editor => editor::VIEW,
@@ -272,6 +280,7 @@ pub struct PidShell {
     pub asset_frames: asset_frames::State,
     pub assets_studio: assets_studio::State,
     pub batch_convert: batch_convert::State,
+    pub mapping: mapping::State,
     pub review: review::State,
     pub sppid_files: sppid_files::State,
     pub export_modal: export_modal::State,
@@ -299,6 +308,7 @@ impl PidShell {
         self.input_generation = self.input_generation.wrapping_add(1);
         self.editor.drop_drawing_draft();
         self.review.drop_drawing_draft();
+        self.mapping.retire();
     }
 
     pub fn current(&self) -> Option<PidScreen> {
@@ -415,6 +425,7 @@ pub enum Message {
     AssetFrames(asset_frames::Message),
     AssetsStudio(assets_studio::Message),
     BatchConvert(batch_convert::Message),
+    Mapping(mapping::Message),
     Review(review::Message),
     SppidFiles(sppid_files::Message),
     ExportModal(export_modal::Message),
@@ -463,22 +474,24 @@ pub(in crate::app) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage
                     | editor::Message::SetConnectorTarget { .. }
                     | editor::Message::SymbolQueryChanged(_)
                     | editor::Message::SelectSymbolCategory(_)
-            ) | Message::Review(
-                review::Message::FieldInput { .. }
-                    | review::Message::SelectQueueItem(_)
-                    | review::Message::SetFacet(_)
-                    | review::Message::ChangeSelectedClass(_)
-                    | review::Message::AcceptSelected
-                    | review::Message::RejectSelected
-                    | review::Message::FieldSubmit
-                    | review::Message::TitleBlockInput { .. }
-                    | review::Message::TitleBlockSubmit
-            ) | Message::SppidFiles(
-                sppid_files::Message::PickXmlOverride
-                    | sppid_files::Message::SetOutlineGroup(_)
-                    | sppid_files::Message::OutlineQueryChanged(_)
-                    | sppid_files::Message::SelectOutlineItem(_)
-            )
+            ) | Message::Mapping(_)
+                | Message::Review(
+                    review::Message::FieldInput { .. }
+                        | review::Message::SelectQueueItem(_)
+                        | review::Message::SetFacet(_)
+                        | review::Message::ChangeSelectedClass(_)
+                        | review::Message::AcceptSelected
+                        | review::Message::RejectSelected
+                        | review::Message::FieldSubmit
+                        | review::Message::TitleBlockInput { .. }
+                        | review::Message::TitleBlockSubmit
+                )
+                | Message::SppidFiles(
+                    sppid_files::Message::PickXmlOverride
+                        | sppid_files::Message::SetOutlineGroup(_)
+                        | sppid_files::Message::OutlineQueryChanged(_)
+                        | sppid_files::Message::SelectOutlineItem(_)
+                )
         ) {
             return AppMessage::PidShell(Message::DrawingInput {
                 tab,
@@ -585,7 +598,7 @@ impl OpenCADStudio {
                 if self
                     .tabs
                     .get(self.active_tab)
-                    .filter(|t| !t.is_start)
+                    .filter(|t| !t.is_start || matches!(action.as_ref(), Message::Mapping(_)))
                     .map(|t| t.id)
                     != Some(tab)
                     || self.pid_shell.input_generation != generation
@@ -658,6 +671,7 @@ impl OpenCADStudio {
                 Task::none()
             }
             Message::BatchConvert(m) => batch_convert::update(self, m),
+            Message::Mapping(m) => mapping::update(self, m),
             Message::Review(m) => review::update(self, m),
             Message::SppidFiles(m) => sppid_files::update(self, m),
             Message::ExportModal(m) => export_modal::update(self, m),
@@ -701,6 +715,12 @@ impl OpenCADStudio {
             && self.tabs.get(self.active_tab).is_some_and(|t| t.is_start)
         {
             let _ = self.update(AppMessage::TabNew);
+        }
+        if screen == PidScreen::LegendMapping {
+            mapping::entered(self);
+        }
+        if screen == PidScreen::Review {
+            mapping::on_review(self);
         }
         if screen == PidScreen::Validation {
             validation::run_check_now(self);

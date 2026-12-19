@@ -1058,6 +1058,41 @@
                 },
                 {
                   "type": "frame",
+                  "id": "v2cNM",
+                  "name": "Nav legend-mapping",
+                  "width": "fill_container",
+                  "cornerRadius": "$radius-sm",
+                  "gap": 10,
+                  "padding": [
+                    7,
+                    10
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "v2cNMI",
+                      "name": "Icon",
+                      "width": 15,
+                      "height": 15,
+                      "icon": "git-compare-arrows",
+                      "library": "lucide",
+                      "fill": "$text-secondary"
+                    },
+                    {
+                      "type": "text",
+                      "id": "v2cNMT",
+                      "name": "Label",
+                      "fill": "$text-secondary",
+                      "content": "图例映射",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 12.5,
+                      "fontWeight": "normal"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
                   "id": "v2cN2",
                   "name": "Nav review",
                   "width": "fill_container",
@@ -1630,6 +1665,28 @@
                       "width": 16,
                       "height": 16,
                       "icon": "layers",
+                      "library": "lucide",
+                      "fill": "$text-secondary"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "v2crNM",
+                  "name": "Rail legend-mapping",
+                  "width": 32,
+                  "height": 32,
+                  "cornerRadius": "$radius-sm",
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "v2crNMI",
+                      "name": "Icon",
+                      "width": 16,
+                      "height": 16,
+                      "icon": "git-compare-arrows",
                       "library": "lucide",
                       "fill": "$text-secondary"
                     }
@@ -45202,6 +45259,653 @@
         "v2ar_status_right": {
           "content": "标准资产库 · 暗色主题"
         }
+      }
+    },
+    {
+      "id": "v2S11",
+      "type": "ref",
+      "ref": "v2ShC",
+      "name": "S11 图例映射 · 源符号与平台元件",
+      "x": 9000,
+      "y": 0,
+      "theme": {
+        "mode": "light"
+      },
+      "descendants": {
+        "v2c_breadcrumb": {
+          "content": "图例映射"
+        },
+        "v2c_scope_text": {
+          "content": "当前批次 · 2 图"
+        },
+        "v2cNM": {
+          "fill": "$accent-soft"
+        },
+        "v2cNMI": {
+          "fill": "$accent"
+        },
+        "v2cNMT": {
+          "fill": "$accent",
+          "fontWeight": "600"
+        },
+        "v2cCt": {
+          "id": "s11_55",
+          "name": "图例映射",
+          "type": "frame",
+          "fill": "$bg-app",
+          "width": "fill_container",
+          "height": "fill_container",
+          "layout": "vertical",
+          "children": [
+            {
+              "id": "s11_48",
+              "type": "text",
+              "content": "图例映射",
+              "fontFamily": "$font-ui",
+              "fontSize": 22,
+              "fontWeight": "600",
+              "fill": "$text-primary"
+            },
+            {
+              "id": "s11_49",
+              "type": "text",
+              "content": "6 组源符号   ·   21 处业务实例   ·   已确认 4 处                 撤销    暂存草稿    另存项目规则",
+              "fontFamily": "$font-ui",
+              "fontSize": 13,
+              "fontWeight": "normal",
+              "fill": "$text-primary"
+            },
+            {
+              "id": "s11_50",
+              "name": "三栏",
+              "type": "frame",
+              "fill": "$bg-app",
+              "width": "fill_container",
+              "height": "fill_container",
+              "layout": "horizontal",
+              "children": [
+                {
+                  "id": "s11_16",
+                  "name": "源符号",
+                  "type": "frame",
+                  "fill": "$bg-panel",
+                  "width": 280,
+                  "height": "fill_container",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "id": "s11_1",
+                      "type": "text",
+                      "content": "源符号",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 16,
+                      "fontWeight": "600",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_2",
+                      "type": "text",
+                      "content": "全部 6    待确认 2    冲突 1",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 13,
+                      "fontWeight": "normal",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_3",
+                      "type": "text",
+                      "content": "待补库",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 13,
+                      "fontWeight": "normal",
+                      "fill": "$amber"
+                    },
+                    {
+                      "id": "s11_5",
+                      "name": "阀门 · 常规     2 张图   11 处",
+                      "type": "frame",
+                      "fill": "$accent-soft",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_4",
+                          "type": "text",
+                          "content": "阀门 · 常规     2 张图   11 处",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "600",
+                          "fill": "$accent"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_7",
+                      "name": "阀门 · 例外     1 张图    1 处",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_6",
+                          "type": "text",
+                          "content": "阀门 · 例外     1 张图    1 处",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_9",
+                      "name": "专用调节阀      2 张图    3 处",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_8",
+                          "type": "text",
+                          "content": "专用调节阀      2 张图    3 处",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_11",
+                      "name": "输送泵          2 张图    4 处",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_10",
+                          "type": "text",
+                          "content": "输送泵          2 张图    4 处",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_13",
+                      "name": "压力指示器      1 张图    2 处",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_12",
+                          "type": "text",
+                          "content": "压力指示器      1 张图    2 处",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_15",
+                      "name": "说明栏          2 张图    2 处",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_14",
+                          "type": "text",
+                          "content": "说明栏          2 张图    2 处",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    }
+                  ],
+                  "gap": 12,
+                  "padding": 16,
+                  "cornerRadius": "$radius-md"
+                },
+                {
+                  "id": "s11_29",
+                  "name": "对照",
+                  "type": "frame",
+                  "fill": "$bg-panel",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "id": "s11_17",
+                      "type": "text",
+                      "content": "原图与元件对照",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 16,
+                      "fontWeight": "600",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_18",
+                      "type": "text",
+                      "content": "P-01.dwg     1 / 11      上一处    下一处    定位原图",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 13,
+                      "fontWeight": "normal",
+                      "fill": "$accent"
+                    },
+                    {
+                      "id": "s11_22",
+                      "name": "原图局部",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_19",
+                          "type": "text",
+                          "content": "原图局部",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 12,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        },
+                        {
+                          "id": "s11_20",
+                          "type": "path",
+                          "geometry": "M 10 85 L 99 85 M 181 85 L 270 85 M 99 62 L 181 108 L 181 62 L 99 108 Z M 48 85 L 48 22 L 230 22 L 230 85 M 210 75 L 224 85 L 210 95",
+                          "width": 280,
+                          "height": 124,
+                          "stroke": {
+                            "align": "center",
+                            "thickness": 2,
+                            "fill": "$line-process"
+                          }
+                        },
+                        {
+                          "id": "s11_21",
+                          "type": "text",
+                          "content": "V-101   ·   DN 80",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-primary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 16,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_26",
+                      "name": "平台元件",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_23",
+                          "type": "text",
+                          "content": "平台元件",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 12,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        },
+                        {
+                          "id": "s11_24",
+                          "type": "path",
+                          "geometry": "M 10 85 L 99 85 M 181 85 L 270 85 M 99 62 L 181 108 L 181 62 L 99 108 Z",
+                          "width": 280,
+                          "height": 124,
+                          "stroke": {
+                            "align": "center",
+                            "thickness": 2,
+                            "fill": "$accent"
+                          }
+                        },
+                        {
+                          "id": "s11_25",
+                          "type": "text",
+                          "content": "闸阀   ·   左右 2 个连接点",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-primary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 16,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_27",
+                      "type": "text",
+                      "content": "匹配依据",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 14,
+                      "fontWeight": "600",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_28",
+                      "type": "text",
+                      "content": "块名与闸阀别名匹配。另 1 处用途不同，已单列。",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 12,
+                      "fontWeight": "normal",
+                      "fill": "$text-secondary"
+                    }
+                  ],
+                  "gap": 12,
+                  "padding": 16,
+                  "cornerRadius": "$radius-md"
+                },
+                {
+                  "id": "s11_47",
+                  "name": "候选",
+                  "type": "frame",
+                  "fill": "$bg-panel",
+                  "width": 338,
+                  "height": "fill_container",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "id": "s11_30",
+                      "type": "text",
+                      "content": "平台元件",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 16,
+                      "fontWeight": "600",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_32",
+                      "name": "搜索名称、别名、类型或规格",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_31",
+                          "type": "text",
+                          "content": "搜索名称、别名、类型或规格",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_34",
+                      "name": "闸阀    ·    2 个连接点",
+                      "type": "frame",
+                      "fill": "$accent-soft",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_33",
+                          "type": "text",
+                          "content": "闸阀    ·    2 个连接点",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "600",
+                          "fill": "$accent"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_36",
+                      "name": "闸阀（备选）    ·    2 个连接点",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_35",
+                          "type": "text",
+                          "content": "闸阀（备选）    ·    2 个连接点",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_37",
+                      "type": "text",
+                      "content": "适用类型",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 14,
+                      "fontWeight": "600",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_39",
+                      "name": "闸阀",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_38",
+                          "type": "text",
+                          "content": "闸阀",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_40",
+                      "type": "text",
+                      "content": "缺件处理",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 14,
+                      "fontWeight": "600",
+                      "fill": "$text-primary"
+                    },
+                    {
+                      "id": "s11_42",
+                      "name": "意向元件",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_41",
+                          "type": "text",
+                          "content": "意向元件",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_44",
+                      "name": "原因",
+                      "type": "frame",
+                      "fill": "$bg-raised",
+                      "width": "fill_container",
+                      "height": "fit_content",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "s11_43",
+                          "type": "text",
+                          "content": "原因",
+                          "fontFamily": "$font-ui",
+                          "fontSize": 13,
+                          "fontWeight": "normal",
+                          "fill": "$text-secondary"
+                        }
+                      ],
+                      "gap": 12,
+                      "padding": 12,
+                      "cornerRadius": "$radius-md"
+                    },
+                    {
+                      "id": "s11_45",
+                      "type": "text",
+                      "content": "登记待补库     导出缺件清单",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 13,
+                      "fontWeight": "normal",
+                      "fill": "$accent"
+                    },
+                    {
+                      "id": "s11_46",
+                      "type": "text",
+                      "content": "刷新元件库     忽略并记录原因",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 13,
+                      "fontWeight": "normal",
+                      "fill": "$accent"
+                    }
+                  ],
+                  "gap": 12,
+                  "padding": 16,
+                  "cornerRadius": "$radius-md"
+                }
+              ],
+              "gap": 12,
+              "padding": 0,
+              "cornerRadius": "$radius-md"
+            },
+            {
+              "id": "s11_54",
+              "name": "应用范围",
+              "type": "frame",
+              "fill": "$bg-panel",
+              "width": "fill_container",
+              "height": "fit_content",
+              "layout": "horizontal",
+              "children": [
+                {
+                  "id": "s11_51",
+                  "type": "text",
+                  "content": "本图同组     7 处    ·    保留已确认的例外",
+                  "fontFamily": "$font-ui",
+                  "fontSize": 14,
+                  "fontWeight": "normal",
+                  "fill": "$text-primary"
+                },
+                {
+                  "id": "s11_53",
+                  "name": "预览影响",
+                  "type": "frame",
+                  "fill": "$accent",
+                  "width": 112,
+                  "height": "fit_content",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "id": "s11_52",
+                      "type": "text",
+                      "content": "预览影响",
+                      "fontFamily": "$font-ui",
+                      "fontSize": 14,
+                      "fontWeight": "600",
+                      "fill": "$text-on-accent"
+                    }
+                  ],
+                  "gap": 12,
+                  "padding": 10,
+                  "cornerRadius": "$radius-md"
+                }
+              ],
+              "gap": 12,
+              "padding": 16,
+              "cornerRadius": "$radius-md"
+            }
+          ],
+          "gap": 12,
+          "padding": 20,
+          "cornerRadius": "$radius-md"
+        }
+      },
+      "reusable": true
+    },
+    {
+      "id": "v2S11d",
+      "type": "ref",
+      "ref": "v2S11",
+      "name": "S11d 图例映射 · 暗色",
+      "x": 5400,
+      "y": 3600,
+      "theme": {
+        "mode": "dark"
       }
     }
   ]
