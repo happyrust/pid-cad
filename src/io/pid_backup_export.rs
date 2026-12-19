@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pid_parse::publish::backup_package::{
-    publish_backup_package, BackupPublishError, BackupPublishReport, PackageChainFault,
+    publish_with_profile, BackupPublishError, BackupPublishReport, PackageChainFault,
     PackageDrawingShortfalls, PackageDuplicateUids,
 };
 use pid_parse::publish::codelist_values::CodelistGaps;
@@ -58,6 +58,8 @@ pub struct ExportRequest {
     /// A folder of `<drawing>_Data.xml` files to compare what is written
     /// with; `None` to compare with nothing.
     pub reference_dir: Option<PathBuf>,
+    /// Only an explicit command request enables a verified owner candidate.
+    pub owner_profile: Option<PathBuf>,
 }
 
 /// A drawing the index has something to say of.
@@ -341,7 +343,13 @@ pub fn in_the_restore(out_dir: &Path, restored: &Path) -> Option<String> {
 pub fn export(request: &ExportRequest) -> Result<ExportOutcome, ExportError> {
     export_with(request, |request, out_dir| {
         let reference = request.reference_dir.as_deref();
-        publish_backup_package(&request.package_dir, out_dir, &request.plant, reference)
+        publish_with_profile(
+            &request.package_dir,
+            out_dir,
+            &request.plant,
+            reference,
+            request.owner_profile.as_deref(),
+        )
     })
 }
 
@@ -757,6 +765,7 @@ mod tests {
             out_dir: root.join("out"),
             plant: DEFAULT_PLANT.to_string(),
             reference_dir: None,
+            owner_profile: None,
         }
     }
 

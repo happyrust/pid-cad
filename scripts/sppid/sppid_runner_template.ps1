@@ -123,6 +123,9 @@ if ($subcmd -eq 'open') {
     if ($allOk) { exit 0 } else { exit 1 }
 }
 
+# A controlled guest must provide its real spf-publish.log and a bound
+# spf-evidence.json (docs/handoff/issue-184/owner-candidate.md). Never synthesize
+# publication evidence in this wrapper or during a dry run.
 if ($subcmd -eq 'publish') {
     if (-not $inDir -or -not (Test-Path -LiteralPath $inDir)) {
         [Console]::Error.WriteLine("error: --in directory does not exist: $inDir")
