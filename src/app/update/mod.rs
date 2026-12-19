@@ -877,6 +877,11 @@ impl OpenCADStudio {
         });
         // v2 P&ID 壳层：全局 Ctrl+K 面板、模态 Esc 关闭、图纸核对页单键操作。
         if self.pid_shell.current().is_some() {
+            if self.pid_shell.editor.template_modal_open
+                && matches!(&msg, Message::ShortcutPressed(k) if matches!(k.as_str(), "CTRL+K" | "CTRL+B" | "CMD+K" | "CMD+B"))
+            {
+                return Task::none();
+            }
             if matches!(
                 &msg,
                 Message::ShortcutPressed(k) if k == "CTRL+K" || k == "CMD+K"
@@ -930,6 +935,26 @@ impl OpenCADStudio {
                             crate::app::pid_shell::command_palette::Message::MoveCursor(1),
                         ));
                     }
+                    _ => {}
+                }
+            } else if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+                && self.pid_shell.editor.template_modal_open
+            {
+                use crate::app::pid_shell::{editor::Message as E, Message as Shell};
+                match &msg {
+                    Message::CommandEscape => {
+                        return self.on_pid_shell(Shell::Editor(E::CloseTemplateModal))
+                    }
+                    Message::CommandFinalize => {
+                        return self.on_pid_shell(Shell::Editor(E::ConfirmCreateFromTemplate))
+                    }
+                    Message::ShortcutPressed(k) if k == "ESCAPE" => {
+                        return self.on_pid_shell(Shell::Editor(E::CloseTemplateModal))
+                    }
+                    Message::ShortcutPressed(k) if k == "ENTER" || k == "RETURN" => {
+                        return self.on_pid_shell(Shell::Editor(E::ConfirmCreateFromTemplate))
+                    }
+                    _ if is_modal_blocked_key_msg(&msg) => return Task::none(),
                     _ => {}
                 }
             } else if self.pid_shell.export_modal.open {

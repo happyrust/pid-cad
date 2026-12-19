@@ -40,6 +40,7 @@
 //! and Start page are not part of this screen; every general command is
 //! still there on the command line at the foot of the drawing.
 
+pub(super) mod template;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -218,6 +219,7 @@ pub struct State {
     pub template_dwg_no: String,
     pub template_dwg_title: String,
     pub template_with_underlay: bool,
+    pub(super) reference: template::ReferenceDraft,
     /// The row of the inspector being typed in: the object, the row's id
     /// and the text so far. Enter commits it; it is dropped as soon as the
     /// object is no longer the one selected ([`selection_refreshed`]).
@@ -239,6 +241,8 @@ impl State {
         self.editing = None;
         *self.paired.get_mut() = None;
         self.history_open = false;
+        self.template_modal_open = false;
+        self.reference.ticket = self.reference.ticket.wrapping_add(1);
     }
 }
 
@@ -257,6 +261,7 @@ impl Default for State {
             template_dwg_no: String::new(),
             template_dwg_title: String::new(),
             template_with_underlay: false,
+            reference: Default::default(),
             editing: None,
             paired: RefCell::new(None),
             history_open: false,
@@ -288,6 +293,11 @@ pub enum Message {
     TemplateDwgNoChanged(String),
     TemplateDwgTitleChanged(String),
     ToggleTemplateUnderlay(bool),
+    ManageTemplate,
+    PickReference,
+    ReferencePicked(u64, Option<std::path::PathBuf>),
+    ReferenceValue(usize, String),
+    TemplateRevisionChanged(String),
     ConfirmCreateFromTemplate,
     SaveSelectedAsSymbol(Option<String>),
     /// A row of the inspector was typed in.
@@ -381,7 +391,17 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::ToggleLayerVisibility(name, on) => {
             let i = app.active_tab;
             if i < app.tabs.len() && !app.tabs[i].is_start {
-                let _ = switch_sheet_layer(&mut app.tabs[i].scene.document, &name, on);
+                if matches!(name.as_str(), template::REFERENCE | template::FRAME) {
+                    if !writable(app) {
+                        return Task::none();
+                    }
+                    if let Some(layer) = app.tabs[i].scene.document.layers.get_mut(&name) {
+                        layer.flags.off = !on;
+                        app.tabs[i].dirty = true;
+                    }
+                } else {
+                    let _ = switch_sheet_layer(&mut app.tabs[i].scene.document, &name, on);
+                }
                 app.tabs[i].scene.bump_geometry();
                 app.tabs[i]
                     .scene
@@ -418,10 +438,22 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::OpenTemplateModal => {
-            app.pid_shell.editor.template_modal_open = true;
-            if app.pid_shell.editor.template_size.is_empty() {
-                app.pid_shell.editor.template_size = "A1";
+            let defaults = app.pid_shell.asset_frames.applied_title();
+            let ed = &mut app.pid_shell.editor;
+            if let Some(size) = ["A0", "A1", "A2", "A3"]
+                .into_iter()
+                .find(|s| *s == defaults.seed_template)
+            {
+                ed.template_size = size;
+            } else {
+                ed.template_size = "A1";
             }
+            ed.reference.reset(defaults.revision);
+            ed.template_with_underlay = false;
+            ed.template_dwg_no = defaults.drawing_number;
+            ed.template_dwg_title = defaults.drawing_title;
+            ed.template_modal_open = true;
+
             Task::none()
         }
         Message::CloseTemplateModal => {
@@ -441,39 +473,45 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::ToggleTemplateUnderlay(on) => {
-            app.pid_shell.editor.template_with_underlay = on;
+            let ed = &mut app.pid_shell.editor;
+            ed.template_with_underlay = on;
+            ed.reference.error = None;
+            ed.reference.ticket = ed.reference.ticket.wrapping_add(1);
             Task::none()
         }
-        Message::ConfirmCreateFromTemplate => {
-            let sz = if app.pid_shell.editor.template_size.is_empty() {
-                "A1"
-            } else {
-                app.pid_shell.editor.template_size
-            };
-            let dwg_no = app.pid_shell.editor.template_dwg_no.trim().to_owned();
-            let dwg_title = app.pid_shell.editor.template_dwg_title.trim().to_owned();
-            let with_underlay = app.pid_shell.editor.template_with_underlay;
+        Message::TemplateRevisionChanged(value) => {
+            app.pid_shell.editor.reference.revision = value;
+            Task::none()
+        }
+        Message::ReferenceValue(index, value) => {
+            let draft = &mut app.pid_shell.editor.reference;
+            if let Some(field) = draft.fields.get_mut(index) {
+                *field = value;
+                draft.error = None;
+            }
+            Task::none()
+        }
+        Message::ManageTemplate => {
             app.pid_shell.editor.template_modal_open = false;
-
-            let task = app.update(AppMessage::TabNew);
-            let ti = app.active_tab;
-            if ti < app.tabs.len() && !app.tabs[ti].is_start {
-                let ov = super::review::TitleBlockOverride {
-                    drawing_number: dwg_no.clone(),
-                    drawing_title: dwg_title,
-                    seed_template: sz.to_owned(),
-                    ..app.pid_shell.asset_frames.applied_title()
-                };
-                super::review::store_title_block_override(&mut app.tabs[ti].scene.document, &ov);
-                app.tabs[ti].dirty = true;
-                if with_underlay {
-                    app.command_line.push_info(&format!(
-                        "已按图幅 {sz} 创建图纸，并预留只读参考底图挂载状态。"
-                    ));
+            app.update(AppMessage::PidShell(ShellMessage::Show(
+                PidScreen::AssetFrames,
+            )))
+        }
+        Message::PickReference => template::pick(app),
+        Message::ReferencePicked(ticket, path) => {
+            let ed = &mut app.pid_shell.editor;
+            if ed.template_modal_open && ed.reference.ticket == ticket {
+                if let Some(path) = path {
+                    ed.reference.fields[0] = path.to_string_lossy().into_owned();
+                    ed.template_with_underlay = true;
+                    ed.reference.error = None;
+                } else {
+                    ed.reference.error = Some("已取消选择，可重新选择底图或取消勾选。".into());
                 }
             }
-            task
+            Task::none()
         }
+        Message::ConfirmCreateFromTemplate => template::create(app),
         Message::SaveSelectedAsSymbol(preset_name) => {
             super::assets_studio::open_new_symbol_editor(app, preset_name);
             let _ = app.show_pid_screen(PidScreen::AssetSymbols);
@@ -1135,6 +1173,13 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let radius = NumberToken::RadiusSm.value(theme);
 
     let mut strip = row![].spacing(6).align_y(alignment::Vertical::Center);
+    if has_drawing(app) && template::missing_reference(&app.tabs[app.active_tab].scene.document) {
+        strip = strip.push(
+            text("参考底图丢失，请恢复原路径后重开")
+                .size(11)
+                .color(ColorToken::Danger.color(theme)),
+        );
+    }
     let mut open_tabs_count = 0usize;
     for (index, tab) in app.tabs.iter().enumerate() {
         if tab.is_start {
@@ -1240,28 +1285,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         "new",
         "新建",
         include_bytes!("../../../assets/icons/ui/plus.svg"),
-        AppMessage::TabNew,
-    ));
-    strip = strip.push(PosReport::owned(
-        part("template_modal"),
-        super::style::pid_tooltip(
-            theme,
-            button(
-                container(
-                    text("图幅与底图")
-                        .size(11)
-                        .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::TextSecondary.color(theme)),
-                )
-                .padding([3, 8])
-                .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
-            )
-            .padding(0)
-            .style(bare)
-            .on_press(send(Message::OpenTemplateModal)),
-            "按标准图幅新建图纸或挂载只读参考底图",
-            iced::widget::tooltip::Position::Bottom,
-        ),
+        send(Message::OpenTemplateModal),
     ));
     strip = strip.push(chip_btn(
         "open",
@@ -1926,10 +1950,17 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
                 .on_press(send(Message::CloseTemplateModal)),
             ]
             .align_y(alignment::Vertical::Center),
-            text("选择标准图幅")
-                .size(12)
-                .font(ui(theme, font::Weight::Medium))
-                .color(ColorToken::TextSecondary.color(theme)),
+            row![
+                text("选择标准图幅 · 横向 · 毫米")
+                    .size(12)
+                    .font(ui(theme, font::Weight::Medium))
+                    .color(ColorToken::TextSecondary.color(theme)),
+                Space::new().width(Fill),
+                button(text("管理图框模板 →").size(12))
+                    .style(bare)
+                    .on_press(send(Message::ManageTemplate))
+            ]
+            .align_y(alignment::Vertical::Center),
             size_row,
             text("图纸图号与名称（可选，后续可在图签内补充）")
                 .size(12)
@@ -1947,12 +1978,18 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
                 .padding([8, 10])
                 .style(move |g, s| super::style::input_style(theme, g, s))
                 .on_input(|v| send(Message::TemplateDwgTitleChanged(v))),
+            text_input("版次", &ed.reference.revision)
+                .size(12)
+                .padding([6, 10])
+                .style(move |g, s| super::style::input_style(theme, g, s))
+                .on_input(|v| send(Message::TemplateRevisionChanged(v))),
             checkbox(ed.template_with_underlay)
                 .label("挂载只读参考底图图层（不纳入工程位号识别）")
                 .size(14)
                 .text_size(12)
                 .font(ui(theme, font::Weight::Normal))
                 .on_toggle(|v| send(Message::ToggleTemplateUnderlay(v))),
+            template::fields(ed, theme),
             row![
                 Space::new().width(Fill),
                 super::style::action_button(
@@ -2333,6 +2370,24 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             } else {
                 let summary = PidViewSummary::of(&app.tabs[app.active_tab].scene.document);
                 let mut rows = column![].spacing(4).padding(10);
+                let doc = &app.tabs[app.active_tab].scene.document;
+                for (name, label) in [
+                    (template::REFERENCE, "参考底图 · 只读"),
+                    (template::FRAME, "图框 · 只读"),
+                ] {
+                    if let Some(layer) = doc.layers.get(name) {
+                        let on = !layer.flags.off;
+                        rows = rows.push(
+                            checkbox(on)
+                                .label(label)
+                                .size(14)
+                                .text_size(12)
+                                .on_toggle_maybe(writable(app).then_some(move |v| {
+                                    send(Message::ToggleLayerVisibility(name.into(), v))
+                                })),
+                        );
+                    }
+                }
                 for layer in &summary.layers {
                     let lname = layer.name.clone();
                     let next = !layer.on;
@@ -2492,7 +2547,7 @@ pub(in crate::app) fn no_drawing(app: &OpenCADStudio) -> Element<'_, AppMessage>
                 action(
                     "empty-new",
                     "新建图纸",
-                    AppMessage::TabNew,
+                    send(Message::OpenTemplateModal),
                     ColorToken::Accent,
                     None,
                     ColorToken::TextOnAccent

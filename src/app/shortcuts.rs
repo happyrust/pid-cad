@@ -349,6 +349,15 @@ impl OpenCADStudio {
     }
 
     pub(super) fn run_shortcut(&mut self, key: &str) -> Task<Message> {
+        if self.pid_shell.current() == Some(super::pid_shell::PidScreen::Editor)
+            && key.eq_ignore_ascii_case("CTRL+N")
+            && !self.dialog_is_up()
+            && !self.pid_shell.editor.template_modal_open
+        {
+            return self.update(Message::PidShell(super::pid_shell::Message::Editor(
+                super::pid_shell::editor::Message::OpenTemplateModal,
+            )));
+        }
         // Configurations saved before these keys were bound still switch
         // drawings with them, rather than falling back to plain Tab.
         let builtin = match key {
