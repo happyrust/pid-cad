@@ -1158,3 +1158,65 @@ fn mapping_buttons_apply_save_and_undo_in_both_themes() {
         .any(|v| v.path().extension().is_some_and(|x| x == "csv")));
     assert_eq!(fs::read(path).unwrap(), raw);
 }
+
+#[test]
+fn mapping_saved_ignores_are_used_before_reopening_the_mapping_page() {
+    use super::super::mapping::Message as Map;
+    let _guard = crate::headless_ui_lock();
+    let directory = Scratch::new();
+    let path = directory.drawing("map-persist");
+    let original = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    for msg in [
+        Map::FromBatch,
+        Map::Reason("图例表中的示意图".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        let task = app.update(AppMessage::PidShell(Message::Mapping(msg)));
+        app.drive_headless_task(task).unwrap();
+    }
+    drop(app);
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let out = directory.0.join("fresh-export");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    assert!(
+        app.pid_shell.mapping.snapshot(&path).is_some(),
+        "a direct export must not re-recognize ignored objects"
+    );
+    assert!(export_modal::compute_preflight(&app).can_export);
+    export(&mut app, Export::StartExport);
+    assert_eq!(
+        app.pid_shell
+            .export_modal
+            .result
+            .as_ref()
+            .unwrap()
+            .items_written,
+        0
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn mapping_unreadable_saved_file_blocks_only_affected_delivery() {
+    let _guard = crate::headless_ui_lock();
+    let directory = Scratch::new();
+    let path = directory.drawing("map-damaged");
+    let cfg = directory.0.join(".autopid-batch-mapping.json");
+    fs::write(&cfg, b"invalid-json").unwrap();
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    open_xml(
+        &mut app,
+        ExportScope::Batch,
+        &directory.0.join("export-damaged"),
+    );
+    let pf = export_modal::compute_preflight(&app);
+    assert!(!pf.can_export && !pf.can_export_valid_only);
+    assert!(pf.exclusions.iter().any(|x| x.contains("映射文件")));
+    assert_eq!(fs::read(cfg).unwrap(), b"invalid-json");
+}

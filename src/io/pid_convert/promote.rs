@@ -595,7 +595,22 @@ pub fn promote_sheet_to_author(
             .as_ref()
             .is_some_and(|a| parse_props_map(&a.props).contains_key("_legend_mapping"))
         {
-            // Keep the explicit library binding and any subsequent manual tag edit.
+            // A manual binding still participates in topology reconstruction.
+            if let Some(author) = existing.as_ref() {
+                let props = parse_props_map(&author.props);
+                promoted_syms.push(PromotedSym {
+                    handle,
+                    sppid_class: props
+                        .get("_sppid_class")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or(&sym.sppid_class)
+                        .to_owned(),
+                    source_block: sym.source_block.clone(),
+                    tag: (!author.tag.is_empty()).then(|| author.tag.clone()),
+                    to_from_text: sym.to_from_text.clone(),
+                    ports: sym.ports.clone(),
+                });
+            }
             continue;
         }
         let is_update = existing.is_some();

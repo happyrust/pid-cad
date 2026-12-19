@@ -98,6 +98,7 @@ pub struct State {
     pub(super) locate: Option<(PathBuf, u64)>,
     generation: u64,
     library_error: Option<String>,
+    restore_error: Option<String>,
     batch: bool,
 }
 struct Undo {
@@ -236,6 +237,9 @@ impl State {
         {
             return None;
         }
+        if let Some(error) = &self.restore_error {
+            return Some(error.clone());
+        }
         let catalogue = targets(&app.pid_symbols);
         let mut active = false;
         for s in self.rows.iter().filter(|s| s.path == path) {
@@ -304,6 +308,9 @@ impl State {
     }
     fn preview(&mut self, app: &OpenCADStudio, choice: Option<Choice>) -> Result<(), String> {
         Self::writable(app)?;
+        if self.library_error.is_some() && matches!(choice, Some(Choice::Bound(_))) {
+            return Err("元件库读取失败，请重试或登记待补库".into());
+        }
         let preview = self.book.preview(
             &self.rows,
             self.pos,
@@ -492,11 +499,16 @@ impl State {
                 first.path.file_name().unwrap_or_default().to_string_lossy()
             )
         };
-        self.store = Store::open(first.path.with_file_name(name))?;
+        let path = first.path.with_file_name(name);
+        self.store = Store::open(path)?;
         self.book = self.store.data.book.clone();
+        self.restore_error = None;
         Ok(())
     }
     fn save(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.restore_error {
+            return Err(error.clone());
+        }
         let s = self.selected().ok_or("请先选择图纸")?;
         let key = s.id();
         if self.store.path.as_os_str().is_empty() {
@@ -564,7 +576,16 @@ pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
                 state.note = "请将图纸保存为 DWG 或 DXF 后再建立映射".into();
             }
         }
+        if let Some(path) =
+            std::env::var_os(crate::pid::symbols::SYMBOLS_ENV).filter(|v| !v.is_empty())
+        {
+            if SymbolLibrary::from_path(Path::new(&path)).is_err() {
+                state.library_error =
+                    Some("配置的元件库无法读取，请检查后刷新。现有元件仅供查看。".into());
+            }
+        }
         if let Err(e) = state.open_file() {
+            state.restore_error = Some(e.clone());
             state.note = e
         }
         if !batch {
@@ -574,7 +595,7 @@ pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
                 }
             }
         }
-        if !state.book.items.is_empty() {
+        if state.rows.iter().any(|s| state.book.get(s).is_some()) {
             if let Err(e) = state.rehydrate(app) {
                 state.note = format!("已保存的映射需要复核 · {e}");
             }
@@ -597,11 +618,54 @@ pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
             Some(&s.path) == current.as_ref()
                 && handle.is_some_and(|h| s.members.contains(&h.value()))
         }) {
-            state.filter.clear();
-            state.choose(i, &app.pid_symbols);
+            if state.pos != i {
+                state.filter.clear();
+                state.choose(i, &app.pid_symbols);
+            }
         }
     }
     app.pid_shell.mapping = state;
+}
+
+/// Look for saved decisions when opening a preflight, even on the fast path.
+/// Leave documents with no mapping history on their existing conversion path.
+pub(super) fn prepare_export(app: &mut OpenCADStudio, scope: &export_modal::ExportScope) {
+    let batch = &app.pid_shell.batch_convert;
+    let state = &app.pid_shell.mapping;
+    match scope {
+        export_modal::ExportScope::Batch => {
+            if batch.running || batch.mapping_sources.is_empty() {
+                return;
+            }
+            let first = &batch.mapping_sources[0];
+            if state.generation == batch.generation && state.batch && !state.rows.is_empty() {
+                return;
+            }
+            if first
+                .path
+                .with_file_name(".autopid-batch-mapping.json")
+                .try_exists()
+                .unwrap_or(true)
+            {
+                from_current(app, true);
+            }
+        }
+        export_modal::ExportScope::SingleTab(i) if *i == app.active_tab => {
+            let Some(path) = app.tabs.get(*i).and_then(|t| t.current_path.as_deref()) else {
+                return;
+            };
+            if state.versions.contains_key(path) {
+                return;
+            }
+            let Some(name) = path.file_name() else { return };
+            let file = path.with_file_name(format!("{}.mapping.json", name.to_string_lossy()));
+            if file.try_exists().unwrap_or(true) {
+                from_current(app, false);
+                on_review(app);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn entered(app: &mut OpenCADStudio) {
@@ -629,7 +693,9 @@ pub(super) fn on_review(app: &mut OpenCADStudio) {
     };
     let i = app.active_tab;
     if let Some(doc) = app.pid_shell.mapping.snapshot(&path) {
-        if app.pid_shell.mapping.generation == app.pid_shell.batch_convert.generation
+        if !app.read_only
+            && !app.collab.readonly
+            && app.pid_shell.mapping.generation == app.pid_shell.batch_convert.generation
             && app.pid_shell.mapping.check(app, &path).is_ok()
             && (!tab.dirty || matches!(batch_convert::review_source(app, i), Some(Some(_))))
         {
@@ -797,6 +863,7 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
             }
         }
         Message::Reload => {
+            state.pending = None;
             state.open_file()?;
             state.rehydrate(app)?;
             state.choose(state.pos, lib);
@@ -836,7 +903,6 @@ pub(crate) fn update(app: &mut OpenCADStudio, m: Message) -> Task<AppMessage> {
         if let Some(i) = export_modal::matching_tab(app, &s.path) {
             let t = app.update(AppMessage::TabSwitch(i));
             app.show_pid_screen(PidScreen::Review);
-            on_review(app);
             return t;
         }
     } else {

@@ -126,6 +126,7 @@ fn send(msg: Message) -> AppMessage {
 }
 
 pub(crate) fn open_for(app: &mut OpenCADStudio, scope: ExportScope) -> Task<AppMessage> {
+    super::mapping::prepare_export(app, &scope);
     if app.pid_shell.export_modal.running || app.pid_shell.batch_convert.running {
         return Task::none();
     }

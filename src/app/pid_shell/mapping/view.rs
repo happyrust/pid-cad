@@ -415,9 +415,47 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         )
     ]
     .spacing(10);
+    if s.ignored && st.book.get(s).is_none() {
+        middle = middle.push(caption(
+            theme,
+            "已按图层、非业务图块或识别规则忽略。选择恢复可重新核对。",
+        ));
+    }
+    if let Some(d) = st.book.get(s) {
+        match &d.choice {
+            Choice::Ignore(reason) => {
+                middle = middle.push(caption(theme, format!("忽略原因 · {reason}")))
+            }
+            Choice::Bound(t) if !st.ts.contains(t) => {
+                middle = middle.push(flag(theme, "原元件已移除或换版，请重新核对"))
+            }
+            Choice::Missing { intent, reason } => {
+                middle = middle.push(caption(theme, format!("待补库 · {intent} · {reason}")))
+            }
+            _ => {}
+        }
+    }
     if let Some(t) = st.pick.and_then(|i| st.ts.get(i)) {
         if let Some(def) = lib.symbol(&t.block) {
             let ports: Vec<_> = def.ports.iter().map(|p| (p.at[0], p.at[1])).collect();
+            let directions = def
+                .ports
+                .iter()
+                .map(|p| {
+                    use crate::pid::symbols::PortDir;
+                    match p.direction {
+                        PortDir::In => "流入",
+                        PortDir::Out => "流出",
+                        PortDir::Bidir => "双向",
+                        PortDir::Unknown => "待核",
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            middle = middle.push(caption(
+                theme,
+                format!("目标连接点 {} 个 · {}", ports.len(), directions),
+            ));
             middle = middle.push(
                 row![
                     column![
@@ -532,11 +570,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .push(
             text_input("意向元件", &st.intent)
                 .on_input(|v| send(Message::Intent(v)))
+                .style(move |g, s| input_style(theme, g, s))
                 .padding(7),
         )
         .push(
             text_input("缺件、改类或忽略原因", &st.reason)
                 .on_input(|v| send(Message::Reason(v)))
+                .style(move |g, s| input_style(theme, g, s))
                 .padding(7),
         )
         .push(
@@ -584,6 +624,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             Some(Choice::ReviewAgain) => "恢复核对".into(),
             None => "恢复核对".into(),
         };
+        let drawing_count = p
+            .affected
+            .iter()
+            .map(|&idx| &st.rows[idx].path)
+            .collect::<BTreeSet<_>>()
+            .len();
         let mut details = column![].spacing(3);
         for &i in &p.affected {
             let s = &st.rows[i];
@@ -611,7 +657,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     title(
                         theme,
                         format!(
-                            "影响 {} 处 · 已保护 {} 处例外",
+                            "影响 {drawing_count} 张图纸 · {} 处 · 已保护 {} 处例外",
                             p.affected.len(),
                             p.protected
                         )
