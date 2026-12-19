@@ -8,14 +8,18 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use super::{
+    properties,
+    style::{action_button, ButtonTone},
+    Message,
+};
+use crate::app::{Message as AppMessage, OpenCADStudio};
+use crate::pid::project_index as model;
+use crate::pid::type_lib::TypeLib;
+use crate::pid::{drc, graph_data, master_data};
 use document::Document;
 use iced::widget::{row, text};
 use iced::{alignment, Element};
-use crate::app::{Message as AppMessage, OpenCADStudio};
-use crate::pid::{drc, graph_data, master_data};
-use crate::pid::project_index as model;
-use crate::pid::type_lib::TypeLib;
-use super::{Message, properties, style::{action_button, ButtonTone}};
 
 const MAX_DRAWINGS: usize = 256;
 const MAX_PROJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
