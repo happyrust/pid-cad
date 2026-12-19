@@ -299,8 +299,11 @@ fn s01_replay_frame_batch() {
     )
     .unwrap();
     capture(&app, &dir, "preflight.png");
+    let review = std::env::var_os("OCS_REPLAY_REVIEW_COPIES").is_some();
     if pf.can_export {
         send(&mut app, Message::ExportModal(Export::StartExport));
+    } else if pf.can_export_valid_only && !review {
+        send(&mut app, Message::ExportModal(Export::StartExportValidOnly));
     } else if pf.can_export_valid_only {
         assert!(pf.exclusions.iter().all(|why| why.contains("重号")));
         assert!(!pf.can_export);
@@ -315,7 +318,8 @@ fn s01_replay_frame_batch() {
         .result
         .as_ref()
         .unwrap_or_else(|| panic!("export error {:?}", modal.error));
-    let evidence = serde_json::json!({"selected":count,"excluded":pf.exclusions,"items":sum.items_written,
+    let evidence = serde_json::json!({"selected":count,"eligible":pf.valid_batch_count,
+        "review_only":sum.review_only,"excluded":pf.exclusions,"items":sum.items_written,
         "files":sum.files_written,"pdf":sum.pdf_files,"pid":sum.pid_files,
         "artifacts":sum.artifacts,"failure":sum.failure,"strict":sum.strict_vendor_ok,
         "readback":sum.a_b_verified,"skipped":sum.skipped_items});
@@ -327,7 +331,7 @@ fn s01_replay_frame_batch() {
     capture(&app, &dir, "receipt.png");
     assert!(sum.strict_vendor_ok && sum.a_b_verified);
     assert!(sum.failure.is_none(), "{:?}", sum.failure);
-    if !pf.exclusions.is_empty() {
+    if review && !pf.exclusions.is_empty() {
         assert!(sum.review_only);
         assert!(sum
             .artifacts
@@ -335,8 +339,39 @@ fn s01_replay_frame_batch() {
             .all(|(p, _)| p.starts_with(dir.join("out/待核对副本-禁止交付"))));
         assert!(dir.join("out/待核对副本-禁止交付/仅供核对.txt").is_file());
         assert!(!pf.can_export);
+        assert_eq!(sum.files_written, 5 * count);
+        assert_eq!(sum.pid_files, count);
+        assert_eq!(sum.pdf_files, count);
+        return;
     }
-    assert_eq!(sum.files_written, 5 * count);
-    assert_eq!(sum.pid_files, count);
-    assert_eq!(sum.pdf_files, count);
+    assert!(!sum.review_only);
+    // A valid-only export must cover every eligible drawing and no blocked one.
+    let eligible = pf.valid_batch_count;
+    assert!(eligible > 0);
+    assert_eq!(eligible + pf.exclusions.len(), count);
+    assert_eq!(sum.files_written, 5 * eligible);
+    assert_eq!(sum.pid_files, eligible);
+    assert_eq!(sum.pdf_files, eligible);
+    let files: std::collections::BTreeSet<_> = std::fs::read_dir(dir.join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files.len(), eligible * 5);
+    for row in &app.pid_shell.batch_convert.results {
+        let stem = row.path.file_stem().unwrap().to_str().unwrap();
+        let ready = row.error.is_none() && row.strict_ok && row.duplicate_count == 0;
+        for suffix in [
+            ".pid",
+            ".pidplot.pdf",
+            "_Data.xml",
+            "_Meta.xml",
+            "_Coverage.json",
+        ] {
+            assert_eq!(
+                files.contains(&format!("{stem}{suffix}")),
+                ready,
+                "{stem}{suffix}"
+            );
+        }
+    }
 }

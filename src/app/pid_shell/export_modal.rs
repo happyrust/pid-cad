@@ -785,9 +785,7 @@ fn export_with_scope(
                             },
                         )
                     };
-                    if let Err(error) = prepare() {
-                        return Err(error);
-                    }
+                    prepare()?;
                 }
 
                 let mut summary =
