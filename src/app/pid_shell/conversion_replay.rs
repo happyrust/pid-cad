@@ -299,10 +299,16 @@ fn s01_replay_frame_batch() {
     )
     .unwrap();
     capture(&app, &dir, "preflight.png");
+    let review = std::env::var_os("OCS_REPLAY_REVIEW_COPIES").is_some();
     if pf.can_export {
         send(&mut app, Message::ExportModal(Export::StartExport));
-    } else if pf.can_export_valid_only {
+    } else if pf.can_export_valid_only && !review {
         send(&mut app, Message::ExportModal(Export::StartExportValidOnly));
+    } else if pf.can_export_valid_only {
+        assert!(pf.exclusions.iter().all(|why| why.contains("重号")));
+        assert!(!pf.can_export);
+        let task = click(&mut app, "生成核对副本");
+        app.drive_headless_task(task).unwrap();
     } else {
         panic!("no eligible sheets {pf:?}");
     }
@@ -312,7 +318,8 @@ fn s01_replay_frame_batch() {
         .result
         .as_ref()
         .unwrap_or_else(|| panic!("export error {:?}", modal.error));
-    let evidence = serde_json::json!({"selected":count,"eligible":pf.valid_batch_count,"excluded":pf.exclusions,"items":sum.items_written,
+    let evidence = serde_json::json!({"selected":count,"eligible":pf.valid_batch_count,
+        "review_only":sum.review_only,"excluded":pf.exclusions,"items":sum.items_written,
         "files":sum.files_written,"pdf":sum.pdf_files,"pid":sum.pid_files,
         "artifacts":sum.artifacts,"failure":sum.failure,"strict":sum.strict_vendor_ok,
         "readback":sum.a_b_verified,"skipped":sum.skipped_items});
@@ -324,6 +331,20 @@ fn s01_replay_frame_batch() {
     capture(&app, &dir, "receipt.png");
     assert!(sum.strict_vendor_ok && sum.a_b_verified);
     assert!(sum.failure.is_none(), "{:?}", sum.failure);
+    if review && !pf.exclusions.is_empty() {
+        assert!(sum.review_only);
+        assert!(sum
+            .artifacts
+            .iter()
+            .all(|(p, _)| p.starts_with(dir.join("out/待核对副本-禁止交付"))));
+        assert!(dir.join("out/待核对副本-禁止交付/仅供核对.txt").is_file());
+        assert!(!pf.can_export);
+        assert_eq!(sum.files_written, 5 * count);
+        assert_eq!(sum.pid_files, count);
+        assert_eq!(sum.pdf_files, count);
+        return;
+    }
+    assert!(!sum.review_only);
     // A valid-only export must cover every eligible drawing and no blocked one.
     let eligible = pf.valid_batch_count;
     assert!(eligible > 0);
