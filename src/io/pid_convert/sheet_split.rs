@@ -53,6 +53,10 @@ pub struct PreparedSet {
     pub labels: BTreeMap<PathBuf, String>,
     pub sources: Vec<(PathBuf, String)>,
     pub snapshots: BTreeMap<PathBuf, String>,
+    // A preview may finish before its cancellation reaches the UI. Keep its
+    // rollback guard alive across queued messages, clones and dropped tasks.
+    #[serde(skip)]
+    pending: Option<std::sync::Arc<PendingSplit>>,
 }
 
 #[derive(Clone, Debug)]
@@ -591,13 +595,37 @@ pub fn extract(doc: &Document, sheet: &Sheet) -> Result<Document, String> {
     Ok(out)
 }
 
-fn write_new(p: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Track only files created by this attempt. A cancelled or failed split
+/// must leave other files intact, including a concurrent writer's files.
+#[derive(Debug)]
+struct PendingSplit {
+    folder: PathBuf,
+    files: Vec<PathBuf>,
+    complete: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for PendingSplit {
+    fn drop(&mut self) {
+        if self.complete.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        for path in &self.files {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_dir(self.folder.join("drawings"));
+        let _ = fs::remove_dir(self.folder.join("derived"));
+        let _ = fs::remove_dir(self.folder);
+    }
+}
+
+fn write_new(stage: &mut PendingSplit, p: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(p)
         .map_err(|e| e.to_string())?;
+    stage.files.push(p.to_owned());
     f.write_all(bytes).map_err(|e| e.to_string())
 }
 
@@ -610,11 +638,28 @@ pub fn prepare(
     with_dxf: bool,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<PreparedSet, String> {
+    let mut set = prepare_pending(inputs, folder, process_only, with_dxf, check)?;
+    set.accept();
+    Ok(set)
+}
+
+pub(crate) fn prepare_pending(
+    inputs: &[PathBuf],
+    folder: &Path,
+    process_only: bool,
+    with_dxf: bool,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<PreparedSet, String> {
     super::delivery::check_sheet_names(inputs)?;
     if inputs.is_empty() {
         return Err("请先选择图纸".into());
     }
     fs::create_dir(folder).map_err(|e| format!("分幅目录需为新目录：{e}"))?;
+    let mut pending = PendingSplit {
+        folder: folder.to_owned(),
+        files: Vec::new(),
+        complete: std::sync::atomic::AtomicBool::new(false),
+    };
     let dir = folder.join("drawings");
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let twins = folder.join("derived");
@@ -629,6 +674,7 @@ pub fn prepare(
         labels: BTreeMap::new(),
         sources: Vec::new(),
         snapshots: BTreeMap::new(),
+        pending: None,
     };
     let mut manifest = Vec::new();
     for src in inputs {
@@ -671,9 +717,14 @@ pub fn prepare(
             };
             let current = subset.as_ref().unwrap_or(&doc);
             if subset.is_none() && !with_dxf {
-                write_new(&path, &fs::read(src).map_err(|e| e.to_string())?)?;
+                write_new(
+                    &mut pending,
+                    &path,
+                    &fs::read(src).map_err(|e| e.to_string())?,
+                )?;
             } else {
                 write_new(
+                    &mut pending,
                     &path,
                     &DwgWriter::write_to_vec(current).map_err(|e| e.to_string())?,
                 )?;
@@ -696,6 +747,7 @@ pub fn prepare(
                 if path.exists() {
                     return Err("分幅副本已存在".into());
                 }
+                pending.files.push(path.clone());
                 DxfWriter::new(current)
                     .write_to_file(&path)
                     .map_err(|e| e.to_string())?;
@@ -727,11 +779,15 @@ pub fn prepare(
     }
     check()?;
     super::delivery::check_sheet_names(&set.paths)?;
+    set.verify_sources()?;
+    check()?;
     let json=serde_json::to_vec_pretty(&serde_json::json!({"version":1,"sources":manifest,"excluded":set.excluded,"warnings":set.warnings})).map_err(|e|e.to_string())?;
-    write_new(&set.manifest, &json)?;
+    write_new(&mut pending, &set.manifest, &json)?;
     if set.paths.is_empty() {
-        return Err("没有符合选择条件的工艺图，详见分幅清单".into());
+        return Err("没有符合选择条件的工艺图，请取消工艺图筛选后重新预览".into());
     }
+    check()?;
+    set.pending = Some(std::sync::Arc::new(pending));
     Ok(set)
 }
 
@@ -746,6 +802,14 @@ pub fn inputs(input: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 impl PreparedSet {
+    pub(crate) fn accept(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending
+                .complete
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     pub fn verify_sources(&self) -> Result<(), String> {
         for (source, snapshot) in self
             .sources

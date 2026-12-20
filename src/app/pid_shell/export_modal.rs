@@ -35,6 +35,8 @@ pub enum ExportScope {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportSummary {
+    /// Review artifacts never count as approved exports.
+    pub review_only: bool,
     pub files_written: usize,
     pub pid_files: usize,
     pub pdf_files: usize,
@@ -113,6 +115,8 @@ pub enum Message {
     LocateDuplicate,
     StartExport,
     StartExportValidOnly,
+    #[cfg(not(target_arch = "wasm32"))]
+    StartReviewCopies,
     #[cfg(not(target_arch = "wasm32"))]
     PickedOutDir(Option<PathBuf>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -388,6 +392,11 @@ impl State {
 }
 
 pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
+    preflight(app, false)
+}
+
+// Unedited comparison copies do not make duplicates eligible for delivery.
+fn preflight(app: &OpenCADStudio, comparison: bool) -> PreflightState {
     let modal = &app.pid_shell.export_modal;
     match modal.scope {
         ExportScope::SingleTab(ti) => {
@@ -518,7 +527,7 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
                     "映射已变更，请重新预检".into()
                 } else if let Some(err) = app.pid_shell.mapping.error(app, &row.path) {
                     err
-                } else if row.duplicate_count > 0 && !edited {
+                } else if row.duplicate_count > 0 && !edited && !comparison {
                     dup_sheets.push(row.file_name.clone());
                     format!("{} 处重号", row.duplicate_count)
                 } else if !row.strict_ok {
@@ -605,6 +614,42 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
+    export_with_scope(app, valid_only, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn can_compare(app: &OpenCADStudio) -> bool {
+    let modal = &app.pid_shell.export_modal;
+    let bc = &app.pid_shell.batch_convert;
+    modal.open
+        && !modal.running
+        && !bc.running
+        && matches!(modal.scope, ExportScope::Batch)
+        && modal.write_xml
+        && modal.write_pid
+        && modal.verify_ab
+        && modal.reviewed.is_empty()
+        && bc.prepared.as_ref().is_some_and(|plan| {
+            bc.results.iter().all(|row| {
+                plan.snapshots
+                    .get(&row.path)
+                    .is_some_and(|hash| bc.source_versions.get(&row.path) == Some(hash))
+            })
+        })
+        && bc.results.iter().any(|r| r.duplicate_count > 0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_with_scope(
+    app: &mut OpenCADStudio,
+    valid_only: bool,
+    comparison: bool,
+) -> Task<AppMessage> {
+    if comparison && !can_compare(app) {
+        app.pid_shell.export_modal.error =
+            Some("核对副本只适用于未编辑的分幅批次，请启用图纸、数据及回读检查。".into());
+        return Task::none();
+    }
     if app.pid_shell.export_modal.open && !app.pid_shell.export_modal.running {
         let scope = &app.pid_shell.export_modal.scope;
         if let Some(plan) = &app.pid_shell.batch_convert.prepared {
@@ -626,7 +671,7 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
             }
         }
     }
-    let pf = compute_preflight(app);
+    let pf = preflight(app, comparison);
     let modal = &mut app.pid_shell.export_modal;
     if !modal.open || modal.running {
         return Task::none();
@@ -654,7 +699,14 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
         return Task::none();
     }
     let bc = &app.pid_shell.batch_convert;
-    let out_dir = PathBuf::from(modal.out_dir.trim());
+    let mut out_dir = PathBuf::from(modal.out_dir.trim());
+    if comparison {
+        out_dir = out_dir.join("待核对副本-禁止交付");
+        if out_dir.try_exists().unwrap_or(true) {
+            modal.error = Some("核对副本目录已存在或不可访问，请另选新目录。".into());
+            return Task::none();
+        }
+    }
     let write_xml = modal.write_xml;
     let verify_ab = modal.write_pid && modal.verify_ab;
     let opts = ConvertOptions {
@@ -770,8 +822,33 @@ fn start_export(app: &mut OpenCADStudio, valid_only: bool) -> Task<AppMessage> {
         }
         ExportScope::Batch => Task::perform(
             async move {
+                if comparison {
+                    let prepare = || -> Result<(), String> {
+                        let parent = out_dir.parent().ok_or("未指定输出目录")?;
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        std::fs::create_dir(&out_dir).map_err(|e| e.to_string())?;
+                        crate::io::pid_convert::write_new_output(
+                            &out_dir.join("仅供核对.txt"),
+                            |file| {
+                                std::fs::write(
+                                    file,
+                                    "此批次含未处理的重号。禁止交付，请先核对原图和位号。",
+                                )
+                                .map_err(|e| e.to_string())
+                            },
+                        )
+                    };
+                    prepare()?;
+                }
+
                 let mut summary =
                     run_batch_export(&pf.selected, &out_dir, &opts, write_xml, verify_ab)?;
+                if comparison {
+                    summary.review_only = true;
+                    summary
+                        .notes
+                        .insert(0, "仅限核对，含未处理的重号，禁止交付。".into());
+                }
                 summary.notes.extend(
                     pf.exclusions
                         .into_iter()
@@ -789,6 +866,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         return Task::none();
     }
     match message {
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::StartReviewCopies => export_with_scope(app, false, true),
         Message::Close => {
             if !app.pid_shell.export_modal.running {
                 app.pid_shell.export_modal.open = false;
@@ -1254,6 +1333,31 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             )),
         )
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let dup_card: Element<'_, AppMessage> = if can_compare(app) && !pf.duplicate_tags.is_empty() {
+        column![
+            dup_card,
+            row![
+                text("保留重号，仅供核对，禁止交付")
+                    .size(12)
+                    .color(ColorToken::Danger.color(theme))
+                    .width(Fill),
+                action_button(
+                    theme,
+                    "生成核对副本",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::StartReviewCopies))
+                )
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center)
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        dup_card
+    };
 
     let mut body = column![
         text("交付前实时预检")
@@ -1422,7 +1526,17 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     }
 
     if let Some(ref sum) = modal.result {
-        let (status, color, soft) = if sum.failure.is_some() {
+        if sum.review_only {
+            body = body.push(
+                text("仅供核对 · 含未处理重号，禁止交付")
+                    .size(13)
+                    .color(ColorToken::Danger.color(theme)),
+            );
+        }
+
+        let (status, color, soft) = if sum.review_only && sum.failure.is_none() {
+            ("核对副本已生成", ColorToken::Amber, ColorToken::AmberSoft)
+        } else if sum.failure.is_some() {
             ("导出中止", ColorToken::Danger, ColorToken::DangerSoft)
         } else {
             ("导出成功", ColorToken::Success, ColorToken::SuccessSoft)
