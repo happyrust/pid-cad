@@ -4244,6 +4244,9 @@ impl OpenCADStudio {
                 }
             }
 
+            if let Some(hit) = crate::app::pid_shell::editor::drafting::snap(self, i, p, bounds) {
+                self.tabs[i].snap_result = Some(hit);
+            }
             // OTRACK's construction ray was included in the primary snap pass,
             // so discovering its intersection does not evaluate every snap mode
             // over this candidate set a second time.
@@ -7201,6 +7204,10 @@ impl OpenCADStudio {
                     self.command_original_snap_hit(i, p, view_rot, eye, bounds),
                     p,
                 );
+                if let Some(hit) = crate::app::pid_shell::editor::drafting::snap(self, i, p, bounds)
+                {
+                    snap_hit = Some(hit);
+                }
                 let click_evaluate_ms = crate::perf::elapsed_ms(click_evaluate_started);
                 if crate::perf::enabled()
                     && click_source_ms + click_query_ms + click_evaluate_ms >= 1.0

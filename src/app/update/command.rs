@@ -583,6 +583,12 @@ impl OpenCADStudio {
                 .as_mut()
                 .and_then(|c| c.on_undo_step())
             {
+                self.last_point = self.tabs[i]
+                    .active_cmd
+                    .as_ref()
+                    .and_then(|c| c.resolved_anchor());
+                self.reset_tracking_after_point();
+                self.refresh_active_cmd_preview(i);
                 return self.apply_cmd_result(result);
             }
         }

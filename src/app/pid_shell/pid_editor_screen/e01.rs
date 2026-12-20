@@ -1496,3 +1496,156 @@ fn e01_pending_peer_is_not_shown_as_paired() {
     let _ = app.update(AppMessage::TabSwitch(a));
     check(&app, ha, true);
 }
+
+#[test]
+fn e01_backspace_reanchors_the_unfinished_route() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-BACK");
+    run(&mut app, "PIDPIPE");
+    let i = app.active_tab;
+    let a = glam::DVec3::new(20., 40., 0.);
+    let b = glam::DVec3::new(110., 40., 0.);
+    for p in [a, b] {
+        app.last_point = Some(p);
+        let task = app.feed_command(crate::command::StepInput::Point(p));
+        app.drive_headless_task(task).unwrap();
+    }
+    let preview = app.tabs[i]
+        .active_cmd
+        .as_mut()
+        .unwrap()
+        .on_preview_wires(glam::DVec3::new(110., 120., 0.));
+    assert_eq!(
+        preview[0].points,
+        [[20., 40., 0.], [110., 40., 0.], [110., 120., 0.]]
+    );
+    for expected in [Some(a), None] {
+        let task = app.update(AppMessage::CommandBackspace);
+        app.drive_headless_task(task).unwrap();
+        assert_eq!(app.last_point, expected);
+        assert_eq!(
+            app.tabs[i].active_cmd.as_ref().unwrap().resolved_anchor(),
+            expected
+        );
+    }
+    assert!(app.tabs[i].history.undo_stack.is_empty());
+    feed(&mut app, &[[60., 20., 0.], [60., 130., 0.]]);
+    let table = TopologyTable::load(doc(&app));
+    assert_eq!(table.pipe_segments.len(), 1);
+    assert_eq!(table.pipe_segments[0].start.point, [60., 20.]);
+    assert_eq!(app.tabs[i].history.undo_stack.len(), 1);
+}
+
+#[test]
+fn e01_canvas_snaps_within_pixels_and_keeps_crossings_separate() {
+    use editor::drafting;
+    use glam::DVec3;
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-SNAP");
+    let i = app.active_tab;
+    let bounds = Rectangle::with_size(Size::new(800., 600.));
+    app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800., 600.);
+    app.snapper.snap_enabled = true;
+    let screen = |app: &OpenCADStudio, p: DVec3| {
+        let q = app.tabs[i]
+            .scene
+            .camera
+            .borrow()
+            .project(p, bounds)
+            .unwrap();
+        Point::new(q.x, q.y)
+    };
+    e01_pipe(&mut app, Tool::Pipe, &[[20., 100., 0.], [280., 100., 0.]]);
+    run(&mut app, "PIDFITTING gate_valve");
+    let at = screen(&app, DVec3::new(150., 100., 0.));
+    let cursor = Point::new(at.x, at.y + 2.);
+    let hit = drafting::snap(&app, i, cursor, bounds).unwrap();
+    assert_eq!(hit.world.y, 100.);
+    app.snapper.snap_enabled = false;
+    assert!(drafting::snap(&app, i, cursor, bounds).is_none());
+    app.snapper.snap_enabled = true;
+    let _ = app.update(AppMessage::CommandEscape);
+    e01_pipe(&mut app, Tool::Pipe, &[[150., 16., 0.], [150., 220., 0.]]);
+    run(&mut app, "PIDFITTING gate_valve");
+    assert!(drafting::snap(&app, i, at, bounds).is_none());
+    let _ = app.update(AppMessage::CommandEscape);
+    assert!(drafting::overlay(&app).is_some());
+    let _ = app.update(AppMessage::Undo);
+    assert!(drafting::overlay(&app).is_none());
+    let _ = app.update(AppMessage::Redo);
+    assert!(drafting::overlay(&app).is_some());
+    let table = TopologyTable::load(doc(&app));
+    assert_eq!(table.pipe_segments.len(), 2);
+    assert!(table.fittings.is_empty());
+    let dir = std::env::temp_dir().join(format!("e01-cross-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cross.dwg");
+    crate::io::save(doc(&app), &path).unwrap();
+    let task = app.update(AppMessage::OpenRecent(path.clone()));
+    app.drive_headless_task(task).unwrap();
+    app.tabs[app.active_tab]
+        .scene
+        .selection
+        .borrow_mut()
+        .view
+        .vp_size = (800., 600.);
+    assert_eq!(TopologyTable::load(doc(&app)), table);
+    let _ = app.run_command_line("ZOOM E");
+    let current = &app.tabs[app.active_tab];
+    let projected = current
+        .scene
+        .camera
+        .borrow()
+        .project(DVec3::new(150., 100., 0.), bounds)
+        .unwrap();
+    assert!(
+        bounds.contains(Point::new(projected.x, projected.y)),
+        "fit must show the crossing at {projected:?}"
+    );
+    assert!(
+        drafting::overlay(&app).is_some(),
+        "reopened sheet at {projected:?}, layout {}, viewport {:?}, standard {}",
+        current.scene.current_layout,
+        current.scene.selection.borrow().view.vp_size,
+        editor::flow::standard(&app, app.active_tab)
+    );
+    drop(app);
+    std::fs::remove_file(path).unwrap();
+    let _ = std::fs::remove_dir(dir);
+}
+
+#[test]
+fn e01_canvas_snap_reads_placed_ports_and_ignores_occupied_ends() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-PORT");
+    run(&mut app, "PIDINSERT vessel");
+    feed(&mut app, &[[180., 160., 0.]]);
+    let h = last_symbol(&app);
+    let document::EntityType::Insert(insert) = doc(&app).get_entity(h).unwrap() else {
+        panic!()
+    };
+    let (x, y) = crate::pid::symbols::placed_ports(doc(&app), insert)[0];
+    let pt = glam::DVec3::new(x, y, 0.);
+    let i = app.active_tab;
+    let bounds = Rectangle::with_size(Size::new(1600., 1000.));
+    app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 1000.);
+    let cursor = app.tabs[i]
+        .scene
+        .camera
+        .borrow()
+        .project(pt, bounds)
+        .unwrap();
+    let cursor = Point::new(cursor.x + 1., cursor.y);
+    app.snapper.snap_enabled = true;
+    app.snapper.osnap_radius_px = 3.;
+    run(&mut app, "PIDPIPE");
+    let hit = editor::drafting::snap(&app, i, cursor, bounds).unwrap();
+    assert_eq!(hit.source_handle(), Some(h));
+    assert_eq!(hit.world, pt);
+    feed(&mut app, &[pt.to_array(), [x + 90., y, 0.]]);
+    run(&mut app, "PIDPIPE");
+    assert!(editor::drafting::snap(&app, i, cursor, bounds).is_none());
+}

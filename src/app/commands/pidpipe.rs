@@ -175,6 +175,10 @@ impl CadCommand for PidPipeCommand {
         CmdResult::NeedPoint
     }
 
+    fn resolved_anchor(&self) -> Option<DVec3> {
+        self.points.last().copied()
+    }
+
     fn on_undo_step(&mut self) -> Option<CmdResult> {
         self.points.pop();
         self.cursor = self.points.last().copied();
@@ -182,15 +186,19 @@ impl CadCommand for PidPipeCommand {
     }
 
     fn on_preview_wires(&mut self, pt: DVec3) -> Vec<crate::scene::WireModel> {
-        let Some(&last) = self.points.last() else {
+        if self.points.is_empty() || !pt.is_finite() {
             return Vec::new();
-        };
-        if !pt.is_finite() {
+        }
+        let mut path: Vec<_> = self.points.iter().map(|p| p.to_array()).collect();
+        if self.points.last() != Some(&pt) {
+            path.push(pt.to_array());
+        }
+        if path.len() < 2 {
             return Vec::new();
         }
         vec![crate::scene::WireModel::solid_f64(
             "pid_pipe_rubber_band".to_string(),
-            vec![[last.x, last.y, last.z], [pt.x, pt.y, pt.z]],
+            path,
             crate::scene::WireModel::CYAN,
             false,
         )]

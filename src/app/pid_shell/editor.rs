@@ -40,6 +40,7 @@
 //! and Start page are not part of this screen; every general command is
 //! still there on the command line at the foot of the drawing.
 
+pub(in crate::app) mod drafting;
 pub(in crate::app) mod flow;
 pub(super) mod template;
 use std::cell::RefCell;
@@ -1967,7 +1968,8 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
         .align_x(alignment::Horizontal::Center)
         .align_y(alignment::Vertical::Bottom);
 
-    let mut out: Vec<Element<'a, AppMessage>> = vec![top_right.into(), bottom_center.into()];
+    let mut out: Vec<Element<'a, AppMessage>> = drafting::overlay(app).into_iter().collect();
+    out.extend([top_right.into(), bottom_center.into()]);
     if app.pid_shell.editor.context_open {
         out.push(
             container(button(text("追踪工艺流路").size(12)).on_press(send(Message::TraceContext)))
