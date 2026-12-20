@@ -1265,7 +1265,13 @@ fn run_session(
         protocol_version: Some(ocs_collab::protocol::PROTOCOL_VERSION),
         resume_session_id: None,
         credential: None,
-        libraries: Some(crate::pid::builtin_libraries()),
+        libraries: Some({
+            let mut libraries = crate::pid::builtin_libraries();
+            if let Some(revision) = &config.symbol_revision {
+                libraries.symbol_library = revision.clone();
+            }
+            libraries
+        }),
     };
     let wire = send_json(&mut ws, &hello)?;
     log_frame(false, &wire, None);
@@ -1628,6 +1634,7 @@ mod tests {
     /// The parameters every test client joins with, pointed at `server_url`.
     fn config_for(server_url: String) -> ClientConfig {
         ClientConfig {
+            symbol_revision: None,
             server_url,
             user_id: "u1".to_owned(),
             drawing_id: "PID-1101".to_owned(),
@@ -2179,6 +2186,7 @@ mod tests {
         publish_config(
             &link.config,
             ClientConfig {
+                symbol_revision: None,
                 server_url: "ws://127.0.0.1:3240/ws".to_owned(),
                 user_id: "u1".to_owned(),
                 drawing_id: "PID-1101".to_owned(),

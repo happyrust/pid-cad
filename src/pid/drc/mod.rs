@@ -113,13 +113,16 @@ pub fn check_drawing(
         source: SummarySource::Open,
         fingerprint: None,
     };
-    let summary = summarize(
-        doc,
-        &SymbolLibrary::load_from_env(),
-        meta,
-        rules.connect_tolerance,
-    );
-    let types = TypeLib::embedded();
+    let library = match dir.map(crate::pid::engineering::resolve).transpose() {
+        Ok(Some(Some(lib))) => lib,
+        Err(e) => SymbolLibrary::blocked(e),
+        _ => SymbolLibrary::load_from_env(),
+    };
+    let summary = summarize(doc, &library, meta, rules.connect_tolerance);
+    let types = library
+        .catalogue()
+        .map(|c| c.types.clone())
+        .unwrap_or_else(TypeLib::embedded);
     let recorded = [(drawing_id.clone(), waivers(doc))];
     check(&CheckInput {
         rules,

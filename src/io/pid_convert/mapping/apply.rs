@@ -13,6 +13,21 @@ pub fn bound(doc: &Document, h: u64) -> Option<Decision> {
 }
 fn variant(s: &Source, t: &Target) -> Option<(String, String, String)> {
     let class = delivery_class(&t.kind)?;
+    if t.block.starts_with("PID_REF_") {
+        let path = reference_path(s).replace('/', "\\");
+        let spec = crate::io::pid_publish::default_class_map();
+        let mut variants = spec
+            .variants
+            .iter()
+            .filter(|v| v.class == class && v.symbol_paths.contains(&path));
+        let first = variants.next()?;
+        let matching = if first.variant_id == s.variant {
+            first
+        } else {
+            variants.find(|v| v.variant_id == s.variant)?
+        };
+        return Some((class.into(), matching.variant_id.clone(), path));
+    }
     let key = match t.kind.as_str() {
         "PUMP" => "centrifugalpump",
         "VALVE_GATE" | "VALVE_ISOLATION" => "gatevalve",
@@ -91,6 +106,16 @@ pub fn validate(
         return Err("原图分组已变化，请重新核对".into());
     }
     if let Choice::Bound(t) = &d.choice {
+        if let Some(entry) = lib.reference(&t.block) {
+            if !entry.mapping
+                || entry.revision != t.revision
+                || entry.kind != t.kind
+                || reference_path(s) != entry.path
+                || variant(s, t).is_none()
+            {
+                return Err("图例来源、用途或交付变体缺证，请保留待补项".into());
+            }
+        }
         if !ts.contains(t) {
             return Err("目标元件已移除或换版，请重新选择".into());
         }
