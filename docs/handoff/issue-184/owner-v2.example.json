@@ -1,0 +1,7 @@
+{
+  "profile": "spf-owner-v2",
+  "plant": "P01",
+  "ef_schema": "EFSchema.xml",
+  "pid_component": "PIDComponent.xml",
+  "doc_versioning": "DocVersioningComponent.xml"
+}
