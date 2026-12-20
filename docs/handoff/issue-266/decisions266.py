@@ -121,6 +121,13 @@ def filled(text):
             and len(text) <= 1024 and not any(ord(c) < 32 for c in text))
 
 
+def has_width(entity):
+    """Width may be stored on the polyline or its individual vertices."""
+    return bool(entity.get("width")) or any(
+        start or end for start, end in entity.get("vertex_widths", ())
+    )
+
+
 def adjudicate(sources, items, rows):
     manifest = {i["location"]: i for i in items}
     check(len(items) == len(rows) == 7 and set(manifest) == {x["location"] for x in rows} == LOCATIONS,
@@ -184,7 +191,7 @@ def adjudicate(sources, items, rows):
                 check(h in allowed and h not in strokes[k] and h not in ports, loc + " reused segment")
                 entity = entities[k][h]
                 check(entity["kind"] in ("LINE", "LWPOLYLINE") and not entity.get("closed")
-                      and not entity.get("width", 0) and not any(entity.get("bulges", [])),
+                      and not has_width(entity) and not any(entity.get("bulges", [])),
                       loc + " invalid path geometry")
                 strokes[k].add(h)
             normalized[k] = dict(route, taps=sorted(route["taps"]))

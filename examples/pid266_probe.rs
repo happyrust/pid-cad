@@ -23,7 +23,8 @@ fn describe(doc: &Document, entity: &EntityType) -> Value {
         EntityType::LwPolyline(p) => json!({
             "kind":"LWPOLYLINE", "closed":p.is_closed, "width":p.constant_width,
             "points":p.vertices.iter().map(|v| [v.location.x,v.location.y]).collect::<Vec<_>>(),
-            "bulges":p.vertices.iter().map(|v| v.bulge).collect::<Vec<_>>()
+            "bulges":p.vertices.iter().map(|v| v.bulge).collect::<Vec<_>>(),
+            "vertex_widths":p.vertices.iter().map(|v| [v.start_width,v.end_width]).collect::<Vec<_>>()
         }),
         EntityType::Circle(c) => json!({
             "kind":"CIRCLE","at":[c.center.x,c.center.y],"r":c.radius
