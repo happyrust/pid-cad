@@ -1188,3 +1188,188 @@ fn e01_trace_navigation_keeps_clean_views_clean() {
     assert!(!app.tabs[a].dirty);
     assert_eq!([a, b].map(|i| app.tabs[i].history.undo_stack.len()), depths);
 }
+
+#[test]
+fn e01_focus_and_modal_cancellation_keep_the_canvas_untouched() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-FOCUS");
+    run(&mut app, "PIDINSERT vessel");
+    feed(&mut app, &[[140., 110., 0.]]);
+    let h = last_symbol(&app);
+    select(&mut app, h);
+    let initial = drawing(&app);
+    let history = app.tabs[app.active_tab].history.undo_stack.len();
+    for _ in 0..2 {
+        send_editor(
+            &mut app,
+            editor::Message::FieldInput {
+                handle: h,
+                field: "pid_tag".into(),
+                text: "L B S C R".into(),
+            },
+        );
+        for key in [
+            AppMessage::DeleteSelected,
+            AppMessage::CommandBackspace,
+            AppMessage::CommandSpace,
+            AppMessage::Undo,
+            AppMessage::Redo,
+        ] {
+            let _ = app.update(key);
+        }
+        assert_eq!(drawing(&app), initial);
+        assert!(app.pid_shell.editor.has_draft());
+        let _ = app.update(AppMessage::ShortcutPressed("ESCAPE".into()));
+        assert!(!app.pid_shell.editor.has_draft());
+        assert_eq!(drawing(&app), initial);
+        let _ = app.update(AppMessage::ShortcutPressed("CTRL+N".into()));
+        assert!(app.pid_shell.editor.template_modal_open);
+        let n = app.tabs.len();
+        for key in ["CTRL+K", "CTRL+S", "CTRL+Z", "DELETE", "B", "S", "C"] {
+            let _ = app.update(AppMessage::ShortcutPressed(key.into()));
+        }
+        assert!(app.pid_shell.editor.template_modal_open);
+        assert!(!app.pid_shell.command_palette.open);
+        assert!(app.tabs[app.active_tab].active_cmd.is_none());
+        let _ = app.update(AppMessage::CommandEscape);
+        assert!(!app.pid_shell.editor.template_modal_open);
+        assert_eq!(app.tabs.len(), n);
+        assert_eq!(app.tabs[app.active_tab].history.undo_stack.len(), history);
+        assert_eq!(drawing(&app), initial);
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    }
+}
+
+#[test]
+fn e01_custom_update_preserves_same_shape_insulation_and_identifiers() {
+    use super::super::assets_studio::{self, Message as M, ShapePreset};
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-EXCEPTION");
+    let send = |app: &mut OpenCADStudio, m| {
+        let _ = assets_studio::update(app, m);
+    };
+    send(&mut app, M::OpenNewSymbol);
+    send(&mut app, M::DraftNameChanged("E01 本地阀门".into()));
+    send(&mut app, M::DraftCategoryChanged("valve".into()));
+    send(
+        &mut app,
+        M::DraftPresetChanged(ShapePreset::JacketedBallValve),
+    );
+    send(&mut app, M::ToggleDraftTwoPorts(true));
+    send(&mut app, M::SaveCustomSymbol);
+    let block = app.pid_shell.assets_studio.selected_symbol.clone().unwrap();
+    let mut add = |x, value: &str| {
+        run(&mut app, &format!("PIDINSERT {block}"));
+        feed(&mut app, &[[x, 160., 0.]]);
+        let h = last_symbol(&app);
+        select(&mut app, h);
+        send_editor(
+            &mut app,
+            editor::Message::FieldInput {
+                handle: h,
+                field: "pid_props_绝热等级".into(),
+                text: value.to_owned(),
+            },
+        );
+        send_editor(&mut app, editor::Message::FieldSubmit);
+        h
+    };
+    let ha = add(100., "保温");
+    let hb = add(300., "不保温");
+    let values = |doc: &document::Document| {
+        [ha, hb].map(|h| {
+            let a = PidAuthor::load(doc, h).unwrap();
+            let document::EntityType::Insert(ins) = doc.get_entity(h).unwrap() else {
+                panic!("missing instance")
+            };
+            (a, crate::pid::symbols::placed_ports(doc, ins))
+        })
+    };
+    let original = values(doc(&app));
+    assert_ne!(original[0].0.tag, original[1].0.tag);
+    assert_ne!(original[0].0.props, original[1].0.props);
+    let original_geometry = doc(&app).entities_in_block(&block).count();
+    send(&mut app, M::EditCustomSymbol(block.clone()));
+    send(
+        &mut app,
+        M::DraftPresetChanged(ShapePreset::InstrumentBubble),
+    );
+    send(&mut app, M::SaveCustomSymbol);
+    assert!(app.pid_shell.assets_studio.editor_error.is_none());
+    assert_eq!(values(doc(&app)), original);
+    let new_geometry = doc(&app).entities_in_block(&block).count();
+    assert_ne!(original_geometry, new_geometry);
+    let _ = app.update(AppMessage::Undo);
+    assert_eq!(values(doc(&app)), original);
+    assert_eq!(
+        doc(&app).entities_in_block(&block).count(),
+        original_geometry
+    );
+    let _ = app.update(AppMessage::Redo);
+    assert_eq!(values(doc(&app)), original);
+    assert_eq!(doc(&app).entities_in_block(&block).count(), new_geometry);
+    let tmp = std::env::temp_dir().join(format!("e01-exceptions-{}.dwg", std::process::id()));
+    crate::io::save(doc(&app), &tmp).unwrap();
+    let reopened = crate::io::load_file(&tmp).unwrap();
+    assert_eq!(values(&reopened), original);
+    assert_eq!(reopened.entities_in_block(&block).count(), new_geometry);
+    std::fs::remove_file(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires a new non-system test output directory"]
+fn e01_write_rebind_target_and_exception_samples() {
+    use super::super::assets_studio::{self, Message as M, ShapePreset};
+    let _guard = crate::headless_ui_lock();
+    let dir = std::path::PathBuf::from(std::env::var_os("E01_TEST_OUTPUT").unwrap());
+    let mut app = launched(false);
+    template(&mut app, "E01-C");
+    e01_pipe(&mut app, Tool::Pipe, &[[20., 90., 0.], [220., 90., 0.]]);
+    e01_pipe(
+        &mut app,
+        Tool::Connector(ConnectorKind::parse("pipe_in").unwrap()),
+        &[[20., 90., 0.]],
+    );
+    assert_eq!(TopologyTable::load(doc(&app)).connectors.len(), 1);
+    crate::io::save(doc(&app), &dir.join("C.dwg")).unwrap();
+    template(&mut app, "E01-EXCEPT");
+    let send = |app: &mut OpenCADStudio, m| {
+        let _ = assets_studio::update(app, m);
+    };
+    send(&mut app, M::OpenNewSymbol);
+    send(&mut app, M::DraftNameChanged("E01 隔热对照".into()));
+    send(&mut app, M::DraftCategoryChanged("valve".into()));
+    send(
+        &mut app,
+        M::DraftPresetChanged(ShapePreset::JacketedBallValve),
+    );
+    send(&mut app, M::ToggleDraftTwoPorts(true));
+    send(&mut app, M::SaveCustomSymbol);
+    let block = app.pid_shell.assets_studio.selected_symbol.clone().unwrap();
+    for (x, attr) in [(180., "保温"), (500., "不保温")] {
+        run(&mut app, &format!("PIDINSERT {block}"));
+        feed(&mut app, &[[x, 280., 0.]]);
+        let h = last_symbol(&app);
+        select(&mut app, h);
+        send_editor(
+            &mut app,
+            editor::Message::FieldInput {
+                handle: h,
+                field: "pid_props_绝热等级".into(),
+                text: attr.into(),
+            },
+        );
+        send_editor(&mut app, editor::Message::FieldSubmit);
+    }
+    crate::io::save(doc(&app), &dir.join("before.dwg")).unwrap();
+    send(&mut app, M::EditCustomSymbol(block.clone()));
+    send(
+        &mut app,
+        M::DraftPresetChanged(ShapePreset::InstrumentBubble),
+    );
+    send(&mut app, M::SaveCustomSymbol);
+    assert!(app.pid_shell.assets_studio.editor_error.is_none());
+    crate::io::save(doc(&app), &dir.join("after.dwg")).unwrap();
+}

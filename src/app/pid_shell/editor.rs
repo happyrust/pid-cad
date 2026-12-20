@@ -1277,8 +1277,29 @@ fn tool_button<'a>(
             container::Style::default()
         }
     });
+    let tip = if !has_drawing(app) {
+        "打开或新建图纸后可使用绘图工具"
+    } else if !writable(app) && !matches!(&tool, Tool::Select) {
+        "当前图纸只读，取得编辑权限后可绘图"
+    } else if app.dialog_is_up() {
+        "请先完成或取消当前对话框"
+    } else {
+        match &tool {
+            Tool::Select => "选择 · 选中或移动图纸对象",
+            Tool::Pipe => "管线 · 绘制主管并建立管路",
+            Tool::Branch => "分支 · 从已有管段引出支管",
+            Tool::Signal => "信号线 · 绘制仪表控制信号",
+            Tool::Connector(_) => "页间连接符 · 在同类型管线端点放置",
+            Tool::Place(_) => "放置元件 · 选择落点后确认",
+        }
+    };
     let pressed = button(face).padding(0).style(bare).on_press_maybe(on_press);
-    PosReport::owned(part(&format!("tool:{}", tool.key())), pressed).into()
+    super::style::pid_tooltip(
+        theme,
+        PosReport::owned(part(&format!("tool:{}", tool.key())), pressed),
+        tip,
+        iced::widget::tooltip::Position::Top,
+    )
 }
 
 /// A group of tools: the design's `Tool Group`.
