@@ -207,6 +207,7 @@ impl State {
         self.scope.unwrap_or(Scope::Sheet)
     }
     fn check(&self, app: &OpenCADStudio, path: &Path) -> Result<(), String> {
+        check_library(app, path)?;
         if let Some(hash) = self.versions.get(path) {
             #[cfg(not(target_arch = "wasm32"))]
             if crate::io::recovery::sha256_file(path)? != *hash {
@@ -232,6 +233,9 @@ impl State {
         Ok(())
     }
     pub(super) fn error(&self, app: &OpenCADStudio, path: &Path) -> Option<String> {
+        if let Err(error) = check_library(app, path) {
+            return Some(error);
+        }
         if !self.versions.contains_key(path)
             || self.generation != app.pid_shell.batch_convert.generation
         {
@@ -710,6 +714,12 @@ pub(super) fn on_review(app: &mut OpenCADStudio) {
         }
     }
 }
+fn check_library(app: &OpenCADStudio, path: &Path) -> Result<(), String> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    crate::pid::engineering::verify(dir, &app.pid_symbols)
+}
 fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(), String> {
     if app.pid_shell.batch_convert.generation != state.generation {
         return Err("批次已变化，请重新进入图例映射".into());
@@ -790,7 +800,16 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
             state.save()?;
         }
         Message::Refresh => {
-            if let Some(p) = std::env::var_os(crate::pid::symbols::SYMBOLS_ENV) {
+            let resolved = state
+                .rows
+                .first()
+                .and_then(|r| r.path.parent())
+                .map(crate::pid::engineering::resolve)
+                .transpose()?
+                .flatten();
+            if let Some(lib) = resolved {
+                app.pid_symbols = lib;
+            } else if let Some(p) = std::env::var_os(crate::pid::symbols::SYMBOLS_ENV) {
                 match SymbolLibrary::from_path(Path::new(&p)) {
                     Ok(next) => app.pid_symbols = next,
                     Err(e) => {

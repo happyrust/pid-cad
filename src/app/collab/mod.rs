@@ -508,6 +508,7 @@ fn reassignments(changes: &[Value]) -> Vec<Value> {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ClientConfig {
+    pub symbol_revision: Option<String>,
     pub server_url: String,
     pub user_id: String,
     pub drawing_id: String,
@@ -644,6 +645,7 @@ pub(crate) struct DrawingSession {
 /// The GUI's view of the collaboration session.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct State {
+    pub(crate) symbol_revision: Option<String>,
     /// Server URL in effect (CLI wins over the saved config). Empty means the
     /// user never configured collaboration, and nothing connects at all.
     pub server_url: String,
@@ -1273,6 +1275,7 @@ impl State {
             } else {
                 self.mode.clone()
             },
+            symbol_revision: self.symbol_revision.clone(),
             client_version: env!("OCS_APP_VERSION").to_owned(),
         }
     }
@@ -1392,7 +1395,7 @@ impl State {
     /// Publish the current config to the transport thread (instance link if
     /// attached, otherwise process-wide app slot).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn sync_client_config(&self) {
+    pub(crate) fn sync_client_config(&self) {
         let cfg = self.client_config();
         if let Some(link) = &self.link {
             link.set_config(cfg);
@@ -1402,7 +1405,7 @@ impl State {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn sync_client_config(&self) {}
+    pub(crate) fn sync_client_config(&self) {}
 
     /// Attach a detached per-instance transport link for in-process multi-editor
     /// tests (#20, #33).

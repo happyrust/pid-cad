@@ -58,10 +58,26 @@ pub fn targets(lib: &SymbolLibrary) -> Vec<Target> {
             });
         }
     }
+    if let Some(catalogue) = lib.catalogue() {
+        for (key, item) in &catalogue.entries {
+            if !item.mapping {
+                continue;
+            }
+            out.push(Target {
+                standard: catalogue.standard.clone(),
+                block: key.clone(),
+                kind: item.kind.clone(),
+                revision: item.revision.clone(),
+                title: item.preview.label.clone(),
+                spec: "图例核对 · 不自动接管".into(),
+            });
+        }
+    }
     out
 }
 pub fn label(kind: &str) -> &str {
     match kind {
+        "VALVE_BALL" => "球阀",
         "VALVE_GATE" => "闸阀",
         "VALVE_ISOLATION" => "隔离阀",
         "VALVE_GLOBE" => "截止阀",
@@ -109,12 +125,36 @@ fn valve_style(value: &str) -> Option<&'static str> {
     }
     None
 }
+/// A bubble may carry a generic pressure-gauge graphic even when its tag
+/// explicitly names a transmitter. Resolve only the reviewed tag families.
+fn reference_path(s: &Source) -> String {
+    if s.family == "bubble" && s.class == "PIDInstrument" {
+        let prefix: String = s
+            .tag
+            .trim()
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let leaf = match prefix.as_str() {
+            "PT" => Some("Pressure/PT-Pressure Transmitter.sym"),
+            "TT" => Some("Temperature/TT-Temperature Transmitter.sym"),
+            _ => None,
+        };
+        if let Some(leaf) = leaf {
+            return format!("Instrumentation/Off-Line/Without Implied Components/{leaf}");
+        }
+    }
+    s.symbol.replace('\\', "/")
+}
+
 pub fn recommend(s: &Source, lib: &SymbolLibrary, ts: &[Target], query: &str) -> Vec<Candidate> {
     let mut choices = Vec::new();
     let evidence = norm(&format!("{} {} {}", s.name, s.family, s.symbol));
     let search = query.trim().to_lowercase();
+    let reference = reference_path(s);
     for t in ts {
-        let Some(def) = lib.symbol(&t.block) else {
+        let Some(def) = lib.preview(&t.block) else {
             continue;
         };
         let text = format!(
@@ -132,8 +172,28 @@ pub fn recommend(s: &Source, lib: &SymbolLibrary, ts: &[Target], query: &str) ->
         let mut why = Vec::new();
         let mut score = 0;
         let mut bad: Option<String> = None;
+        if let Some(item) = lib.reference(&t.block) {
+            let exact = !reference.is_empty() && reference == item.path;
+            if exact {
+                score += 125;
+                why.push(if reference == s.symbol.replace('\\', "/") {
+                    "原始符号完整路径一致".into()
+                } else {
+                    "仪表位号与变送器用途一致，需确认替换通用图形".into()
+                });
+            }
+            if !exact && !search.is_empty() {
+                why.push("请独立核对用途与规格".into());
+            }
+            if !exact && search.is_empty() {
+                // Multiple same-class references are not evidence for the specific item.
+                continue;
+            }
+        }
         if s.name.eq_ignore_ascii_case(&t.block)
-            || (!s.name.is_empty() && lib.matches_alias(&t.block, &s.name.to_lowercase()))
+            || (lib.reference(&t.block).is_none()
+                && !s.name.is_empty()
+                && lib.matches_alias(&t.block, &s.name.to_lowercase()))
         {
             score += 100;
             why.push("块名或已核别名一致".into());
