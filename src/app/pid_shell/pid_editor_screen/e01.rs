@@ -1373,3 +1373,95 @@ fn e01_write_rebind_target_and_exception_samples() {
     assert!(app.pid_shell.assets_studio.editor_error.is_none());
     crate::io::save(doc(&app), &dir.join("after.dwg")).unwrap();
 }
+
+#[test]
+fn e01_readonly_pipe_tool_explains_why_and_cannot_start_a_command() {
+    use iced_test::core::{mouse, renderer, shell, window as core_window};
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+    use std::time::Duration;
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    template(&mut app, "E01-LOCKED");
+    app.read_only = true;
+    for _ in 0..2 {
+        let before = drawing(&app);
+        let parts = drawn(&app);
+        let point = at(&parts, "tool:pipe").center();
+        assert!(press(&app, point).is_empty());
+        assert!(app.tabs[app.active_tab].active_cmd.is_none());
+        assert_eq!(drawing(&app), before);
+        let mut renderer = headless();
+        let el = editor::tool_button(
+            &app,
+            Tool::Pipe,
+            "管线".into(),
+            include_bytes!("../../../../assets/icons/line.svg"),
+            None,
+            false,
+        );
+        let size = Size::new(620., 160.);
+        let mut ui = UserInterface::build(
+            iced::widget::container(el)
+                .center_x(iced::Fill)
+                .center_y(iced::Fill),
+            size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let at = Point::new(310., 80.);
+        let cursor = mouse::Cursor::Available(at);
+        let mut messages = Vec::new();
+        let start = iced::time::Instant::now();
+        let (state, _) = ui.update(
+            &core_window::Headless,
+            &shell::Waker::noop(),
+            &[iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: at,
+            })],
+            cursor,
+            &mut renderer,
+            &mut messages,
+        );
+        let iced_test::runtime::user_interface::State::Updated {
+            redraw_request: core_window::RedrawRequest::At(deadline),
+            ..
+        } = state
+        else {
+            panic!("no tooltip deadline")
+        };
+        let delay = Duration::from_millis(400);
+        assert!(deadline >= start + delay && deadline <= iced::time::Instant::now() + delay);
+        let mut capture = |cursor| {
+            for _ in 0..2 {
+                let _ = ui.update(
+                    &core_window::Headless,
+                    &shell::Waker::noop(),
+                    &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                        iced::time::Instant::now(),
+                    ))],
+                    cursor,
+                    &mut renderer,
+                    &mut Vec::new(),
+                );
+            }
+            ui.draw(
+                &mut renderer,
+                &app.active_theme,
+                &renderer::Style::default(),
+                cursor,
+            );
+            use iced_test::core::renderer::Headless;
+            renderer.screenshot(Size::new(620, 160), 1.0, iced::Color::BLACK)
+        };
+        let closed = capture(cursor);
+        std::thread::sleep(
+            deadline.saturating_duration_since(iced::time::Instant::now())
+                + Duration::from_millis(8),
+        );
+        let shown = capture(cursor);
+        assert!(closed != shown);
+        assert!(closed == capture(mouse::Cursor::Unavailable));
+        drop(ui);
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    }
+}

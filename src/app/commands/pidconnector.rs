@@ -162,8 +162,7 @@ fn find_line_at(doc: &document::Document, point: DVec3) -> Option<LineHit> {
         .map(|(_, hit)| hit)
 }
 
-/// 点到线段的距离（平面）。
-
+/// Resolve an authored connector only at a unique endpoint of its own family.
 fn routed_endpoint(
     doc: &document::Document,
     point: DVec3,
@@ -223,6 +222,7 @@ fn routed_endpoint(
     }
 }
 
+/// 点到线段的距离（平面）。
 fn distance_to_segment(a: DVec3, b: DVec3, p: DVec3) -> f64 {
     let ab = b - a;
     let length_sq = ab.length_squared();

@@ -1242,7 +1242,7 @@ fn icon<'a>(
 
 /// One tool of the toolbar: the design's `Tool` — an icon and a label, lit
 /// in the accent while it is the one in use.
-fn tool_button<'a>(
+pub(super) fn tool_button<'a>(
     app: &'a OpenCADStudio,
     tool: Tool,
     label: String,
