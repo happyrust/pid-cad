@@ -45,6 +45,7 @@
 - [x] [#230 候选来源复核](https://github.com/happyrust/pid-cad/issues/230#issuecomment-7874321338) 已核对 34 个第一父链提交和两轮测试名单，126 个默认忽略用例中 8 个有独立运行记录。
 - [x] [#230 依赖核对工具](https://github.com/happyrust/pid-cad/issues/230#issuecomment-7875937014) 已核对默认 610 个输入，SPPID 两轮各 383 项通过。下次构建前后使用同一份清单，见[读数账本](readings.md)。
 - [x] [合并后双轮复验及截图](../../evidence/2026-12-20-phase1-106/README.md) 已在 d5bc1ecde 验证默认路径依赖构建前后一致、两套符号库各 300 件对账及重号拦截。每配置每轮 CLI 回读 11,317 条绑定。
+- [x] [#231 同版回执核对](https://github.com/happyrust/pid-cad/issues/231#issuecomment-7880783887) 已核对四组图集输出和两轮日志中 14 个保护场景，12 个回执反例全部拒绝。工程与外部验收仍单列。
 - [ ] 后续跨工作线组合交付仍须按所选版本固定依赖、复验同版实窗和工程验收。
 - [ ] 由项目工艺和仪控核准 126 组的实体身份、位号唯一性范围及必要改号，随后重跑正式名单和同版实窗。
 - [ ] [#264 管路](https://github.com/happyrust/pid-cad/issues/264)、[#265 跨格式](https://github.com/happyrust/pid-cad/issues/265)、[#266 信号](https://github.com/happyrust/pid-cad/issues/266) 分别支撑 #251、#252、#245。核对候选和对应清单后再计入整体验收。
