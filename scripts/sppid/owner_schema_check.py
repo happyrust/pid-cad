@@ -16,6 +16,14 @@ import owner_baseline as ob
 import xml_spec_check
 
 
+PROFILES = ("spf-owner-v1", "spf-owner-v2")
+
+
+def check_profile(conf):
+    if conf.get("profile") not in PROFILES or conf.get("plant") != "P01":
+        raise ValueError("wrong profile or plant")
+
+
 def schema(raw):
     root = ob.xml_bytes(raw)
     if root.get("Scope") != "Schema" or root.get("SchemaVersion") != "04.02.17.01":
@@ -114,8 +122,7 @@ def audit(config, backups, reference, source, output):
         "doc_versioning",
     }:
         raise ValueError("invalid or extra profile keys")
-    if conf.get("profile") != "spf-owner-v1" or conf.get("plant") != "P01":
-        raise ValueError("wrong profile or plant")
+    check_profile(conf)
     paths = {
         k: config.parent / conf[k]
         for k in ("ef_schema", "pid_component", "doc_versioning")
