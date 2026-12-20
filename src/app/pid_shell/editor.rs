@@ -40,6 +40,9 @@
 //! and Start page are not part of this screen; every general command is
 //! still there on the command line at the foot of the drawing.
 
+pub(in crate::app) mod drafting;
+pub(in crate::app) mod flow;
+pub(super) mod template;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -212,12 +215,18 @@ pub struct State {
     pub inspector_tab: InspectorTab,
     /// Active overlay badge on canvas top-right.
     pub active_overlay: Option<CanvasOverlay>,
+    trace: Vec<flow::Step>,
+    pub(super) trace_origin: Option<(u64, document::Handle)>,
+    pub(in crate::app) context_open: bool,
+    pub(super) connection_notice: Option<String>,
+    pub(in crate::app) edit_error: Option<String>,
     /// E01b 新建标准图幅与参考底图弹窗状态。
     pub template_modal_open: bool,
     pub template_size: &'static str,
     pub template_dwg_no: String,
     pub template_dwg_title: String,
     pub template_with_underlay: bool,
+    pub(super) reference: template::ReferenceDraft,
     /// The row of the inspector being typed in: the object, the row's id
     /// and the text so far. Enter commits it; it is dropped as soon as the
     /// object is no longer the one selected ([`selection_refreshed`]).
@@ -235,10 +244,22 @@ pub struct State {
 }
 
 impl State {
+    pub(in crate::app) fn has_draft(&self) -> bool {
+        self.editing.is_some()
+    }
+    pub(in crate::app) fn cancel_draft(&mut self) {
+        self.editing = None;
+        self.edit_error = None;
+    }
     pub(super) fn drop_drawing_draft(&mut self) {
         self.editing = None;
         *self.paired.get_mut() = None;
         self.history_open = false;
+        self.context_open = false;
+        self.connection_notice = None;
+        self.edit_error = None;
+        self.template_modal_open = false;
+        self.reference.ticket = self.reference.ticket.wrapping_add(1);
     }
 }
 
@@ -252,11 +273,17 @@ impl Default for State {
             symbol_category: None,
             inspector_tab: InspectorTab::Properties,
             active_overlay: None,
+            trace: Vec::new(),
+            trace_origin: None,
+            context_open: false,
+            connection_notice: None,
+            edit_error: None,
             template_modal_open: false,
             template_size: "A1",
             template_dwg_no: String::new(),
             template_dwg_title: String::new(),
             template_with_underlay: false,
+            reference: Default::default(),
             editing: None,
             paired: RefCell::new(None),
             history_open: false,
@@ -288,6 +315,11 @@ pub enum Message {
     TemplateDwgNoChanged(String),
     TemplateDwgTitleChanged(String),
     ToggleTemplateUnderlay(bool),
+    ManageTemplate,
+    PickReference,
+    ReferencePicked(u64, Option<std::path::PathBuf>),
+    ReferenceValue(usize, String),
+    TemplateRevisionChanged(String),
     ConfirmCreateFromTemplate,
     SaveSelectedAsSymbol(Option<String>),
     /// A row of the inspector was typed in.
@@ -305,6 +337,9 @@ pub enum Message {
     DismissToast(u64),
     /// Jump from a page connector to its paired peer drawing/line (#64).
     JumpConnector(document::Handle),
+    FocusTrace(u64, document::Handle),
+    TraceContext,
+    ReturnFromTrace,
     /// Fill a placed connector's target drawing and ask the server to pair it (#92).
     SetConnectorTarget {
         handle: document::Handle,
@@ -381,7 +416,17 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::ToggleLayerVisibility(name, on) => {
             let i = app.active_tab;
             if i < app.tabs.len() && !app.tabs[i].is_start {
-                let _ = switch_sheet_layer(&mut app.tabs[i].scene.document, &name, on);
+                if matches!(name.as_str(), template::REFERENCE | template::FRAME) {
+                    if !writable(app) {
+                        return Task::none();
+                    }
+                    if let Some(layer) = app.tabs[i].scene.document.layers.get_mut(&name) {
+                        layer.flags.off = !on;
+                        app.tabs[i].dirty = true;
+                    }
+                } else {
+                    let _ = switch_sheet_layer(&mut app.tabs[i].scene.document, &name, on);
+                }
                 app.tabs[i].scene.bump_geometry();
                 app.tabs[i]
                     .scene
@@ -403,7 +448,41 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             app.pid_shell.editor.inspector_tab = tab;
             Task::none()
         }
+        Message::TraceContext => {
+            app.pid_shell.editor.context_open = false;
+            if app.pid_shell.editor.active_overlay == Some(CanvasOverlay::Flow) {
+                app.pid_shell.editor.active_overlay = None;
+            }
+            update(app, Message::ToggleOverlay(CanvasOverlay::Flow))
+        }
+        Message::FocusTrace(tab, h) => {
+            flow::focus(app, tab, h);
+            Task::none()
+        }
+        Message::ReturnFromTrace => {
+            if let Some((tab, h)) = app.pid_shell.editor.trace_origin.take() {
+                flow::focus(app, tab, h);
+            }
+            app.pid_shell.editor.active_overlay = None;
+            app.pid_shell.editor.trace.clear();
+            Task::none()
+        }
         Message::ToggleOverlay(ov) => {
+            if ov == CanvasOverlay::Flow
+                && app.pid_shell.editor.active_overlay != Some(ov)
+                && has_drawing(app)
+            {
+                let tab = &app.tabs[app.active_tab];
+                app.pid_shell.editor.trace_origin = tab
+                    .scene
+                    .selected_handles_in_order()
+                    .first()
+                    .map(|h| (tab.id, *h));
+                app.pid_shell.editor.trace = flow::trace(app);
+            } else {
+                app.pid_shell.editor.trace.clear();
+                app.pid_shell.editor.trace_origin = None;
+            }
             app.pid_shell.editor.active_overlay = if app.pid_shell.editor.active_overlay == Some(ov)
             {
                 None
@@ -418,10 +497,22 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::OpenTemplateModal => {
-            app.pid_shell.editor.template_modal_open = true;
-            if app.pid_shell.editor.template_size.is_empty() {
-                app.pid_shell.editor.template_size = "A1";
+            let defaults = app.pid_shell.asset_frames.applied_title();
+            let ed = &mut app.pid_shell.editor;
+            if let Some(size) = ["A0", "A1", "A2", "A3"]
+                .into_iter()
+                .find(|s| *s == defaults.seed_template)
+            {
+                ed.template_size = size;
+            } else {
+                ed.template_size = "A1";
             }
+            ed.reference.reset(defaults.revision);
+            ed.template_with_underlay = false;
+            ed.template_dwg_no = defaults.drawing_number;
+            ed.template_dwg_title = defaults.drawing_title;
+            ed.template_modal_open = true;
+
             Task::none()
         }
         Message::CloseTemplateModal => {
@@ -441,39 +532,45 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::ToggleTemplateUnderlay(on) => {
-            app.pid_shell.editor.template_with_underlay = on;
+            let ed = &mut app.pid_shell.editor;
+            ed.template_with_underlay = on;
+            ed.reference.error = None;
+            ed.reference.ticket = ed.reference.ticket.wrapping_add(1);
             Task::none()
         }
-        Message::ConfirmCreateFromTemplate => {
-            let sz = if app.pid_shell.editor.template_size.is_empty() {
-                "A1"
-            } else {
-                app.pid_shell.editor.template_size
-            };
-            let dwg_no = app.pid_shell.editor.template_dwg_no.trim().to_owned();
-            let dwg_title = app.pid_shell.editor.template_dwg_title.trim().to_owned();
-            let with_underlay = app.pid_shell.editor.template_with_underlay;
+        Message::TemplateRevisionChanged(value) => {
+            app.pid_shell.editor.reference.revision = value;
+            Task::none()
+        }
+        Message::ReferenceValue(index, value) => {
+            let draft = &mut app.pid_shell.editor.reference;
+            if let Some(field) = draft.fields.get_mut(index) {
+                *field = value;
+                draft.error = None;
+            }
+            Task::none()
+        }
+        Message::ManageTemplate => {
             app.pid_shell.editor.template_modal_open = false;
-
-            let task = app.update(AppMessage::TabNew);
-            let ti = app.active_tab;
-            if ti < app.tabs.len() && !app.tabs[ti].is_start {
-                let ov = super::review::TitleBlockOverride {
-                    drawing_number: dwg_no.clone(),
-                    drawing_title: dwg_title,
-                    seed_template: sz.to_owned(),
-                    ..app.pid_shell.asset_frames.applied_title()
-                };
-                super::review::store_title_block_override(&mut app.tabs[ti].scene.document, &ov);
-                app.tabs[ti].dirty = true;
-                if with_underlay {
-                    app.command_line.push_info(&format!(
-                        "已按图幅 {sz} 创建图纸，并预留只读参考底图挂载状态。"
-                    ));
+            app.update(AppMessage::PidShell(ShellMessage::Show(
+                PidScreen::AssetFrames,
+            )))
+        }
+        Message::PickReference => template::pick(app),
+        Message::ReferencePicked(ticket, path) => {
+            let ed = &mut app.pid_shell.editor;
+            if ed.template_modal_open && ed.reference.ticket == ticket {
+                if let Some(path) = path {
+                    ed.reference.fields[0] = path.to_string_lossy().into_owned();
+                    ed.template_with_underlay = true;
+                    ed.reference.error = None;
+                } else {
+                    ed.reference.error = Some("已取消选择，可重新选择底图或取消勾选。".into());
                 }
             }
-            task
+            Task::none()
         }
+        Message::ConfirmCreateFromTemplate => template::create(app),
         Message::SaveSelectedAsSymbol(preset_name) => {
             super::assets_studio::open_new_symbol_editor(app, preset_name);
             let _ = app.show_pid_screen(PidScreen::AssetSymbols);
@@ -484,6 +581,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             field,
             text,
         } => {
+            app.pid_shell.editor.edit_error = None;
             app.pid_shell.editor.editing = Some((handle, field, text));
             Task::none()
         }
@@ -497,7 +595,49 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 return Task::none();
             }
             let i = app.active_tab;
-            if app.commit_pid_author_property(i, &[handle], &field, &text) {
+            let tab = &app.tabs[i];
+            if flow::standard(app, i) {
+                if !tab.scene.selected_handles_in_order().contains(&handle)
+                    || tab.scene.is_layer_locked(handle)
+                {
+                    app.pid_shell.editor.edit_error = Some("请选择当前图纸中可编辑的对象".into());
+                    return Task::none();
+                }
+                if field == TAG_FIELD {
+                    let doc = &tab.scene.document;
+                    let Some(author) = PidAuthor::load(doc, handle) else {
+                        return Task::none();
+                    };
+                    if text.trim().is_empty()
+                        || crate::pid::tag_engine::check_unique(
+                            &TypeLib::embedded(),
+                            doc,
+                            &author.type_code,
+                            text.trim(),
+                            Some(handle),
+                        )
+                        .is_err()
+                    {
+                        app.pid_shell.editor.edit_error = Some(
+                            if text.trim().is_empty() {
+                                "请填写位号"
+                            } else {
+                                "位号已被占用，未写入主数据"
+                            }
+                            .into(),
+                        );
+                        app.pid_shell.editor.editing = Some((handle, field, text));
+                        return Task::none();
+                    }
+                }
+            }
+            let value = if field == TAG_FIELD {
+                text.trim()
+            } else {
+                text.as_str()
+            };
+            if app.commit_pid_author_property(i, &[handle], &field, value) {
+                app.pid_shell.editor.edit_error = None;
                 app.refresh_properties();
             }
             Task::none()
@@ -508,11 +648,39 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::JumpConnector(handle) => {
             let i = app.active_tab;
-            let _ = app.jump_to_connector_peer(i, Some(handle));
+            if flow::standard(app, i) {
+                if let Some((dest, h)) = flow::peer(app, i, handle) {
+                    let id = app.tabs[dest].id;
+                    app.pid_shell.editor.trace_origin = Some((app.tabs[i].id, handle));
+                    flow::focus(app, id, h);
+                } else {
+                    app.pid_shell.editor.connection_notice =
+                        Some("连接待核，请检查图号、版次、线号和方向".into());
+                }
+            } else {
+                let _ = app.jump_to_connector_peer(i, Some(handle));
+            }
             Task::none()
         }
         Message::SetConnectorTarget { handle, drawing } => {
             let i = app.active_tab;
+            if flow::standard(app, i) {
+                let message = match flow::bind(app, handle, &drawing) {
+                    Ok(()) => {
+                        app.pid_shell.editor.editing = None;
+                        app.refresh_properties();
+                        if drawing.trim().is_empty() {
+                            "已断开，重新指定图号可恢复"
+                        } else {
+                            "已确认双向连接"
+                        }
+                    }
+                    Err(reason) => reason,
+                };
+                app.pid_shell.editor.connection_notice = Some(message.to_owned());
+                app.pid_shell.editor.trace.clear();
+                return Task::none();
+            }
             if let Err(err) = app.set_connector_target(i, handle, &drawing) {
                 app.command_line.push_error(&err);
             }
@@ -1075,7 +1243,7 @@ fn icon<'a>(
 
 /// One tool of the toolbar: the design's `Tool` — an icon and a label, lit
 /// in the accent while it is the one in use.
-fn tool_button<'a>(
+pub(super) fn tool_button<'a>(
     app: &'a OpenCADStudio,
     tool: Tool,
     label: String,
@@ -1110,8 +1278,29 @@ fn tool_button<'a>(
             container::Style::default()
         }
     });
+    let tip = if !has_drawing(app) {
+        "打开或新建图纸后可使用绘图工具"
+    } else if !writable(app) && !matches!(&tool, Tool::Select) {
+        "当前图纸只读，取得编辑权限后可绘图"
+    } else if app.dialog_is_up() {
+        "请先完成或取消当前对话框"
+    } else {
+        match &tool {
+            Tool::Select => "选择 · 选中或移动图纸对象",
+            Tool::Pipe => "管线 · 绘制主管并建立管路",
+            Tool::Branch => "分支 · 从已有管段引出支管",
+            Tool::Signal => "信号线 · 绘制仪表控制信号",
+            Tool::Connector(_) => "页间连接符 · 在同类型管线端点放置",
+            Tool::Place(_) => "放置元件 · 选择落点后确认",
+        }
+    };
     let pressed = button(face).padding(0).style(bare).on_press_maybe(on_press);
-    PosReport::owned(part(&format!("tool:{}", tool.key())), pressed).into()
+    super::style::pid_tooltip(
+        theme,
+        PosReport::owned(part(&format!("tool:{}", tool.key())), pressed),
+        tip,
+        iced::widget::tooltip::Position::Top,
+    )
 }
 
 /// A group of tools: the design's `Tool Group`.
@@ -1135,6 +1324,20 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let radius = NumberToken::RadiusSm.value(theme);
 
     let mut strip = row![].spacing(6).align_y(alignment::Vertical::Center);
+    if has_drawing(app) && template::missing_reference(&app.tabs[app.active_tab].scene.document) {
+        strip = strip.push(
+            text("参考底图丢失，请恢复原路径后重开")
+                .size(11)
+                .color(ColorToken::Danger.color(theme)),
+        );
+    }
+    if let Some(msg) = app.pid_shell.editor.edit_error.as_ref() {
+        strip = strip.push(
+            text(msg.clone())
+                .size(11)
+                .color(ColorToken::Danger.color(theme)),
+        );
+    }
     let mut open_tabs_count = 0usize;
     for (index, tab) in app.tabs.iter().enumerate() {
         if tab.is_start {
@@ -1240,28 +1443,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         "new",
         "新建",
         include_bytes!("../../../assets/icons/ui/plus.svg"),
-        AppMessage::TabNew,
-    ));
-    strip = strip.push(PosReport::owned(
-        part("template_modal"),
-        super::style::pid_tooltip(
-            theme,
-            button(
-                container(
-                    text("图幅与底图")
-                        .size(11)
-                        .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::TextSecondary.color(theme)),
-                )
-                .padding([3, 8])
-                .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
-            )
-            .padding(0)
-            .style(bare)
-            .on_press(send(Message::OpenTemplateModal)),
-            "按标准图幅新建图纸或挂载只读参考底图",
-            iced::widget::tooltip::Position::Bottom,
-        ),
+        send(Message::OpenTemplateModal),
     ));
     strip = strip.push(chip_btn(
         "open",
@@ -1335,14 +1517,36 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         button(box_el).padding(0).style(bare).on_press_maybe(msg)
     };
 
-    strip = strip.push(icon_ctrl(
-        include_bytes!("../../../assets/icons/ui/undo.svg"),
-        can_undo.then_some(AppMessage::Undo),
-    ));
-    strip = strip.push(icon_ctrl(
-        include_bytes!("../../../assets/icons/ui/redo.svg"),
-        can_redo.then_some(AppMessage::Redo),
-    ));
+    for (art, available, action, hint, blocked) in [
+        (
+            include_bytes!("../../../assets/icons/ui/undo.svg").as_slice(),
+            can_undo,
+            AppMessage::Undo,
+            "撤销 · 回退上一步绘制或修改（Ctrl+Z）",
+            "暂无可撤销的操作",
+        ),
+        (
+            include_bytes!("../../../assets/icons/ui/redo.svg").as_slice(),
+            can_redo,
+            AppMessage::Redo,
+            "重做 · 恢复已撤销的操作（Ctrl+Y）",
+            "暂无可重做的操作",
+        ),
+    ] {
+        let tip = if !writable(app) {
+            "只读图纸，请先获取编辑权限"
+        } else if available {
+            hint
+        } else {
+            blocked
+        };
+        strip = strip.push(super::style::pid_tooltip(
+            theme,
+            icon_ctrl(art, (available && writable(app)).then_some(action)),
+            tip,
+            iced::widget::tooltip::Position::Bottom,
+        ));
+    }
 
     if has_drawing(app) {
         let cmd_tint = if app.command_line_hidden {
@@ -1389,6 +1593,8 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .style(move |_| filled(theme, ColorToken::Border, None, 0.0)),
     );
 
+    let save_available =
+        usable && (!flow::standard(app, app.active_tab) || app.tabs[app.active_tab].dirty);
     let save = PosReport::owned(
         part("save"),
         button(
@@ -1398,8 +1604,8 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         include_bytes!("../../../assets/icons/ui/save.svg"),
                         13.0,
                         theme,
-                        if usable {
-                            ColorToken::TextSecondary
+                        if save_available {
+                            ColorToken::TextOnAccent
                         } else {
                             ColorToken::TextMuted
                         },
@@ -1408,8 +1614,8 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         .size(11.5)
                         .font(ui(theme, font::Weight::Medium))
                         .color(
-                            if usable {
-                                ColorToken::TextSecondary
+                            if save_available {
+                                ColorToken::TextOnAccent
                             } else {
                                 ColorToken::TextMuted
                             }
@@ -1420,13 +1626,37 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .align_y(alignment::Vertical::Center),
             )
             .padding([4, 10])
-            .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+            .style(move |_| {
+                filled(
+                    theme,
+                    if save_available {
+                        ColorToken::Accent
+                    } else {
+                        ColorToken::BgPanel
+                    },
+                    Some(ColorToken::Border),
+                    radius,
+                )
+            }),
         )
         .padding(0)
         .style(bare)
-        .on_press_maybe(usable.then(|| AppMessage::Command("QSAVE".to_owned()))),
+        .on_press_maybe(save_available.then(|| AppMessage::Command("QSAVE".to_owned()))),
     );
-
+    let save = super::style::pid_tooltip(
+        theme,
+        save,
+        if !has_drawing(app) {
+            "打开或新建图纸后可保存"
+        } else if !writable(app) {
+            "只读图纸，请获取编辑权限后保存"
+        } else if !save_available {
+            "图纸暂无未保存的修改"
+        } else {
+            "保存图纸 · 检查图纸与对象数据（Ctrl+S）"
+        },
+        iced::widget::tooltip::Position::Bottom,
+    );
     let export_dual = PosReport::owned(
         part("export_dual"),
         button(
@@ -1436,18 +1666,18 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         include_bytes!("../../../assets/icons/ui/file_export.svg"),
                         13.0,
                         theme,
-                        ColorToken::TextOnAccent,
+                        ColorToken::TextPrimary,
                     ),
                     text("导出")
                         .size(11.5)
                         .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::TextOnAccent.color(theme)),
+                        .color(ColorToken::TextPrimary.color(theme)),
                 ]
                 .spacing(5)
                 .align_y(alignment::Vertical::Center),
             )
             .padding([4, 10])
-            .style(move |_| filled(theme, ColorToken::Accent, None, radius)),
+            .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
         )
         .padding(0)
         .style(bare)
@@ -1456,6 +1686,16 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 super::export_modal::ExportScope::SingleTab(app.active_tab),
             ))
         })),
+    );
+    let export_dual = super::style::pid_tooltip(
+        theme,
+        export_dual,
+        if has_drawing(app) {
+            "导出 · 检查并生成图纸、数据和 PDF"
+        } else {
+            "打开或新建图纸后可导出"
+        },
+        iced::widget::tooltip::Position::Bottom,
     );
 
     let back_convert = PosReport::owned(
@@ -1728,7 +1968,16 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
         .align_x(alignment::Horizontal::Center)
         .align_y(alignment::Vertical::Bottom);
 
-    let mut out: Vec<Element<'a, AppMessage>> = vec![top_right.into(), bottom_center.into()];
+    let mut out: Vec<Element<'a, AppMessage>> = drafting::overlay(app).into_iter().collect();
+    out.extend([top_right.into(), bottom_center.into()]);
+    if app.pid_shell.editor.context_open {
+        out.push(
+            container(button(text("追踪工艺流路").size(12)).on_press(send(Message::TraceContext)))
+                .center_x(Fill)
+                .center_y(Fill)
+                .into(),
+        );
+    }
     if active_ov == Some(CanvasOverlay::Flow) {
         out.push(flow_trace_drawer(app));
     }
@@ -1738,65 +1987,33 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
 /// E01c：按需从底部滑出的 72px 工艺流路追踪抽屉（默认收起，仅开启 Flow 叠加层时渲染）。
 fn flow_trace_drawer<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
     let theme = app.pid_shell.theme;
-    let radius = NumberToken::RadiusSm.value(theme);
     let md_radius = NumberToken::RadiusMd.value(theme);
     let interactive = !app.dialog_is_up();
 
-    let mut nodes_row = row![
-        text("工艺流路追踪")
-            .size(11.5)
-            .font(ui(theme, font::Weight::Semibold))
-            .color(ColorToken::Accent.color(theme)),
-    ]
+    let mut nodes_row = row![text("工艺流路追踪")
+        .size(11.5)
+        .font(ui(theme, font::Weight::Semibold))
+        .color(ColorToken::Accent.color(theme)),]
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
-    let mut count = 0usize;
-    if has_drawing(app) {
-        let doc = &app.tabs[app.active_tab].scene.document;
-        for ent in doc.model_space_entities() {
-            let h = ent.common().handle;
-            let Some(author) = PidAuthor::load(doc, h) else {
-                continue;
-            };
-            if count > 0 {
-                nodes_row = nodes_row.push(
-                    text("→")
-                        .size(11)
-                        .color(ColorToken::TextMuted.color(theme)),
-                );
-            }
-            let tag = if author.tag.trim().is_empty() {
-                class_name(&author.type_code)
-                    .unwrap_or(&author.type_code)
-                    .to_owned()
-            } else {
-                author.tag.clone()
-            };
-            nodes_row = nodes_row.push(
-                button(
-                    container(
-                        text(tag)
-                            .size(11)
-                            .font(mono(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextPrimary.color(theme)),
-                    )
-                    .padding([4, 8])
-                    .style(move |_| {
-                        filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
-                    }),
-                )
-                .padding(0)
-                .style(bare)
-                .on_press_maybe(interactive.then(|| send(Message::SelectOutlineHandle(h)))),
-            );
-            count += 1;
-            if count >= 8 {
-                break;
-            }
+    for (idx, step) in app.pid_shell.editor.trace.iter().enumerate() {
+        if idx > 0 {
+            nodes_row = nodes_row.push(text(" · ").size(11));
         }
+        nodes_row = nodes_row.push(
+            button(text(step.label.clone()).size(11))
+                .style(bare)
+                .on_press_maybe(
+                    interactive.then_some(send(Message::FocusTrace(step.tab, step.handle))),
+                ),
+        );
     }
-    if count == 0 {
+    if app.pid_shell.editor.trace_origin.is_some() {
+        nodes_row = nodes_row
+            .push(button(text("返回起点").size(11)).on_press(send(Message::ReturnFromTrace)));
+    }
+    if app.pid_shell.editor.trace.is_empty() {
         nodes_row = nodes_row.push(
             text("当前图纸暂无可追踪的工艺连接节点")
                 .size(11.5)
@@ -1926,10 +2143,17 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
                 .on_press(send(Message::CloseTemplateModal)),
             ]
             .align_y(alignment::Vertical::Center),
-            text("选择标准图幅")
-                .size(12)
-                .font(ui(theme, font::Weight::Medium))
-                .color(ColorToken::TextSecondary.color(theme)),
+            row![
+                text("选择标准图幅 · 横向 · 毫米")
+                    .size(12)
+                    .font(ui(theme, font::Weight::Medium))
+                    .color(ColorToken::TextSecondary.color(theme)),
+                Space::new().width(Fill),
+                button(text("管理图框模板 →").size(12))
+                    .style(bare)
+                    .on_press(send(Message::ManageTemplate))
+            ]
+            .align_y(alignment::Vertical::Center),
             size_row,
             text("图纸图号与名称（可选，后续可在图签内补充）")
                 .size(12)
@@ -1947,12 +2171,18 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
                 .padding([8, 10])
                 .style(move |g, s| super::style::input_style(theme, g, s))
                 .on_input(|v| send(Message::TemplateDwgTitleChanged(v))),
+            text_input("版次", &ed.reference.revision)
+                .size(12)
+                .padding([6, 10])
+                .style(move |g, s| super::style::input_style(theme, g, s))
+                .on_input(|v| send(Message::TemplateRevisionChanged(v))),
             checkbox(ed.template_with_underlay)
                 .label("挂载只读参考底图图层（不纳入工程位号识别）")
                 .size(14)
                 .text_size(12)
                 .font(ui(theme, font::Weight::Normal))
                 .on_toggle(|v| send(Message::ToggleTemplateUnderlay(v))),
+            template::fields(ed, theme),
             row![
                 Space::new().width(Fill),
                 super::style::action_button(
@@ -2333,6 +2563,24 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             } else {
                 let summary = PidViewSummary::of(&app.tabs[app.active_tab].scene.document);
                 let mut rows = column![].spacing(4).padding(10);
+                let doc = &app.tabs[app.active_tab].scene.document;
+                for (name, label) in [
+                    (template::REFERENCE, "参考底图 · 只读"),
+                    (template::FRAME, "图框 · 只读"),
+                ] {
+                    if let Some(layer) = doc.layers.get(name) {
+                        let on = !layer.flags.off;
+                        rows = rows.push(
+                            checkbox(on)
+                                .label(label)
+                                .size(14)
+                                .text_size(12)
+                                .on_toggle_maybe(writable(app).then_some(move |v| {
+                                    send(Message::ToggleLayerVisibility(name.into(), v))
+                                })),
+                        );
+                    }
+                }
                 for layer in &summary.layers {
                     let lname = layer.name.clone();
                     let next = !layer.on;
@@ -2492,7 +2740,7 @@ pub(in crate::app) fn no_drawing(app: &OpenCADStudio) -> Element<'_, AppMessage>
                 action(
                     "empty-new",
                     "新建图纸",
-                    AppMessage::TabNew,
+                    send(Message::OpenTemplateModal),
                     ColorToken::Accent,
                     None,
                     ColorToken::TextOnAccent
@@ -2923,10 +3171,17 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                     .size(11)
                                     .font(mono(theme, font::Weight::Semibold))
                                     .color(ColorToken::Accent.color(theme)),
-                                text(entry.label())
-                                    .size(11.5)
-                                    .font(ui(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextPrimary.color(theme)),
+                                text(match entry.label().to_string().as_str() {
+                                    "PIDPROP" => "编辑对象属性".to_string(),
+                                    "PIDPIPE" => "绘制管线或分支".to_string(),
+                                    "PIDFITTING" => "插入管件".to_string(),
+                                    "PIDCONNECTOR" => "放置页间连接符".to_string(),
+                                    "PIDINSERT" => "放置元件".to_string(),
+                                    label => label.to_owned(),
+                                })
+                                .size(11.5)
+                                .font(ui(theme, font::Weight::Normal))
+                                .color(ColorToken::TextPrimary.color(theme)),
                             ]
                             .spacing(8)
                             .align_y(alignment::Vertical::Center),
@@ -3112,8 +3367,37 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 hairline(theme),
                 container(fields).width(Fill).padding(16),
             ];
+            if let Some(msg) = &app.pid_shell.editor.edit_error {
+                blocks = blocks.push(
+                    container(
+                        text(msg.clone())
+                            .size(12)
+                            .color(ColorToken::Danger.color(theme)),
+                    )
+                    .padding(8),
+                );
+            }
             if let Some(connector) = &object.connector {
                 blocks = blocks.push(hairline(theme));
+                if flow::standard(app, app.active_tab) {
+                    if let Some(msg) = &app.pid_shell.editor.connection_notice {
+                        blocks = blocks.push(note(theme, msg.clone()));
+                    }
+                    if writable(app) {
+                        blocks = blocks.push(button(text("断开页间连接").size(12)).on_press(send(
+                            Message::SetConnectorTarget {
+                                handle: connector.handle,
+                                drawing: String::new(),
+                            },
+                        )));
+                    }
+                    if app.pid_shell.editor.trace_origin.is_some() {
+                        blocks = blocks.push(
+                            button(text("返回原图").size(12))
+                                .on_press(send(Message::ReturnFromTrace)),
+                        );
+                    }
+                }
                 let draft = app
                     .pid_shell
                     .editor

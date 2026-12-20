@@ -1448,6 +1448,17 @@ impl Scene {
         // the resident set removes only their wires (bump_entities drops them
         // from the tessellation memos too).
         if !erased.is_empty() {
+            if self
+                .document
+                .layers
+                .get("PID-FRAME")
+                .is_some_and(|layer| layer.flags.locked)
+            {
+                let mut topology = crate::pid::topology::TopologyTable::load(&self.document);
+                if topology.prune(&self.document) > 0 {
+                    topology.store(&mut self.document);
+                }
+            }
             self.invalidate_dependency_index();
             self.bump_entities(&erased);
         }

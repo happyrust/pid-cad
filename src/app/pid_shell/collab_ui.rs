@@ -16,7 +16,7 @@
 use iced::widget::{button, column, container, pin, row, scrollable, text, text_input, Space};
 use iced::{alignment, font, Background, Border, Color, Element, Fill, Length, Point};
 
-use super::editor::{part, Message as EditorMsg};
+use super::editor::{flow, part, Message as EditorMsg};
 use super::Message as ShellMessage;
 use crate::app::collab::query::{AuditItem, FieldLastWriter};
 use crate::app::collab::toasts::{
@@ -467,9 +467,16 @@ pub(crate) fn inspect_connector(
         .clone()
         .or_else(|| own_props.get("target_drawing").cloned())
         .filter(|s| !s.trim().is_empty());
-    let paired = rec.peer.is_some() || rec.peer_drawing.is_some();
+    let standard = flow::standard(app, app.active_tab);
+    let paired = if standard {
+        flow::peer(app, app.active_tab, handle).is_some()
+    } else {
+        rec.peer.is_some() || rec.peer_drawing.is_some()
+    };
     let unpaired_reason = if paired {
         None
+    } else if standard && target_drawing.is_some() {
+        Some("待核，请打开对端并核对图签、方向和线号".to_owned())
     } else {
         app.collab
             .unpaired_connectors
@@ -510,7 +517,7 @@ pub(crate) fn inspect_connector(
         direction_label,
         line_tag: rec.line_tag.clone(),
         target_drawing,
-        peer: rec.peer.clone(),
+        peer: if standard { None } else { rec.peer.clone() },
         paired,
         unpaired_reason,
         propagated_fields,
@@ -537,6 +544,16 @@ pub(crate) fn connector_inspector_section<'a>(
         ]
         .width(Fill)
     };
+    let (jump_color, jump_tip) = if info.paired {
+        (ColorToken::Accent, "定位对端图纸中的连接符")
+    } else if info.target_drawing.is_some() {
+        (
+            ColorToken::TextMuted,
+            "连接待核，请打开对端并核对图签、方向和线号",
+        )
+    } else {
+        (ColorToken::TextMuted, "请先关联去向或来向图纸")
+    };
     let status_text = if info.paired {
         format!(
             "已配对（{}）",
@@ -557,26 +574,25 @@ pub(crate) fn connector_inspector_section<'a>(
                 .font(ui(theme, font::Weight::Semibold))
                 .color(ColorToken::TextMuted.color(theme)),
             Space::new().width(Fill),
-            PosReport::owned(
-                part("connector-jump"),
-                button(
-                    container(
+            super::style::pid_tooltip(
+                theme,
+                PosReport::owned(
+                    part("connector-jump"),
+                    button(
                         text("跳转")
                             .size(11)
                             .font(ui(theme, font::Weight::Medium))
-                            .color(ColorToken::Accent.color(theme)),
+                            .color(jump_color.color(theme)),
                     )
                     .padding([3, 8])
-                    .style(move |_| filled(
-                        theme,
-                        ColorToken::AccentSoft,
-                        Some(ColorToken::Accent),
-                        3.0
-                    )),
-                )
-                .padding(0)
-                .style(bare)
-                .on_press(send_editor(EditorMsg::JumpConnector(info.handle))),
+                    .style(bare)
+                    .on_press_maybe(
+                        info.paired
+                            .then(|| send_editor(EditorMsg::JumpConnector(info.handle))),
+                    ),
+                ),
+                jump_tip,
+                iced::widget::tooltip::Position::Left,
             ),
         ]
         .align_y(alignment::Vertical::Center),
@@ -1404,13 +1420,17 @@ pub(crate) fn canvas_connector_badges(app: &OpenCADStudio) -> Vec<CanvasConnecto
         };
         let kind = rec.kind_of().unwrap_or(ConnectorKind::PipeOut);
         let is_signal = kind.host_role() == ROLE_SIGNAL_LINE;
-        let peer_drawing = rec.peer_drawing.clone().or_else(|| {
-            rec.peer
-                .as_deref()
-                .and_then(|p| p.split_once(':'))
-                .map(|(d, _)| d.to_owned())
+        let standard = flow::standard(app, app.active_tab);
+        let peer_drawing = rec.peer_drawing.as_deref().or_else(|| {
+            if standard {
+                return None;
+            }
+            rec.peer.as_deref()?.split_once(':').map(|(d, _)| d)
         });
         let (paired, label) = match peer_drawing.filter(|s| !s.trim().is_empty()) {
+            Some(drawing) if standard && flow::peer(app, app.active_tab, handle).is_none() => {
+                (false, format!("待核 · {drawing}"))
+            }
             Some(drawing) => {
                 let prefix = if kind.is_inflow() { "自" } else { "至" };
                 (true, format!("{prefix} {drawing}"))

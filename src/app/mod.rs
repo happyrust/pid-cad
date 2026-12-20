@@ -6447,7 +6447,9 @@ impl OpenCADStudio {
         Self::new_with_pid_shell(pid_shell::PidShell::with_local_settings())
     }
 
-    fn new_with_pid_shell(pid_shell: pid_shell::PidShell) -> Self {
+    fn new_with_pid_shell(mut pid_shell: pid_shell::PidShell) -> Self {
+        let mut pid_symbols = crate::pid::symbols::SymbolLibrary::load_from_env();
+        pid_shell.assets_studio.install_custom(&mut pid_symbols);
         crate::sys::startup_times::mark("App::new: begin");
         let config = config::AppConfig::load();
         crate::sys::startup_times::mark("App::new: config loaded");
@@ -6845,7 +6847,7 @@ impl OpenCADStudio {
             pid_backup_export: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             pid_backup_tags: Default::default(),
-            pid_symbols: crate::pid::symbols::SymbolLibrary::load_from_env(),
+            pid_symbols,
             pid_index: Default::default(),
             pid_checks: Default::default(),
             pid_boms: Default::default(),
