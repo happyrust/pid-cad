@@ -875,11 +875,18 @@ fn frame_preview_rejects_stale_completion_and_changed_source() {
     let old = batch_convert::update(&mut app, Batch::PrepareFrames);
     let _ = batch_convert::update(&mut app, Batch::CancelBatch);
     let next = batch_convert::update(&mut app, Batch::PrepareFrames);
+    let mapped_before_frames = app.pid_shell.mapping.serial;
+    app.pid_shell
+        .batch_convert
+        .mapping_sources
+        .push(Default::default());
     app.drive_headless_task(old).unwrap();
     assert!(app.pid_shell.batch_convert.preparing.is_some());
     app.drive_headless_task(next).unwrap();
     let bc = &app.pid_shell.batch_convert;
     assert!(bc.prepared.is_some(), "{:?}", bc.status_error);
+    assert!(bc.mapping_sources.is_empty());
+    assert_ne!(app.pid_shell.mapping.serial, mapped_before_frames);
     assert_ne!(bc.inputs[0], src);
     fs::write(&src, b"modified after preview").unwrap();
     let _ = batch_convert::update(&mut app, Batch::StartBatch);
@@ -891,6 +898,461 @@ fn frame_preview_rejects_stale_completion_and_changed_source() {
         .as_ref()
         .unwrap()
         .contains("换版"));
+    app.pid_shell
+        .batch_convert
+        .mapping_sources
+        .push(Default::default());
     let _ = batch_convert::update(&mut app, Batch::RestoreOriginals);
+    assert!(app.pid_shell.batch_convert.mapping_sources.is_empty());
     assert_eq!(app.pid_shell.batch_convert.inputs, vec![src]);
+}
+
+#[test]
+fn mapping_from_batch_home_reaches_model_and_invalidates_stale_export() {
+    use super::super::mapping::Message as M;
+    use crate::io::pid_convert::mapping as model;
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let scratch = Scratch::new();
+    let path = scratch.drawing("mapping-a");
+    let original = std::fs::read(&path).unwrap();
+    app.pid_shell.batch_convert.inputs = vec![path.clone()];
+    let task = batch_convert::update(&mut app, Batch::StartBatch);
+    app.drive_headless_task(task).unwrap();
+    assert!(!app.pid_shell.batch_convert.mapping_sources.is_empty());
+    let source = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.name.contains("BALL"))
+        .unwrap()
+        .clone();
+    let idx = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .position(|s| s.handle == source.handle)
+        .unwrap();
+    let shell = |app: &mut OpenCADStudio, m: M| {
+        let task = app.update(AppMessage::PidShell(Message::Mapping(m)));
+        app.drive_headless_task(task).unwrap();
+    };
+    shell(&mut app, M::FromBatch);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+    assert!(says(&app, "图例映射"));
+    render_once(&app);
+    shell(&mut app, M::Select(idx));
+    shell(&mut app, M::Intent("专用阀门".into()));
+    shell(&mut app, M::Reason("未准入".into()));
+    shell(&mut app, M::Missing);
+    assert!(says(&app, "确认应用"));
+    shell(&mut app, M::Commit);
+    shell(&mut app, M::Save);
+    shell(&mut app, M::Csv);
+    let csv = std::fs::read_dir(&scratch.0)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|e| e == "csv"))
+        .unwrap();
+    assert!(std::fs::read_to_string(csv.path())
+        .unwrap()
+        .contains("专用阀门"));
+    let _ = export_modal::open_for(&mut app, ExportScope::Batch);
+    let _ = export_modal::update(&mut app, Export::Close);
+    shell(&mut app, M::Undo);
+    shell(&mut app, M::Select(idx));
+    shell(&mut app, M::Reason("非业务标注".into()));
+    shell(&mut app, M::Ignore);
+    shell(&mut app, M::Commit);
+    assert!(app.pid_shell.mapping.snapshot(&path).is_some());
+    assert!(model::bound(&crate::io::load_file(&path).unwrap(), source.handle).is_none());
+    shell(&mut app, M::Undo);
+    assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+    shell(&mut app, M::Ignore);
+    app.pid_shell.batch_convert.generation += 1;
+    shell(&mut app, M::Commit);
+    assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+    assert_eq!(original, std::fs::read(&path).unwrap());
+}
+
+#[test]
+fn mapping_single_batch_real_document_choice_and_preflight() {
+    use super::super::mapping::Message as M;
+    use crate::io::pid_convert::mapping as domain;
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let dir = Scratch::new();
+    let path = dir.drawing("mapping-guard");
+    let doc = crate::io::load_file(&path).unwrap();
+    let mut doc = doc;
+    let handle = doc
+        .model_space_entities()
+        .find(|e| matches!(e, document::EntityType::Insert(_)))
+        .unwrap()
+        .common()
+        .handle;
+    let index = domain::targets(&app.pid_symbols)
+        .iter()
+        .position(|t| t.kind == "INSTRUMENT" && t.block.ends_with("transmitter"))
+        .unwrap();
+    let mut owner = PidAuthor::new("INSTRUMENT", "PT-9901");
+    owner.props = "{}".into();
+    owner.store(&mut doc, handle);
+    save_dxf(&doc, &path);
+    let orig = fs::read(&path).unwrap();
+    let i = review_first(&mut app, &path);
+    let send = |app: &mut OpenCADStudio, m: M| {
+        let task = app.update(AppMessage::PidShell(Message::Mapping(m)));
+        app.drive_headless_task(task).unwrap();
+    };
+    send(&mut app, M::FromReview);
+    render_once(&app);
+    send(&mut app, M::Range(domain::Scope::One));
+    send(&mut app, M::Reason("用途修正".into()));
+    send(&mut app, M::Pick(index));
+    send(&mut app, M::Preview);
+    send(&mut app, M::Commit);
+    let source = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.name.contains("BALL"))
+        .unwrap();
+    let h = source.handle;
+    let binding = domain::bound(&app.tabs[i].scene.document, h);
+    assert!(
+        binding.is_some(),
+        "expected explicit binding to reach the open document"
+    );
+    {
+        assert_eq!(
+            PidAuthor::load(&app.tabs[i].scene.document, document::Handle::new(h))
+                .unwrap()
+                .tag,
+            "PT-9901"
+        );
+        send(&mut app, M::Undo);
+        assert!(domain::bound(&app.tabs[i].scene.document, h).is_none());
+    }
+    app.read_only = true;
+    send(&mut app, M::Preview);
+    assert!(says(&app, "只读"));
+    app.read_only = false;
+    send(&mut app, M::Reason("缺件复核".into()));
+    send(&mut app, M::Intent("球阀".into()));
+    send(&mut app, M::Missing);
+    assert!(says(&app, "确认应用"));
+    // The active tab holds a Windows edit lock. An unloaded second input
+    // can be replaced independently between the preview and the commit.
+    assert_eq!(fs::read(&path).unwrap(), orig);
+    send(&mut app, M::Cancel);
+    let other = dir.drawing("mapping-replaced");
+    recognize(&mut app, std::slice::from_ref(&other));
+    send(&mut app, M::FromBatch);
+    send(&mut app, M::Reason("缺件复核".into()));
+    send(&mut app, M::Intent("球阀".into()));
+    send(&mut app, M::Missing);
+    assert!(says(&app, "确认应用"));
+    fs::write(&other, b"changed").unwrap();
+    send(&mut app, M::Commit);
+    assert!(says(&app, "换版"));
+    assert_eq!(fs::read(other).unwrap(), b"changed");
+    assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+}
+
+#[test]
+fn bind_roundtrip_library_revision_and_source_guard() {
+    use super::super::mapping::Message as M;
+    use crate::io::pid_convert::mapping as domain;
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let dir = Scratch::new();
+    let path = dir.drawing("mapping-version");
+    let original = fs::read(&path).unwrap();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let send = |app: &mut OpenCADStudio, m: M| {
+        let task = app.update(AppMessage::PidShell(Message::Mapping(m)));
+        app.drive_headless_task(task).unwrap();
+    };
+    send(&mut app, M::FromBatch);
+    send(&mut app, M::Reason("暂缺球阀".into()));
+    send(&mut app, M::Intent("球阀".into()));
+    send(&mut app, M::Missing);
+    send(&mut app, M::Commit);
+    send(&mut app, M::Save);
+    let mut again = launched_default();
+    recognize(&mut again, std::slice::from_ref(&path));
+    send(&mut again, M::FromBatch);
+    let rows = &again.pid_shell.batch_convert.mapping_sources;
+    let path2 = path.with_file_name(".autopid-batch-mapping.json");
+    let file = domain::Store::open(path2).unwrap();
+    assert!(
+        matches!(file.data.book.get(&rows[0]).map(|d|&d.choice),Some(domain::Choice::Missing{intent,..}) if intent=="球阀")
+    );
+    send(&mut again, M::Range(domain::Scope::One));
+    send(&mut again, M::Reason("非业务图例".into()));
+    send(&mut again, M::Ignore);
+    send(&mut again, M::Commit);
+    assert!(again.pid_shell.mapping.snapshot(&path).is_some());
+    send(&mut again, M::Save);
+    let mut reopened = launched_default();
+    recognize(&mut reopened, std::slice::from_ref(&path));
+    send(&mut reopened, M::FromBatch);
+    assert!(reopened.pid_shell.mapping.snapshot(&path).is_some());
+    let _ = export_modal::open_for(&mut reopened, ExportScope::Batch);
+    send(&mut reopened, M::Restore);
+    send(&mut reopened, M::Commit);
+    assert!(!export_modal::compute_preflight(&reopened).can_export);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn mapping_buttons_apply_save_and_undo_in_both_themes() {
+    use crate::io::pid_convert::mapping as model;
+    use crate::pid::symbols::SymbolLibrary;
+    use iced_test::core::renderer::Headless as _;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let path = dir.drawing("M-233");
+    let raw = fs::read(&path).unwrap();
+    let lib = include_str!("../../../assets/pid-symbols.json")
+        .replace("gate_valve_alt", "unused_valve")
+        .replace("gate_valve", "ball_valve")
+        .replace("闸阀", "球阀")
+        .replace("VALVE_GATE", "VALVE");
+    app.pid_symbols = SymbolLibrary::load(&lib).unwrap();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let click = |app: &mut OpenCADStudio, label: &str| {
+        let mut sim = iced_test::Simulator::with_size(
+            Default::default(),
+            iced::Size::new(1600., 1000.),
+            app.view_main(),
+        );
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let events: Vec<_> = sim.into_messages().collect();
+        assert!(!events.is_empty(), "{label}");
+        for event in events {
+            let task = app.update(event);
+            app.drive_headless_task(task).unwrap();
+        }
+    };
+    let capture = |app: &OpenCADStudio, name: &str| {
+        let Some(out) = std::env::var_os("AUTOPID_233_PICTURES") else {
+            return;
+        };
+        let dir = PathBuf::from(out);
+        let window = iced::Size::new(1600., 1000.);
+        let mut renderer = iced::futures::executor::block_on(Renderer::new(
+            renderer::Settings::default(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut ui = UserInterface::build(app.view_main(), window, Cache::default(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &app.active_theme,
+            &renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let pixels =
+            renderer.screenshot(iced::Size::new(1600u32, 1000u32), 1.0, iced::Color::BLACK);
+        image::RgbaImage::from_raw(1600, 1000, pixels)
+            .unwrap()
+            .save(dir.join(name))
+            .unwrap();
+    };
+    let mapping_button = format!(
+        "图例映射 · {} 处",
+        app.pid_shell.batch_convert.mapping_sources.len()
+    );
+    click(&mut app, &mapping_button);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+    click(&mut app, "球阀 · 阀门");
+    capture(&app, "mapping-light.png");
+    let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert_eq!(app.pid_shell.theme, PidTheme::Dark);
+    capture(&app, "mapping-dark.png");
+    click(&mut app, "预览影响");
+    assert!(says(&app, "确认应用"), "{:?}", collect_all_texts(&app));
+    capture(&app, "mapping-preview.png");
+    click(&mut app, "确认应用");
+    let h = app.pid_shell.batch_convert.mapping_sources[0].handle;
+    let snapshot = app
+        .pid_shell
+        .mapping
+        .snapshot(&path)
+        .expect("applied model");
+    let binding = model::bound(&snapshot, h).unwrap();
+    assert!(matches!(&binding.choice,model::Choice::Bound(t) if t.block.ends_with("_ball_valve")));
+    click(&mut app, "暂存草稿");
+    let file = model::Store::open(dir.0.join(".autopid-batch-mapping.json")).unwrap();
+    assert_eq!(file.data.book.items.len(), 1);
+    click(&mut app, "撤销");
+    assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+    click(&mut app, "导出清单");
+    assert!(fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .any(|v| v.path().extension().is_some_and(|x| x == "csv")));
+    assert_eq!(fs::read(path).unwrap(), raw);
+}
+
+#[test]
+fn mapping_saved_ignores_are_used_before_reopening_the_mapping_page() {
+    use super::super::mapping::Message as Map;
+    let _guard = crate::headless_ui_lock();
+    let directory = Scratch::new();
+    let path = directory.drawing("map-persist");
+    let original = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    for msg in [
+        Map::FromBatch,
+        Map::Reason("图例表中的示意图".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        let task = app.update(AppMessage::PidShell(Message::Mapping(msg)));
+        app.drive_headless_task(task).unwrap();
+    }
+    drop(app);
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let out = directory.0.join("fresh-export");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    assert!(
+        app.pid_shell.mapping.snapshot(&path).is_some(),
+        "a direct export must not re-recognize ignored objects"
+    );
+    assert!(export_modal::compute_preflight(&app).can_export);
+    export(&mut app, Export::StartExport);
+    assert_eq!(
+        app.pid_shell
+            .export_modal
+            .result
+            .as_ref()
+            .unwrap()
+            .items_written,
+        0
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn mapping_unreadable_saved_file_blocks_only_affected_delivery() {
+    let _guard = crate::headless_ui_lock();
+    let directory = Scratch::new();
+    let path = directory.drawing("map-damaged");
+    let cfg = directory.0.join(".autopid-batch-mapping.json");
+    fs::write(&cfg, b"invalid-json").unwrap();
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    open_xml(
+        &mut app,
+        ExportScope::Batch,
+        &directory.0.join("export-damaged"),
+    );
+    let pf = export_modal::compute_preflight(&app);
+    assert!(!pf.can_export && !pf.can_export_valid_only);
+    assert!(pf.exclusions.iter().any(|x| x.contains("映射文件")));
+    assert_eq!(fs::read(cfg).unwrap(), b"invalid-json");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "Requires the same frozen drawing pair and independently reviewed choices as mapping_private_pair"]
+fn mapping_private_ui_pair_rechecks_model_and_rejects_open_conflicts() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{bound, targets, Choice, Scope};
+    use std::collections::BTreeMap;
+    let _one = crate::headless_ui_lock();
+    let root = PathBuf::from(std::env::var_os("AUTOPID_MAPPING_CASE").expect("case"));
+    for format in ["dwg", "dxf"] {
+        let src = root.join(format).join(format!("sheet.{format}"));
+        let original = fs::read(&src).unwrap();
+        let expected: BTreeMap<u64, String> =
+            serde_json::from_slice(&fs::read(root.join(format!("{format}-choices.json"))).unwrap())
+                .unwrap();
+        assert!(!expected.is_empty());
+        for batch in [true, false] {
+            let dir = Scratch::new();
+            let path = dir.0.join(format!("drawing.{format}"));
+            fs::write(&path, &original).unwrap();
+            let mut app = launched_default();
+            let send = |app: &mut OpenCADStudio, msg: Map| {
+                let job = app.update(AppMessage::PidShell(Message::Mapping(msg)));
+                app.drive_headless_task(job).unwrap();
+            };
+            if batch {
+                recognize(&mut app, std::slice::from_ref(&path));
+                send(&mut app, Map::FromBatch);
+            } else {
+                review_first(&mut app, &path);
+                send(&mut app, Map::FromReview);
+            }
+            assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+            let catalogue = targets(&app.pid_symbols);
+            for (h, block) in &expected {
+                let idx = app
+                    .pid_shell
+                    .batch_convert
+                    .mapping_sources
+                    .iter()
+                    .position(|s| s.handle == *h)
+                    .expect("source");
+                let pick = catalogue
+                    .iter()
+                    .position(|t| t.block == *block)
+                    .expect("target");
+                send(&mut app, Map::Select(idx));
+                send(&mut app, Map::Range(Scope::One));
+                send(&mut app, Map::Pick(pick));
+                send(&mut app, Map::Preview);
+                assert!(says(&app, "确认应用"), "missing preview");
+                send(&mut app, Map::Commit);
+            }
+            let snap = app
+                .pid_shell
+                .mapping
+                .snapshot(&path)
+                .expect("mapping snapshot");
+            for (h, block) in &expected {
+                let choice = bound(&snap, *h).expect("binding").choice;
+                assert!(matches!(choice,Choice::Bound(t) if t.block==*block));
+                if !batch {
+                    assert_eq!(
+                        bound(&snap, *h),
+                        bound(&app.tabs[app.active_tab].scene.document, *h)
+                    );
+                }
+            }
+            send(&mut app, Map::Save);
+            let mode = if batch {
+                ExportScope::Batch
+            } else {
+                ExportScope::SingleTab(app.active_tab)
+            };
+            open_xml(&mut app, mode, &dir.0.join("must-not-publish"));
+            let pf = export_modal::compute_preflight(&app);
+            assert!(!pf.can_export && !pf.can_export_valid_only);
+            assert!(
+                pf.exclusions.iter().any(|m| m.contains("冲突"))
+                    || pf.strict_detail.contains("冲突"),
+                "wrong preflight cause: {pf:?}"
+            );
+            assert!(!dir.0.join("must-not-publish").exists());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            println!(
+                "format={format} batch={batch} reviewed={} unresolved conflicts blocked",
+                expected.len()
+            );
+        }
+        assert_eq!(fs::read(src).unwrap(), original);
+    }
 }

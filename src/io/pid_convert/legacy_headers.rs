@@ -462,6 +462,313 @@ pub(super) fn recover(
     }
 }
 
+type Stroke = (Point, Point, u64);
+fn dist(a: Point, b: Point) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+fn one<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let item = values.next()?;
+    values.next().is_none().then_some(item)
+}
+fn matching_stroke(lines: &[Stroke], p: Point, q: Point, tol: f64) -> Option<u64> {
+    one(lines.iter().filter_map(|&(a, b, h)| {
+        ((dist(a, p) < tol && dist(b, q) < tol) || (dist(a, q) < tol && dist(b, p) < tol))
+            .then_some(h)
+    }))
+}
+
+fn root_valve(lines: &[Stroke], gauge: &ConvertedSymbol, upm: f64) -> Option<ConvertedSymbol> {
+    let eps = 0.06 * upm;
+    let x = gauge.at.0;
+    let bottom = gauge.bbox.1;
+    let top = one(lines.iter().filter_map(|&(a, b, _)| {
+        let (u, v) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+        ((v.1 - bottom).abs() < eps
+            && (u.0 - x).abs() < eps
+            && (v.0 - x).abs() < eps
+            && (0.2 * upm..=2. * upm).contains(&(v.1 - u.1)))
+        .then_some(u.1)
+    }))?;
+    let (left, right, upper) = one(lines.iter().filter_map(|&(a, b, h)| {
+        ((a.1 - top).abs() < eps
+            && (b.1 - top).abs() < eps
+            && ((a.0 + b.0) / 2. - x).abs() < eps
+            && (1. * upm..=4. * upm).contains(&(a.0 - b.0).abs()))
+        .then_some((a.0.min(b.0), a.0.max(b.0), h))
+    }))?;
+    let y = top - 2. * (right - left);
+    let lower = matching_stroke(lines, (left, y), (right, y), eps)?;
+    let first = matching_stroke(lines, (left, y), (right, top), eps)?;
+    let second = matching_stroke(lines, (left, top), (right, y), eps)?;
+    one(lines.iter().filter(|&&(a, b, _)| {
+        let (u, v) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+        dist(v, (x, y)) < eps && (u.0 - x).abs() < eps && v.1 - u.1 > upm
+    }))?;
+    Some(ConvertedSymbol {
+        sppid_class: "PIDInlineInstrument".into(),
+        variant_id: Some("PIDInlineInstrument#01".into()),
+        symbol_path: Some(
+            r"Instrumentation\In-Line\Valves\2 Way Common\2 Way Generic Body Type 1.sym".into(),
+        ),
+        source_block: "shape gauge root".into(),
+        layer: "root-valve".into(),
+        at: (x, (top + y) * 0.5),
+        bbox: (left, y, right, top),
+        ports: vec![(x, y), (x, top)],
+        tag: None,
+        description: None,
+        to_from_text: None,
+        lines: vec![],
+        nominal_diameter: None,
+        entity_handle: Some(upper),
+        member_handles: vec![upper, lower, first, second],
+        tag_handles: vec![],
+        confidence: 0.96,
+        tier: super::ConfidenceTier::High,
+        known: true,
+    })
+}
+
+// A cleaning tee has its own stepped outline and a tagged schedule entry.
+// A plain branch or two crossing lines must never acquire a specialty item.
+fn cleaning_tee(
+    lines: &[Stroke],
+    paths: &[Stroke],
+    pos: Point,
+    tag: &str,
+    handle: u64,
+    upm: f64,
+) -> Option<ConvertedSymbol> {
+    let candidates = lines.iter().filter_map(|&(a, b, h)| {
+        let w = (b.0 - a.0).abs();
+        if !(0.8 * upm..=5. * upm).contains(&w) || (a.1 - b.1).abs() > w * 0.02 {
+            return None;
+        }
+        let x = (a.0 + b.0) / 2.;
+        let y = a.1;
+        if (x - pos.0).abs() > w * 6. || !(w..=9. * w).contains(&(y - pos.1)) {
+            return None;
+        }
+        let pt = |i: f64, j: f64| (x + i * w, y + j * w);
+        let tol = w * 0.05;
+        let mut members = vec![h];
+        for side in [-1., 1.] {
+            for (start, end) in [
+                (pt(side * 0.5, 0.), pt(side * 0.5, -1.)),
+                (pt(side * 0.5, -1.), pt(side * 1.5, -1.)),
+                (pt(side * 1.5, -1.), pt(side * 1.5, -2.)),
+                (pt(side * 1.5, -2.), pt(side * 0.5, -2.)),
+            ] {
+                members.push(matching_stroke(lines, start, end, tol)?);
+            }
+        }
+        members.push(matching_stroke(lines, pt(-0.5, -2.), pt(0.5, -2.), tol)?);
+        let mut ports = Vec::new();
+        for (anchor, axis) in [
+            (pt(-1.5, -1.5), (-1., 0.)),
+            (pt(1.5, -1.5), (1., 0.)),
+            (pt(0., 0.), (0., 1.)),
+        ] {
+            let (p, _, _) = one(paths.iter().filter_map(|&(u, v, id)| {
+                if members.contains(&id) {
+                    return None;
+                }
+                let (p, q) = if dist(u, anchor) < dist(v, anchor) {
+                    (u, v)
+                } else {
+                    (v, u)
+                };
+                (dist(p, anchor) < w * 0.1
+                    && (q.0 - p.0) * axis.0 + (q.1 - p.1) * axis.1 > 2. * w
+                    && ((q.0 - p.0) * axis.1 - (q.1 - p.1) * axis.0).abs() < 0.1 * w)
+                    .then_some((p, q, id))
+            }))?;
+            ports.push(p);
+        }
+        Some(ConvertedSymbol {
+            sppid_class: "PIDPipingComponent".into(),
+            variant_id: Some("PIDPipingComponent#09".into()),
+            symbol_path: Some(r"Piping\Specialty Components\Misc\Cleaning Tee.sym".into()),
+            source_block: "shape cleaning tee".into(),
+            layer: "cleaning-tee".into(),
+            at: pt(0., -1.),
+            bbox: (x - 1.5 * w, y - 2. * w, x + 1.5 * w, y),
+            ports,
+            tag: Some(tag.to_owned()),
+            description: None,
+            to_from_text: None,
+            lines: vec![],
+            nominal_diameter: None,
+            entity_handle: Some(h),
+            member_handles: members,
+            tag_handles: vec![handle],
+            confidence: 0.96,
+            tier: super::ConfidenceTier::High,
+            known: true,
+        })
+    });
+    one(candidates)
+}
+
+pub(super) fn recover_fittings(
+    doc: &Document,
+    syms: &mut Vec<ConvertedSymbol>,
+    segs: &mut Vec<PipeSegmentHit>,
+    upm: f64,
+) {
+    let mut lines = Vec::new();
+    let mut paths = Vec::new();
+    let mut tags = Vec::new();
+    let mut titles = Vec::new();
+    for e in doc.model_space_entities().filter(|e| shown(doc, e)) {
+        let h = e.common().handle.value();
+        match e {
+            EntityType::Line(l) => {
+                let seg = ((l.start.x, l.start.y), (l.end.x, l.end.y), h);
+                lines.push(seg);
+                paths.push(seg);
+            }
+            EntityType::LwPolyline(l)
+                if l.vertices.len() == 2 && l.vertices.iter().all(|v| v.bulge.abs() < 1e-8) =>
+            {
+                let a = &l.vertices[0];
+                let b = &l.vertices[1];
+                paths.push((
+                    (a.location.x, a.location.y),
+                    (b.location.x, b.location.y),
+                    h,
+                ));
+            }
+            EntityType::Text(t) => {
+                let v = t
+                    .value
+                    .trim()
+                    .trim_start_matches("%%U")
+                    .trim_start_matches("%%u")
+                    .trim();
+                let p = (t.insertion_point.x, t.insertion_point.y);
+                if matches!(super::parse_equipment_tag(v), Some(("QT", _))) {
+                    tags.push((p, v, h, t.height.abs()))
+                }
+                if v.ends_with("清管三通") {
+                    titles.push(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut candidates = Vec::new();
+    for gauge in syms.iter().filter(|v| {
+        v.sppid_class == "PIDInstrument" && v.tag.as_deref().is_some_and(|t| t.starts_with("PG-"))
+    }) {
+        if let Some(v) = root_valve(&lines, gauge, upm) {
+            candidates.push(v)
+        }
+    }
+    for &(p, tag, h, _) in &tags {
+        if tags.iter().filter(|t| t.1 == tag).count() != 2 {
+            continue;
+        }
+        let table = tags
+            .iter()
+            .filter(|t| t.1 == tag && t.2 != h)
+            .any(|&(at, _, _, size)| {
+                titles
+                    .iter()
+                    .filter(|q| {
+                        (at.0 - q.0).abs() <= size * 4.
+                            && (size * 0.6..=3. * size).contains(&(at.1 - q.1))
+                    })
+                    .count()
+                    == 1
+            });
+        if table {
+            if let Some(v) = cleaning_tee(&lines, &paths, p, tag, h, upm) {
+                candidates.push(v);
+            }
+        }
+    }
+    for v in candidates {
+        if !syms.iter().any(|s| {
+            s.member_handles
+                .iter()
+                .any(|h| v.member_handles.contains(h))
+                || (v.tag.is_some() && v.tag == s.tag)
+        }) && !segs.iter().any(|s| {
+            s.entity_handle
+                .is_some_and(|h| v.member_handles.contains(&h))
+        }) {
+            syms.push(v);
+        }
+    }
+    // Restore only real axial strokes ending at two independently recognised
+    // faces, or at a flange and one such face. Never turn a leader into a run.
+    let tol = 0.08 * upm;
+    let face = |p: Point, other: Point| {
+        let vert = (p.0 - other.0).abs() < tol;
+        let outward = if vert { other.1 > p.1 } else { other.0 > p.0 };
+        let sign = if outward { 1. } else { -1. };
+        let matches = syms.iter().filter(|s| {
+            if s.layer == "cleaning-tee" {
+                return s.ports.iter().any(|z| dist(*z, p) < tol);
+            }
+            if !matches!(
+                s.layer.as_str(),
+                "ball-valve" | "globe-valve" | "root-valve" | "relief-valve"
+            ) {
+                return false;
+            }
+            let (x0, y0, x1, y1) = s.bbox;
+            if s.layer != "relief-valve" && (y1 - y0 > x1 - x0) != vert {
+                return false;
+            }
+            let (gap, axis) = if vert {
+                (
+                    (p.1 - if outward { y1 } else { y0 }) * sign,
+                    (p.0 - s.at.0).abs(),
+                )
+            } else {
+                (
+                    (p.0 - if outward { x1 } else { x0 }) * sign,
+                    (p.1 - s.at.1).abs(),
+                )
+            };
+            axis <= tol && gap >= -tol && gap < 0.65 * upm
+        });
+        one(matches).map(|s| s.at)
+    };
+    for &(a, b, h) in &paths {
+        if (a.0 - b.0).abs() > tol && (a.1 - b.1).abs() > tol
+            || dist(a, b) < upm
+            || segs.iter().any(|s| s.entity_handle == Some(h))
+            || syms.iter().any(|s| s.member_handles.contains(&h))
+        {
+            continue;
+        }
+        let la = face(a, b);
+        let lb = face(b, a);
+        let paired = la.is_some() && lb.is_some() && la != lb;
+        let flange = |p: Point| {
+            lines.iter().any(|&(u, v, _)| {
+                (u.1 - v.1).abs() < tol
+                    && (p.1 - u.1).abs() < tol
+                    && ((u.0 + v.0) / 2. - p.0).abs() < tol
+                    && (2.8 * upm..=4.5 * upm).contains(&(u.0 - v.0).abs())
+            })
+        };
+        if paired
+            || (a.0 - b.0).abs() < tol && (la.is_some() && flange(b) || lb.is_some() && flange(a))
+        {
+            segs.push(PipeSegmentHit {
+                start: a,
+                end: b,
+                layer: "PIPE".into(),
+                entity_handle: Some(h),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +918,53 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].nominal_diameter.as_deref(), Some("2 in"));
         assert!(all[1].nominal_diameter.is_none());
+    }
+    #[test]
+    fn a_tagged_specialty_tee_requires_a_complete_outline_and_three_axial_strokes() {
+        let mut outline = Vec::new();
+        let mut tr = |a, b| {
+            outline.push((a, b, 1 + outline.len() as u64));
+        };
+        tr((-1., 4.), (1., 4.));
+        for x in [-1., 1.] {
+            tr((x, 4.), (x, 2.));
+            tr((x, 2.), (3. * x, 2.));
+            tr((3. * x, 2.), (3. * x, 0.));
+            tr((3. * x, 0.), (x, 0.));
+        }
+        tr((-1., 0.), (1., 0.));
+        let mut paths = vec![
+            ((-3., 1.), (-20., 1.), 21),
+            ((3., 1.), (12., 1.), 22),
+            ((0., 4.), (0., 22.), 23),
+        ];
+        let tee = |lines: &[Stroke], segs: &[Stroke]| {
+            cleaning_tee(lines, segs, (-2., -3.), "QT-123", 55, 1.)
+        };
+        let candidate = tee(&outline, &paths).unwrap();
+        assert_eq!(candidate.ports.len(), 3);
+        assert_eq!(candidate.member_handles.len(), 10);
+        assert!(tee(&outline[1..], &paths).is_none());
+        assert!(tee(&outline, &paths[..2]).is_none());
+        paths.push(((0., 4.), (0., 20.), 24));
+        assert!(tee(&outline, &paths).is_none());
+    }
+    #[test]
+    fn a_pressure_gauge_root_valve_needs_a_crossed_body_and_both_stems() {
+        let mut g = connector(10., 20.);
+        g.bbox = (7., 17., 13., 23.);
+        let mut lines = vec![
+            ((10., 17.), (10., 16.), 1),
+            ((9., 16.), (11., 16.), 2),
+            ((9., 12.), (11., 12.), 3),
+            ((9., 16.), (11., 12.), 4),
+            ((9., 12.), (11., 16.), 5),
+            ((10., 12.), (10., 8.), 6),
+        ];
+        assert_eq!(root_valve(&lines, &g, 1.).unwrap().member_handles.len(), 4);
+        assert!(root_valve(&lines[..5], &g, 1.).is_none());
+        lines.remove(3);
+        assert!(root_valve(&lines, &g, 1.).is_none());
     }
     #[test]
     fn parallel_opc_headers_preserve_distinct_numbers_and_need_two_ends() {

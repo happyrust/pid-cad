@@ -131,13 +131,14 @@ def test_precheck_executes_all_three_gates_with_runner_and_catches_open_or_publi
             str(out_report),
         ]
     )
-    assert rc_ok == 0
+    # A runner that only copied XML has no independent publication receipt.
+    assert rc_ok == 2
     rep_ok = json.loads(out_report.read_text(encoding="utf-8"))
     assert rep_ok["gate1_xml_spec"]["passed"] is True
     assert rep_ok["gate2_sppid_open"]["passed"] is True
-    assert rep_ok["gate3_sppid_publish_diff"]["passed"] is True
-    assert rep_ok["ready_for_external_submission"] is True
-    assert rep_ok["sppid_c1_d_precheck_status"] == "verified_passed"
+    assert rep_ok["gate3_sppid_publish_diff"]["passed"] is None
+    assert rep_ok["ready_for_external_submission"] is False
+    assert rep_ok["sppid_c1_d_precheck_status"] == "unverified_source"
 
     runner_fail_open = _write_mock_runner(tmp_path / "runner_fo.py", "fail_open", bundle)
     rc_fo = precheck_and_receipt.main(

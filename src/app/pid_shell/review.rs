@@ -340,7 +340,7 @@ fn set_facet(app: &mut OpenCADStudio, facet: ReviewFacet) {
     app.pid_shell.review.facet = facet;
 }
 
-fn select_and_focus_handle(app: &mut OpenCADStudio, handle: document::Handle) {
+pub(super) fn select_and_focus_handle(app: &mut OpenCADStudio, handle: document::Handle) {
     app.pid_shell.review.selected_queue_handle = Some(handle);
     let i = app.active_tab;
     if i >= app.tabs.len() || app.tabs[i].is_start {
@@ -929,6 +929,15 @@ fn review_toolbar<'a>(
             None,
             ButtonTone::Secondary,
             Some(send(Message::ToggleConfidenceTint)),
+        ),
+        action_button(
+            theme,
+            "图例映射",
+            None,
+            ButtonTone::Secondary,
+            Some(AppMessage::PidShell(ShellMessage::Mapping(
+                super::mapping::Message::FromReview
+            )))
         ),
         action_button(
             theme,

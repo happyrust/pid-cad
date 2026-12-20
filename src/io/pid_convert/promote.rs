@@ -540,7 +540,26 @@ pub fn promote_sheet_to_author(
     opts: &ConvertOptions,
 ) -> Result<PromoteReport, String> {
     let map = default_legend_class_map();
-    let rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let ordinary_count = rec.symbols.len();
+    if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
+        #[cfg(target_arch = "wasm32")]
+        return Err("审定设备仅支持桌面端。".into());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !opts.wants_dual_pid()
+                || opts
+                    .sym_library_dir
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                || opts.external_props_path.is_some()
+            {
+                return Err("审定设备须使用空白模板和项目符号库，不能叠加外部属性表。".into());
+            }
+            let catalog = resolve_effective_class_map(opts)?;
+            super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+        }
+    }
     let upm = rec.units_per_mm.max(1e-6);
 
     let mut report = PromoteReport::default();
@@ -549,7 +568,7 @@ pub fn promote_sheet_to_author(
     let mut promoted_syms: Vec<PromotedSym> = Vec::new();
     let mut symbol_member_handles: BTreeSet<Handle> = BTreeSet::new();
 
-    for sym in &rec.symbols {
+    for (index, sym) in rec.symbols.iter().enumerate() {
         if !sym.known || tier_rank(sym.tier) < tier_rank(opts.min_tier) {
             if !sym.known {
                 *report
@@ -588,7 +607,52 @@ pub fn promote_sheet_to_author(
             symbol_member_handles.insert(Handle::new(mh));
         }
 
+        let model = super::recognize::legacy_headers::valve_model(sym);
+        let faces = model.and_then(|_| {
+            ownership::Faces::from_members(
+                doc,
+                sym.member_handles.iter().copied().map(Handle::new),
+                sym.bbox,
+            )
+        });
         let existing = PidAuthor::load(doc, handle);
+        if existing
+            .as_ref()
+            .is_some_and(|a| parse_props_map(&a.props).contains_key("_legend_mapping"))
+        {
+            // A manual binding still participates in topology reconstruction.
+            if let Some(author) = existing.as_ref() {
+                let props = parse_props_map(&author.props);
+                promoted_syms.push(PromotedSym {
+                    handle,
+                    sppid_class: props
+                        .get("_sppid_class")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or(&sym.sppid_class)
+                        .to_owned(),
+                    source_block: sym.source_block.clone(),
+                    tag: (!author.tag.is_empty()).then(|| author.tag.clone()),
+                    to_from_text: sym.to_from_text.clone(),
+                    faces,
+                    ports: if let Some(faces) = faces {
+                        faces.points.to_vec()
+                    } else if matches!(
+                        sym.sppid_class.as_str(),
+                        "PIDPipingComponent" | "PIDInlineInstrument"
+                    ) {
+                        match doc.get_entity(handle) {
+                            Some(EntityType::Insert(insert)) => {
+                                crate::pid::symbols::placed_ports(doc, insert)
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        sym.ports.clone()
+                    },
+                });
+            }
+            continue;
+        }
         let is_update = existing.is_some();
         let mut author = existing.unwrap_or_default();
 
@@ -604,6 +668,16 @@ pub fn promote_sheet_to_author(
         }
 
         let mut pmap = parse_props_map(&author.props);
+        if index >= ordinary_count {
+            pmap.insert(
+                "_reviewed_receiver".into(),
+                serde_json::json!(opts.reviewed_new_receiver),
+            );
+            pmap.insert(
+                "_reviewed_members".into(),
+                serde_json::json!(sym.member_handles),
+            );
+        }
         let already_confirmed = pmap
             .get("_confidence_tier")
             .and_then(|v| v.as_str())
@@ -647,7 +721,8 @@ pub fn promote_sheet_to_author(
             );
         }
         if !sym.tag_handles.is_empty() {
-            remember_source_tag(&mut pmap, &author.tag);
+            pmap.entry("_source_tag".to_string())
+                .or_insert_with(|| serde_json::json!(sym.tag.as_deref().unwrap_or_default()));
             let joined = sym
                 .tag_handles
                 .iter()
@@ -687,14 +762,6 @@ pub fn promote_sheet_to_author(
             pmap.entry("公称直径".to_string())
                 .or_insert_with(|| serde_json::Value::String(nd.clone()));
         }
-        let model = super::recognize::legacy_headers::valve_model(sym);
-        let faces = model.and_then(|_| {
-            ownership::Faces::from_members(
-                doc,
-                sym.member_handles.iter().copied().map(Handle::new),
-                sym.bbox,
-            )
-        });
         pmap.remove("_valve_model");
         if let Some(name) = model {
             pmap.insert("_valve_model".into(), serde_json::json!(name));
@@ -722,6 +789,11 @@ pub fn promote_sheet_to_author(
                 ROLE_CONNECTOR_OUT.to_string()
             };
             author.ports = "连接点1".to_string();
+        } else if index >= ordinary_count {
+            author.ports = (1..=sym.ports.len())
+                .map(|i| format!("连接点{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
         } else if author.ports.is_empty() && !sym.ports.is_empty() {
             author.ports = "连接点1,连接点2".to_string();
         }
@@ -1810,6 +1882,76 @@ fn entity_world_anchor(ent: &EntityType) -> Option<(f64, f64)> {
     }
 }
 
+/// Re-establish the author decision against the current drawing. A copied
+/// marker or a changed outline must never confer a nozzle on another object.
+#[cfg(not(target_arch = "wasm32"))]
+fn reviewed_draws(
+    doc: &Document,
+    opts: &ConvertOptions,
+) -> Result<BTreeMap<Handle, super::recognize::ConvertedSymbol>, String> {
+    let mut persisted = BTreeMap::new();
+    let mut decisions = BTreeSet::new();
+    for e in doc.model_space_entities() {
+        let h = e.common().handle;
+        let Some(a) = PidAuthor::load(doc, h) else {
+            continue;
+        };
+        let props = parse_props_map(&a.props);
+        let Some(tag) = props.get("_reviewed_receiver").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        decisions.insert(tag.to_owned());
+        persisted.insert(h, (a, props));
+    }
+    if decisions.is_empty() && opts.reviewed_new_receiver.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    let why = "审定设备、管口或源图已变化，请重新核对后升格。";
+    let tag = decisions.first().ok_or(why)?;
+    if decisions.len() != 1
+        || opts
+            .reviewed_new_receiver
+            .as_ref()
+            .is_some_and(|t| t != tag)
+        || !opts.wants_dual_pid()
+        || opts.external_props_path.is_some()
+    {
+        return Err(why.into());
+    }
+    let mut rec = recognise_sppid_sheet(doc, default_legend_class_map(), opts.thresholds);
+    let count = rec.symbols.len();
+    let catalog = resolve_effective_class_map(opts)?;
+    super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+    let mut checked = BTreeMap::new();
+    for sym in rec.symbols.into_iter().skip(count) {
+        let h = Handle::new(sym.entity_handle.ok_or(why)?);
+        let (a, props) = persisted.remove(&h).ok_or(why)?;
+        let bbox = props
+            .get("_bbox")
+            .and_then(|s| s.as_str())
+            .and_then(parse_quad_f64)
+            .ok_or(why)?;
+        if a.tag != sym.tag.as_deref().unwrap_or_default()
+            || props.get("_reviewed_members") != Some(&serde_json::json!(sym.member_handles))
+            || props.get("_sppid_class").and_then(|v| v.as_str()) != Some(sym.sppid_class.as_str())
+            || props.get("_variant_id").and_then(|v| v.as_str()) != sym.variant_id.as_deref()
+            || props.get("_symbol_path").and_then(|v| v.as_str()) != sym.symbol_path.as_deref()
+            || (bbox.0 - sym.bbox.0).abs() > 0.0001
+            || (bbox.1 - sym.bbox.1).abs() > 0.0001
+            || (bbox.2 - sym.bbox.2).abs() > 0.0001
+            || (bbox.3 - sym.bbox.3).abs() > 0.0001
+        {
+            return Err(why.into());
+        }
+        checked.insert(h, sym);
+    }
+    if !persisted.is_empty() {
+        return Err(why.into());
+    }
+    Ok(checked)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_pair_f64(raw: &str) -> Option<(f64, f64)> {
     let mut it = raw.split(',');
     let x = it.next()?.trim().parse::<f64>().ok()?;
@@ -1917,8 +2059,7 @@ pub fn save_author_document_to_dual(
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec,
-        PidWriteIncrements, SeedOidPool,
+        AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
@@ -1938,6 +2079,7 @@ pub fn save_author_document_to_dual(
         Err(e) => return Err(e.to_string()),
     };
     let upm = guess_units_per_mm(doc).max(1e-6);
+    let reviewed = reviewed_draws(doc, opts)?;
     let mut seed_opt = if opts.wants_dual_pid() {
         Some(load_configured_seed(doc, opts)?)
     } else {
@@ -2004,6 +2146,9 @@ pub fn save_author_document_to_dual(
             continue;
         };
         let pmap = parse_props_map(&auth.props);
+        if pmap.contains_key("_mapping_blocked") {
+            return Err(format!("图例映射缺少交付变体，请核对对象 {:X}", h.value()));
+        }
 
         if auth.topology == ROLE_PIPE_SEGMENT || auth.type_code == TYPE_PIPE_SEGMENT {
             if let Some(raw_segs) = pmap.get("_segments").and_then(|v| v.as_str()) {
@@ -2149,13 +2294,17 @@ pub fn save_author_document_to_dual(
                 let r = 4.0 * upm;
                 (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
             });
-        let ports = vec![
-            (bbox.0, at.1),
-            (bbox.2, at.1),
-            (at.0, bbox.1),
-            (at.0, bbox.3),
-            at,
-        ];
+        let ports = if let Some(sym) = reviewed.get(&h) {
+            sym.ports.clone()
+        } else {
+            vec![
+                (bbox.0, at.1),
+                (bbox.2, at.1),
+                (at.0, bbox.1),
+                (at.0, bbox.3),
+                at,
+            ]
+        };
         endpoints.push(SymbolEndpointRef {
             symbol_uid: uid,
             sppid_class: sppid_cls,
@@ -2250,8 +2399,13 @@ pub fn save_author_document_to_dual(
 
     let sym_total: usize = exported_by_class.values().sum();
     let mut report = ConvertSheetReport {
+        receiver_review: reviewed
+            .values()
+            .find(|v| v.sppid_class == "PIDProcessVessel")
+            .and_then(|sym| {
+                super::recognize::reviewed_receiver::review::inspect(doc, &sym.member_handles)
+            }),
         drawing_name: doc_name.to_string(),
-        receiver_review: None,
         doc_uid: doc_uid.clone(),
         plant: opts.plant.clone(),
         title_block: TitleBlockInfo::default(),
@@ -2313,8 +2467,28 @@ pub fn save_author_document_to_dual(
             ..Default::default()
         };
 
+        let mut barrel = None;
+        let mut placed_faces = Vec::new();
         for sd in &sym_draws {
-            let pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
+            let mut pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
+            if let Some(sym) = reviewed.get(&sd.entity) {
+                use super::recognize::reviewed_receiver::placement;
+                let library = sym_dir.as_deref().ok_or("审定设备缺少符号库。")?;
+                if sym.sppid_class == "PIDProcessVessel" {
+                    barrel = Some(placement::fit(doc, sym, library, &layout, &mut pose)?);
+                } else {
+                    let port = *sym.ports.first().ok_or("缺少法兰外端。")?;
+                    placement::fit_nozzle(library, sym.bbox, port, &layout, &mut pose)?;
+                    let (a, b, c, d) = sym.bbox;
+                    let (left, low) = layout.map((a, b));
+                    let (right, high) = layout.map((c, d));
+                    placed_faces.push((
+                        (left, low, right, high),
+                        layout.map(port).1,
+                        pose.insertion_mm,
+                    ));
+                }
+            }
             inc.symbols.push(AddedSymbolSpec {
                 preferred_oid: Some(sd.graphic_oid),
                 symbol_rel_path: sd.sym_path.clone(),
@@ -2324,7 +2498,7 @@ pub fn save_author_document_to_dual(
                 scale: pose.scale,
                 style_ref: line_style_id,
             });
-            labels.symbol_label(&sd.lettered, sd.label.as_deref(), sd.at);
+            labels.owned_symbol_label(sd.graphic_oid, &sd.lettered, sd.label.as_deref(), sd.at);
             if let Some(item) = item_by_goid.get(&sd.graphic_oid) {
                 let rep_uid = rep_uid_map
                     .get(&(item.uid.clone(), sd.graphic_oid))
@@ -2391,6 +2565,7 @@ pub fn save_author_document_to_dual(
             inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
             inc.attributes.len(),
         )?;
+        let first_loose = inc.lines.len();
         loose = carry_loose(
             &loose_strokes,
             &Frame::of_template(seed_pkg, page_mm),
@@ -2401,6 +2576,9 @@ pub fn save_author_document_to_dual(
             oid_room(first_new, named),
         );
         super::export::check_loose_capacity(loose.no_room)?;
+        if let Some(barrel) = barrel {
+            barrel.align(&mut inc.lines[first_loose..], &placed_faces);
+        }
         // 管线一段一段照画它的那条原图线的粗细、虚实画；块引用里的、原图上也没有线顺着它的还是 Normal
         for (at, looks) in loose_strokes.run_looks().iter().enumerate() {
             if let Some(Some(look)) = looks.first() {
@@ -2412,7 +2590,12 @@ pub fn save_author_document_to_dual(
         inc.texts
             .extend(placed_labels.iter().map(|label| label.spec.clone()));
 
-        apply_increments_to_seed(seed_pkg, &inc, sym_dir.as_deref())?;
+        crate::io::pid_write::index::apply_with_labels(
+            seed_pkg,
+            &inc,
+            sym_dir.as_deref(),
+            &placed_labels.iter().map(|l| l.owner).collect::<Vec<_>>(),
+        )?;
         let raw_pid = PidWriter::write_to_bytes(seed_pkg, &WritePlan::default())
             .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
 
