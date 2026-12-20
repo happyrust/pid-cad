@@ -911,3 +911,51 @@ fn review_copy_is_not_a_way_to_export_an_unchecked_or_changed_batch() {
     assert!(!out.exists());
     assert!(!export_modal::compute_preflight(&app).can_export);
 }
+
+#[test]
+fn cancelled_finished_preview_rolls_back_without_touching_newer_results() {
+    use crate::io::pid_convert::sheet_split::prepare_pending;
+    use std::sync::{atomic::AtomicBool, Arc};
+    let _one = crate::headless_ui_lock();
+    let root = Scratch::new();
+    let source = root.drawing("original");
+    let mut app = launched_default();
+    let make = |name: &str| {
+        Box::new(
+            prepare_pending(
+                std::slice::from_ref(&source),
+                &root.0.join(name),
+                false,
+                false,
+                || Ok(()),
+            )
+            .unwrap(),
+        )
+    };
+    let older = Arc::new(AtomicBool::new(false));
+    app.pid_shell.batch_convert.preparing = Some(older.clone());
+    let late = make("late");
+    assert!(late.manifest.exists());
+    let _ = batch_convert::update(&mut app, Batch::CancelBatch);
+    let newer = Arc::new(AtomicBool::new(false));
+    app.pid_shell.batch_convert.preparing = Some(newer.clone());
+    let _ = batch_convert::update(&mut app, Batch::FramesReady(older, Ok(late)));
+    assert!(!root.0.join("late").exists());
+    assert!(app.pid_shell.batch_convert.preparing.is_some());
+    let fresh = make("fresh");
+    let path = fresh.manifest.clone();
+    let msg = Batch::FramesReady(newer, Ok(fresh));
+    let _ = batch_convert::update(&mut app, msg.clone());
+    let _ = batch_convert::update(&mut app, msg);
+    assert!(path.exists());
+    let _ = batch_convert::update(&mut app, Batch::RestoreOriginals);
+    assert!(path.exists());
+    assert_eq!(app.pid_shell.batch_convert.inputs, vec![source.clone()]);
+    let orphan = make("abandoned");
+    let other = root.0.join("abandoned/notes.txt");
+    fs::write(&other, "keep").unwrap();
+    drop(orphan);
+    assert_eq!(fs::read_to_string(other).unwrap(), "keep");
+    assert!(!root.0.join("abandoned/sheets.json").exists());
+    assert!(source.exists());
+}
