@@ -7,6 +7,7 @@ use document::{Document, EntityType};
 #[path = "receiver_review.rs"]
 pub(crate) mod review;
 
+const NOZZLE: &str = r"Equipment Components\Nozzles\Flanged Nozzle.sym";
 const SOURCE: &str = "reviewed-new-receiver";
 const SYMBOL: &str = r"Equipment\Vessels\Horizontal Drums\Pig Trap.sym";
 type Point = (f64, f64);
@@ -150,7 +151,7 @@ pub(crate) fn append(
                     descriptions.push(at);
                 }
             }
-            EntityType::Line(l) => {
+            EntityType::Line(l) if l.start.z.abs() < 1e-6 && l.end.z.abs() < 1e-6 => {
                 let mut a = (l.start.x, l.start.y);
                 let mut b = (l.end.x, l.end.y);
                 let reversed = if (a.0 - b.0).abs() < 1e-6 * rec.units_per_mm {
@@ -196,6 +197,91 @@ pub(crate) fn append(
     {
         return Err("收球筒轮廓已被其他对象占用。".into());
     }
+    let mut equipment_ports = Vec::new();
+    let evidence = review::inspect(doc, &members).ok_or("无法复核收球筒上下壁。")?;
+    for neck in &evidence.candidates {
+        let Some(_) = neck.outward_handle else {
+            continue;
+        };
+        let [inner, outer] = neck.flange_handles;
+        let Some(&(a, b, _)) = lines.iter().find(|l| l.2 == inner) else {
+            continue;
+        };
+        let width = b.0 - a.0;
+        let length = (a.1 - neck.root.1).abs();
+        let gap = (neck.pipe_side.1 - a.1).abs();
+        if !(1.5..=6.).contains(&(width / rec.units_per_mm))
+            || !(2.0..=12.).contains(&(length / rec.units_per_mm))
+            || !(0.12..=0.5).contains(&(gap / width))
+            || length < width * 2. / 3.
+        {
+            continue;
+        }
+        let candidate = ConvertedSymbol {
+            sppid_class: "PIDNozzle".into(),
+            variant_id: Some("PIDNozzle#01".into()),
+            symbol_path: Some(NOZZLE.into()),
+            source_block: "flanged-neck".into(),
+            layer: "nozzle".into(),
+            at: (neck.root.0, (a.1 + neck.pipe_side.1) * 0.5),
+            bbox: (
+                a.0,
+                a.1.min(neck.pipe_side.1),
+                b.0,
+                a.1.max(neck.pipe_side.1),
+            ),
+            ports: vec![neck.pipe_side],
+            tag: None,
+            description: None,
+            to_from_text: None,
+            lines: vec![],
+            nominal_diameter: None,
+            entity_handle: Some(inner),
+            member_handles: vec![inner],
+            tag_handles: vec![],
+            confidence: 0.96,
+            tier: ConfidenceTier::High,
+            known: true,
+        };
+        let reserved = [inner, outer, neck.neck_handle];
+        if rec
+            .symbols
+            .iter()
+            .any(|other| other.member_handles.iter().any(|h| reserved.contains(h)))
+            || rec
+                .pipe_segments
+                .iter()
+                .any(|v| v.entity_handle.is_some_and(|h| reserved.contains(&h)))
+        {
+            continue;
+        }
+        let Some(entry) = unique(catalog.variants.iter().filter(|v| {
+            v.variant_id == "PIDNozzle#01"
+                && v.class == "PIDNozzle"
+                && v.symbol_paths
+                    .iter()
+                    .any(|s| Some(s.as_str()) == candidate.symbol_path.as_deref())
+        })) else {
+            return Err("无法唯一确定法兰管口符号。".into());
+        };
+        if !entry
+            .codelist_values
+            .get("IPBSItem.ConstructionStatus")
+            .is_some_and(|v| v == "@NewConstruction")
+        {
+            return Err("法兰管口的建设状态与设备不符。".into());
+        }
+        equipment_ports.push((
+            candidate.at.0,
+            if candidate.ports[0].1 > candidate.at.1 {
+                bbox.3
+            } else {
+                bbox.1
+            },
+        ));
+        rec.symbols.push(candidate);
+        rec.confidence_summary.high += 1;
+    }
     rec.symbols.push(ConvertedSymbol {
         sppid_class: variant.class.clone(),
         variant_id: Some(variant.variant_id.clone()),
@@ -204,13 +290,13 @@ pub(crate) fn append(
         layer: layer.clone(),
         at: ((bbox.0 + bbox.2) * 0.5, (bbox.1 + bbox.3) * 0.5),
         bbox,
-        ports: Vec::new(),
+        ports: equipment_ports,
         tag: Some(tag.into()),
         description: None,
         to_from_text: None,
         lines: Vec::new(),
         nominal_diameter: None,
-        entity_handle: None,
+        entity_handle: members.first().copied(),
         member_handles: members,
         tag_handles: vec![*h],
         confidence: 1.0,
@@ -230,6 +316,54 @@ pub(crate) mod placement {
     use std::path::Path;
 
     type Wall = (f64, f64, f64);
+    type PlacedFace = ((f64, f64, f64, f64), f64, Point);
+    // A regular flanged nozzle carries its own short stem. Retain the
+    // outer mating face from CAD, including its actual gap and line weight.
+    pub(crate) fn fit_nozzle(
+        library: &Path,
+        bbox: (f64, f64, f64, f64),
+        port: Point,
+        layout: &SheetLayout,
+        pose: &mut SymbolPose,
+    ) -> Result<(), String> {
+        let body = read_symbol_geometry(&library.join(super::NOZZLE.replace('\\', "/")))
+            .map_err(|_| "缺少可读的法兰管口本体。")?;
+        let mut face = None;
+        let mut stem = None;
+        for p in body.displayed_primitives() {
+            match &p.primitive {
+                SymbolPrimitive::Line { start: a, end: b }
+                    if (a.0 - b.0).abs() < 1e-8 && (a.1 + b.1).abs() < 1e-8 && face.is_none() =>
+                {
+                    face = Some((a.0, (a.1 - b.1).abs()));
+                }
+                SymbolPrimitive::Line { start: a, end: b }
+                    if a.1.abs() < 1e-8 && b.1.abs() < 1e-8 && stem.is_none() =>
+                {
+                    stem = Some((a.0.min(b.0), a.0.max(b.0)));
+                }
+                _ => return Err("管口本体并非单法兰直颈。".into()),
+            }
+        }
+        let (Some((x, w)), Some((from, to))) = (face, stem) else {
+            return Err("管口缺少法兰或直颈。".into());
+        };
+        if !(w > 0. && x > 0. && (x - to).abs() < 1e-8 && from.abs() < 1e-8) {
+            return Err("管口法兰不在直颈端部。".into());
+        }
+        let (l, b, r, t) = bbox;
+        let sign = if port.1 > (t + b) * 0.5 { 1. } else { -1. };
+        let (cx, y) = layout.map(((l + r) * 0.5, if sign > 0. { b } else { t }));
+        let width = (r - l) * layout.mm_per_unit();
+        pose.scale = width / (w * 1000.);
+        pose.mirrored = false;
+        pose.rotation_rad = sign * std::f64::consts::FRAC_PI_2;
+        pose.insertion_mm = (cx, y - sign * width * x / w);
+        if !(pose.scale.is_finite() && pose.scale > 0. && pose.insertion_mm.1.is_finite()) {
+            return Err("管口几何无效。".into());
+        }
+        Ok(())
+    }
     pub(crate) struct Barrel {
         source: [Wall; 2],
         target: [Wall; 2],
@@ -328,17 +462,51 @@ pub(crate) mod placement {
             }))
             .map(|_| new)
         }
-        pub(crate) fn align(&self, lines: &mut [AddedLineSpec]) {
-            let flanges: Vec<_> = lines
+        pub(crate) fn align(&self, lines: &mut [AddedLineSpec], placed_faces: &[PlacedFace]) {
+            let mut flanges: Vec<_> = lines
                 .iter()
                 .filter(|l| (l.start_mm.1 - l.end_mm.1).abs() < 1e-5)
                 .map(|l| wall(l.start_mm, l.end_mm))
                 .collect();
+            // A recognised flange is no longer a loose stroke. Its original
+            // face still terminates the neck and must follow the barrel.
+            flanges.extend(
+                placed_faces
+                    .iter()
+                    .map(|&((left, low, right, high), port_y, _)| {
+                        (
+                            left,
+                            right,
+                            if (port_y - high).abs() < (port_y - low).abs() {
+                                low
+                            } else {
+                                high
+                            },
+                        )
+                    }),
+            );
+            let trim = |p: Point, q: Point| -> Point {
+                let Some((_, _, tip)) =
+                    unique(placed_faces.iter().filter(|&&((l, b, r, t), py, _)| {
+                        let y = if py > (t + b) * 0.5 { b } else { t };
+                        near(q, ((l + r) * 0.5, y), 0.001)
+                    }))
+                else {
+                    return q;
+                };
+                if (tip.1 - p.1) * (q.1 - tip.1) > 0. {
+                    *tip
+                } else {
+                    q
+                }
+            };
             for line in lines {
                 if let Some(y) = self.adjusted(line.start_mm, line.end_mm, &flanges) {
                     line.start_mm.1 = y;
+                    line.end_mm = trim(line.start_mm, line.end_mm);
                 } else if let Some(y) = self.adjusted(line.end_mm, line.start_mm, &flanges) {
                     line.end_mm.1 = y;
+                    line.start_mm = trim(line.end_mm, line.start_mm);
                 }
             }
         }
@@ -406,6 +574,44 @@ mod tests {
         }
         doc
     }
+    #[test]
+    fn only_a_verified_outward_pair_can_own_a_native_nozzle() {
+        let mut d = sample(10, "生产收球筒");
+        let check = |doc: &Document| {
+            let mut rec = SheetRecognition {
+                units_per_mm: 1.,
+                ..Default::default()
+            };
+            append(doc, &mut rec, "PR-100", default_class_map()).unwrap();
+            rec.symbols
+        };
+        for (idx, (a, b, c, f)) in [
+            (34., 20., 34., 24.),
+            (32.5, 24., 35.5, 24.),
+            (32.5, 25., 35.5, 25.),
+            (34., 25., 34., 31.),
+            (34., 25., 34., 29.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            d.add_entity(EntityType::Line(Line::from_points(
+                Vector3::new(a, b, 0.),
+                Vector3::new(c, f, 0.),
+            )))
+            .unwrap();
+            let found = check(&d);
+            if idx == 3 {
+                assert_eq!(found.len(), 2);
+                assert_eq!(found[0].ports, [(34., 25.)]);
+                assert_eq!(found[0].symbol_path.as_deref(), Some(NOZZLE));
+                assert_eq!(found[0].member_handles.len(), 1);
+            } else {
+                assert_eq!(found.len(), 1);
+            }
+        }
+    }
+
     #[test]
     fn reviewed_receiver_needs_matching_table_body_and_status() {
         let doc = sample(10, "生产收球筒");

@@ -678,6 +678,36 @@ fn run_probe_for(arg: &str) -> Option<ProbeCaps> {
     }
 }
 
+// A DX12 device probe can succeed even though the drawing pass is blank.
+// Probe Vulkan on the affected adapter, keeping explicit selections intact.
+fn blank_canvas_risk(caps: &ProbeCaps) -> bool {
+    caps.backend == "dx12"
+        && !caps.software
+        && caps
+            .adapter
+            .to_ascii_lowercase()
+            .replace(' ', "")
+            .contains("radeonrx590gme")
+}
+
+#[test]
+fn only_the_affected_adapter_requests_a_second_hardware_probe() {
+    let mut caps = ProbeCaps {
+        backend: "dx12".into(),
+        adapter: "AMD Radeon RX590 GME".into(),
+        legacy: false,
+        software: false,
+        max_storage: 8,
+        driver: String::new(),
+    };
+    assert!(blank_canvas_risk(&caps));
+    caps.backend = "vulkan".into();
+    assert!(!blank_canvas_risk(&caps));
+    caps.backend = "dx12".into();
+    caps.adapter = "AMD Radeon RX 7900".into();
+    assert!(!blank_canvas_risk(&caps));
+}
+
 /// Resolve and apply `WGPU_BACKEND` for this launch.
 ///
 /// Precedence: `--backend` > existing `WGPU_BACKEND` > `--safe-mode` > saved
@@ -759,6 +789,20 @@ pub fn resolve_gpu(cli_backend: Option<&str>, safe_mode: bool) -> GpuResolution 
         results.push((backend.clone(), caps));
         if results.iter().any(|(_, c)| c.is_some()) {
             break;
+        }
+    }
+    if cfg!(target_os = "windows")
+        && !excluded.iter().any(|v| v == "vulkan")
+        && results
+            .iter()
+            .find_map(|(_, v)| v.as_ref())
+            .is_some_and(blank_canvas_risk)
+    {
+        if let Some(vk) = run_probe_for("vulkan").filter(|c| !c.software && !c.legacy) {
+            candidates.retain(|v| v != "vulkan");
+            candidates.insert(0, "vulkan".into());
+            results.insert(0, ("vulkan".into(), Some(vk)));
+            origin = "automatic (Vulkan for DX12 blank canvas)".into();
         }
     }
     // Older GPUs that DX12/Vulkan accept but run poorly: when the winning

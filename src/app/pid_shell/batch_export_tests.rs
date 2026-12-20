@@ -875,11 +875,18 @@ fn frame_preview_rejects_stale_completion_and_changed_source() {
     let old = batch_convert::update(&mut app, Batch::PrepareFrames);
     let _ = batch_convert::update(&mut app, Batch::CancelBatch);
     let next = batch_convert::update(&mut app, Batch::PrepareFrames);
+    let mapped_before_frames = app.pid_shell.mapping.serial;
+    app.pid_shell
+        .batch_convert
+        .mapping_sources
+        .push(Default::default());
     app.drive_headless_task(old).unwrap();
     assert!(app.pid_shell.batch_convert.preparing.is_some());
     app.drive_headless_task(next).unwrap();
     let bc = &app.pid_shell.batch_convert;
     assert!(bc.prepared.is_some(), "{:?}", bc.status_error);
+    assert!(bc.mapping_sources.is_empty());
+    assert_ne!(app.pid_shell.mapping.serial, mapped_before_frames);
     assert_ne!(bc.inputs[0], src);
     fs::write(&src, b"modified after preview").unwrap();
     let _ = batch_convert::update(&mut app, Batch::StartBatch);
@@ -891,7 +898,12 @@ fn frame_preview_rejects_stale_completion_and_changed_source() {
         .as_ref()
         .unwrap()
         .contains("换版"));
+    app.pid_shell
+        .batch_convert
+        .mapping_sources
+        .push(Default::default());
     let _ = batch_convert::update(&mut app, Batch::RestoreOriginals);
+    assert!(app.pid_shell.batch_convert.mapping_sources.is_empty());
     assert_eq!(app.pid_shell.batch_convert.inputs, vec![src]);
 }
 

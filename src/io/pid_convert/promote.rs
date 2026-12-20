@@ -221,6 +221,10 @@ pub fn resolve_owning_author_handles(doc: &Document, selected: &[Handle]) -> Vec
 
 /// Disambiguate duplicate `PID_AUTHOR` symbol tags in deterministic handle order (`PIDREVIEW DEDUP` / `#139`).
 pub fn deduplicate_author_tags(doc: &mut Document) -> usize {
+    deduplicate_tag_owners(doc).len()
+}
+
+pub(crate) fn deduplicate_tag_owners(doc: &mut Document) -> Vec<Handle> {
     let handles: Vec<Handle> = doc
         .model_space_entities()
         .map(|e| e.common().handle)
@@ -240,7 +244,7 @@ pub fn deduplicate_author_tags(doc: &mut Document) -> usize {
         }
     }
 
-    let mut renamed = 0usize;
+    let mut renamed = Vec::new();
     for h in handles {
         let Some(mut auth) = PidAuthor::load(doc, h) else {
             continue;
@@ -271,7 +275,7 @@ pub fn deduplicate_author_tags(doc: &mut Document) -> usize {
         auth.tag_source = "manual".to_string();
         auth.tag_status = "ok".to_string();
         auth.store(doc, h);
-        renamed += 1;
+        renamed.push(h);
     }
     let _ = refresh_duplicate_tag_statuses(doc);
     renamed
@@ -347,76 +351,30 @@ pub fn reject_author_handles(doc: &mut Document, handles: &[Handle]) -> (usize, 
     (removed, sync)
 }
 
-fn set_text_entity_value(doc: &mut Document, h: Handle, desired: &str) -> bool {
-    let needs_update = match doc.get_entity(h) {
-        Some(EntityType::Text(t)) => t.value != desired,
-        Some(EntityType::MText(mt)) => mt.value != desired,
-        _ => false,
-    };
-    if !needs_update {
-        return false;
-    }
-    match doc.get_entity_mut(h) {
-        Some(EntityType::Text(t)) => {
-            t.value = desired.to_string();
-            true
-        }
-        Some(EntityType::MText(mt)) => {
-            mt.value = desired.to_string();
-            true
-        }
-        _ => false,
-    }
+#[cfg(test)]
+#[path = "tag_sync_tests.rs"]
+mod tag_sync_tests;
+
+fn remember_source_tag(props: &mut serde_json::Map<String, serde_json::Value>, tag: &str) {
+    props
+        .entry("_source_tag")
+        .or_insert_with(|| serde_json::json!(tag));
 }
 
-/// Synchronize paired DWG/DXF `TEXT` / `MTEXT` entities with current `PID_AUTHOR` tags (`L2-4`).
-pub fn sync_paired_canvas_tag_texts(doc: &mut Document) -> Vec<Handle> {
-    let mut updates: Vec<(Vec<Handle>, String, String)> = Vec::new();
-    for ent in doc.model_space_entities() {
-        let h = ent.common().handle;
-        let Some(auth) = PidAuthor::load(doc, h) else {
-            continue;
-        };
-        let pmap = parse_props_map(&auth.props);
-        let Some(raw_th) = pmap.get("_tag_handles").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let ths: Vec<Handle> = raw_th
-            .split(',')
-            .filter_map(|hex| u64::from_str_radix(hex.trim(), 16).ok().map(Handle::new))
-            .filter(|&th| th != h)
-            .collect();
-        if ths.is_empty() {
-            continue;
-        }
-        updates.push((ths, auth.tag, auth.tag_status));
-    }
+#[path = "tag_text.rs"]
+mod tag_text;
 
-    let mut modified = Vec::new();
-    for (ths, tag, status) in updates {
-        let duplicated = status == "duplicated";
-        if ths.len() == 2 {
-            let (top_val, bot_val) = if duplicated {
-                ("？".to_string(), String::new())
-            } else if let Some((l, r)) = tag.split_once('-') {
-                (l.to_string(), r.to_string())
-            } else {
-                (tag, String::new())
-            };
-            if set_text_entity_value(doc, ths[0], &top_val) {
-                modified.push(ths[0]);
-            }
-            if set_text_entity_value(doc, ths[1], &bot_val) {
-                modified.push(ths[1]);
-            }
-        } else {
-            let shown = if duplicated { "？".to_string() } else { tag };
-            if set_text_entity_value(doc, ths[0], &shown) {
-                modified.push(ths[0]);
-            }
-        }
+/// Synchronize changed manual tags without writing conflict markers to CAD text.
+pub fn sync_paired_canvas_tag_texts(doc: &mut Document) -> Vec<Handle> {
+    tag_text::sync(doc, None)
+}
+
+pub(crate) fn sync_edited_canvas_tags(doc: &mut Document, edited: &[Handle]) -> Vec<Handle> {
+    if edited.is_empty() {
+        return Vec::new();
     }
-    modified
+    let scope = edited.iter().copied().collect();
+    tag_text::sync(doc, Some(&scope))
 }
 
 fn tier_rank(t: ConfidenceTier) -> u8 {
@@ -425,6 +383,20 @@ fn tier_rank(t: ConfidenceTier) -> u8 {
         ConfidenceTier::Medium => 1,
         ConfidenceTier::Low => 0,
     }
+}
+
+// A matched legacy legend has a shape class, while source_block can be
+// just a description of the strokes. Require the actual mapping as well
+// as the class so a DWG layer name alone cannot turn a fitting into a valve.
+fn mapped_valve(class: &str, variant: Option<&str>, symbol_path: Option<&str>) -> bool {
+    class.ends_with("-valve")
+        && default_legend_class_map()
+            .resolve_legacy_class(class)
+            .is_some_and(|entry| {
+                entry.class == "PIDPipingComponent"
+                    && Some(entry.variant_id.as_str()) == variant
+                    && entry.symbol_path.as_deref() == symbol_path
+            })
 }
 
 /// Map an SPPID class (plus optional block hint) to a canonical `PID_AUTHOR` `type` code (`M1`).
@@ -568,7 +540,26 @@ pub fn promote_sheet_to_author(
     opts: &ConvertOptions,
 ) -> Result<PromoteReport, String> {
     let map = default_legend_class_map();
-    let rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let ordinary_count = rec.symbols.len();
+    if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
+        #[cfg(target_arch = "wasm32")]
+        return Err("审定设备仅支持桌面端。".into());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !opts.wants_dual_pid()
+                || opts
+                    .sym_library_dir
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                || opts.external_props_path.is_some()
+            {
+                return Err("审定设备须使用空白模板和项目符号库，不能叠加外部属性表。".into());
+            }
+            let catalog = resolve_effective_class_map(opts)?;
+            super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+        }
+    }
     let upm = rec.units_per_mm.max(1e-6);
 
     let mut report = PromoteReport::default();
@@ -577,7 +568,7 @@ pub fn promote_sheet_to_author(
     let mut promoted_syms: Vec<PromotedSym> = Vec::new();
     let mut symbol_member_handles: BTreeSet<Handle> = BTreeSet::new();
 
-    for sym in &rec.symbols {
+    for (index, sym) in rec.symbols.iter().enumerate() {
         if !sym.known || tier_rank(sym.tier) < tier_rank(opts.min_tier) {
             if !sym.known {
                 *report
@@ -587,8 +578,17 @@ pub fn promote_sheet_to_author(
             }
             continue;
         }
-        let Some(type_code) = sppid_class_to_author_type(&sym.sppid_class, &sym.source_block)
-        else {
+        let hint = if sym.sppid_class == "PIDPipingComponent"
+            && mapped_valve(
+                &sym.layer,
+                sym.variant_id.as_deref(),
+                sym.symbol_path.as_deref(),
+            ) {
+            &sym.layer
+        } else {
+            &sym.source_block
+        };
+        let Some(type_code) = sppid_class_to_author_type(&sym.sppid_class, hint) else {
             *report
                 .unmapped_classes
                 .entry(sym.sppid_class.clone())
@@ -624,7 +624,6 @@ pub fn promote_sheet_to_author(
             if let Some(author) = existing.as_ref() {
                 let props = parse_props_map(&author.props);
                 promoted_syms.push(PromotedSym {
-                    faces,
                     handle,
                     sppid_class: props
                         .get("_sppid_class")
@@ -634,7 +633,22 @@ pub fn promote_sheet_to_author(
                     source_block: sym.source_block.clone(),
                     tag: (!author.tag.is_empty()).then(|| author.tag.clone()),
                     to_from_text: sym.to_from_text.clone(),
-                    ports: faces.map_or_else(|| sym.ports.clone(), |f| f.points.to_vec()),
+                    faces,
+                    ports: if let Some(faces) = faces {
+                        faces.points.to_vec()
+                    } else if matches!(
+                        sym.sppid_class.as_str(),
+                        "PIDPipingComponent" | "PIDInlineInstrument"
+                    ) {
+                        match doc.get_entity(handle) {
+                            Some(EntityType::Insert(insert)) => {
+                                crate::pid::symbols::placed_ports(doc, insert)
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        sym.ports.clone()
+                    },
                 });
             }
             continue;
@@ -654,6 +668,16 @@ pub fn promote_sheet_to_author(
         }
 
         let mut pmap = parse_props_map(&author.props);
+        if index >= ordinary_count {
+            pmap.insert(
+                "_reviewed_receiver".into(),
+                serde_json::json!(opts.reviewed_new_receiver),
+            );
+            pmap.insert(
+                "_reviewed_members".into(),
+                serde_json::json!(sym.member_handles),
+            );
+        }
         let already_confirmed = pmap
             .get("_confidence_tier")
             .and_then(|v| v.as_str())
@@ -697,6 +721,8 @@ pub fn promote_sheet_to_author(
             );
         }
         if !sym.tag_handles.is_empty() {
+            pmap.entry("_source_tag".to_string())
+                .or_insert_with(|| serde_json::json!(sym.tag.as_deref().unwrap_or_default()));
             let joined = sym
                 .tag_handles
                 .iter()
@@ -763,6 +789,11 @@ pub fn promote_sheet_to_author(
                 ROLE_CONNECTOR_OUT.to_string()
             };
             author.ports = "连接点1".to_string();
+        } else if index >= ordinary_count {
+            author.ports = (1..=sym.ports.len())
+                .map(|i| format!("连接点{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
         } else if author.ports.is_empty() && !sym.ports.is_empty() {
             author.ports = "连接点1,连接点2".to_string();
         }
@@ -1676,6 +1707,7 @@ pub fn promote_semantics_to_author(
             );
         }
         if !tag_handles.is_empty() {
+            remember_source_tag(&mut pmap, &author.tag);
             let th_hex = tag_handles
                 .iter()
                 .map(|th| format!("{:X}", th.value()))
@@ -1850,6 +1882,76 @@ fn entity_world_anchor(ent: &EntityType) -> Option<(f64, f64)> {
     }
 }
 
+/// Re-establish the author decision against the current drawing. A copied
+/// marker or a changed outline must never confer a nozzle on another object.
+#[cfg(not(target_arch = "wasm32"))]
+fn reviewed_draws(
+    doc: &Document,
+    opts: &ConvertOptions,
+) -> Result<BTreeMap<Handle, super::recognize::ConvertedSymbol>, String> {
+    let mut persisted = BTreeMap::new();
+    let mut decisions = BTreeSet::new();
+    for e in doc.model_space_entities() {
+        let h = e.common().handle;
+        let Some(a) = PidAuthor::load(doc, h) else {
+            continue;
+        };
+        let props = parse_props_map(&a.props);
+        let Some(tag) = props.get("_reviewed_receiver").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        decisions.insert(tag.to_owned());
+        persisted.insert(h, (a, props));
+    }
+    if decisions.is_empty() && opts.reviewed_new_receiver.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    let why = "审定设备、管口或源图已变化，请重新核对后升格。";
+    let tag = decisions.first().ok_or(why)?;
+    if decisions.len() != 1
+        || opts
+            .reviewed_new_receiver
+            .as_ref()
+            .is_some_and(|t| t != tag)
+        || !opts.wants_dual_pid()
+        || opts.external_props_path.is_some()
+    {
+        return Err(why.into());
+    }
+    let mut rec = recognise_sppid_sheet(doc, default_legend_class_map(), opts.thresholds);
+    let count = rec.symbols.len();
+    let catalog = resolve_effective_class_map(opts)?;
+    super::recognize::reviewed_receiver::append(doc, &mut rec, tag, &catalog)?;
+    let mut checked = BTreeMap::new();
+    for sym in rec.symbols.into_iter().skip(count) {
+        let h = Handle::new(sym.entity_handle.ok_or(why)?);
+        let (a, props) = persisted.remove(&h).ok_or(why)?;
+        let bbox = props
+            .get("_bbox")
+            .and_then(|s| s.as_str())
+            .and_then(parse_quad_f64)
+            .ok_or(why)?;
+        if a.tag != sym.tag.as_deref().unwrap_or_default()
+            || props.get("_reviewed_members") != Some(&serde_json::json!(sym.member_handles))
+            || props.get("_sppid_class").and_then(|v| v.as_str()) != Some(sym.sppid_class.as_str())
+            || props.get("_variant_id").and_then(|v| v.as_str()) != sym.variant_id.as_deref()
+            || props.get("_symbol_path").and_then(|v| v.as_str()) != sym.symbol_path.as_deref()
+            || (bbox.0 - sym.bbox.0).abs() > 0.0001
+            || (bbox.1 - sym.bbox.1).abs() > 0.0001
+            || (bbox.2 - sym.bbox.2).abs() > 0.0001
+            || (bbox.3 - sym.bbox.3).abs() > 0.0001
+        {
+            return Err(why.into());
+        }
+        checked.insert(h, sym);
+    }
+    if !persisted.is_empty() {
+        return Err(why.into());
+    }
+    Ok(checked)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_pair_f64(raw: &str) -> Option<(f64, f64)> {
     let mut it = raw.split(',');
     let x = it.next()?.trim().parse::<f64>().ok()?;
@@ -1957,12 +2059,27 @@ pub fn save_author_document_to_dual(
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec,
-        PidWriteIncrements, SeedOidPool,
+        AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
+    // Direct callers can edit PID_AUTHOR without using the property panel.
+    // Resolve safe pending labels on a private export snapshot only.
+    let mut snapshot;
+    let doc = match crate::pid::propagate::gate_save(doc) {
+        Ok(()) => doc,
+        Err(crate::pid::propagate::PidError::Tag(
+            crate::pid::tag_engine::TagError::UnresolvedText { .. },
+        )) => {
+            snapshot = doc.clone();
+            sync_paired_canvas_tag_texts(&mut snapshot);
+            crate::pid::propagate::gate_save(&snapshot).map_err(|e| e.to_string())?;
+            &snapshot
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let upm = guess_units_per_mm(doc).max(1e-6);
+    let reviewed = reviewed_draws(doc, opts)?;
     let mut seed_opt = if opts.wants_dual_pid() {
         Some(load_configured_seed(doc, opts)?)
     } else {
@@ -2177,13 +2294,17 @@ pub fn save_author_document_to_dual(
                 let r = 4.0 * upm;
                 (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
             });
-        let ports = vec![
-            (bbox.0, at.1),
-            (bbox.2, at.1),
-            (at.0, bbox.1),
-            (at.0, bbox.3),
-            at,
-        ];
+        let ports = if let Some(sym) = reviewed.get(&h) {
+            sym.ports.clone()
+        } else {
+            vec![
+                (bbox.0, at.1),
+                (bbox.2, at.1),
+                (at.0, bbox.1),
+                (at.0, bbox.3),
+                at,
+            ]
+        };
         endpoints.push(SymbolEndpointRef {
             symbol_uid: uid,
             sppid_class: sppid_cls,
@@ -2278,8 +2399,13 @@ pub fn save_author_document_to_dual(
 
     let sym_total: usize = exported_by_class.values().sum();
     let mut report = ConvertSheetReport {
+        receiver_review: reviewed
+            .values()
+            .find(|v| v.sppid_class == "PIDProcessVessel")
+            .and_then(|sym| {
+                super::recognize::reviewed_receiver::review::inspect(doc, &sym.member_handles)
+            }),
         drawing_name: doc_name.to_string(),
-        receiver_review: None,
         doc_uid: doc_uid.clone(),
         plant: opts.plant.clone(),
         title_block: TitleBlockInfo::default(),
@@ -2341,8 +2467,28 @@ pub fn save_author_document_to_dual(
             ..Default::default()
         };
 
+        let mut barrel = None;
+        let mut placed_faces = Vec::new();
         for sd in &sym_draws {
-            let pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
+            let mut pose = placer.pose(doc, &layout, &sd.sym_path, sd.graphic, Some(sd.entity));
+            if let Some(sym) = reviewed.get(&sd.entity) {
+                use super::recognize::reviewed_receiver::placement;
+                let library = sym_dir.as_deref().ok_or("审定设备缺少符号库。")?;
+                if sym.sppid_class == "PIDProcessVessel" {
+                    barrel = Some(placement::fit(doc, sym, library, &layout, &mut pose)?);
+                } else {
+                    let port = *sym.ports.first().ok_or("缺少法兰外端。")?;
+                    placement::fit_nozzle(library, sym.bbox, port, &layout, &mut pose)?;
+                    let (a, b, c, d) = sym.bbox;
+                    let (left, low) = layout.map((a, b));
+                    let (right, high) = layout.map((c, d));
+                    placed_faces.push((
+                        (left, low, right, high),
+                        layout.map(port).1,
+                        pose.insertion_mm,
+                    ));
+                }
+            }
             inc.symbols.push(AddedSymbolSpec {
                 preferred_oid: Some(sd.graphic_oid),
                 symbol_rel_path: sd.sym_path.clone(),
@@ -2352,7 +2498,7 @@ pub fn save_author_document_to_dual(
                 scale: pose.scale,
                 style_ref: line_style_id,
             });
-            labels.symbol_label(&sd.lettered, sd.label.as_deref(), sd.at);
+            labels.owned_symbol_label(sd.graphic_oid, &sd.lettered, sd.label.as_deref(), sd.at);
             if let Some(item) = item_by_goid.get(&sd.graphic_oid) {
                 let rep_uid = rep_uid_map
                     .get(&(item.uid.clone(), sd.graphic_oid))
@@ -2419,6 +2565,7 @@ pub fn save_author_document_to_dual(
             inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
             inc.attributes.len(),
         )?;
+        let first_loose = inc.lines.len();
         loose = carry_loose(
             &loose_strokes,
             &Frame::of_template(seed_pkg, page_mm),
@@ -2429,6 +2576,9 @@ pub fn save_author_document_to_dual(
             oid_room(first_new, named),
         );
         super::export::check_loose_capacity(loose.no_room)?;
+        if let Some(barrel) = barrel {
+            barrel.align(&mut inc.lines[first_loose..], &placed_faces);
+        }
         // 管线一段一段照画它的那条原图线的粗细、虚实画；块引用里的、原图上也没有线顺着它的还是 Normal
         for (at, looks) in loose_strokes.run_looks().iter().enumerate() {
             if let Some(Some(look)) = looks.first() {
@@ -2440,7 +2590,12 @@ pub fn save_author_document_to_dual(
         inc.texts
             .extend(placed_labels.iter().map(|label| label.spec.clone()));
 
-        apply_increments_to_seed(seed_pkg, &inc, sym_dir.as_deref())?;
+        crate::io::pid_write::index::apply_with_labels(
+            seed_pkg,
+            &inc,
+            sym_dir.as_deref(),
+            &placed_labels.iter().map(|l| l.owner).collect::<Vec<_>>(),
+        )?;
         let raw_pid = PidWriter::write_to_bytes(seed_pkg, &WritePlan::default())
             .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
 

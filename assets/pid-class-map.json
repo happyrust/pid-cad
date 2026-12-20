@@ -2027,6 +2027,7 @@
       ],
       "symbol_paths": [
         "Equipment Components\\Nozzles\\Flanged Nozzle Type 2.sym",
+        "Equipment Components\\Nozzles\\Flanged Nozzle.sym",
         "Equipment Components\\Nozzles\\Flanged Nozzle with blind.sym"
       ]
     },

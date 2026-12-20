@@ -889,6 +889,7 @@ struct PlacedRunRef {
 }
 
 struct CoreConversionState {
+    ordinary_symbols: usize,
     rec: SheetRecognition,
     dwg: ExportDrawing,
     report: ConvertSheetReport,
@@ -904,6 +905,7 @@ fn build_core_conversion(
 ) -> Result<CoreConversionState, String> {
     let map = default_legend_class_map();
     let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let ordinary_symbols = rec.symbols.len();
     if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
         if seed_reserved_oids.is_none()
             || opts
@@ -968,7 +970,7 @@ fn build_core_conversion(
         let uid = alloc.alloc_primary_uid(None, &stable_key);
         // Reserve the reviewed symbol after the ordinary pipe graphics so
         // every existing representation and its relation UIDs remain stable.
-        let reviewed = opts.reviewed_new_receiver.is_some() && idx + 1 == rec.symbols.len();
+        let reviewed = idx >= ordinary_symbols;
         let goid = if reviewed {
             0
         } else {
@@ -1140,15 +1142,18 @@ fn build_core_conversion(
     }
 
     if opts.reviewed_new_receiver.is_some() {
-        let reviewed = placed_symbols.last_mut().ok_or("缺少审定收球筒。")?;
-        if reviewed.graphic_oid != 0 || reviewed.sym_idx + 1 != rec.symbols.len() {
+        if placed_symbols
+            .last()
+            .is_none_or(|ps| ps.sym_idx + 1 != rec.symbols.len() || ps.graphic_oid != 0)
+        {
             return Err("审定收球筒顺序异常。".into());
         }
-        reviewed.graphic_oid = alloc.alloc_graphic_oid(None);
-        dwg.items
-            .last_mut()
-            .ok_or("缺少审定设备记录。")?
-            .graphic_oids[0] = reviewed.graphic_oid;
+        for (ps, item) in placed_symbols.iter_mut().zip(&mut dwg.items) {
+            if ps.graphic_oid == 0 {
+                ps.graphic_oid = alloc.alloc_graphic_oid(None);
+                item.graphic_oids[0] = ps.graphic_oid;
+            }
+        }
     }
 
     let mut piping_stats = synthesize_piping_network(
@@ -1239,6 +1244,7 @@ fn build_core_conversion(
     };
 
     Ok(CoreConversionState {
+        ordinary_symbols,
         rec,
         dwg,
         report,
@@ -1388,8 +1394,8 @@ pub fn convert_document_to_dual(
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        apply_increments_to_seed, AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec,
-        AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
+        AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec, AddedSymbolSpec, PidWriteIncrements,
+        SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
@@ -1433,6 +1439,7 @@ pub fn convert_document_to_dual(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut barrel = None;
+    let mut placed_faces = Vec::new();
     let mut placer = SymbolPlacer::new(sym_dir.as_deref());
     let (line_style_id, text_style_id) = pick_seed_style_ids(&seed_pkg);
     let rep_uid_map = compute_representation_uid_map(&state.dwg);
@@ -1476,6 +1483,19 @@ pub fn convert_document_to_dual(
                 &layout,
                 &mut pose,
             )?);
+        } else if ps.sym_idx >= state.ordinary_symbols {
+            let port = *sym.ports.first().ok_or("缺少管口外端。")?;
+            super::recognize::reviewed_receiver::placement::fit_nozzle(
+                sym_dir.as_deref().ok_or("管口必须使用原生符号库。")?,
+                sym.bbox,
+                port,
+                &layout,
+                &mut pose,
+            )?;
+            let (a, b, c, d) = sym.bbox;
+            let (l, low) = layout.map((a, b));
+            let (r, high) = layout.map((c, d));
+            placed_faces.push(((l, low, r, high), layout.map(port).1, pose.insertion_mm));
         }
         inc.symbols.push(AddedSymbolSpec {
             preferred_oid: Some(ps.graphic_oid),
@@ -1494,7 +1514,8 @@ pub fn convert_document_to_dual(
             .chain(&sym.member_handles)
             .copied()
             .collect();
-        labels.symbol_label(
+        labels.owned_symbol_label(
+            ps.graphic_oid,
             &lettered,
             sym.tag.as_deref().or(sym.to_from_text.as_deref()),
             sym.at,
@@ -1627,7 +1648,7 @@ pub fn convert_document_to_dual(
     check_loose_capacity(loose.no_room)?;
 
     if let Some(barrel) = barrel {
-        barrel.align(&mut inc.lines[first_loose_line..]);
+        barrel.align(&mut inc.lines[first_loose_line..], &placed_faces);
     } else if opts.reviewed_new_receiver.is_some() {
         return Err("审定收球筒未写入。".into());
     }
@@ -1636,7 +1657,12 @@ pub fn convert_document_to_dual(
     inc.texts
         .extend(labels.iter().map(|label| label.spec.clone()));
 
-    apply_increments_to_seed(&mut seed_pkg, &inc, sym_dir.as_deref())?;
+    crate::io::pid_write::index::apply_with_labels(
+        &mut seed_pkg,
+        &inc,
+        sym_dir.as_deref(),
+        &labels.iter().map(|l| l.owner).collect::<Vec<_>>(),
+    )?;
 
     let pid_bytes = PidWriter::write_to_bytes(&seed_pkg, &WritePlan::default())
         .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;

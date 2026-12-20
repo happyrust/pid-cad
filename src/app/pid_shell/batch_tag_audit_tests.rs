@@ -29,17 +29,23 @@ fn phase_one_tag_inventory() {
             ConfidenceThresholds::default(),
         );
         let mut by_tag = BTreeMap::new();
-        for sym in &rec.symbols {
+        for (index, sym) in rec.symbols.iter().enumerate() {
             let Some(tag) = sym.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
+            let mut hit = serde_json::json!({"handle":sym.entity_handle,"members":sym.member_handles,
+                "labels":sym.tag_handles,"at":sym.at});
+            let borrowed: Vec<_> = rec
+                .borrowed_tag_sources(index)
+                .map(|(circle, labels)| serde_json::json!({"circle":circle, "labels":labels}))
+                .collect();
+            if !borrowed.is_empty() {
+                hit["borrowed"] = serde_json::Value::Array(borrowed);
+            }
             by_tag
                 .entry((sym.sppid_class.as_str(), tag))
                 .or_insert_with(Vec::new)
-                .push(
-                    serde_json::json!({"handle":sym.entity_handle,"members":sym.member_handles,
-                    "labels":sym.tag_handles,"at":sym.at}),
-                );
+                .push(hit);
         }
         let groups: Vec<_> = by_tag
             .into_iter()

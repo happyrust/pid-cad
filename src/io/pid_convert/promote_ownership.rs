@@ -229,7 +229,11 @@ pub(super) fn resolve(
             }
         }
         for &(index, side, port) in ends {
-            if !labels[index].is_empty() {
+            if !labels[index].is_empty()
+                || symbols
+                    .iter()
+                    .any(|sym| sym.handle == h && sym.sppid_class == "PIDNozzle")
+            {
                 links[index][side] = Some((h, port));
             }
         }
@@ -726,11 +730,18 @@ pub(super) fn export_bindings(
                 let Some(j) = auth.ports.split(',').position(|s| s == name) else {
                     continue;
                 };
-                let Some(EntityType::Insert(ins)) = doc.get_entity(h) else {
-                    continue;
-                };
-                let points = crate::pid::symbols::placed_ports(doc, ins);
-                if !points.get(j).is_some_and(|&pt| close(end.point, pt)) {
+                if let Some(EntityType::Insert(ins)) = doc.get_entity(h) {
+                    let points = crate::pid::symbols::placed_ports(doc, ins);
+                    if !points.get(j).is_some_and(|&pt| close(end.point, pt)) {
+                        continue;
+                    }
+                } else if endpoints[symbol].sppid_class != "PIDNozzle"
+                    || !parse_props_map(&auth.props).contains_key("_reviewed_receiver")
+                    || !endpoints[symbol]
+                        .ports
+                        .get(j)
+                        .is_some_and(|&pt| close(end.point, pt))
+                {
                     continue;
                 }
                 j

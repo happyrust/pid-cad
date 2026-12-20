@@ -865,6 +865,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                     bc.outcomes.clear();
                     bc.status_error = None;
                     bc.generation = bc.generation.wrapping_add(1);
+                    bc.mapping_sources.clear();
+                    app.pid_shell.mapping.invalidate();
                 }
             }
             Task::none()
@@ -884,6 +886,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 bc.status_error = None;
                 bc.source_versions.clear();
                 bc.generation = bc.generation.wrapping_add(1);
+                bc.mapping_sources.clear();
+                app.pid_shell.mapping.invalidate();
             }
             Task::none()
         }

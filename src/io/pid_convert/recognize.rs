@@ -171,10 +171,24 @@ pub struct SheetRecognition {
     /// frame numbers cannot acquire a new routing identity merely by renaming it.
     #[serde(skip)]
     pub(super) unresolved_sheet_number: bool,
+    /// Read-only tag evidence, keyed by the converted symbol index. Kept
+    /// separate from member_handles and tag_handles used by editing.
+    #[serde(skip)]
+    pub(super) borrowed_bubbles: BTreeMap<usize, Vec<BubbleSource>>,
     pub confidence_summary: ConfidenceSummary,
 }
 
 impl SheetRecognition {
+    /// Matched bubble circles and their inner text handles. The drawing still
+    /// owns this lettering through the bubble, not through the borrowing symbol.
+    pub fn borrowed_tag_sources(&self, index: usize) -> impl Iterator<Item = (u64, &[u64])> {
+        self.borrowed_bubbles
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .map(|source| (source.circle, source.labels.as_slice()))
+    }
+
     /// Serialize to the JSON format consumed by `scripts/sppid/legend_vs_xml.py`
     /// and `scripts/sppid/legend_baseline.py`.
     pub fn to_legend_json(
@@ -1474,11 +1488,16 @@ pub fn recognise_sppid_sheet(
         }
     }
 
+    let mut borrowed_bubbles = BTreeMap::new();
     if !symbols.iter().any(|s| s.known) {
         if let Some(fused) = fuse_legacy_autocad_recognition(doc, map, thresholds) {
+            borrowed_bubbles = fused.borrowed_bubbles;
             symbols = fused.symbols;
             summary = fused.summary;
             if let Some((mut segs, mut labels)) = fused.pipes {
+                let index = symbols.len();
+                legacy_headers::recover_fittings(doc, &mut symbols, &mut segs, upm);
+                summary.high += symbols.len() - index;
                 legacy_headers::recover(doc, &symbols, &mut segs, &mut labels, upm);
                 pipe_segments = segs;
                 pipe_labels = labels;
@@ -1517,14 +1536,69 @@ pub fn recognise_sppid_sheet(
         range_tags,
         title_block,
         unresolved_sheet_number,
+        borrowed_bubbles,
         confidence_summary: summary,
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct BubbleSource {
+    pub circle: u64,
+    pub labels: Vec<u64>,
+}
+
 struct LegacyFusion {
     symbols: Vec<ConvertedSymbol>,
+    borrowed_bubbles: BTreeMap<usize, Vec<BubbleSource>>,
     summary: ConfidenceSummary,
     pipes: Option<(Vec<PipeSegmentHit>, Vec<PipeLabelHit>)>,
+}
+
+fn field_instrument(tag: Option<&str>) -> Option<&'static str> {
+    let (prefix, seq) = tag?.split_once('-')?;
+    if !seq.as_bytes().first()?.is_ascii_digit() || !seq.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(match prefix {
+        "PT" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Pressure\PT-Pressure Transmitter.sym"
+        }
+        "TG" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Temperature\TG-Temperature Gauge.sym"
+        }
+        "TT" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Temperature\TT-Temperature Transmitter.sym"
+        }
+        "ZSC" | "ZSO" => {
+            r"Instrumentation\Off-Line\Without Implied Components\Single Function\Disc Single-Func Field Mounted.sym"
+        }
+        _ => return None,
+    })
+}
+
+#[test]
+fn field_bubbles_use_their_own_class_and_not_the_default_pressure_gauge() {
+    for (prefix, stem) in [
+        ("PT", "PT-Pressure"),
+        ("TG", "TG-Temperature"),
+        ("TT", "TT-Temperature"),
+        ("ZSO", "Disc Single"),
+        ("ZSC", "Disc Single"),
+    ] {
+        let tag = format!("{prefix}-123A");
+        let file = field_instrument(Some(&tag)).unwrap();
+        assert!(file.contains(stem));
+        assert!(crate::io::pid_publish::default_class_map()
+            .variants
+            .iter()
+            .any(
+                |v| v.variant_id == "PIDInstrument#01" && v.symbol_paths.iter().any(|p| p == file)
+            ));
+    }
+    for t in ["PT", "PT-", "PT-ABC", "PT-11-12", "PG-123", "PIA-100"] {
+        assert_eq!(field_instrument(Some(t)), None);
+    }
 }
 
 fn fuse_legacy_autocad_recognition(
@@ -1545,7 +1619,8 @@ fn fuse_legacy_autocad_recognition(
     };
     let mut mapped_business = 0usize;
 
-    for ls in &legacy.symbols {
+    let mut borrowed_bubbles = BTreeMap::new();
+    for (legacy_index, ls) in legacy.symbols.iter().enumerate() {
         if map.is_legacy_ignored(&ls.class) {
             fused_sum.ignored_blocks += 1;
             continue;
@@ -1587,6 +1662,35 @@ fn fuse_legacy_autocad_recognition(
         };
 
         mapped_business += 1;
+        if let Some(indices) = legacy.tag_bubbles.get(&legacy_index) {
+            let sources: Vec<_> = indices
+                .iter()
+                .filter_map(|&index| {
+                    let bubble = legacy.symbols.get(index)?;
+                    let (&circle, members) = bubble.handles.split_first()?;
+                    if !matches!(doc.get_entity(circle), Some(EntityType::Circle(_))) {
+                        return None;
+                    }
+                    let labels = members
+                        .iter()
+                        .filter(|h| {
+                            matches!(
+                                doc.get_entity(**h),
+                                Some(EntityType::Text(_) | EntityType::MText(_))
+                            )
+                        })
+                        .map(|h| h.value())
+                        .collect();
+                    Some(BubbleSource {
+                        circle: circle.value(),
+                        labels,
+                    })
+                })
+                .collect();
+            if !sources.is_empty() {
+                borrowed_bubbles.insert(fused_syms.len(), sources);
+            }
+        }
         let ports = vec![
             (ls.bbox.0, ls.at.1),
             (ls.bbox.2, ls.at.1),
@@ -1645,10 +1749,27 @@ fn fuse_legacy_autocad_recognition(
             ConfidenceTier::Low => fused_sum.low += 1,
         }
 
+        // The legacy "bubble" rule names a generic gauge. Prefer the
+        // matching field instrument only when the source prefix and the
+        // standard mapping agree. Leave custom mappings untouched.
+        let field = if ls.class == "bubble"
+            && ov.class == "PIDInstrument"
+            && ov.symbol_path.as_deref()
+                == Some(
+                    r"Instrumentation\Off-Line\Without Implied Components\Pressure\PG-Pressure Gauge.sym",
+                ) {
+            field_instrument(tag.as_deref())
+        } else {
+            None
+        };
         fused_syms.push(ConvertedSymbol {
             sppid_class: ov.class.clone(),
-            variant_id: Some(ov.variant_id.clone()),
-            symbol_path: ov.symbol_path.clone(),
+            variant_id: Some(if field.is_some() {
+                "PIDInstrument#01".into()
+            } else {
+                ov.variant_id.clone()
+            }),
+            symbol_path: field.map(str::to_owned).or_else(|| ov.symbol_path.clone()),
             source_block: ls.source.clone(),
             layer: ls.class.clone(),
             at: ls.at,
@@ -1734,6 +1855,7 @@ fn fuse_legacy_autocad_recognition(
 
     Some(LegacyFusion {
         symbols: fused_syms,
+        borrowed_bubbles,
         summary: fused_sum,
         pipes,
     })

@@ -145,6 +145,39 @@ pub struct TextPlacement {
     pub anchor: TextAnchor,
 }
 
+/// Single-child native label. The first two references identify the owner
+/// graphic and its attribute row. The child text points back to this record.
+pub(super) fn encode_label_record(
+    oid: u32,
+    sheet: u32,
+    symbol: u32,
+    row: u32,
+    text: u32,
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for value in [oid, sheet, 0] {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&2u16.to_le_bytes());
+    for member in [symbol, row] {
+        payload.extend_from_slice(&member.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+    }
+    for word in [1u16, 0xfffb, 1] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    payload.extend_from_slice(&text.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    for word in [7u16, 1, 48, 128, 0, 2, 1] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    // Single text dependency, with no placement overrides.
+    payload.resize(98, 0);
+    wrap_psm_record(0x00fa, &payload)
+}
+
 /// Encode a `0x004D igTextBox` shape-1 text annotation record.
 pub fn encode_igtextbox_record(
     oid: u32,

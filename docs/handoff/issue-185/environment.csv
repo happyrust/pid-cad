@@ -1,0 +1,21 @@
+field,value,check
+BatchCode,,Use anonymous ID
+SPPID-Version,,Record exact build
+VMware-Product,,Workstation or ESXi as observed
+Database,EXTERNAL_ORACLE,Confirm test clone with DBA
+Approved-Isolated-Plant,NOT_CHECKED,Required before writing
+Production-Connection-Excluded,NOT_CHECKED,Required before writing
+Least-Privilege,NOT_CHECKED,Required
+Writable-Host-Share-Disabled,NOT_CHECKED,Required
+Non-System-Drive-Paths,NOT_CHECKED,Verify files TEMP cache logs and transfer
+Offline-Transfer-Hash,NOT_CHECKED,Confirm independent digest
+VM-Baseline-ID,,Anonymous code
+Oracle-Recovery-ID,,DBA approved isolated target only
+Drawing-Files-Recovery-ID,,Same application-consistent point
+Restore-Rehearsal,NOT_RUN,No production restore
+Native-Control-Before-After,NOT_RUN,Same managed identity and values
+Runner-Open,NOT_RUN,Manual test is separate
+Runner-Restore,NOT_RUN,VM and database plus files
+Local-Publish,NOT_AVAILABLE,Owner-side publication only
+DBA-Confirmation-Code,,No names or credentials
+Evidence-ID,,Use anonymous ID only

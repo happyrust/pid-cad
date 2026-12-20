@@ -135,3 +135,100 @@ def test_empty_report_cannot_hide_conflicts(tmp_path):
     with pytest.raises(SystemExit) as exc:
         main(args)
     assert exc.value.code == 2 and not Path(args[-1]).exists()
+
+
+def test_borrowed_bubbles_keep_their_own_text_and_remain_blocked():
+    rows = sample()
+    hits = rows[0]["groups"][0]["hits"]
+    for i, item in enumerate(hits):
+        item["labels"] = []
+        item["borrowed"] = [{"circle": 20 + i, "labels": [40 + 2 * i, 41 + 2 * i]}]
+    report = evaluate(rows)
+    assert report["groups"][0]["evidence"] == "borrowed_sources"
+    assert report["summary"]["blocked"] == 1
+    assert report["counts"]["S01.dwg"] == 2
+    assert report["groups"][0]["status"] == "review"
+    assert all(not h["labels"] for h in hits)
+    hits[1]["borrowed"][0]["labels"] = [40, 41]
+    assert evaluate(rows)["groups"][0]["evidence"] == "shared_bubble"
+    hits[1]["borrowed"][0]["labels"] = [42, 43]
+    hits[1]["borrowed"][0]["circle"] = 20
+    assert evaluate(rows)["groups"][0]["evidence"] == "shared_bubble"
+
+
+@pytest.mark.parametrize("source", [
+    {"circle": 0, "labels": [5, 6]},
+    {"circle": 3, "labels": [5, 5]},
+    {"circle": True, "labels": [6]},
+    {"circle": 3, "labels": [3]},
+    {"circle": 3, "labels": "bad"},
+])
+def test_invalid_borrowed_handles_cannot_establish_identity(source):
+    rows = sample()
+    rows[0]["groups"][0]["hits"][0]["borrowed"] = [source]
+    with pytest.raises(ValueError):
+        evaluate(rows)
+
+
+def test_missing_or_competing_bubble_sources_need_review():
+    rows = sample()
+    hit = rows[0]["groups"][0]["hits"][0]
+    hit["labels"] = []
+    hit["borrowed"] = [{"circle": 11, "labels": []}]
+    assert evaluate(rows)["groups"][0]["evidence"] == "incomplete"
+    hit["borrowed"] = [{"circle": 11, "labels": [21, 22]},
+                       {"circle": 12, "labels": [23, 24]}]
+    assert evaluate(rows)["groups"][0]["evidence"] == "ambiguous_bubble"
+    hit["borrowed"] = [{"circle": 11, "labels": [21, 22, 23]}]
+    assert evaluate(rows)["groups"][0]["evidence"] == "ambiguous_bubble"
+
+
+def test_review_delta_is_version_bound_and_never_releases_unresolved_groups():
+    from phase1_tag_inventory import review_delta
+    baseline = evaluate(sample())
+    current = copy.deepcopy(sample())
+    current[0]["groups"].clear()
+    result = review_delta(evaluate(current), baseline)
+    assert result["summary"] == {"new": 0, "removed": 1, "changed": 0, "unchanged": 0}
+    assert result["affected_sheets"] == [current[0]["name"]]
+    assert result["rows"][0]["after"] is None
+    assert result["rows"][0]["action"] == "verify_removal"
+    current = copy.deepcopy(sample())
+    current[0]["groups"][0]["hits"][0]["at"][0] += 0.25
+    result = review_delta(evaluate(current), baseline)
+    assert result["summary"]["changed"] == 1
+    assert result["rows"][0]["action"] == "hold"
+    assert result["rows"][0]["before"]["hits"] != result["rows"][0]["after"]["hits"]
+    current[0]["sha256"] = "e" * 64
+    with pytest.raises(ValueError):
+        review_delta(evaluate(current), baseline)
+
+
+def test_review_delta_detects_new_and_reordered_owners():
+    from phase1_tag_inventory import review_delta
+    current = sample()
+    previous = copy.deepcopy(current)
+    previous[0]["groups"].clear()
+    added = review_delta(evaluate(current), evaluate(previous))
+    assert added["summary"]["new"] == 1
+    assert added["rows"][0]["action"] == "hold"
+    previous = copy.deepcopy(current)
+    previous[0]["groups"][0]["hits"].reverse()
+    same = review_delta(evaluate(current), evaluate(previous))
+    assert same["summary"]["unchanged"] == 1
+    assert same["affected_sheets"] == []
+    assert same["rows"][0]["action"] == "hold"
+
+
+def test_review_delta_rejects_forged_or_incomplete_baseline():
+    from phase1_tag_inventory import review_delta
+    current = evaluate(sample())
+    for field in ("counts", "groups", "summary", "hashes"):
+        previous = copy.deepcopy(current)
+        previous[field].clear()
+        with pytest.raises(ValueError):
+            review_delta(current, previous)
+    previous = copy.deepcopy(current)
+    previous["groups"][0]["status"] = "approved"
+    with pytest.raises(ValueError):
+        review_delta(current, previous)

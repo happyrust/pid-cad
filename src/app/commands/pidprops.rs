@@ -280,8 +280,14 @@ impl OpenCADStudio {
         let name = key.as_deref().unwrap_or(super::pidverify::TAG_NAME);
         self.pid_verify_highlight_filled(i, &edited, name, value);
         self.refresh_pid_tags(i, &edited);
-        let synced_texts =
-            crate::io::pid_convert::sync_paired_canvas_tag_texts(&mut self.tabs[i].scene.document);
+        let synced_texts = if key.is_none() {
+            crate::io::pid_convert::promote::sync_edited_canvas_tags(
+                &mut self.tabs[i].scene.document,
+                &edited,
+            )
+        } else {
+            Vec::new()
+        };
         if !synced_texts.is_empty() {
             let text_changes: Vec<_> = synced_texts
                 .into_iter()
@@ -621,11 +627,13 @@ impl OpenCADStudio {
             }
             "DEDUP" => {
                 self.push_undo_snapshot(i, "PIDREVIEW_DEDUP");
-                let renamed = crate::io::pid_convert::deduplicate_author_tags(
+                let owners = crate::io::pid_convert::promote::deduplicate_tag_owners(
                     &mut self.tabs[i].scene.document,
                 );
-                let synced_texts = crate::io::pid_convert::sync_paired_canvas_tag_texts(
+                let renamed = owners.len();
+                let synced_texts = crate::io::pid_convert::promote::sync_edited_canvas_tags(
                     &mut self.tabs[i].scene.document,
+                    &owners,
                 );
                 if renamed > 0 || !synced_texts.is_empty() {
                     let changes: Vec<_> = self.tabs[i]
@@ -7762,6 +7770,112 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[ignore = "requires #264 control DWG and DXF paths, digests and unique tag edits"]
+    fn real_tag_batch_undo_controls() {
+        use document::{Document, EntityType, Handle};
+        use std::collections::BTreeMap;
+        let cases: Vec<Value> = serde_json::from_slice(
+            &std::fs::read(std::env::var_os("OCS_TAG_SYNC_CASES").expect("case file")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cases.len(), 4);
+        let snapshot = |doc: &Document| {
+            let mut labels = BTreeMap::new();
+            let mut authors = BTreeMap::new();
+            for e in doc.model_space_entities() {
+                let h = e.common().handle;
+                if let Some(a) = PidAuthor::load(doc, h) {
+                    authors.insert(h, a);
+                }
+                match e {
+                    EntityType::Text(t) => {
+                        labels.insert(h, t.value.clone());
+                    }
+                    EntityType::MText(t) => {
+                        labels.insert(h, t.value.clone());
+                    }
+                    _ => {}
+                }
+            }
+            (labels, authors)
+        };
+        for (index, case) in cases.iter().enumerate() {
+            let path = std::path::Path::new(case["input"].as_str().unwrap());
+            let old = case["old"].as_str().unwrap();
+            let new = case["new"].as_str().unwrap();
+            assert_eq!(
+                crate::io::recovery::sha256_file(path).unwrap(),
+                case["sha256"].as_str().unwrap()
+            );
+            let mut app = app();
+            let i = app.active_tab;
+            app.tabs[i].scene.document = crate::io::load_file(path).unwrap();
+            let _ = app.run_command_line("PIDPROMOTE");
+            let before = snapshot(&app.tabs[i].scene.document);
+            let matches: Vec<_> = before
+                .1
+                .iter()
+                .filter(|(_, a)| a.tag == old || a.tag == new)
+                .collect();
+            assert_eq!(matches.len(), 1);
+            let (&owner, author) = matches[0];
+            assert!(author.tag == old);
+            let props: Value = serde_json::from_str(&author.props).unwrap();
+            let text = Handle::new(
+                u64::from_str_radix(props["_tag_handles"].as_str().unwrap(), 16).unwrap(),
+            );
+            select(&mut app, owner);
+            let cmd = format!("PIDRENUM \"{old}\" \"{new}\" SELECTED");
+            let _ = app.run_command_line(&format!("{cmd} DRYRUN"));
+            assert!(
+                snapshot(&app.tabs[i].scene.document) == before,
+                "dry run mutated document"
+            );
+            let _ = app.run_command_line(&cmd);
+            let after = snapshot(&app.tabs[i].scene.document);
+            let mut expected = before.0.clone();
+            assert!(expected.insert(text, new.to_owned()).is_some());
+            assert!(
+                after.0 == expected,
+                "non-target lettering or incorrect selected tag"
+            );
+            assert!(after.1[&owner].tag == new);
+            assert_eq!(before.1.len(), after.1.len());
+            assert!(
+                before
+                    .1
+                    .iter()
+                    .all(|(h, a)| *h == owner || after.1.get(h) == Some(a)),
+                "another author changed"
+            );
+            assert_eq!(
+                crate::pid::propagate::gate_save(&app.tabs[i].scene.document)
+                    .unwrap_err()
+                    .code(),
+                "TAG_DUPLICATED_BLOCKS_SAVE"
+            );
+            let _ = request(&mut app, json!({"op":"undo"}));
+            assert!(
+                snapshot(&app.tabs[i].scene.document) == before,
+                "undo did not restore tags and text"
+            );
+            let _ = request(&mut app, json!({"op":"redo"}));
+            assert!(
+                snapshot(&app.tabs[i].scene.document) == after,
+                "redo did not restore edit"
+            );
+            let _ = request(&mut app, json!({"op":"undo"}));
+            assert!(snapshot(&app.tabs[i].scene.document) == before);
+            assert_eq!(
+                crate::io::recovery::sha256_file(path).unwrap(),
+                case["sha256"].as_str().unwrap()
+            );
+            println!("case {index} dry=0 selected=1 other=0 undo=true redo=true blocked=true");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     #[ignore = "runs real production DXF inside OpenCADStudio through PIDPROMOTE -> PIDREVIEW -> property edit -> PIDSAVEPID"]
     fn real_sheet_in_app_promote_review_edit_and_pidsavepid_roundtrip() {
         let Ok(dxf_path) = std::env::var("OCS_PID_REAL_DXF") else {
@@ -7789,10 +7903,16 @@ mod tests {
         assert!(stats_before.total_authored_symbols > 0);
 
         let _ = app.run_command_line("PIDREVIEW MEDIUM");
-        let med_selected = app.tabs[app.active_tab]
-            .scene
-            .selected_handles_in_order()
-            .len();
+        let doc = &app.tabs[app.active_tab].scene.document;
+        let selected = app.tabs[app.active_tab].scene.selected_handles_in_order();
+        let medium = crate::io::pid_convert::filter_author_handles(doc, "MEDIUM");
+        let expected = crate::io::pid_convert::expand_author_member_handles(doc, &medium);
+        let as_set =
+            |v: &[document::Handle]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(as_set(&selected), as_set(&expected));
+        let owners = crate::io::pid_convert::resolve_owning_author_handles(doc, &selected);
+        assert_eq!(as_set(&owners), as_set(&medium));
+        let med_selected = owners.len();
         assert_eq!(med_selected, stats_before.medium);
         if med_selected > 0 {
             let _ = app.run_command_line("PIDREVIEW ACCEPT");

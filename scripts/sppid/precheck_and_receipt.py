@@ -8,7 +8,7 @@ Subcommands:
    - Gate 2 (SPPID native `c1` open): invokes `<runner> open --in <bundle> --out <work/open> --timeout <sec>`
      and verifies `open-result.json` reports `opened == true` for every `.pid`.
    - Gate 3 (SPPID `d` re-publish reconciliation): invokes `<runner> publish --in <bundle> --out <work/publish> --timeout <sec>`
-     and requires one positive controlled-mode result per sheet, then reconciles re-published `<stem>_Data.xml` against our exported `<stem>_Data.xml` via `xml_diff`.
+     and requires a native log and spf-evidence.json bound to the PID and output hashes, then reconciles re-published `<stem>_Data.xml` against our exported `<stem>_Data.xml` via `xml_diff`.
    - When no runner is configured (`--runner` omitted and `OCS_PID_SPPID_RUNNER` unset), records
      `sppid_c1_d_precheck_status = "unverified_no_sppid_runner"`, sets `ready_for_external_submission = False`,
      and exits with code `2` unless `--allow-unverified-sppid` is explicitly passed.
@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import xml_diff  # noqa: E402
 import xml_spec_check  # noqa: E402
+import owner_baseline as _owner  # noqa: E402
 
 
 def _inputs(folder: Path) -> dict[str, str]:
@@ -87,10 +88,35 @@ def _xml_signature(root: ET.Element) -> str:
     return digest.hexdigest()
 
 
+def check_unique_records(root):
+    ids = set()
+    edges = set()
+    for node in root:
+        obj = node.find("IObject")
+        uid = _owner.attr(obj, "UID")
+        if not uid or uid in ids or len(node.findall("IObject")) != 1:
+            raise ValueError("missing or duplicate UID")
+        ids.add(uid)
+        if len({child.tag for child in node}) != len(node):
+            raise ValueError("duplicate interface")
+        if node.tag == "Rel":
+            rel = node.find("IRel")
+            key = tuple(_owner.attr(rel, k) for k in ("DefUID", "UID1", "UID2"))
+            if not all(key) or key in edges:
+                raise ValueError("missing or duplicate relation")
+            edges.add(key)
+
+
 def _pair_identity(data: Path, meta: Path) -> tuple[str, ...]:
     # A redacted bundle can legitimately have a different stem on disk.
     # Compare XML identities, not a guessed correspondence to the file name.
-    d, m = ET.parse(data).getroot(), ET.parse(meta).getroot()
+    try:
+        d, m = _owner.xml_bytes(data.read_bytes()), _owner.xml_bytes(meta.read_bytes())
+        _owner.identity(d, m)
+        for root in (d, m):
+            check_unique_records(root)
+    except _owner.expat.ExpatError as err:
+        raise ValueError("invalid publish document") from err
     keys = ("Plant", "Project", "DocUID", "DocName", "Version")
     fields = tuple(d.get(k, "") for k in keys)
     if fields != tuple(m.get(k, "") for k in keys):
@@ -148,6 +174,35 @@ def _run_step(
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         errors.append(f"runner {stage} error: {type(err).__name__}")
     return mode, errors
+
+
+def _publish_evidence(out: Path, source: dict[str, str], published: dict[str, str], pids: set[str]):
+    """Bind a controlled result to its independent native log and both file sets.
+
+    A runner that can only copy the candidate and claim controlled_vm has
+    not supplied a publication receipt. A real host is still trusted for
+    provenance. This is not proof of external acceptance.
+    """
+    evidence = out / "spf-evidence.json"
+    if not evidence.exists():
+        return None
+    if evidence.is_symlink() or not evidence.is_file():
+        raise ValueError("invalid evidence file")
+    raw = evidence.read_bytes()
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_fields)
+    if not isinstance(data, dict) or data.get("source") != "SPPID_SPF" or not isinstance(data.get("run_id"), str) or not data["run_id"].strip():
+        raise ValueError("invalid publication source")
+    log = out / "spf-publish.log"
+    if not log.is_file() or log.is_symlink() or not log.stat().st_size:
+        raise ValueError("missing native publication log")
+    log_hash = hashlib.sha256(log.read_bytes()).hexdigest()
+    if log_hash != data.get("log_sha256") or log_hash in set(source.values()) | set(published.values()):
+        raise ValueError("unbound publication log")
+    inputs = {name: source[name] for name in pids}
+    if data.get("pids") != inputs or data.get("outputs") != published:
+        raise ValueError("publication evidence mismatch")
+    return {"run_id":data["run_id"], "log_sha256":log_hash,
+            "receipt_sha256":hashlib.sha256(raw).hexdigest()}
 
 
 def run_precheck(
@@ -264,6 +319,9 @@ def run_precheck(
                         count += len(diffs)
                         errors.extend(d.to_tsv() for d in diffs[:25])
                     step["total_diffs"] = count
+                    step["bytes_equal"] = all(source[name] == sha for name,sha in published.items())
+                    if not errors:
+                        step["publication_evidence"] = _publish_evidence(out, source, published, pids)
                     if source != _inputs(bundle_dir) or published != _inputs(out):
                         errors.append("input or output changed during reconciliation")
             except (OSError, ValueError, ET.ParseError) as err:
@@ -271,6 +329,10 @@ def run_precheck(
             if errors:
                 step["errors"] = errors[:50]
                 return 1, report
+            if stage == "publish" and not step.get("publication_evidence"):
+                step.update(status="unverified_source", passed=None)
+                report["sppid_c1_d_precheck_status"] = "unverified_source"
+                return 2, report
             step["passed"] = True
 
     report["sppid_c1_d_precheck_status"] = "verified_passed"
