@@ -26,6 +26,24 @@ def load(path):
 
 
 def evidence(hits):
+    borrowed_sets = []
+    ambiguous = False
+    incomplete = False
+    for item in hits:
+        sources = item.get("borrowed", [])
+        require(isinstance(sources, list), "invalid bubble list")
+        ids = set()
+        for source in sources:
+            require(isinstance(source, dict), "invalid bubble source")
+            circle, text = source["circle"], source["labels"]
+            require(type(circle) is int and circle > 0 and isinstance(text, list) and
+                    all(type(h) is int and h > 0 for h in text) and
+                    len(set(text)) == len(text) and circle not in text, "invalid bubble handles")
+            ids.update([circle, *text])
+            incomplete |= not text
+            ambiguous |= len(text) != 2
+        ambiguous |= len(sources) > 1
+        borrowed_sets.append(ids)
     owners, labels, handles = [], [], []
     for obj in hits:
         xy = obj["at"]
@@ -39,7 +57,8 @@ def evidence(hits):
         handles.append(handle)
         owners.append(set(members) | ({handle} if handle else set()))
         labels.append(set(text))
-    if any(not x for x in owners + labels):
+    if (incomplete or any(not x for x in owners) or
+            any(not own and not bubble for own, bubble in zip(labels, borrowed_sets))):
         return "incomplete"
     primary = [h for h in handles if h is not None]
     if len(primary) > len(set(primary)):
@@ -50,6 +69,13 @@ def evidence(hits):
             if not seen.isdisjoint(group):
                 return reason
             seen.update(group)
+    if any(borrowed_sets):
+        for i, ids in enumerate(borrowed_sets):
+            if any(ids & other for other in borrowed_sets[:i]):
+                return "shared_bubble"
+            if any(ids & own for own in owners + labels):
+                return "overlap"
+        return "ambiguous_bubble" if ambiguous else "borrowed_sources"
     return "distinct_sources"
 
 
@@ -95,10 +121,64 @@ def compare(report, hashes, ui):
     require(counts == report["counts"], "compare every file, not just totals")
 
 
+def checked_groups(report):
+    """Recompute each row before using an earlier receipt as a baseline."""
+    require(isinstance(report, dict), "invalid report")
+    hashes = report["hashes"]
+    require(isinstance(hashes, dict) and hashes, "empty source set")
+    sheets = {name: {"name": name, "sha256": digest, "groups": []}
+              for name, digest in hashes.items()}
+    index = {}
+    for group in report["groups"]:
+        name = group["sheet"]
+        require(name in sheets, "unknown sheet")
+        require(group["status"] == "review", "inventory is not an approval")
+        require(group["evidence"] == evidence(group["hits"]), "changed evidence")
+        sheets[name]["groups"].append(group)
+        index[(name, group["class"], group["tag"])] = group
+    derived = evaluate(list(sheets.values()))
+    require(derived["counts"] == report["counts"] and derived["summary"] == report["summary"],
+            "inconsistent group totals")
+    return index
+
+
+def review_delta(current, baseline):
+    """Describe recognition changes on identical inputs without granting approval."""
+    before, after = checked_groups(baseline), checked_groups(current)
+    require(current["hashes"] == baseline["hashes"], "different sources or revisions")
+
+    def signatures(group):
+        # Entity enumeration may change. Order within a two-line tag still matters.
+        return sorted(json.dumps(hit, sort_keys=True, allow_nan=False) for hit in group["hits"])
+
+    totals = dict.fromkeys(("new", "removed", "changed", "unchanged"), 0)
+    affected, rows = set(), []
+    for key in sorted(before.keys() | after.keys()):
+        previous, observed = before.get(key), after.get(key)
+        if previous is None:
+            change = "new"
+        elif observed is None:
+            change = "removed"
+        elif signatures(previous) != signatures(observed):
+            change = "changed"
+        else:
+            change = "unchanged"
+        totals[change] += 1
+        if change != "unchanged":
+            affected.add(key[0])
+        rows.append({"sheet": key[0], "class": key[1], "tag": key[2],
+                     "sha256": current["hashes"][key[0]], "change": change,
+                     "before": previous, "after": observed,
+                     "action": "hold" if observed else "verify_removal"})
+    return {"summary": totals, "affected_sheets": sorted(affected), "rows": rows}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ["manifest", "inventory", "recognized", "out"]:
         parser.add_argument("--" + arg, required=True, type=Path)
+    parser.add_argument("--baseline", type=Path,
+                        help="Earlier verified report on the same drawing hashes")
     a = parser.parse_args(argv)
     try:
         manifest = load(a.manifest)
@@ -115,12 +195,15 @@ def main(argv=None):
                 require(hashes[name] == row["sha256"].lower(), "drawing changed")
         report = evaluate(load(a.inventory))
         compare(report, hashes, load(a.recognized))
+        if a.baseline is not None:
+            report["delta"] = review_delta(report, load(a.baseline))
         report["inputs"] = {k: hashlib.sha256(v.read_bytes()).hexdigest()
-                            for k, v in vars(a).items() if k != "out"}
+                            for k, v in vars(a).items() if k != "out" and v is not None}
         with a.out.open("x", encoding="utf-8") as f:
             json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
         print(json.dumps(report["summary"], sort_keys=True))
-        return 3 if report["groups"] else 0
+        pending = report["groups"] or report.get("delta", {}).get("affected_sheets")
+        return 3 if pending else 0
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
         parser.error(str(exc))
 

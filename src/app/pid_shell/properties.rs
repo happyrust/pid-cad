@@ -396,8 +396,9 @@ fn apply_batch(app: &mut OpenCADStudio) -> Result<(), String> {
                     a.tag_status = "ok".into();
                     a.store(&mut app.tabs[i].scene.document, h);
                 }
-                let _ = crate::io::pid_convert::sync_paired_canvas_tag_texts(
+                let _ = crate::io::pid_convert::promote::sync_edited_canvas_tags(
                     &mut app.tabs[i].scene.document,
+                    &handles,
                 );
                 app.tabs[i].dirty = true;
             }

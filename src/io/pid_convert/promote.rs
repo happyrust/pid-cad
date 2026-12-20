@@ -221,6 +221,10 @@ pub fn resolve_owning_author_handles(doc: &Document, selected: &[Handle]) -> Vec
 
 /// Disambiguate duplicate `PID_AUTHOR` symbol tags in deterministic handle order (`PIDREVIEW DEDUP` / `#139`).
 pub fn deduplicate_author_tags(doc: &mut Document) -> usize {
+    deduplicate_tag_owners(doc).len()
+}
+
+pub(crate) fn deduplicate_tag_owners(doc: &mut Document) -> Vec<Handle> {
     let handles: Vec<Handle> = doc
         .model_space_entities()
         .map(|e| e.common().handle)
@@ -240,7 +244,7 @@ pub fn deduplicate_author_tags(doc: &mut Document) -> usize {
         }
     }
 
-    let mut renamed = 0usize;
+    let mut renamed = Vec::new();
     for h in handles {
         let Some(mut auth) = PidAuthor::load(doc, h) else {
             continue;
@@ -271,7 +275,7 @@ pub fn deduplicate_author_tags(doc: &mut Document) -> usize {
         auth.tag_source = "manual".to_string();
         auth.tag_status = "ok".to_string();
         auth.store(doc, h);
-        renamed += 1;
+        renamed.push(h);
     }
     let _ = refresh_duplicate_tag_statuses(doc);
     renamed
@@ -347,76 +351,30 @@ pub fn reject_author_handles(doc: &mut Document, handles: &[Handle]) -> (usize, 
     (removed, sync)
 }
 
-fn set_text_entity_value(doc: &mut Document, h: Handle, desired: &str) -> bool {
-    let needs_update = match doc.get_entity(h) {
-        Some(EntityType::Text(t)) => t.value != desired,
-        Some(EntityType::MText(mt)) => mt.value != desired,
-        _ => false,
-    };
-    if !needs_update {
-        return false;
-    }
-    match doc.get_entity_mut(h) {
-        Some(EntityType::Text(t)) => {
-            t.value = desired.to_string();
-            true
-        }
-        Some(EntityType::MText(mt)) => {
-            mt.value = desired.to_string();
-            true
-        }
-        _ => false,
-    }
+#[cfg(test)]
+#[path = "tag_sync_tests.rs"]
+mod tag_sync_tests;
+
+fn remember_source_tag(props: &mut serde_json::Map<String, serde_json::Value>, tag: &str) {
+    props
+        .entry("_source_tag")
+        .or_insert_with(|| serde_json::json!(tag));
 }
 
-/// Synchronize paired DWG/DXF `TEXT` / `MTEXT` entities with current `PID_AUTHOR` tags (`L2-4`).
-pub fn sync_paired_canvas_tag_texts(doc: &mut Document) -> Vec<Handle> {
-    let mut updates: Vec<(Vec<Handle>, String, String)> = Vec::new();
-    for ent in doc.model_space_entities() {
-        let h = ent.common().handle;
-        let Some(auth) = PidAuthor::load(doc, h) else {
-            continue;
-        };
-        let pmap = parse_props_map(&auth.props);
-        let Some(raw_th) = pmap.get("_tag_handles").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let ths: Vec<Handle> = raw_th
-            .split(',')
-            .filter_map(|hex| u64::from_str_radix(hex.trim(), 16).ok().map(Handle::new))
-            .filter(|&th| th != h)
-            .collect();
-        if ths.is_empty() {
-            continue;
-        }
-        updates.push((ths, auth.tag, auth.tag_status));
-    }
+#[path = "tag_text.rs"]
+mod tag_text;
 
-    let mut modified = Vec::new();
-    for (ths, tag, status) in updates {
-        let duplicated = status == "duplicated";
-        if ths.len() == 2 {
-            let (top_val, bot_val) = if duplicated {
-                ("？".to_string(), String::new())
-            } else if let Some((l, r)) = tag.split_once('-') {
-                (l.to_string(), r.to_string())
-            } else {
-                (tag, String::new())
-            };
-            if set_text_entity_value(doc, ths[0], &top_val) {
-                modified.push(ths[0]);
-            }
-            if set_text_entity_value(doc, ths[1], &bot_val) {
-                modified.push(ths[1]);
-            }
-        } else {
-            let shown = if duplicated { "？".to_string() } else { tag };
-            if set_text_entity_value(doc, ths[0], &shown) {
-                modified.push(ths[0]);
-            }
-        }
+/// Synchronize changed manual tags without writing conflict markers to CAD text.
+pub fn sync_paired_canvas_tag_texts(doc: &mut Document) -> Vec<Handle> {
+    tag_text::sync(doc, None)
+}
+
+pub(crate) fn sync_edited_canvas_tags(doc: &mut Document, edited: &[Handle]) -> Vec<Handle> {
+    if edited.is_empty() {
+        return Vec::new();
     }
-    modified
+    let scope = edited.iter().copied().collect();
+    tag_text::sync(doc, Some(&scope))
 }
 
 fn tier_rank(t: ConfidenceTier) -> u8 {
@@ -425,6 +383,20 @@ fn tier_rank(t: ConfidenceTier) -> u8 {
         ConfidenceTier::Medium => 1,
         ConfidenceTier::Low => 0,
     }
+}
+
+// A matched legacy legend has a shape class, while source_block can be
+// just a description of the strokes. Require the actual mapping as well
+// as the class so a DWG layer name alone cannot turn a fitting into a valve.
+fn mapped_valve(class: &str, variant: Option<&str>, symbol_path: Option<&str>) -> bool {
+    class.ends_with("-valve")
+        && default_legend_class_map()
+            .resolve_legacy_class(class)
+            .is_some_and(|entry| {
+                entry.class == "PIDPipingComponent"
+                    && Some(entry.variant_id.as_str()) == variant
+                    && entry.symbol_path.as_deref() == symbol_path
+            })
 }
 
 /// Map an SPPID class (plus optional block hint) to a canonical `PID_AUTHOR` `type` code (`M1`).
@@ -587,8 +559,17 @@ pub fn promote_sheet_to_author(
             }
             continue;
         }
-        let Some(type_code) = sppid_class_to_author_type(&sym.sppid_class, &sym.source_block)
-        else {
+        let hint = if sym.sppid_class == "PIDPipingComponent"
+            && mapped_valve(
+                &sym.layer,
+                sym.variant_id.as_deref(),
+                sym.symbol_path.as_deref(),
+            ) {
+            &sym.layer
+        } else {
+            &sym.source_block
+        };
+        let Some(type_code) = sppid_class_to_author_type(&sym.sppid_class, hint) else {
             *report
                 .unmapped_classes
                 .entry(sym.sppid_class.clone())
@@ -666,6 +647,7 @@ pub fn promote_sheet_to_author(
             );
         }
         if !sym.tag_handles.is_empty() {
+            remember_source_tag(&mut pmap, &author.tag);
             let joined = sym
                 .tag_handles
                 .iter()
@@ -1653,6 +1635,7 @@ pub fn promote_semantics_to_author(
             );
         }
         if !tag_handles.is_empty() {
+            remember_source_tag(&mut pmap, &author.tag);
             let th_hex = tag_handles
                 .iter()
                 .map(|th| format!("{:X}", th.value()))
@@ -1939,6 +1922,21 @@ pub fn save_author_document_to_dual(
     };
     use pid_parse::{PidWriter, WritePlan};
 
+    // Direct callers can edit PID_AUTHOR without using the property panel.
+    // Resolve safe pending labels on a private export snapshot only.
+    let mut snapshot;
+    let doc = match crate::pid::propagate::gate_save(doc) {
+        Ok(()) => doc,
+        Err(crate::pid::propagate::PidError::Tag(
+            crate::pid::tag_engine::TagError::UnresolvedText { .. },
+        )) => {
+            snapshot = doc.clone();
+            sync_paired_canvas_tag_texts(&mut snapshot);
+            crate::pid::propagate::gate_save(&snapshot).map_err(|e| e.to_string())?;
+            &snapshot
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let upm = guess_units_per_mm(doc).max(1e-6);
     let mut seed_opt = if opts.wants_dual_pid() {
         Some(load_configured_seed(doc, opts)?)

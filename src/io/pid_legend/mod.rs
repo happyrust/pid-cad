@@ -67,6 +67,7 @@ mod groups;
 mod legend;
 mod manual_groups;
 mod outlines;
+mod overprint;
 mod pairing;
 mod report;
 mod rules;
@@ -90,9 +91,8 @@ pub use manual_groups::{group_details, GroupDetails};
 pub use report::report;
 pub use rules::{
     shape_matches, ArrowBoxRule, BlockRule, CircleRule, LabelBubbleRule, LayerPrefixRule,
-    ManualGroupRule,
-    OrphanRules, PanelBubbleRule, PortRule, Rules, ShapeRules, TagClassRule, TagRule, TagWritten,
-    IGNORE_CLASS,
+    ManualGroupRule, OrphanRules, PanelBubbleRule, PortRule, Rules, ShapeRules, TagClassRule,
+    TagRule, TagWritten, IGNORE_CLASS,
 };
 pub use tags::{
     class_for_tag, derive_group_tag, derive_handles_tag, tag_from_lettering, GroupTag, TagClass,
@@ -280,6 +280,9 @@ pub struct ExceptionLocations {
 pub struct Recognition {
     pub units_per_mm: f64,
     pub symbols: Vec<Recognized>,
+    /// Symbol index -> bubble indices actually selected by the tag matcher.
+    /// These are references, not ownership of another symbol's geometry.
+    pub tag_bubbles: BTreeMap<usize, Vec<usize>>,
     /// `<block name> on <layer>` -> placements, for ids the rules lack.
     pub unknown_blocks: BTreeMap<String, usize>,
     /// Repeated exploded shapes nothing names, most frequent first.
@@ -459,9 +462,7 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             continue;
         }
         match entity {
-            EntityType::Line(l) => {
-                lines.push((handle, (l.start.x, l.start.y), (l.end.x, l.end.y)))
-            }
+            EntityType::Line(l) => lines.push((handle, (l.start.x, l.start.y), (l.end.x, l.end.y))),
             EntityType::LwPolyline(p) => {
                 let pts: Vec<(f64, f64)> = p
                     .vertices
@@ -578,6 +579,8 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             tag_rules.push(TagRule::default());
         }
     }
+    let overprints = overprint::Overprints::new(doc);
+    let mut retained = HashSet::new();
     for entity in doc.model_space_entities() {
         let EntityType::Circle(circle) = entity else {
             continue;
@@ -612,6 +615,9 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             continue;
         };
         used_circles.insert(circle.common.handle);
+        if retained.contains(&circle.common.handle) {
+            continue;
+        }
 
         // The straight strokes about the circle that could frame it: the
         // sides of the square it sits in, the line across its middle.
@@ -674,6 +680,20 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             }
             _ => (rule.class.clone(), rule.label.clone(), rule.color),
         };
+        // A field bubble with one physical pair of labels can have its rim
+        // traced twice. Panel frames and separate lettering remain independent.
+        if class == "bubble" && rule.tag.inner && inner.len() == 2 {
+            if let Some(tag) = compose_tag(&inner) {
+                if rule.tag.accepts_tag(&tag, rules) {
+                    if let Some(other) = overprints.twin(doc, circle, &handles) {
+                        if !excluded_handles.contains(&other) && !used_circles.contains(&other) {
+                            retained.insert(other);
+                            handles.push(other);
+                        }
+                    }
+                }
+            }
+        }
         if matches!(class.as_str(), "s-point" | "drain-point" | "pump" | "tank") {
             process_circles.insert(circle.common.handle);
         }
@@ -712,6 +732,7 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     let mut exploded_pipe_number_mm = None;
     // The bubbles whose tag a symbol took over, by index into `symbols`.
     let mut tag_given: HashSet<usize> = HashSet::new();
+    let mut tag_bubbles: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     if let Some(shape_rules) = &rules.shapes {
         if shape_rules.applies(doc, &rules.layer_prefixes) {
             exploded_pipe_number_mm = shape_rules.pipe_number_mm;
@@ -771,6 +792,12 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
                     .map(|&bubble| bubble_tags[bubble].symbol),
             );
             let symbol_offset = symbols.len();
+            for (component, bubble) in found.tag_sources {
+                tag_bubbles
+                    .entry(symbol_offset + component)
+                    .or_default()
+                    .push(bubble);
+            }
             ports.extend(
                 found
                     .ports
@@ -869,11 +896,10 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
             symbols[i].tag_handles = vec![lettering[key].handle];
             lettering[key].value.clone()
         } else {
-            tag_given.insert(key - lettering.len());
-            symbols[key - lettering.len()]
-                .tag
-                .clone()
-                .unwrap_or_default()
+            let bubble = key - lettering.len();
+            tag_given.insert(bubble);
+            tag_bubbles.entry(i).or_default().push(bubble);
+            symbols[bubble].tag.clone().unwrap_or_default()
         };
         symbols[i].tag = Some(tag);
         symbols[i].tag_distance_mm = Some(d / upm);
@@ -1091,6 +1117,7 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
     Recognition {
         units_per_mm: upm,
         symbols,
+        tag_bubbles,
         unknown_blocks,
         unknown_shapes,
         orphan_tags,
@@ -1187,6 +1214,9 @@ pub fn expand_range(value: &str) -> Option<Vec<String>> {
     }
     None
 }
+
+#[cfg(test)]
+mod overprint_tests;
 
 #[cfg(test)]
 mod tests {
