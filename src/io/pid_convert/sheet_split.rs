@@ -614,7 +614,7 @@ impl Drop for PendingSplit {
         }
         let _ = fs::remove_dir(self.folder.join("drawings"));
         let _ = fs::remove_dir(self.folder.join("derived"));
-        let _ = fs::remove_dir(self.folder);
+        let _ = fs::remove_dir(&self.folder);
     }
 }
 
