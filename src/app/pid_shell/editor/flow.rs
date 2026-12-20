@@ -150,7 +150,33 @@ fn put(app: &mut OpenCADStudio, i: usize, h: Handle, target: Option<&Target>) {
     tab.scene.bump_geometry();
 }
 
-pub(super) fn bind(app: &mut OpenCADStudio, h: Handle, number: &str) -> Result<(), &'static str> {
+pub(in crate::app) fn requested_target(
+    app: &OpenCADStudio,
+    i: usize,
+    h: Handle,
+    peer: &str,
+) -> Result<String, &'static str> {
+    let (id, other) = crate::pid::topology::parse_peer(peer).ok_or("请指定对端图纸和连接符。")?;
+    let j = app
+        .tabs
+        .iter()
+        .position(|t| !t.is_start && t.id == id)
+        .ok_or("对端图纸未打开。")?;
+    let mine = record(app, i, h).ok_or("本图连接符无效。")?;
+    let theirs = record(app, j, other).ok_or("对端连接符无效。")?;
+    if !valid_pair(&mine, &theirs) {
+        return Err("对端方向、线号或类型不匹配。");
+    }
+    key(app, j, other)
+        .map(|k| k.number)
+        .ok_or("请先填写对端图号。")
+}
+
+pub(in crate::app) fn bind(
+    app: &mut OpenCADStudio,
+    h: Handle,
+    number: &str,
+) -> Result<(), &'static str> {
     let i = app.active_tab;
     let number = number.trim();
     if !writable(app) || app.tabs[i].scene.is_layer_locked(h) {
@@ -215,7 +241,7 @@ pub(super) fn bind(app: &mut OpenCADStudio, h: Handle, number: &str) -> Result<(
     Ok(())
 }
 
-pub(super) fn focus(app: &mut OpenCADStudio, tab: u64, h: Handle) {
+pub(in crate::app) fn focus(app: &mut OpenCADStudio, tab: u64, h: Handle) {
     let Some(i) = app
         .tabs
         .iter()
@@ -229,21 +255,26 @@ pub(super) fn focus(app: &mut OpenCADStudio, tab: u64, h: Handle) {
     if app.active_tab != i {
         return;
     }
-    let scene = &mut app.tabs[i].scene;
+    let target = &mut app.tabs[i];
+    let scene = &mut target.scene;
     scene.deselect_all();
     scene.select_entities(&[h]);
-    let _ = scene.zoom_to_entities(&[h]);
+    // Trace navigation is temporary. A subsequent manual view change still
+    // advances the camera generation and is persisted by the normal tick.
+    if scene.zoom_to_entities(&[h]) && scene.active_viewport.is_none() {
+        target.last_synced_camera_gen = scene.camera_generation;
+    }
     app.refresh_properties();
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::app::pid_shell) struct Step {
+pub(in crate::app) struct Step {
     pub tab: u64,
     pub handle: Handle,
     pub label: String,
 }
 
-pub(in crate::app::pid_shell) fn trace(app: &OpenCADStudio) -> Vec<Step> {
+pub(in crate::app) fn trace(app: &OpenCADStudio) -> Vec<Step> {
     let i = app.active_tab;
     let Some(&start) = app.tabs[i].scene.selected_handles_in_order().first() else {
         return vec![];

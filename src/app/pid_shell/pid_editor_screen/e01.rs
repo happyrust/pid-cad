@@ -1120,3 +1120,71 @@ fn e01_signal_peer_is_separate_from_process_lines() {
     let _ = app.update(AppMessage::Undo);
     assert_eq!(editor::flow::peer(&app, b, hb), Some((a, ha)));
 }
+
+#[test]
+fn e01_command_jump_and_trace_follow_the_same_pair_as_the_inspector() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, ha), (b, hb)] = sheet_pair(&mut app);
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: "E01-A".into(),
+        },
+    );
+    let depths = |app: &OpenCADStudio| [a, b].map(|i| app.tabs[i].history.undo_stack.len());
+    let before = depths(&app);
+    run(&mut app, &format!("PIDCONNECTOR JUMP {:X}", hb.value()));
+    assert_eq!(
+        app.active_tab, a,
+        "a jump must really change the active sheet"
+    );
+    assert!(app.tabs[a].scene.selected_handles_in_order().contains(&ha));
+    run(&mut app, "PIDTRACE ALLTABS");
+    assert!(app.tabs[b].scene.selected_handles_in_order().contains(&hb));
+    assert_eq!(depths(&app), before);
+    let _ = app.update(AppMessage::TabSwitch(a));
+    select(&mut app, ha);
+    run(&mut app, &format!("PIDPAIR {:X} DISCONNECT", ha.value()));
+    assert!(editor::flow::peer(&app, a, ha).is_none());
+    assert!(editor::flow::peer(&app, b, hb).is_none());
+    run(&mut app, &format!("PIDCONNECTOR JUMP {:X}", ha.value()));
+    assert_eq!(app.active_tab, a);
+    let to = app.tabs[b].id;
+    run(
+        &mut app,
+        &format!("PIDPAIR {:X} {to}:{:X}", ha.value(), hb.value()),
+    );
+    assert_eq!(editor::flow::peer(&app, a, ha), Some((b, hb)));
+}
+#[test]
+fn e01_trace_navigation_keeps_clean_views_clean() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, ha), (b, hb)] = sheet_pair(&mut app);
+    select(&mut app, hb);
+    send_editor(
+        &mut app,
+        editor::Message::SetConnectorTarget {
+            handle: hb,
+            drawing: "E01-A".into(),
+        },
+    );
+    app.tabs[a].dirty = false;
+    assert!(app.tabs[b].dirty);
+    let depths = [a, b].map(|i| app.tabs[i].history.undo_stack.len());
+    send_editor(&mut app, editor::Message::JumpConnector(hb));
+    assert_eq!(app.active_tab, a);
+    assert_eq!(
+        app.tabs[a].last_synced_camera_gen,
+        app.tabs[a].scene.camera_generation
+    );
+    assert!(!app.tabs[a].dirty);
+    run(&mut app, &format!("PIDCONNECTOR JUMP {:X}", ha.value()));
+    assert_eq!(app.active_tab, b);
+    assert!(app.tabs[b].dirty);
+    assert!(!app.tabs[a].dirty);
+    assert_eq!([a, b].map(|i| app.tabs[i].history.undo_stack.len()), depths);
+}

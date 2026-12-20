@@ -659,13 +659,39 @@ impl OpenCADStudio {
     }
 
     /// `PIDPAIR`：事后配对两个已存在的连接符。
-    fn control_pid_pair(&mut self, i: usize, handle: document::Handle, peer: &str) -> Option<String> {
+    fn control_pid_pair(
+        &mut self,
+        i: usize,
+        handle: document::Handle,
+        peer: &str,
+    ) -> Option<String> {
+        if crate::app::pid_shell::editor::flow::standard(self, i) {
+            use crate::app::pid_shell::editor::flow;
+            if i != self.active_tab {
+                self.command_line
+                    .push_error_coded(CONNECTOR_PEER_INVALID, "请先切到需要修改的图纸。");
+                return None;
+            }
+            let request = if peer.eq_ignore_ascii_case("DISCONNECT") {
+                Ok(String::new())
+            } else {
+                flow::requested_target(self, i, handle, peer)
+            };
+            return match request.and_then(|number| flow::bind(self, handle, &number)) {
+                Ok(()) => {
+                    self.refresh_properties();
+                    Some("页间连接已更新。".to_owned())
+                }
+                Err(reason) => {
+                    self.command_line
+                        .push_error_coded(CONNECTOR_PEER_INVALID, reason);
+                    None
+                }
+            };
+        }
         self.push_undo_snapshot(i, "PIDPAIR");
         match self.pair_connectors(i, handle, peer) {
-            Ok(()) => Some(format!(
-                "PIDPAIR: {} ↔ {peer}",
-                handle_text(handle)
-            )),
+            Ok(()) => Some(format!("PIDPAIR: {} ↔ {peer}", handle_text(handle))),
             Err((code, message)) => {
                 self.discard_last_undo_entry(i);
                 self.command_line.push_error_coded(code, &message);
@@ -794,6 +820,31 @@ impl OpenCADStudio {
             self.command_line.push_info(&msg);
             return Err(msg);
         };
+        if crate::app::pid_shell::editor::flow::standard(self, i) {
+            use crate::app::pid_shell::editor::flow;
+            let Some((dest, other)) = flow::peer(self, i, handle) else {
+                let msg = "页间连接待核，请先确认对端、方向、线号及版次。".to_owned();
+                self.command_line
+                    .push_error_coded(CONNECTOR_PEER_INVALID, &msg);
+                return Err(msg);
+            };
+            let tab = self.tabs[dest].id;
+            flow::focus(self, tab, other);
+            if self.active_tab != dest
+                || !self.tabs[dest]
+                    .scene
+                    .selected_handles_in_order()
+                    .contains(&other)
+            {
+                let msg = "暂时无法切换图纸，请先完成当前操作。".to_owned();
+                self.command_line
+                    .push_error_coded(CONNECTOR_PEER_INVALID, &msg);
+                return Err(msg);
+            }
+            let msg = "已跳转到对应图纸的页间连接符。".to_owned();
+            self.command_line.push_info(&msg);
+            return Ok(msg);
+        }
         let doc = &self.tabs[i].scene.document;
         let table = TopologyTable::load(doc);
         let htext = handle_text(handle);
