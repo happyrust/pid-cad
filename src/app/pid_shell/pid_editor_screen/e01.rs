@@ -1465,3 +1465,34 @@ fn e01_readonly_pipe_tool_explains_why_and_cannot_start_a_command() {
         let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
     }
 }
+
+#[test]
+fn e01_pending_peer_is_not_shown_as_paired() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false);
+    let [(a, ha), (b, hb)] = sheet_pair(&mut app);
+    let check = |app: &OpenCADStudio, h, paired| {
+        let author = PidAuthor::load(doc(app), h).unwrap();
+        let info = super::super::collab_ui::inspect_connector(app, doc(app), h, &author).unwrap();
+        let badges = super::super::collab_ui::canvas_connector_badges(app);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(editor::flow::peer(app, app.active_tab, h).is_some(), paired);
+        assert_eq!(info.paired, paired, "inspector disagrees with traversal");
+        assert_eq!(badges[0].paired, paired, "badge disagrees with traversal");
+        assert!(!badges[0].label.contains("e01:"));
+        if !paired && info.target_drawing.is_some() {
+            assert!(badges[0].label.contains("待核"));
+            assert!(info.unpaired_reason.is_some());
+        }
+    };
+    check(&app, hb, false);
+    editor::flow::bind(&mut app, hb, "E01-A").unwrap();
+    check(&app, hb, true);
+    editor::flow::bind(&mut app, hb, "").unwrap();
+    let _ = app.update(AppMessage::TabSwitch(a));
+    check(&app, ha, false);
+    let _ = app.update(AppMessage::TabSwitch(b));
+    let _ = app.update(AppMessage::Undo);
+    let _ = app.update(AppMessage::TabSwitch(a));
+    check(&app, ha, true);
+}
