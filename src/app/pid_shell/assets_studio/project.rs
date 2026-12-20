@@ -93,7 +93,9 @@ pub(crate) fn follow(app: &mut OpenCADStudio, force: bool) {
                 || (previous.is_some() && app.pid_symbols.catalogue().is_some())
                 || force
             {
-                app.pid_symbols = SymbolLibrary::load_from_env();
+                let mut library = SymbolLibrary::load_from_env();
+                app.pid_shell.assets_studio.install_custom(&mut library);
+                app.pid_symbols = library;
             }
         }
         Err(reason) => {

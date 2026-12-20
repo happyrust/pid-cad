@@ -162,21 +162,43 @@ impl CadCommand for PidPipeCommand {
     }
 
     fn on_point(&mut self, pt: DVec3) -> CmdResult {
+        if !pt.is_finite()
+            || self
+                .points
+                .last()
+                .is_some_and(|q| q.distance_squared(pt) <= 1e-12)
+        {
+            return CmdResult::NeedPoint;
+        }
         self.points.push(pt);
         self.cursor = Some(pt);
         CmdResult::NeedPoint
     }
 
+    fn resolved_anchor(&self) -> Option<DVec3> {
+        self.points.last().copied()
+    }
+
+    fn on_undo_step(&mut self) -> Option<CmdResult> {
+        self.points.pop();
+        self.cursor = self.points.last().copied();
+        Some(CmdResult::NeedPoint)
+    }
+
     fn on_preview_wires(&mut self, pt: DVec3) -> Vec<crate::scene::WireModel> {
-        let Some(&last) = self.points.last() else {
+        if self.points.is_empty() || !pt.is_finite() {
             return Vec::new();
-        };
-        if !pt.is_finite() {
+        }
+        let mut path: Vec<_> = self.points.iter().map(|p| p.to_array()).collect();
+        if self.points.last() != Some(&pt) {
+            path.push(pt.to_array());
+        }
+        if path.len() < 2 {
             return Vec::new();
         }
         vec![crate::scene::WireModel::solid_f64(
             "pid_pipe_rubber_band".to_string(),
-            vec![[last.x, last.y, last.z], [pt.x, pt.y, pt.z]],
+            path,
             crate::scene::WireModel::CYAN,
             false,
         )]
@@ -354,13 +376,18 @@ impl OpenCADStudio {
         if self.tabs[i].is_start {
             return None;
         }
-        let points: Vec<DVec3> = request
+        let standard = sheet_route(&self.tabs[i].scene.document);
+        let mut points: Vec<DVec3> = request
             .points
             .iter()
             .map(|p| DVec3::new(p[0], p[1], p[2]))
             .collect();
+        if points.iter().any(|p| !p.is_finite()) {
+            return Some("无效坐标，管线未创建。".into());
+        }
+        points.dedup_by(|a, b| a.distance_squared(*b) <= 1e-12);
         if points.len() < 2 {
-            return None;
+            return Some("请指定不同的起点和终点。".into());
         }
         let types = TypeLib::embedded();
         let mut table = TopologyTable::load(&self.tabs[i].scene.document);
@@ -383,13 +410,52 @@ impl OpenCADStudio {
                 .collect()
         };
 
+        let mut mode = request.mode.clone();
+        if standard && matches!(mode, PipeMode::Run { line_tag: None }) {
+            let Some(tag) = branch_parent(&table, &mut points) else {
+                return Some("分支起点须落在唯一、未占用的主管段上。".into());
+            };
+            mode = PipeMode::Run {
+                line_tag: Some(tag),
+            };
+        }
         self.push_undo_snapshot(i, "PIDPIPE");
 
         let props = std::collections::BTreeMap::new();
         let mut changed: Vec<(document::Handle, ChangeKind)> = Vec::new();
         let mut all_handles: Vec<document::Handle> = Vec::new();
 
-        let receipt = match &request.mode {
+        // Standard drawings keep the logical line on a non-plotting point.
+        // Only the run's segments produce strokes, so a valve leaves a real gap.
+        if standard && matches!(mode, PipeMode::Line) {
+            let mut sequence = TagSequencer::new(&types, &self.tabs[i].scene.document);
+            let Ok(view) = sequence.next(TYPE_PIPE_LINE, &props) else {
+                self.discard_last_undo_entry(i);
+                return Some("无法分配管线号。".into());
+            };
+            let mut logical = document::EntityType::Point(document::entities::Point::at(
+                document::types::Vector3::new(points[0].x, points[0].y, points[0].z),
+            ));
+            logical.common_mut().invisible = true;
+            let line_handle = self.tabs[i].scene.add_entity(logical);
+            PidAuthor {
+                type_code: TYPE_PIPE_LINE.into(),
+                tag: view.tag.clone(),
+                tag_source: view.tag_source,
+                tag_status: view.tag_status,
+                topology: ROLE_PIPE_LINE.into(),
+                props: "{}".into(),
+                ..PidAuthor::default()
+            }
+            .store(&mut self.tabs[i].scene.document, line_handle);
+            changed.push((line_handle, ChangeKind::Modified));
+            all_handles.push(line_handle);
+            table.append_line(&view.tag, line_handle, props.clone());
+            mode = PipeMode::Run {
+                line_tag: Some(view.tag),
+            };
+        }
+        let receipt = match &mode {
             PipeMode::Line => {
                 // 管线只是逻辑分组，没有管段概念：每段一条 `Line`，同一位号。
                 let handles = self.tabs[i].scene.add_entities(segment_entities(&points));
@@ -612,6 +678,16 @@ impl OpenCADStudio {
         let Some(segment) = table.segment_by_handle(hit.segment).cloned() else {
             return Some("PIDFITTING: 命中的管段已不在拓扑表里。".to_string());
         };
+        if point_is_endpoint(&segment, point) {
+            let occupied = [&segment.start, &segment.end].iter().any(|e| {
+                e.peer.is_some()
+                    && (e.point[0] - point.x).abs() < 1e-6
+                    && (e.point[1] - point.y).abs() < 1e-6
+            });
+            if occupied {
+                return Some("该端点已接管，未修改图纸。".into());
+            }
+        }
         let run_tag = segment.run_tag.clone();
 
         // 管件实体：符号块必须先定义。
@@ -665,7 +741,17 @@ impl OpenCADStudio {
             TagView::new(run_tag.clone(), "auto", "ok")
         };
 
-        let rotation = profile.map_or(0., |spec| spec.rotation());
+        let rotation = profile.map_or_else(
+            || {
+                if sheet_route(&self.tabs[i].scene.document) {
+                    (segment.end.point[1] - segment.start.point[1])
+                        .atan2(segment.end.point[0] - segment.start.point[0])
+                } else {
+                    0.
+                }
+            },
+            |spec| spec.rotation(),
+        );
         self.push_undo_snapshot(i, "PIDFITTING");
         if let Some(plan) = exact.as_ref() {
             if !self.tabs[i]
@@ -723,7 +809,22 @@ impl OpenCADStudio {
         if at_endpoint {
             // 端点插管件不拆分（`VAL-PIPE-018`）：只绑一个端口。
             let segment_handle = parse_handle(&segment.handle).unwrap_or(document::Handle::NULL);
-            fitting_ports.insert(VALVE_PORT_NAMES[0].to_string(), Some(handle_text(segment_handle)));
+            if sheet_route(&self.tabs[i].scene.document) {
+                if let Some(host) = table.segment_by_handle_mut(segment_handle) {
+                    let side = if (host.start.point[0] - point.x).abs() < 1e-6
+                        && (host.start.point[1] - point.y).abs() < 1e-6
+                    {
+                        &mut host.start
+                    } else {
+                        &mut host.end
+                    };
+                    *side = SegmentEnd::joined(side.point, fitting_handle, VALVE_PORT_NAMES[0]);
+                }
+            }
+            fitting_ports.insert(
+                VALVE_PORT_NAMES[0].to_string(),
+                Some(handle_text(segment_handle)),
+            );
             fitting_ports.insert(VALVE_PORT_NAMES[1].to_string(), None);
         } else {
             let first_handle = parse_handle(&segment.handle).unwrap_or(document::Handle::NULL);
@@ -798,12 +899,21 @@ impl OpenCADStudio {
             {
                 line.end = document::types::Vector3::new(inner_a[0], inner_a[1], 0.0);
             }
-            self.tabs[i]
-                .scene
-                .bump_entities(&[(first_handle, ChangeKind::Modified), (second, ChangeKind::Modified)]);
+            self.tabs[i].scene.bump_entities(&[
+                (first_handle, ChangeKind::Modified),
+                (second, ChangeKind::Modified),
+            ]);
         }
 
-        let fitting_tag = if own_tag { Some(view.tag.clone()) } else { None };
+        if sheet_route(&self.tabs[i].scene.document) {
+            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.select_entities(&[fitting_handle]);
+        }
+        let fitting_tag = if own_tag {
+            Some(view.tag.clone())
+        } else {
+            None
+        };
         table.fittings.push(FittingRecord {
             handle: handle_text(fitting_handle),
             run_tag: run_tag.clone(),
@@ -998,7 +1108,40 @@ impl OpenCADStudio {
     }
 }
 
-/// 按 `line_tag` 找管线；省略时取**最后创建**的那条。
+pub(in crate::app) fn sheet_route(doc: &document::Document) -> bool {
+    doc.layers
+        .get("PID-FRAME")
+        .is_some_and(|layer| layer.flags.locked)
+        && doc.header.insertion_units == 4
+}
+
+fn branch_parent(table: &TopologyTable, points: &mut [DVec3]) -> Option<String> {
+    let first = *points.first()?;
+    let hit = find_segment_at(table, first)?;
+    let segment = table.segment_by_handle(hit.segment)?;
+    let start = DVec3::new(segment.start.point[0], segment.start.point[1], 0.);
+    let end = DVec3::new(segment.end.point[0], segment.end.point[1], 0.);
+    let (at, _) = project_on_segment(start, end, first);
+    if (at <= 1e-8 && segment.start.peer.is_some())
+        || (at >= 1. - 1e-8 && segment.end.peer.is_some())
+    {
+        return None;
+    }
+    let anchor = start.lerp(end, at);
+    if (points[1] - anchor).cross(end - start).length_squared() < 1e-12 {
+        return None;
+    }
+    let line = table
+        .pipe_runs
+        .iter()
+        .find(|r| r.tag == segment.run_tag)?
+        .line_tag
+        .clone();
+    points[0] = anchor;
+    Some(line)
+}
+
+/// 按线号查找，未指定时沿用命令行的最后一条管线。
 fn resolve_line_tag<'a>(
     table: &'a TopologyTable,
     line_tag: Option<&str>,
@@ -1037,6 +1180,7 @@ struct SegmentHit {
 /// 落点到各管段的最近距离；超出容差返回 `None`。
 fn find_segment_at(table: &TopologyTable, point: DVec3) -> Option<SegmentHit> {
     let mut best: Option<(f64, SegmentHit)> = None;
+    let mut tied = false;
     for record in &table.pipe_segments {
         let Some(handle) = parse_handle(&record.handle) else {
             continue;
@@ -1044,13 +1188,20 @@ fn find_segment_at(table: &TopologyTable, point: DVec3) -> Option<SegmentHit> {
         let a = DVec3::new(record.start.point[0], record.start.point[1], 0.0);
         let b = DVec3::new(record.end.point[0], record.end.point[1], 0.0);
         let (_t, distance) = project_on_segment(a, b, point);
-        if best.as_ref().is_some_and(|(d, _)| distance >= *d) {
-            continue;
+        if let Some((d, _)) = &best {
+            if (distance - *d).abs() <= 1e-8 {
+                tied = true;
+                continue;
+            }
+            if distance > *d {
+                continue;
+            }
         }
+        tied = false;
         best = Some((distance, SegmentHit { segment: handle }));
     }
     // 命中容差取 1 个单位：符号端口到 14 个单位，管线宽度通常 0。
-    best.filter(|(distance, _)| *distance <= 1.0)
+    best.filter(|(distance, _)| !tied && *distance <= 1.0)
         .map(|(_, hit)| hit)
 }
 

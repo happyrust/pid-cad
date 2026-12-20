@@ -1,6 +1,8 @@
 //! 第三工作区「标准与模板」· 元件库与建库目录（A01）。
 //! 展示仓库真实 `SymbolLibrary`（`app.pid_symbols`）中的分类、矢量预览、端口数量与插入到画布入口。
 
+mod custom;
+use crate::pid::symbols::SymbolDefinition;
 pub(crate) mod project;
 
 use iced::widget::{
@@ -14,15 +16,13 @@ use super::style::{
 };
 use super::{Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
-use crate::pid::symbols::{
-    block_name, Geometry, PortDef, PortDir, PortKind, SymbolCategory, SymbolDefinition,
-};
+use crate::pid::symbols::{block_name, Geometry, PortDef, PortDir, PortKind, SymbolCategory};
 use crate::ui::style::pid_tokens::{ColorToken, NumberToken};
 use crate::ui::window::pid_palette::{symbol_icon, PidPaletteMsg};
 use crate::ui::wrap_bar::PosReport;
 
 /// A02 符号编辑器内置标准工业矢量轮廓预设。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShapePreset {
     VerticalVessel,
     CentrifugalPump,
@@ -178,6 +178,10 @@ impl ShapePreset {
 
 #[derive(Debug)]
 pub struct State {
+    local: Option<super::local_settings::LocalFile>,
+    custom: custom::Library,
+    custom_conflict: bool,
+    edit_block: Option<String>,
     project: project::Project,
     pub query: String,
     pub selected_category: Option<String>,
@@ -195,6 +199,10 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            local: None,
+            custom: Default::default(),
+            custom_conflict: false,
+            edit_block: None,
             project: project::Project::default(),
             query: String::new(),
             selected_category: None,
@@ -224,6 +232,7 @@ pub enum Message {
     DraftCategoryChanged(String),
     DraftPresetChanged(ShapePreset),
     ToggleDraftTwoPorts(bool),
+    EditCustomSymbol(String),
     SaveCustomSymbol,
 }
 
@@ -248,6 +257,7 @@ pub(crate) fn open_new_symbol_editor(app: &mut OpenCADStudio, preset_name: Optio
         }
     };
     let st = &mut app.pid_shell.assets_studio;
+    st.edit_block = None;
     st.editor_open = true;
     st.editor_error = None;
     st.notice = None;
@@ -306,59 +316,38 @@ pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
             app.pid_shell.assets_studio.draft_two_ports = on;
             Task::none()
         }
-        Message::SaveCustomSymbol => {
-            let label = app.pid_shell.assets_studio.draft_name.trim().to_owned();
-            if label.is_empty() {
-                app.pid_shell.assets_studio.editor_error =
-                    Some("请填写自定义符号中文名称后再保存".to_owned());
-                return Task::none();
+        Message::EditCustomSymbol(name) => {
+            let st = &mut app.pid_shell.assets_studio;
+            if let Some(item) = st.custom.items.iter().find(|s| s.block() == name).cloned() {
+                st.edit_block = Some(name);
+                st.draft_name = item.label;
+                st.draft_category = item.category;
+                st.draft_two_ports = item.two_ports;
+                st.draft_preset = item.shape;
+                st.editor_open = true;
+                st.editor_error = None;
+                st.notice = None;
+            } else {
+                st.notice = Some("请选择自定义符号，标准库保持只读。".into());
             }
-            let cat_id = app.pid_shell.assets_studio.draft_category.clone();
-            let preset = app.pid_shell.assets_studio.draft_preset;
-            let two_ports = app.pid_shell.assets_studio.draft_two_ports;
-
-            let mut seq = 1usize;
-            let sym_id = loop {
-                let candidate = format!("custom_{seq}");
-                if app
-                    .pid_symbols
-                    .symbol(&block_name(&cat_id, &candidate))
-                    .is_none()
-                {
-                    break candidate;
-                }
-                seq += 1;
-            };
-            let types: &[&str] = match cat_id.as_str() {
-                "equipment" => &["EQUIPMENT"],
-                "valve" | "valves" => &["VALVE_GATE"],
-                "instrument" | "instruments" => &["INSTRUMENT"],
-                "fitting" | "fittings" => &["FITTING"],
-                _ => &["EQUIPMENT"],
-            };
-            let sym_def = SymbolDefinition {
-                id: sym_id,
-                label: label.clone(),
-                default_scale: 1.0,
-                geometry: preset.geometry(),
-                ports: preset.ports(two_ports),
-            };
-            match app.pid_symbols.upsert_custom_symbol(&cat_id, sym_def, types) {
+            Task::none()
+        }
+        Message::SaveCustomSymbol => {
+            let result = custom::save(app);
+            let st = &mut app.pid_shell.assets_studio;
+            match result {
                 Ok(block) => {
-                    let st = &mut app.pid_shell.assets_studio;
                     st.editor_open = false;
                     st.editor_error = None;
                     st.selected_category = None;
                     st.selected_symbol = Some(block);
+                    st.edit_block = None;
                     st.notice = Some(format!(
-                        "已保存并同步自定义符号「{label}」，可直接插入画布或在左抽屉使用。"
+                        "已保存并同步自定义符号「{}」，可直接插入画布或在左抽屉使用。",
+                        st.draft_name.trim()
                     ));
-                    app.command_line
-                        .push_output(&format!("已将自定义符号「{label}」入库并热更新至绘图抽屉。"));
                 }
-                Err(err) => {
-                    app.pid_shell.assets_studio.editor_error = Some(format!("保存失败：{err}"));
-                }
+                Err(e) => st.editor_error = Some(e),
             }
             Task::none()
         }
@@ -626,6 +615,22 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ]
                 .spacing(6)
                 .width(Fill),
+                if st
+                    .custom
+                    .items
+                    .iter()
+                    .any(|item| item.block() == blk.as_str())
+                {
+                    action_button(
+                        theme,
+                        "编辑自定义符号",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::EditCustomSymbol(blk.clone()))),
+                    )
+                } else {
+                    Space::new().width(0).into()
+                },
                 action_button(
                     theme,
                     "插入到画布",

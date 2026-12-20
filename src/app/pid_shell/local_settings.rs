@@ -175,6 +175,7 @@ impl PidShell {
 
     fn with_local_settings_at(dir: Option<&Path>) -> Self {
         let mut shell = Self::default();
+        shell.assets_studio.restore_custom(dir);
         shell.asset_frames.restore(dir, &mut shell.editor);
         shell.tag_rules.restore(dir, &mut shell.properties);
         shell

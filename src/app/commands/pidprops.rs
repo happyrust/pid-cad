@@ -1916,6 +1916,45 @@ impl OpenCADStudio {
             }
         }
 
+        if all_tabs
+            && positional.is_empty()
+            && export_path.is_none()
+            && crate::app::pid_shell::editor::flow::standard(self, i)
+        {
+            use crate::app::pid_shell::editor::flow;
+            if i != self.active_tab {
+                self.command_line
+                    .push_error("请先切换到追踪起点所在的图纸。");
+                return Some(Task::none());
+            }
+            let steps = flow::trace(self);
+            if steps.is_empty() {
+                self.command_line
+                    .push_info("当前对象暂无已确认的上下游连接。");
+                return Some(Task::none());
+            }
+            let mut affected = 0;
+            for tab in &mut self.tabs {
+                let handles: Vec<_> = steps
+                    .iter()
+                    .filter(|step| step.tab == tab.id)
+                    .map(|step| step.handle)
+                    .collect();
+                if !handles.is_empty() {
+                    tab.scene.deselect_all();
+                    tab.scene.select_entities(&handles);
+                    affected += 1;
+                }
+            }
+            self.refresh_properties();
+            self.command_line.push_info(&format!(
+                "已追踪 {} 个对象，涉及 {} 张图纸。",
+                steps.len(),
+                affected
+            ));
+            return Some(Task::none());
+        }
+
         let target_tabs: Vec<(usize, String)> = if all_tabs {
             self.tabs
                 .iter()

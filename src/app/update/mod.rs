@@ -868,6 +868,79 @@ impl OpenCADStudio {
                 crate::entities::common::UnitContext::from_header(&tab.scene.document.header),
             );
         }
+        if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor) {
+            let i = self.active_tab;
+            let save = matches!(&msg,Message::Command(cmd) if matches!(cmd.trim().to_ascii_uppercase().as_str(),"QSAVE"|"SAVE"|"SAVEAS"))
+                || matches!(&msg,Message::ShortcutPressed(k) if k=="CTRL+S"||k=="CMD+S");
+            if save
+                && !self.pid_shell.editor.template_modal_open
+                && !self.pid_shell.command_palette.open
+                && !self.pid_shell.export_modal.open
+            {
+                if let Some(msg) = crate::app::pid_shell::editor::flow::conflict(self, i) {
+                    self.pid_shell.editor.edit_error = Some(msg);
+                    return Task::none();
+                }
+                self.pid_shell.editor.edit_error = None;
+            }
+            if self.pid_shell.editor.has_draft()
+                && !self.pid_shell.editor.template_modal_open
+                && !self.pid_shell.command_palette.open
+                && !self.pid_shell.export_modal.open
+                && !self.dialog_is_up()
+            {
+                if matches!(&msg, Message::CommandEscape)
+                    || matches!(&msg,Message::ShortcutPressed(k) if k=="ESCAPE")
+                {
+                    self.pid_shell.editor.cancel_draft();
+                    return Task::none();
+                }
+                if matches!(
+                    &msg,
+                    Message::DeleteSelected
+                        | Message::Undo
+                        | Message::Redo
+                        | Message::CommandBackspace
+                        | Message::CommandSpace
+                ) {
+                    return Task::none();
+                }
+            }
+        }
+        if matches!(&msg, Message::DeleteSelected)
+            && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+            && !self.pid_shell.editor.has_draft()
+            && !self.pid_shell.editor.template_modal_open
+            && !self.pid_shell.command_palette.open
+            && !self.pid_shell.export_modal.open
+            && !self.dialog_is_up()
+            && !self.read_only
+            && !self.collab.readonly
+        {
+            let i = self.active_tab;
+            if self.tabs[i].active_cmd.is_none()
+                && crate::app::pid_shell::editor::flow::standard(self, i)
+            {
+                let handles = self.tabs[i].scene.selected_handles_in_order().to_vec();
+                let table = crate::pid::topology::TopologyTable::load(&self.tabs[i].scene.document);
+                if !handles.is_empty()
+                    && handles.iter().all(|h| {
+                        !self.tabs[i].scene.is_layer_locked(*h)
+                            && (table
+                                .fittings
+                                .iter()
+                                .any(|r| crate::pid::topology::parse_handle(&r.handle) == Some(*h))
+                                || table.connector_by_handle(*h).is_some())
+                    })
+                {
+                    self.push_undo_snapshot(i, "删除管件或页间连接符");
+                    self.tabs[i].scene.erase_entities(&handles);
+                    self.tabs[i].dirty = true;
+                    self.refresh_properties();
+                    return Task::none();
+                }
+            }
+        }
         self.control_observe_user_message(&msg);
         let perf_started = crate::perf::enabled().then(Instant::now);
         let perf_label = perf_message_label(&msg);
@@ -880,6 +953,38 @@ impl OpenCADStudio {
         });
         // v2 P&ID 壳层：全局 Ctrl+K 面板、模态 Esc 关闭、图纸核对页单键操作。
         if self.pid_shell.current().is_some() {
+            if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+                && !self.pid_shell.editor.template_modal_open
+                && !self.pid_shell.command_palette.open
+                && !self.pid_shell.export_modal.open
+                && !self.dialog_is_up()
+            {
+                use crate::app::pid_shell::editor::{CanvasOverlay, Message as Editor};
+                if matches!(&msg, Message::ShortcutPressed(k) if k=="SHIFT+F10") {
+                    self.pid_shell.editor.context_open = true;
+                    return Task::none();
+                }
+                if matches!(&msg, Message::CommandEscape)
+                    || matches!(&msg, Message::ShortcutPressed(k) if k=="ESCAPE")
+                {
+                    if self.pid_shell.editor.context_open {
+                        self.pid_shell.editor.context_open = false;
+                        return Task::none();
+                    }
+                    if self.tabs[self.active_tab].active_cmd.is_none()
+                        && self.pid_shell.editor.active_overlay == Some(CanvasOverlay::Flow)
+                    {
+                        return self.on_pid_shell(crate::app::pid_shell::Message::Editor(
+                            Editor::ToggleOverlay(CanvasOverlay::Flow),
+                        ));
+                    }
+                }
+            }
+            if self.pid_shell.editor.template_modal_open
+                && matches!(&msg, Message::ShortcutPressed(k) if matches!(k.as_str(), "CTRL+K" | "CTRL+B" | "CMD+K" | "CMD+B"))
+            {
+                return Task::none();
+            }
             if matches!(
                 &msg,
                 Message::ShortcutPressed(k) if k == "CTRL+K" || k == "CMD+K"
@@ -935,8 +1040,29 @@ impl OpenCADStudio {
                     }
                     _ => {}
                 }
+            } else if self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+                && self.pid_shell.editor.template_modal_open
+            {
+                use crate::app::pid_shell::{editor::Message as E, Message as Shell};
+                match &msg {
+                    Message::CommandEscape => {
+                        return self.on_pid_shell(Shell::Editor(E::CloseTemplateModal))
+                    }
+                    Message::CommandFinalize => {
+                        return self.on_pid_shell(Shell::Editor(E::ConfirmCreateFromTemplate))
+                    }
+                    Message::ShortcutPressed(k) if k == "ESCAPE" => {
+                        return self.on_pid_shell(Shell::Editor(E::CloseTemplateModal))
+                    }
+                    Message::ShortcutPressed(k) if k == "ENTER" || k == "RETURN" => {
+                        return self.on_pid_shell(Shell::Editor(E::ConfirmCreateFromTemplate))
+                    }
+                    _ if is_modal_blocked_key_msg(&msg) => return Task::none(),
+                    _ => {}
+                }
             } else if self.pid_shell.export_modal.open {
-                if matches!(&msg, Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE")) {
+                if matches!(&msg, Message::ShortcutPressed(k) if k.rsplit('+').next() == Some("ESCAPE"))
+                {
                     return self.on_pid_shell(crate::app::pid_shell::Message::ExportModal(
                         crate::app::pid_shell::export_modal::Message::Close,
                     ));
@@ -6936,6 +7062,17 @@ impl OpenCADStudio {
                     return Task::none();
                 }
                 let was_click = !sel.input.right_dragging;
+                if was_click
+                    && self.pid_shell.current() == Some(crate::app::pid_shell::PidScreen::Editor)
+                    && self.tabs[i].active_cmd.is_none()
+                    && !self.tabs[i].scene.selected_handles_in_order().is_empty()
+                {
+                    sel.input.right_down = false;
+                    sel.input.right_press_pos = None;
+                    drop(sel);
+                    self.pid_shell.editor.context_open = true;
+                    return Task::none();
+                }
                 // How long the button was held, for the time-sensitive mode.
                 let held_ms = sel
                     .input

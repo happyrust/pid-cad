@@ -2070,6 +2070,172 @@ pub fn sync_author_after_edit(doc: &mut Document) -> AuthorSyncReport {
     }
 }
 
+type EditorSpan = ((f64, f64), (f64, f64));
+
+/// E01 records a page marker's local host on the marker. The publisher reads
+/// the relationship from the segment end. Reconcile those two views only in
+/// the export snapshot, without treating a remote sheet label as a connection.
+fn editor_export_topology(
+    doc: &Document,
+    topo: &mut TopologyTable,
+    split_hosts: &BTreeMap<String, Vec<EditorSpan>>,
+) {
+    let mut claims = BTreeMap::new();
+    for marker in &topo.connectors {
+        let Some(kind) = marker.kind_of() else {
+            continue;
+        };
+        if kind.host_role() != crate::pid::topology::ROLE_PIPE_LINE
+            || marker.line_tag.trim().is_empty()
+        {
+            continue;
+        }
+        let Some(handle) = parse_handle(&marker.handle) else {
+            continue;
+        };
+        let Some(EntityType::Circle(circle)) = doc.get_entity(handle) else {
+            continue;
+        };
+        let Some(author) = PidAuthor::load(doc, handle) else {
+            continue;
+        };
+        if author.topology != kind.role() || author.type_code != kind.type_code() {
+            continue;
+        }
+        let Some(owner) = parse_handle(&author.owner) else {
+            continue;
+        };
+        let Some(EntityType::Line(line)) = doc.get_entity(owner) else {
+            continue;
+        };
+        let mut hosts = topo
+            .pipe_segments
+            .iter()
+            .enumerate()
+            .filter(|(_, seg)| seg.handle == author.owner);
+        let Some((index, seg)) = hosts.next() else {
+            continue;
+        };
+        if hosts.next().is_some() {
+            continue;
+        }
+        let Some(host) = PidAuthor::load(doc, owner) else {
+            continue;
+        };
+        if host.topology != ROLE_PIPE_SEGMENT
+            || !topo.pipe_runs.iter().any(|run| {
+                run.handle == host.owner
+                    && run.tag == seg.run_tag
+                    && run.line_tag == marker.line_tag
+                    && run.segments.contains(&seg.handle)
+            })
+        {
+            continue;
+        }
+        let matches = |p: [f64; 2], x: f64, y: f64| (p[0] - x).hypot(p[1] - y) < 1e-6;
+        if !matches(seg.start.point, line.start.x, line.start.y)
+            || !matches(seg.end.point, line.end.x, line.end.y)
+        {
+            continue;
+        }
+        let start = matches(seg.start.point, circle.center.x, circle.center.y);
+        let end = matches(seg.end.point, circle.center.x, circle.center.y);
+        if start == end {
+            continue;
+        }
+        claims
+            .entry((index, start))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(handle));
+    }
+    for ((index, start), claim) in claims {
+        let Some(marker) = claim else { continue };
+        let seg = &mut topo.pipe_segments[index];
+        let end = if start { &mut seg.start } else { &mut seg.end };
+        if end.peer.is_none() {
+            *end = SegmentEnd::joined(end.point, marker, "OPC");
+        }
+    }
+
+    if split_hosts.is_empty() {
+        return;
+    }
+    // Keep each original binding on just its outermost piece. Interior cut
+    // points are open to the publisher's branch synthesis. Never repair a
+    // stale source segment by inventing bindings from proximity.
+    let mut segments = Vec::with_capacity(topo.pipe_segments.len() + split_hosts.len());
+    for host in topo.pipe_segments.drain(..) {
+        let Some(spans) = split_hosts.get(&host.handle) else {
+            segments.push(host);
+            continue;
+        };
+        let start = host.start.point;
+        let end = host.end.point;
+        if spans[0].0 != (start[0], start[1]) || spans[spans.len() - 1].1 != (end[0], end[1]) {
+            segments.push(host);
+            continue;
+        }
+        for (i, &(a, b)) in spans.iter().enumerate() {
+            let mut part = host.clone();
+            if i != 0 {
+                part.start = SegmentEnd::open([a.0, a.1]);
+            }
+            if i + 1 != spans.len() {
+                part.end = SegmentEnd::open([b.0, b.1]);
+            }
+            segments.push(part);
+        }
+    }
+    topo.pipe_segments = segments;
+}
+
+/// Split only the exported representation at a declared branch start. A crossing
+/// with no branch endpoint, or an endpoint on another line, stays disconnected.
+fn editor_spans(
+    table: &TopologyTable,
+    handle: document::Handle,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> Vec<EditorSpan> {
+    let Some(host) = table.segment_by_handle(handle) else {
+        return vec![(a, b)];
+    };
+    let Some(run) = table.pipe_runs.iter().find(|r| r.tag == host.run_tag) else {
+        return vec![(a, b)];
+    };
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length2 = dx * dx + dy * dy;
+    if length2 <= 1e-12 {
+        return vec![];
+    }
+    let mut cuts = vec![(0.0, a), (1.0, b)];
+    for sibling in table
+        .pipe_runs
+        .iter()
+        .filter(|r| r.line_tag == run.line_tag && r.tag != run.tag)
+    {
+        let Some(segment) = sibling.segments.first().and_then(|h| {
+            table
+                .pipe_segments
+                .iter()
+                .find(|s| &s.handle == h && s.run_tag == sibling.tag)
+        }) else {
+            continue;
+        };
+        if segment.start.peer.is_some() {
+            continue;
+        }
+        let [x, y] = segment.start.point;
+        let pos = ((x - a.0) * dx + (y - a.1) * dy) / length2;
+        if pos > 1e-9 && pos < 1. - 1e-9 && (x - a.0 - pos * dx).hypot(y - a.1 - pos * dy) < 1e-7 {
+            cuts.push((pos, (x, y)));
+        }
+    }
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cuts.dedup_by(|x, y| (x.0 - y.0).abs() < 1e-9);
+    cuts.windows(2).map(|v| (v[0].1, v[1].1)).collect()
+}
+
 /// Extract unified `ExportDrawing` + `DualConvertBundle` directly from `PID_AUTHOR` + `TopologyTable`
 /// and write synchronized `_Data.xml` + `_Meta.xml` + `.pid` (`M5` / `L2-7` / `L6-2`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -2134,7 +2300,7 @@ pub fn save_author_document_to_dual(
         lettered: Vec<u64>,
     }
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
-    let topo = TopologyTable::load(doc);
+    let mut topo = TopologyTable::load(doc);
     // 写进 .pid 的位号文字，核对图面时要知道它们各自照的是原图哪处字
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
     let mut loose = LooseCensus::default();
@@ -2160,6 +2326,9 @@ pub fn save_author_document_to_dual(
         })
         .collect();
 
+    let editor = crate::pid::graph_data::load(doc, "PID_E01_SHEET").is_some();
+    let editor_table = editor.then_some(&topo);
+    let mut split_hosts = BTreeMap::new();
     for (h, blk_name, pt_opt, poly_segs) in handles_and_geom {
         let Some(auth) = PidAuthor::load(doc, h) else {
             continue;
@@ -2191,8 +2360,27 @@ pub fn save_author_document_to_dual(
                 let lbl = pmap
                     .get("_line_label")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                for (a, b) in poly_segs {
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let table = editor_table?;
+                        let seg = table.segment_by_handle(h)?;
+                        table
+                            .pipe_runs
+                            .iter()
+                            .find(|r| r.tag == seg.run_tag)
+                            .map(|r| r.line_tag.clone())
+                    });
+                let spans = poly_segs.into_iter().flat_map(|(a, b)| match editor_table {
+                    Some(table) => {
+                        let spans = editor_spans(table, h, a, b);
+                        if spans.len() > 1 {
+                            split_hosts.insert(handle_text(h), spans.clone());
+                        }
+                        spans
+                    }
+                    None => vec![(a, b)],
+                });
+                for (a, b) in spans {
                     let goid = alloc.alloc_graphic_oid(None);
                     run_inputs.push(PipeRunInput {
                         start: a,
@@ -2213,11 +2401,21 @@ pub fn save_author_document_to_dual(
         let Some(at) = stored_at.or(pt_opt) else {
             continue;
         };
+        let connector = editor_table
+            .and_then(|table| table.connector_by_handle(h))
+            .filter(|c| {
+                c.kind_of().is_some_and(|kind| {
+                    kind.role() == auth.topology && kind.type_code() == auth.type_code
+                })
+            });
         let explicit_cls = pmap
             .get("_sppid_class")
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let (sppid_cls, default_vid) = match explicit_cls {
+            _ if connector.is_some() => {
+                ("PIDBranchPoint".to_owned(), "PIDBranchPoint#01".to_owned())
+            }
             Some(c) => {
                 let vid = format!("{c}#01");
                 (c, vid)
@@ -2241,7 +2439,24 @@ pub fn save_author_document_to_dual(
                     .variants
                     .iter()
                     .find(|v| v.class == sppid_cls && v.variant_id == variant_id)
-                    .and_then(|v| v.symbol_paths.first().cloned())
+                    .and_then(|v| {
+                        if let Some(c) = connector {
+                            let signal =
+                                c.kind_of()?.host_role() == crate::pid::topology::ROLE_SIGNAL_LINE;
+                            v.symbol_paths
+                                .iter()
+                                .find(|p| {
+                                    p.starts_with(if signal {
+                                        "Instrumentation\\"
+                                    } else {
+                                        "Piping\\"
+                                    })
+                                })
+                                .cloned()
+                        } else {
+                            v.symbol_paths.first().cloned()
+                        }
+                    })
             })
             .unwrap_or_else(|| format!("Symbols\\{blk_name}.sym"));
 
@@ -2355,6 +2570,9 @@ pub fn save_author_document_to_dual(
     // Preserve the same junction tolerance as direct export. A widened radius
     // can collect both ends of a short branch into one apparent crossing.
     let snap_tol = opts.snap_tol_mm * upm;
+    if editor {
+        editor_export_topology(doc, &mut topo, &split_hosts);
+    }
     let mut bindings = ownership::export_bindings(
         doc,
         &topo,
@@ -2377,6 +2595,97 @@ pub fn save_author_document_to_dual(
         snap_tol,
         Some(&bindings),
     )?;
+    // Ensure lines in TopologyTable are also represented as PIDPipeline items
+    let mut existing_pipes: BTreeSet<String> = dwg
+        .items
+        .iter()
+        .filter(|i| i.class == "PIDPipeline")
+        .filter_map(|i| i.name.clone())
+        .collect();
+    for pl in &topo.pipe_lines {
+        // The editor's assigned line number can be shorter than an imported SPPID label.
+        // Only accept the persisted, authored line with its own existing run.
+        let name = parse_sppid_line_number(&pl.tag)
+            .map(|n| n.pipeline_name())
+            .or_else(|| {
+                if !editor {
+                    return None;
+                }
+                let h = crate::pid::topology::parse_handle(&pl.handle)?;
+                let meta = PidAuthor::load(doc, h)?;
+                (meta.topology == crate::pid::topology::ROLE_PIPE_LINE
+                    && !pl.tag.trim().is_empty()
+                    && meta.tag == pl.tag
+                    && topo
+                        .pipe_runs
+                        .iter()
+                        .any(|run| run.line_tag == pl.tag && pl.runs.contains(&run.tag)))
+                .then(|| pl.tag.clone())
+            });
+        if let Some(pname) = name {
+            if existing_pipes.insert(pname.clone()) {
+                let puid = pipeline_uid(&dwg.plant, &pname);
+                dwg.items.push(ExportItem {
+                    uid: puid,
+                    class: "PIDPipeline".to_string(),
+                    name: Some(pname),
+                    ..Default::default()
+                });
+                piping_stats.pipelines += 1;
+            }
+        }
+    }
+
+    let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
+
+    let mut authored_title = TitleBlockInfo::default();
+    // A short editor line number is an explicit owner, not a parsed SPPID label.
+    // Attach only connectors created from this sheet's authored segments.
+    if editor {
+        let line_uids: BTreeMap<_, _> = dwg
+            .items
+            .iter()
+            .filter(|item| item.class == "PIDPipeline")
+            .filter_map(|item| Some((item.name.clone()?, item.uid.clone())))
+            .collect();
+        let mut linked: BTreeSet<_> = dwg
+            .relations
+            .iter()
+            .filter(|r| r.def_uid == "PipingConnectors")
+            .map(|r| r.uid1.clone())
+            .collect();
+        let by_graphic: BTreeMap<_, _> = dwg
+            .items
+            .iter()
+            .filter(|item| item.class == "PIDPipingConnector")
+            .flat_map(|item| {
+                item.graphic_oids
+                    .iter()
+                    .map(move |oid| (*oid, item.uid.clone()))
+            })
+            .collect();
+        for span in &run_inputs {
+            let Some(connector) = span.graphic_oid.and_then(|oid| by_graphic.get(&oid)) else {
+                continue;
+            };
+            let Some(line) = span
+                .line_label
+                .as_ref()
+                .and_then(|name| line_uids.get(name))
+            else {
+                continue;
+            };
+            if linked.insert(connector.clone()) {
+                dwg.relations.push(crate::io::pid_publish::ExportRelation {
+                    def_uid: "PipingConnectors".into(),
+                    uid1: connector.clone(),
+                    uid2: line.clone(),
+                    order_value: None,
+                });
+            }
+        }
+    }
+    // Count final endpoint relations once, including the authored short-line bindings.
     let (dead_end_attribution, opc_labels) =
         super::export::published_endpoint_census(&dwg, &endpoints, &run_inputs, snap_tol)?;
     let offpage_connectors = dwg
@@ -2394,31 +2703,18 @@ pub fn save_author_document_to_dual(
         })
         .collect();
 
-    // Ensure lines in TopologyTable are also represented as PIDPipeline items
-    let mut existing_pipes: BTreeSet<String> = dwg
-        .items
-        .iter()
-        .filter(|i| i.class == "PIDPipeline")
-        .filter_map(|i| i.name.clone())
-        .collect();
-    for pl in &topo.pipe_lines {
-        if let Some(parsed) = parse_sppid_line_number(&pl.tag) {
-            let pname = parsed.pipeline_name();
-            if existing_pipes.insert(pname.clone()) {
-                let puid = pipeline_uid(&dwg.plant, &pname);
-                dwg.items.push(ExportItem {
-                    uid: puid,
-                    class: "PIDPipeline".to_string(),
-                    name: Some(pname),
-                    ..Default::default()
-                });
-                piping_stats.pipelines += 1;
-            }
+    for (key, value) in super::recognize::title_block_fields(doc) {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "drawing_number" => authored_title.drawing_number = Some(value.to_owned()),
+            "drawing_title" => authored_title.drawing_title = Some(value.to_owned()),
+            "revision" => authored_title.revision = Some(value.to_owned()),
+            _ => {}
         }
     }
-
-    let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
-
     let sym_total: usize = exported_by_class.values().sum();
     let mut report = ConvertSheetReport {
         receiver_review: reviewed
@@ -2430,7 +2726,7 @@ pub fn save_author_document_to_dual(
         drawing_name: doc_name.to_string(),
         doc_uid: doc_uid.clone(),
         plant: opts.plant.clone(),
-        title_block: TitleBlockInfo::default(),
+        title_block: authored_title,
         confidence_summary: ConfidenceSummary {
             high: sym_total,
             medium: 0,
@@ -2442,6 +2738,22 @@ pub fn save_author_document_to_dual(
         variant_resolution: VariantResolutionSummary::default(),
         piping_synthesis: piping_stats,
         pipe_network_census: PipeNetworkCensus {
+            labeled_runs: if editor {
+                topo.pipe_runs
+                    .iter()
+                    .filter(|r| !r.line_tag.trim().is_empty())
+                    .count()
+            } else {
+                0
+            },
+            unlabeled_runs: if editor {
+                topo.pipe_runs
+                    .iter()
+                    .filter(|r| r.line_tag.trim().is_empty())
+                    .count()
+            } else {
+                0
+            },
             dead_end_attribution,
             ..Default::default()
         },

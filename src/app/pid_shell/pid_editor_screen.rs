@@ -612,13 +612,20 @@ fn every_other_part_of_the_editor_that_can_be_pressed_does_what_it_says() {
         ["PidShell(SwitchWorkspace(Convert))"]
     );
 
-    // 打开 asks for a file (not run here); 新建 opens a blank drawing.
+    // Both new drawing entry points go through the same template confirmation.
     assert_eq!(
         told(&press(&app, at(&parts, "open").center())),
         ["OpenFile"]
     );
     let first = app.tabs[app.active_tab].id;
-    assert_eq!(click(&mut app, at(&parts, "new").center()), ["TabNew"]);
+    assert_eq!(
+        click(&mut app, at(&parts, "new").center()),
+        ["PidShell(Editor(OpenTemplateModal))"]
+    );
+    assert_eq!(app.tabs[app.active_tab].id, first);
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ConfirmCreateFromTemplate,
+    )));
     let second = app.tabs[app.active_tab].id;
     assert_ne!(second, first, "the new drawing is in front");
 
@@ -2094,8 +2101,11 @@ fn without_a_drawing_the_editor_says_so_and_offers_one() {
 
     assert_eq!(
         click(&mut app, at(&parts, "empty-new").center()),
-        ["TabNew"]
+        ["PidShell(Editor(OpenTemplateModal))"]
     );
+    let _ = app.update(AppMessage::PidShell(Message::Editor(
+        editor::Message::ConfirmCreateFromTemplate,
+    )));
     assert!(editor::has_drawing(&app), "a drawing is in front");
     assert!(!says(&app, "没有打开的图纸"));
 }
@@ -2126,6 +2136,7 @@ fn a_read_only_session_has_no_writing_tool() {
 }
 
 mod drawing_isolation;
+mod e01;
 
 #[test]
 #[ignore = "Requires a separately generated project catalogue"]

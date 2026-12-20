@@ -32,6 +32,7 @@ pub struct State {
     pub default_unit_code: String,
     pub default_pipe_spec: String,
     pub show_safe_margin: bool,
+    pub(super) applied_margin: bool,
     pub notice: Option<String>,
     pub(super) error: Option<String>,
     file: super::local_settings::LocalFile,
@@ -48,6 +49,7 @@ impl Default for State {
             default_unit_code: "U-100".to_owned(),
             default_pipe_spec: "A1A".to_owned(),
             show_safe_margin: true,
+            applied_margin: true,
             notice: None,
             error: None,
             file: Default::default(),
@@ -116,6 +118,7 @@ impl State {
         self.default_unit_code.clone_from(&frame.unit_code);
         self.default_pipe_spec.clone_from(&frame.main_pipe_spec);
         self.show_safe_margin = frame.show_safe_margin;
+        self.applied_margin = frame.show_safe_margin;
         editor.template_size = self.selected_size;
         editor.template_dwg_no.clone_from(&frame.drawing_number);
         editor.template_dwg_title.clone_from(&frame.drawing_title);
