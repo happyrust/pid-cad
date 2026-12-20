@@ -678,6 +678,9 @@ impl OpenCADStudio {
             )
         });
         let mut task = self.update_message(msg);
+        if !pointer_motion {
+            super::pid_shell::assets_studio::project::follow(self, false);
+        }
         // The transport may be waiting to hear which tags the session's
         // drawing carries, to say them with its `hello`: the message just
         // taken may have been the question, or what brought the drawing.

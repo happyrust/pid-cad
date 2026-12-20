@@ -888,6 +888,7 @@ fn native_palette_194_click_and_edit() {
     let raw = std::fs::read_to_string(path).unwrap();
     let lib = SymbolLibrary::load(&raw).unwrap();
     let data: Value = serde_json::from_str(&raw).unwrap();
+    let data = data.get("reviewed").unwrap_or(&data);
     assert_eq!(data["standard"], "ANSI_SI_REVIEWED");
     let cases = data["inline_mm"].as_array().unwrap();
     assert!(matches!(cases.len(), 1 | 5));
@@ -2136,3 +2137,48 @@ fn a_read_only_session_has_no_writing_tool() {
 
 mod drawing_isolation;
 mod e01;
+
+#[test]
+#[ignore = "Requires a separately generated project catalogue"]
+fn library_project_dialog_and_cross_project_isolation() {
+    use crate::app::pid_shell::assets_studio::project::Action;
+    use crate::app::pid_shell::assets_studio::Message as Studio;
+    let _guard = crate::headless_ui_lock();
+    let source = std::path::PathBuf::from(std::env::var_os("PID_TEST_CATALOGUE").unwrap());
+    let parent = std::env::temp_dir().join(format!("lib-ui-{}", std::process::id()));
+    let dir = parent.join("one");
+    let other = parent.join("two");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut app = launched(false);
+    let index = app.active_tab;
+    app.tabs[index].current_path = Some(dir.join("test.dwg"));
+    crate::app::pid_shell::assets_studio::project::follow(&mut app, false);
+    let send = |app: &mut crate::app::OpenCADStudio, action| {
+        let _ = crate::app::pid_shell::assets_studio::update(app, Studio::Library(action));
+    };
+    send(
+        &mut app,
+        Action::Chosen(Some(dir.clone()), Some(source.clone())),
+    );
+    send(&mut app, Action::Cancel);
+    send(&mut app, Action::Confirm);
+    assert!(!dir.join("pid-project.json").exists());
+    send(&mut app, Action::Chosen(Some(dir.clone()), Some(source)));
+    send(&mut app, Action::Confirm);
+    let lib = app.pid_symbols.catalogue().expect("selected library");
+    assert_eq!(lib.entries.len(), 728);
+    assert_eq!(app.collab.symbol_revision.as_ref(), Some(&lib.revision));
+    let _ = crate::app::pid_shell::assets_studio::view(&app);
+    send(&mut app, Action::Role(Some("connector".into())));
+    let _ = crate::app::pid_shell::assets_studio::view(&app);
+    send(&mut app, Action::Refresh);
+    assert_eq!(app.pid_symbols.block_names().len(), 5);
+    app.tabs[index].current_path = Some(other.join("other.dwg"));
+    crate::app::pid_shell::assets_studio::project::follow(&mut app, false);
+    assert!(app.pid_symbols.catalogue().is_none());
+    assert!(app.collab.symbol_revision.is_none());
+    app.tabs[index].current_path = Some(dir.join("test.dwg"));
+    crate::app::pid_shell::assets_studio::project::follow(&mut app, false);
+    assert!(app.pid_symbols.catalogue().is_some());
+}

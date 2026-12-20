@@ -76,6 +76,10 @@ impl State {
     }
 
     pub(in crate::app) fn install_custom(&mut self, lib: &mut SymbolLibrary) {
+        if lib.catalogue().is_some() || lib.unavailable.is_some() {
+            return;
+        }
+        self.custom_conflict = false;
         let mut candidate = lib.clone();
         for item in &self.custom.items {
             if candidate.symbol(&item.block()).is_some()
@@ -96,6 +100,9 @@ impl State {
 }
 
 pub(super) fn save(app: &mut OpenCADStudio) -> Result<String, String> {
+    if app.pid_symbols.catalogue().is_some() || app.pid_symbols.unavailable.is_some() {
+        return Err("项目库已锁定或不可用，请先切回可编辑的本地符号库".into());
+    }
     let st = &app.pid_shell.assets_studio;
     if st.custom_conflict {
         return Err("请先解决自定义库与标准库的冲突".into());

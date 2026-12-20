@@ -3,6 +3,8 @@
 
 mod custom;
 use crate::pid::symbols::SymbolDefinition;
+pub(crate) mod project;
+
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, stack, text, text_input, Space,
 };
@@ -180,6 +182,7 @@ pub struct State {
     custom: custom::Library,
     custom_conflict: bool,
     edit_block: Option<String>,
+    project: project::Project,
     pub query: String,
     pub selected_category: Option<String>,
     pub selected_symbol: Option<String>,
@@ -200,6 +203,7 @@ impl Default for State {
             custom: Default::default(),
             custom_conflict: false,
             edit_block: None,
+            project: project::Project::default(),
             query: String::new(),
             selected_category: None,
             selected_symbol: None,
@@ -216,6 +220,7 @@ impl Default for State {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Library(project::Action),
     QueryChanged(String),
     SelectCategory(Option<String>),
     SelectSymbol(String),
@@ -264,6 +269,7 @@ pub(crate) fn open_new_symbol_editor(app: &mut OpenCADStudio, preset_name: Optio
 
 pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
     match message {
+        Message::Library(action) => project::update(app, action),
         Message::QueryChanged(q) => {
             app.pid_shell.assets_studio.query = q;
             Task::none()
@@ -380,7 +386,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 "+ 新建自定义符号",
                 Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
                 ButtonTone::Secondary,
-                Some(send(Message::OpenNewSymbol)),
+                (app.pid_symbols.catalogue().is_none() && app.pid_symbols.unavailable.is_none())
+                    .then(|| send(Message::OpenNewSymbol)),
             ),
             action_button(
                 theme,
@@ -397,6 +404,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding([14, 24])
     .style(move |_| panel_style(theme));
 
+    if st.project.browsing && app.pid_symbols.catalogue().is_some() {
+        return column![header, project::toolbar(app), project::browse(app)]
+            .height(Fill)
+            .width(Fill)
+            .into();
+    }
     let q = st.query.trim().to_ascii_lowercase();
     let mut flat_items: Vec<(&SymbolCategory, &SymbolDefinition, String)> = Vec::new();
     for cat in categories {
@@ -746,6 +759,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         "PID_ASSETS:symbols".to_owned(),
         column![
             header,
+            project::toolbar(app),
             row![left_panel, right_body].width(Fill).height(Fill),
         ]
         .width(Fill)
