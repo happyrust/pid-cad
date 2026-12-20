@@ -433,3 +433,151 @@ fn mapping_project_rules_are_isolated_and_checked_before_reuse() {
     assert_eq!(status(&item, book.get(&item), &lib, &catalogue), "待复核");
     assert!(issue(&item, book.get(&item).unwrap(), &lib, &catalogue).is_some());
 }
+
+#[test]
+#[ignore = "requires an authorised reference pair and the generated project catalogue"]
+fn library_real_mapping() {
+    let root = std::path::PathBuf::from(std::env::var_os("AUTOPID_MAPPING_CASE").unwrap());
+    let path = std::path::PathBuf::from(std::env::var_os("PID_TEST_CATALOGUE").unwrap());
+    let lib = crate::pid::engineering::load(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let ts = targets(&lib);
+    let mut counts = vec![];
+    for route in ["dwg", "dxf"] {
+        let input = root.join(route).join(format!("sheet.{route}"));
+        let hash = crate::io::recovery::sha256_file(&input).unwrap();
+        let mut doc = crate::io::load_file(&input).unwrap();
+        let rows = scan(&doc, &input, &hash);
+        let mut book = Book::default();
+        let mut found = 0;
+        let mut instruments = 0;
+        let reviewed: std::collections::BTreeMap<u64, String> = serde_json::from_slice(
+            &std::fs::read(root.join(format!("{route}-choices.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reviewed.len(), 4);
+        let mut inventory = Vec::new();
+        for (idx, s) in rows.iter().enumerate() {
+            let candidates = recommend(s, &lib, &ts, "");
+            let matches: Vec<_> = candidates
+                .iter()
+                .filter(|c| c.target.block.starts_with("PID_REF_"))
+                .collect();
+            inventory.push(serde_json::json!({"handle":s.handle,"family":s.family,"name":s.name,
+                "tag":s.tag,"path":s.symbol,"variant":s.variant,"class":s.class,"ports":s.ports.len(),
+                "nominal":s.nominal,"candidates":matches.iter().map(|c|(&c.target.title,&c.conflict)).collect::<Vec<_>>()}));
+            if matches.len() != 1
+                || matches[0].conflict.is_some()
+                || !(matches[0].target.kind == "VALVE_BALL" || reviewed.contains_key(&s.handle))
+            {
+                continue;
+            }
+            let c = matches[0];
+            if let Some(previous) = reviewed.get(&s.handle) {
+                assert!(previous.ends_with("_transmitter"));
+                assert_eq!(c.target.kind, "INSTRUMENT");
+                let entry = lib.reference(&c.target.block).unwrap();
+                let suffix = if s.tag.starts_with("PT") {
+                    "PT-Pressure Transmitter.sym"
+                } else {
+                    assert!(s.tag.starts_with("TT"));
+                    "TT-Temperature Transmitter.sym"
+                };
+                assert!(entry.path.ends_with(suffix));
+                instruments += 1;
+            } else {
+                assert_eq!(s.family, "ball-valve");
+                assert!(s.tag.starts_with("BV"));
+            }
+            let preview = book
+                .preview(
+                    &rows,
+                    idx,
+                    Scope::One,
+                    Some(Choice::Bound(c.target.clone())),
+                    "核对来源".into(),
+                )
+                .unwrap();
+            book.apply(&rows, &preview).unwrap();
+            assert_eq!(issue(s, book.get(s).unwrap(), &lib, &ts), None);
+            found += 1;
+        }
+        std::fs::write(
+            root.join(format!("{route}-catalogue.json")),
+            serde_json::to_vec_pretty(&inventory).unwrap(),
+        )
+        .unwrap();
+        let changed = materialize(&mut doc, &input, &rows, &book, &lib).unwrap();
+        assert_eq!(changed.len(), found);
+        for h in changed {
+            let d = bound(&doc, h.value()).unwrap();
+            let Choice::Bound(t) = d.choice else {
+                panic!("missing target")
+            };
+            assert!(matches!(t.kind.as_str(), "VALVE_BALL" | "INSTRUMENT"));
+            let auth = crate::pid::persist::PidAuthor::load(&doc, h).unwrap();
+            let props: serde_json::Value = serde_json::from_str(&auth.props).unwrap();
+            assert_eq!(
+                props["_symbol_path"].as_str().unwrap().replace('\\', "/"),
+                lib.reference(&t.block).unwrap().path
+            );
+            assert!(lib.symbol(&t.block).is_none());
+        }
+        assert_eq!(instruments, 4);
+        println!(
+            "{route} sources={} ball_bindings={} transmitters={instruments}",
+            rows.len(),
+            found - instruments
+        );
+        let output = root
+            .join(route)
+            .join(format!("checked-{}", std::process::id()));
+        std::fs::create_dir_all(&output).unwrap();
+        let opts = crate::io::pid_convert::ConvertOptions {
+            seed_pid_path: Some(root.join("template.pid").to_string_lossy().into_owned()),
+            verify_plot_pdf: true,
+            ..Default::default()
+        };
+        let receipt = crate::io::pid_convert::export_checked_document(
+            &doc,
+            "sheet",
+            &output,
+            &opts,
+            true,
+            true,
+            true,
+            &mut crate::io::pid_convert::SheetChecks::default(),
+            None,
+        )
+        .unwrap();
+        assert!(receipt.strict_checked && receipt.pid_written && receipt.plot_checked);
+        assert_eq!(receipt.files.len(), 5);
+        let _doc = crate::io::pid::load_pid(&output.join("sheet.pid")).unwrap();
+        let data = std::fs::read_to_string(output.join("sheet_Data.xml")).unwrap();
+        for s in rows.iter().filter(|s| book.get(s).is_some()) {
+            assert!(
+                !s.tag.is_empty() && data.contains(&s.tag),
+                "mapped object absent from export"
+            );
+        }
+        assert_eq!(hash, crate::io::recovery::sha256_file(&input).unwrap());
+        counts.push(found);
+    }
+    assert_eq!(counts, vec![12, 12]);
+}
+
+#[test]
+fn project_library_transmitter_selection_is_scoped_to_instrument_bubbles() {
+    let mut s = instance("a.dwg", 1);
+    s.symbol = "PG-Pressure Gauge.sym".into();
+    s.class = "PIDInstrument".into();
+    s.family = "bubble".into();
+    s.tag = "PT-200".into();
+    assert!(reference_path(&s).ends_with("PT-Pressure Transmitter.sym"));
+    s.tag = "TT-3".into();
+    assert!(reference_path(&s).ends_with("TT-Temperature Transmitter.sym"));
+    s.tag = "PI-4".into();
+    assert_eq!(reference_path(&s), s.symbol);
+    s.tag = "PT-200".into();
+    s.family = "valve".into();
+    assert_eq!(reference_path(&s), s.symbol);
+}

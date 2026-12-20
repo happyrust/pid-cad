@@ -8,15 +8,18 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use super::{
+    properties,
+    style::{action_button, ButtonTone},
+    Message,
+};
+use crate::app::{Message as AppMessage, OpenCADStudio};
+use crate::pid::project_index as model;
+use crate::pid::type_lib::TypeLib;
+use crate::pid::{drc, graph_data, master_data};
 use document::Document;
 use iced::widget::{row, text};
 use iced::{alignment, Element};
-use crate::app::{Message as AppMessage, OpenCADStudio};
-use crate::pid::{drc, graph_data, master_data};
-use crate::pid::project_index as model;
-use crate::pid::symbols::SymbolLibrary;
-use crate::pid::type_lib::TypeLib;
-use super::{Message, properties, style::{action_button, ButtonTone}};
 
 const MAX_DRAWINGS: usize = 256;
 const MAX_PROJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -67,7 +70,11 @@ impl Snapshot {
 
     pub fn report(&self, app: &OpenCADStudio, trigger: drc::Trigger) -> drc::CheckReport {
         let rules = app.pid_shell.tag_rules.effective_ruleset();
-        let types = TypeLib::embedded();
+        let types = app
+            .pid_symbols
+            .catalogue()
+            .map(|c| c.types.clone())
+            .unwrap_or_else(TypeLib::embedded);
         let scope = drc::Scope {
             kind: if self.scope == Scope::Current {
                 drc::ScopeKind::Drawing
@@ -237,6 +244,11 @@ impl Watch {
 
 fn stamp(app: &OpenCADStudio, watch: &[PathBuf]) -> u64 {
     let mut h = DefaultHasher::new();
+    app.pid_symbols
+        .catalogue()
+        .map(|c| &c.revision)
+        .hash(&mut h);
+    app.pid_symbols.unavailable.hash(&mut h);
     let scope = app.pid_shell.project_index.scope;
     scope.hash(&mut h);
     app.tabs.get(app.active_tab).map(|t| t.id).hash(&mut h);
@@ -423,7 +435,15 @@ fn assemble(app: &OpenCADStudio, watch: &mut Watch) -> Result<Snapshot, String> 
             }
         }
     }
-    let library = SymbolLibrary::load_from_env();
+    let library = app.pid_symbols.clone();
+    let mut verified = BTreeSet::new();
+    for member in &members {
+        if let Some(dir) = member.file.as_deref().and_then(Path::parent) {
+            if verified.insert(dir) {
+                crate::pid::engineering::verify(dir, &library)?;
+            }
+        }
+    }
     let tolerance = app
         .pid_shell
         .tag_rules

@@ -1029,7 +1029,7 @@ fn project_file_text(file: Map<String, Value>, data: &MasterData) -> String {
 }
 
 /// 先写到 `path` 旁边的临时文件再改名盖过去：失败时原文件不变，临时文件删掉。
-fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
