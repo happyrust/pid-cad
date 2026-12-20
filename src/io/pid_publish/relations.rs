@@ -383,6 +383,52 @@ pub(crate) fn synthesize_bound_network(
         .map(|(i, r)| resolve(i, 1, r.end))
         .collect();
 
+    // A single off-page symbol can accept distinct arms, but cannot be both
+    // terminals of a pipe. Compare actual port coordinates, never the label box.
+    for (i, run) in runs.iter().enumerate() {
+        let (Some(SnappedTarget::BranchSymbol(a)), Some(SnappedTarget::BranchSymbol(b))) =
+            (&end1_targets[i], &end2_targets[i])
+        else {
+            continue;
+        };
+        if a != b {
+            continue;
+        }
+        let fixed = |side: usize| {
+            bindings.is_some_and(|rows| matches!(rows[i][side], EndBinding::Connected { .. }))
+        };
+        let nearest = |pt: (f64, f64)| {
+            endpoints
+                .iter()
+                .filter(|ep| ep.symbol_uid == *a)
+                .flat_map(|ep| &ep.ports)
+                .map(|p| (p.0 - pt.0).hypot(p.1 - pt.1))
+                .filter(|d| d.is_finite())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let keep = match (fixed(0), fixed(1)) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            (true, true) => None,
+            (false, false) => {
+                let (left, right) = (nearest(run.start), nearest(run.end));
+                if left + 1e-8 < right {
+                    Some(0)
+                } else if right + 1e-8 < left {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+        };
+        if keep != Some(0) {
+            end1_targets[i] = None;
+        }
+        if keep != Some(1) {
+            end2_targets[i] = None;
+        }
+    }
+
     // Do not publish a second reference to an already claimed logical port.
     let mut claims = BTreeMap::new();
     for target in end1_targets.iter().chain(&end2_targets).flatten() {
@@ -557,8 +603,14 @@ pub(crate) fn synthesize_bound_network(
                 if let Some(existing) = created_ports.get(&(*symbol_idx, *port_idx)) {
                     return Ok(existing.clone());
                 }
-                let pnum = if bindings.is_some() && endpoints[*symbol_idx].ports.is_empty() {
-                    // Persisted port names have stable ordinals even on reversed segments.
+                let ep = &endpoints[*symbol_idx];
+                let pnum = if (bindings.is_some() && ep.ports.is_empty())
+                    || (ep.ports.len() == 2
+                        && matches!(
+                            ep.sppid_class.as_str(),
+                            "PIDPipingComponent" | "PIDInlineInstrument"
+                        )) {
+                    // A single linked face keeps its original ordinal as well.
                     (*port_idx + 1) as u32
                 } else {
                     let slot = next_port_num.entry(*symbol_idx).or_insert(1);
@@ -719,6 +771,85 @@ mod tests {
             trial(&[a], &[run((-0.2, 0.), (0.2, 0.))]).endpoint_connections,
             0
         );
+    }
+
+    #[test]
+    fn branch_symbol_does_not_absorb_both_ends_of_one_short_pipe() {
+        let branch = SymbolEndpointRef {
+            symbol_uid: "B".into(),
+            sppid_class: "PIDBranchPoint".into(),
+            ports: vec![(0., 0.)],
+            bbox: (0., 0., 0., 0.),
+        };
+        for (a, b, side) in [
+            ((0., 0.), (1.51, 0.), "PipingEnd1Conn"),
+            ((1.51, 0.), (0., 0.), "PipingEnd2Conn"),
+        ] {
+            let mut alloc = UidAllocator::new("P01", "SHORT");
+            let mut drawing =
+                ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "SHORT");
+            let stats = synthesize_piping_network(
+                &mut drawing,
+                &mut alloc,
+                std::slice::from_ref(&branch),
+                &[run(a, b)],
+                1.8,
+            )
+            .unwrap();
+            let target: Vec<_> = drawing.relations.iter().filter(|r| r.uid1 == "B").collect();
+            assert_eq!(stats.endpoint_connections, 1);
+            assert_eq!(target.len(), 1);
+            assert_eq!(target[0].def_uid, side);
+        }
+    }
+
+    #[test]
+    fn ambiguous_branch_ends_do_not_depend_on_order_or_block_other_arms() {
+        let branch = candidate("PIDBranchPoint", "B", 0., 0.);
+        let pipes = [
+            run((-0.5, 0.), (0.5, 0.)),
+            run((0., 0.), (0., 10.)),
+            run((-7., 0.), (0., 0.)),
+        ];
+        assert_eq!(trial(&[branch], &pipes).endpoint_connections, 2);
+    }
+
+    #[test]
+    fn stored_branch_outranks_parallel_geometric_claims() {
+        let branch = candidate("PIDBranchPoint", "B", 0., 0.);
+        let mut alloc = UidAllocator::new("P01", "OPC");
+        let mut drawing = ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "OPC");
+        let stored = EndBinding::Connected { symbol: 0, port: 0 };
+        let stats = synthesize_bound_network(
+            &mut drawing,
+            &mut alloc,
+            &[branch],
+            &[run((0., 0.), (1., 0.)), run((0., 1.), (0., 0.))],
+            1.8,
+            Some(&[[EndBinding::Infer, stored], [stored, stored]]),
+        )
+        .unwrap();
+        assert_eq!(stats.endpoint_connections, 1);
+        assert!(drawing
+            .relations
+            .iter()
+            .any(|r| r.def_uid == "PipingEnd2Conn" && r.uid1 == "B"));
+    }
+
+    #[test]
+    fn ordered_faces_not_encounter_order_determine_port_names() {
+        let mut valve = candidate("PIDPipingComponent", &"C".repeat(32), 0., 0.);
+        valve.ports = vec![(-2., 0.), (2., 0.)];
+        let mut alloc = UidAllocator::new("P01", "ORDER");
+        let mut drawing = ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "doc"), "ORDER");
+        let pipe = run((20., 0.), (2., 0.));
+        synthesize_piping_network(&mut drawing, &mut alloc, &[valve], &[pipe], 1.).unwrap();
+        let port = drawing
+            .items
+            .iter()
+            .find(|item| item.class == "PIDPipingPort")
+            .unwrap();
+        assert_eq!(port.name.as_deref(), Some("2"));
     }
 
     #[test]

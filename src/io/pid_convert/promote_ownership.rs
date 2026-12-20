@@ -5,7 +5,7 @@ use crate::pid::topology::{ROLE_PIPE_LINE, ROLE_PIPE_RUN, TYPE_PIPE_LINE, TYPE_P
 /// A recognised exploded two-way valve has two drawn end faces. Its
 /// bounding-box centre and transverse sides are not additional ports.
 #[derive(Clone, Copy)]
-pub(super) struct Faces {
+pub(in crate::io::pid_convert) struct Faces {
     pub points: [Pt; 2],
     vertical: bool,
     half_width: f64,
@@ -16,6 +16,23 @@ impl Faces {
         doc: &Document,
         members: impl Iterator<Item = Handle>,
         bbox: (f64, f64, f64, f64),
+    ) -> Option<Self> {
+        Self::read_faces(doc, members, bbox, false)
+    }
+
+    pub(in crate::io::pid_convert) fn control_valve(
+        doc: &Document,
+        members: impl Iterator<Item = Handle>,
+        bbox: (f64, f64, f64, f64),
+    ) -> Option<Self> {
+        Self::read_faces(doc, members, bbox, true)
+    }
+
+    fn read_faces(
+        doc: &Document,
+        members: impl Iterator<Item = Handle>,
+        bbox: (f64, f64, f64, f64),
+        control: bool,
     ) -> Option<Self> {
         let (x0, y0, x1, y1) = bbox;
         let vertical = y1 - y0 > x1 - x0;
@@ -28,6 +45,9 @@ impl Faces {
         }
         let mut ends = [None; 2];
         let mut tapers = [false; 2];
+        // An in-line control valve can have two slightly offset end caps.
+        // Use the actual face centres and require the outer taper at each cap.
+        let cap_tol = if control { width * 0.04 } else { 0.0 };
         // Coordinates in the author record round to four decimal places.
         let eps = (width * 0.015).max(0.0001);
         for h in members {
@@ -42,8 +62,8 @@ impl Faces {
                     let on_face = |u: f64| (u - face).abs() <= eps;
                     if on_face(u)
                         && on_face(w)
-                        && (v.min(z) - bottom).abs() <= eps
-                        && (v.max(z) - top).abs() <= eps
+                        && (v.min(z) - bottom).abs() <= eps.max(cap_tol)
+                        && (v.max(z) - top).abs() <= eps.max(cap_tol)
                         && ends[k]
                             .replace(project(((u + w) * 0.5, (v + z) * 0.5)))
                             .is_some()
@@ -52,7 +72,8 @@ impl Faces {
                     }
                     let taper = |u: f64, v: f64, w: f64, z: f64| {
                         on_face(u)
-                            && ((v - bottom).abs() <= eps || (v - top).abs() <= eps)
+                            && ((v - bottom).abs() <= eps.max(cap_tol)
+                                || (v - top).abs() <= eps.max(cap_tol))
                             && (w - face).abs() > width * 0.25
                             && (v - z).abs() > width * 0.15
                     };
@@ -70,7 +91,13 @@ impl Faces {
         })
     }
 
-    pub(super) fn meets(&self, port: usize, pt: Pt, far: Pt, tolerance: f64) -> bool {
+    pub(in crate::io::pid_convert) fn meets(
+        &self,
+        port: usize,
+        pt: Pt,
+        far: Pt,
+        tolerance: f64,
+    ) -> bool {
         let Some(&(x, y)) = self.points.get(port) else {
             return false;
         };
@@ -90,11 +117,27 @@ impl Faces {
     }
 }
 
+pub(super) fn is_control_valve(
+    class: &str,
+    props: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    class == "PIDInlineInstrument"
+        && props
+            .get("_symbol_path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|path| {
+                path.replace('\\', "/")
+                    .to_ascii_lowercase()
+                    .contains("/control valves/")
+            })
+}
+
 pub(super) struct PromotedSym {
     pub faces: Option<Faces>,
     pub handle: Handle,
     pub sppid_class: String,
     pub source_block: String,
+    pub nominal_diameter: Option<String>,
     pub tag: Option<String>,
     pub to_from_text: Option<String>,
     pub ports: Vec<(f64, f64)>,
@@ -146,6 +189,21 @@ pub(super) fn resolve(
     report: &mut PromoteReport,
 ) -> Result<TopologyTable, String> {
     let upm = rec.units_per_mm.max(1e-6);
+    // Recognition can map multiple drafting layers to a common process pipe layer.
+    // Use that same classification as direct conversion, with no ambiguous override.
+    let mut pipe_layers: BTreeMap<u64, Option<&str>> = BTreeMap::new();
+    for part in &rec.pipe_segments {
+        if let Some(h) = part.entity_handle {
+            pipe_layers
+                .entry(h)
+                .and_modify(|old| {
+                    if *old != Some(part.layer.as_str()) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(part.layer.as_str()));
+        }
+    }
     let old = TopologyTable::load(doc);
     let mut topo = TopologyTable::default();
     let ports: Vec<_> = symbols.iter().flat_map(port_candidates).collect();
@@ -206,16 +264,21 @@ pub(super) fn resolve(
             continue;
         }
         let sole = names.first().copied().map(str::to_owned);
-        if ends.len() == 2
-            && symbols.iter().any(|s| {
-                s.handle == h
-                    && matches!(
-                        s.sppid_class.as_str(),
-                        "PIDPipingComponent" | "PIDInlineInstrument"
-                    )
-            })
-        {
-            if let Some(tag) = sole {
+        if let ([(first, _, _), (second, _, _)], Some(tag)) = (ends.as_slice(), sole) {
+            let layer = |i: usize| pipe_layers.get(&raw[i].0.value()).copied().flatten();
+            let same_layer = layer(*first)
+                .zip(layer(*second))
+                .is_some_and(|(a, b)| a == b);
+            let matching_valve = symbols.iter().find(|s| s.handle == h).is_some_and(|s| {
+                s.sppid_class == "PIDPipingComponent"
+                    && s.faces.is_some()
+                    && s.nominal_diameter.as_ref().is_some_and(|size| {
+                        parse_sppid_line_number(&tag).is_some_and(|line| {
+                            super::super::export::nominally_equal(size, &line.nominal_diameter_attr)
+                        })
+                    })
+            });
+            if same_layer && matching_valve {
                 for &(i, _, _) in ends {
                     if labels[i].is_empty()
                         && !rec
@@ -229,10 +292,16 @@ pub(super) fn resolve(
             }
         }
         for &(index, side, port) in ends {
+            // A verified physical contact can survive without a pipe number.
+            // Do not manufacture a run, assign an OPC or relax competing claims.
             if !labels[index].is_empty()
-                || symbols
-                    .iter()
-                    .any(|sym| sym.handle == h && sym.sppid_class == "PIDNozzle")
+                || symbols.iter().any(|sym| {
+                    sym.handle == h
+                        && matches!(
+                            sym.sppid_class.as_str(),
+                            "PIDNozzle" | "PIDPipingComponent" | "PIDInlineInstrument"
+                        )
+                })
             {
                 links[index][side] = Some((h, port));
             }
@@ -657,10 +726,15 @@ pub(super) fn export_bindings(
                 continue;
             };
             let port = if let Some(fit) = fittings.get(peer) {
-                if fit.run_tag.is_empty()
+                let same_owner = match owner {
+                    Some(r) => auth.owner == r.handle && r.segments.contains(&handle),
+                    None => {
+                        fit.run_tag.is_empty() && auth.owner.is_empty() && run.line_label.is_none()
+                    }
+                };
+                if !same_owner
                     || fit.run_tag != seg.run_tag
                     || fit.ports.get(name).and_then(Option::as_ref) != Some(&handle)
-                    || owner.is_none_or(|r| auth.owner != r.handle || !r.segments.contains(&handle))
                 {
                     continue;
                 }
@@ -680,7 +754,8 @@ pub(super) fn export_bindings(
                     }
                 } else {
                     let props = parse_props_map(&auth.props);
-                    if props.get("_valve_model").and_then(|v| v.as_str()).is_none() {
+                    let control = is_control_valve(&endpoints[symbol].sppid_class, &props);
+                    if !control && props.get("_valve_model").and_then(|v| v.as_str()).is_none() {
                         continue;
                     }
                     let Some(bbox) = props
@@ -693,7 +768,7 @@ pub(super) fn export_bindings(
                     let Some(ids) = props.get("_member_handles").and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    let Some(faces) = Faces::from_members(
+                    let Some(faces) = Faces::read_faces(
                         doc,
                         ids.split(',')
                             .map(parse_handle)
@@ -701,6 +776,7 @@ pub(super) fn export_bindings(
                             .unwrap_or_default()
                             .into_iter(),
                         bbox,
+                        control,
                     ) else {
                         continue;
                     };
@@ -757,4 +833,78 @@ pub(super) fn export_bindings(
         }
     }
     bindings
+}
+
+/// Coalesce collinear pieces of one source stroke only when their shared
+/// degree-two vertex is open on both sides. Keep every real split and port.
+pub(super) fn rejoin_straight_runs(
+    runs: &mut Vec<PipeRunInput>,
+    sources: &mut Vec<Vec<Option<u64>>>,
+    bindings: &mut Vec<[crate::io::pid_publish::relations::EndBinding; 2]>,
+) {
+    use crate::io::pid_publish::relations::EndBinding;
+    type PointKey = (u64, u64);
+    let point = |p: Pt| -> PointKey {
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        (bits(p.0), bits(p.1))
+    };
+    let mut incident = BTreeMap::<PointKey, Vec<(usize, usize)>>::new();
+    for (index, run) in runs.iter().enumerate() {
+        for (side, p) in [run.start, run.end].into_iter().enumerate() {
+            incident.entry(point(p)).or_default().push((index, side));
+        }
+    }
+    let mut removed = BTreeSet::new();
+    for uses in incident.values() {
+        let &[(a, sa), (b, sb)] = uses.as_slice() else {
+            continue;
+        };
+        if a == b
+            || removed.contains(&a)
+            || removed.contains(&b)
+            || sources[a] != sources[b]
+            || !matches!(sources[a].as_slice(), [Some(_)])
+            || runs[a].line_label.is_none()
+            || runs[a].line_label != runs[b].line_label
+            || !matches!(bindings[a][sa], EndBinding::Open)
+            || !matches!(bindings[b][sb], EndBinding::Open)
+        {
+            continue;
+        }
+        let (
+            EndBinding::Connected { symbol: left, .. },
+            EndBinding::Connected { symbol: right, .. },
+        ) = (bindings[a][1 - sa], bindings[b][1 - sb])
+        else {
+            continue;
+        };
+        if left == right {
+            continue;
+        }
+        let ends = |i: usize| [runs[i].start, runs[i].end];
+        let (p, joint, q) = (ends(a)[1 - sa], ends(a)[sa], ends(b)[1 - sb]);
+        let (u, v) = (
+            (joint.0 - p.0, joint.1 - p.1),
+            (q.0 - joint.0, q.1 - joint.1),
+        );
+        let len = (q.0 - p.0).hypot(q.1 - p.1);
+        if !len.is_finite()
+            || u.0 * v.0 + u.1 * v.1 <= 0.0
+            || (u.0 * v.1 - u.1 * v.0).abs() > 1e-6 * len
+        {
+            continue;
+        }
+        if sa == 0 {
+            runs[a].start = q;
+        } else {
+            runs[a].end = q;
+        }
+        bindings[a][sa] = bindings[b][1 - sb];
+        removed.insert(b);
+    }
+    for index in removed.into_iter().rev() {
+        runs.remove(index);
+        sources.remove(index);
+        bindings.remove(index);
+    }
 }

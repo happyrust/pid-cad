@@ -291,6 +291,124 @@ fn owner_markers_survive_renumber_without_reappearing_as_symbols() {
 }
 
 #[test]
+fn collinear_source_rejoins_only_reciprocal_outer_ports() {
+    use crate::io::pid_publish::relations::EndBinding::{Connected, Open};
+    let run = |start, end| PipeRunInput {
+        start,
+        end,
+        line_label: Some(LINE_B.into()),
+        graphic_oid: None,
+    };
+    let port = |symbol| Connected { symbol, port: 0 };
+    for flip in [false, true] {
+        let mut first = run((-5., 0.), (0., 0.));
+        if flip {
+            std::mem::swap(&mut first.start, &mut first.end);
+        }
+        for mode in 0..6 {
+            let mut rows = vec![first.clone(), run((0., 0.), (13., 0.))];
+            let mut ids = vec![vec![Some(42)]; 2];
+            let mut links = vec![
+                if flip {
+                    [Open, port(0)]
+                } else {
+                    [port(0), Open]
+                },
+                [Open, port(1)],
+            ];
+            match mode {
+                1 => ids[1] = vec![Some(99)],
+                2 => rows[1].line_label = Some(LINE_A.into()),
+                3 => rows[1].end.1 = 0.02,
+                4 => links[1][0] = port(3),
+                5 => {
+                    rows.push(run((0., 0.), (0., 7.)));
+                    ids.push(vec![Some(43)]);
+                    links.push([Open, Open]);
+                }
+                _ => (),
+            }
+            ownership::rejoin_straight_runs(&mut rows, &mut ids, &mut links);
+            assert_eq!(
+                rows.len(),
+                if mode == 0 {
+                    1
+                } else if mode == 5 {
+                    3
+                } else {
+                    2
+                }
+            );
+            assert_eq!(links.len(), rows.len());
+            assert_eq!(ids.len(), rows.len());
+            if mode == 0 {
+                assert_eq!((rows[0].end.0 - rows[0].start.0).abs(), 18.);
+                assert!(links[0].iter().all(|t| matches!(t, Connected { .. })));
+            }
+        }
+    }
+}
+
+#[test]
+fn control_valve_uses_its_real_offset_caps_without_inventing_side_ports() {
+    let mut doc = Document::new();
+    let pieces = [
+        ((0., -1.17), (0., 1.33)),
+        ((10., -1.25), (10., 1.25)),
+        ((0., 1.33), (2.5, 0.)),
+        ((0., -1.17), (2.5, 0.)),
+        ((10., 1.25), (7.5, 0.)),
+        ((10., -1.25), (7.5, 0.)),
+    ]
+    .map(|(a, b)| {
+        doc.add_entity(EntityType::Line(Line::from_points(
+            Vector3::new(a.0, a.1, 0.),
+            Vector3::new(b.0, b.1, 0.),
+        )))
+        .unwrap()
+    });
+    let bounds = (0., -1.25, 10., 1.33);
+    let caps = ownership::Faces::control_valve(&doc, pieces.into_iter(), bounds).unwrap();
+    assert!(caps.meets(0, (0., 0.), (-12., 0.), 1.8));
+    assert!(caps.meets(1, (10., 0.), (15., 0.), 1.8));
+    assert!(!caps.meets(0, (0., 0.), (0., 2.), 1.8));
+    assert!(ownership::Faces::from_members(&doc, pieces.into_iter(), bounds).is_none());
+    assert!(ownership::Faces::control_valve(&doc, pieces.into_iter().take(4), bounds).is_none());
+    assert!(
+        ownership::Faces::control_valve(&doc, pieces.into_iter().chain([pieces[1]]), bounds)
+            .is_none()
+    );
+}
+
+#[test]
+fn missing_number_does_not_erase_a_unique_physical_link() {
+    let (mut doc, valve, _) = two_lines(false);
+    let labels: Vec<_> = doc
+        .model_space_entities()
+        .filter_map(|e| match e {
+            EntityType::Text(t) if t.value == LINE_B => Some(t.common.handle),
+            _ => None,
+        })
+        .collect();
+    for h in labels {
+        if let Some(EntityType::Text(t)) = doc.get_entity_mut(h) {
+            t.value = "unlabelled".into();
+        }
+    }
+    promote_sheet_to_author(&mut doc, &ConvertOptions::default()).unwrap();
+    let topo = TopologyTable::load(&doc);
+    let fit = topo
+        .fittings
+        .iter()
+        .find(|item| item.handle == handle_text(valve))
+        .unwrap();
+    assert!(fit.run_tag.is_empty());
+    assert_eq!(fit.ports.values().flatten().count(), 2);
+    let dual = save_author_document_to_dual(&doc, "OPEN", &ConvertOptions::default()).unwrap();
+    assert_eq!(dual.report.piping_synthesis.piping_ports, 2);
+}
+
+#[test]
 fn two_lines_cannot_claim_opposite_ports_of_an_ordinary_valve() {
     let (mut doc, valve, _) = two_lines(false);
     let label = doc

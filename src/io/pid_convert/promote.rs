@@ -532,7 +532,7 @@ fn refresh_duplicate_tag_statuses(doc: &mut Document) -> usize {
 }
 
 #[path = "promote_ownership.rs"]
-mod ownership;
+pub(super) mod ownership;
 
 /// Idempotently promote DWG/DXF recognition results on `doc` into `PID_AUTHOR` + `TopologyTable` (`M1..M3`).
 pub fn promote_sheet_to_author(
@@ -623,23 +623,34 @@ pub fn promote_sheet_to_author(
             // A manual binding still participates in topology reconstruction.
             if let Some(author) = existing.as_ref() {
                 let props = parse_props_map(&author.props);
+                let class = props
+                    .get("_sppid_class")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or(&sym.sppid_class);
+                let faces = if ownership::is_control_valve(class, &props) {
+                    ownership::Faces::control_valve(
+                        doc,
+                        sym.member_handles.iter().copied().map(Handle::new),
+                        sym.bbox,
+                    )
+                } else {
+                    faces
+                };
                 promoted_syms.push(PromotedSym {
                     handle,
-                    sppid_class: props
-                        .get("_sppid_class")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or(&sym.sppid_class)
-                        .to_owned(),
+                    nominal_diameter: props
+                        .get("公称直径")
+                        .or_else(|| props.get("_nominal_diameter"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    sppid_class: class.to_owned(),
                     source_block: sym.source_block.clone(),
                     tag: (!author.tag.is_empty()).then(|| author.tag.clone()),
                     to_from_text: sym.to_from_text.clone(),
                     faces,
                     ports: if let Some(faces) = faces {
                         faces.points.to_vec()
-                    } else if matches!(
-                        sym.sppid_class.as_str(),
-                        "PIDPipingComponent" | "PIDInlineInstrument"
-                    ) {
+                    } else if matches!(class, "PIDPipingComponent" | "PIDInlineInstrument") {
                         match doc.get_entity(handle) {
                             Some(EntityType::Insert(insert)) => {
                                 crate::pid::symbols::placed_ports(doc, insert)
@@ -721,8 +732,7 @@ pub fn promote_sheet_to_author(
             );
         }
         if !sym.tag_handles.is_empty() {
-            pmap.entry("_source_tag".to_string())
-                .or_insert_with(|| serde_json::json!(sym.tag.as_deref().unwrap_or_default()));
+            remember_source_tag(&mut pmap, sym.tag.as_deref().unwrap_or_default());
             let joined = sym
                 .tag_handles
                 .iter()
@@ -762,6 +772,15 @@ pub fn promote_sheet_to_author(
             pmap.entry("公称直径".to_string())
                 .or_insert_with(|| serde_json::Value::String(nd.clone()));
         }
+        let faces = if ownership::is_control_valve(&sym.sppid_class, &pmap) {
+            ownership::Faces::control_valve(
+                doc,
+                sym.member_handles.iter().copied().map(Handle::new),
+                sym.bbox,
+            )
+        } else {
+            faces
+        };
         pmap.remove("_valve_model");
         if let Some(name) = model {
             pmap.insert("_valve_model".into(), serde_json::json!(name));
@@ -807,6 +826,7 @@ pub fn promote_sheet_to_author(
 
         promoted_syms.push(PromotedSym {
             handle,
+            nominal_diameter: sym.nominal_diameter.clone(),
             sppid_class: sym.sppid_class.clone(),
             source_block: sym.source_block.clone(),
             tag: if author.tag.is_empty() {
@@ -2119,7 +2139,6 @@ pub fn save_author_document_to_dual(
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
     let mut loose = LooseCensus::default();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
-    let mut seg_draws = Vec::new();
     // 每一段管线记在原图哪个实体名下，和 `seg_draws` 一一对应（一段就是一条只有一段的管线）
     let mut seg_entities: Vec<Vec<Option<u64>>> = Vec::new();
 
@@ -2165,7 +2184,6 @@ pub fn save_author_document_to_dual(
                             line_label: lbl_opt,
                             graphic_oid: Some(goid),
                         });
-                        seg_draws.push((goid, (ax, ay), (bx, by)));
                         seg_entities.push(vec![Some(h.value())]);
                     }
                 }
@@ -2182,7 +2200,6 @@ pub fn save_author_document_to_dual(
                         line_label: lbl.clone(),
                         graphic_oid: Some(goid),
                     });
-                    seg_draws.push((goid, a, b));
                     seg_entities.push(vec![Some(h.value())]);
                 }
             }
@@ -2338,7 +2355,7 @@ pub fn save_author_document_to_dual(
     // Preserve the same junction tolerance as direct export. A widened radius
     // can collect both ends of a short branch into one apparent crossing.
     let snap_tol = opts.snap_tol_mm * upm;
-    let bindings = ownership::export_bindings(
+    let mut bindings = ownership::export_bindings(
         doc,
         &topo,
         &mut run_inputs,
@@ -2347,6 +2364,11 @@ pub fn save_author_document_to_dual(
         &mut endpoints,
         snap_tol,
     );
+    ownership::rejoin_straight_runs(&mut run_inputs, &mut seg_entities, &mut bindings);
+    let seg_draws: Vec<_> = run_inputs
+        .iter()
+        .filter_map(|r| r.graphic_oid.map(|o| (o, r.start, r.end)))
+        .collect();
     let mut piping_stats = crate::io::pid_publish::relations::synthesize_bound_network(
         &mut dwg,
         &mut alloc,
@@ -3056,6 +3078,14 @@ mod tests {
         };
         let dual = save_author_document_to_dual(&doc, "AUTHOR-SAVE-01", &opts)
             .expect("save author doc to dual");
+        // Export must not change the open drawing.
+        assert_eq!(
+            crate::pid::propagate::gate_save(&doc).unwrap_err().code(),
+            "TAG_TEXT_UNRESOLVED"
+        );
+        assert_eq!(sync_paired_canvas_tag_texts(&mut doc).len(), 1);
+        assert!(sync_paired_canvas_tag_texts(&mut doc).is_empty());
+        crate::pid::propagate::gate_save(&doc).unwrap();
 
         let data_str = String::from_utf8_lossy(&dual.publish.data_xml);
         assert!(data_str.contains("P-0201Z-EDITED"));
