@@ -140,6 +140,8 @@ pub enum TagError {
         /// 重复的类型编码。
         type_code: String,
     },
+    /// 位号已经修改，但不能安全更新对应的图面文字。
+    UnresolvedText { handle: Handle },
     /// 该类型没有生效的位号规则。
     NoRule {
         /// 类型编码。
@@ -164,6 +166,7 @@ impl TagError {
             Self::TemplateFieldMissing { .. } => "TAG_TEMPLATE_FIELD_MISSING",
             Self::Duplicated { .. } => "TAG_DUPLICATED",
             Self::DuplicatedBlocksSave { .. } => "TAG_DUPLICATED_BLOCKS_SAVE",
+            Self::UnresolvedText { .. } => "TAG_TEXT_UNRESOLVED",
             Self::NoRule { .. } => "TAG_RULE_MISSING",
             Self::UnknownType { .. } => "TAG_TYPE_UNKNOWN",
             Self::NotPidInstance { .. } => "TAG_NOT_PID_INSTANCE",
@@ -187,8 +190,17 @@ impl std::fmt::Display for TagError {
                 self.code()
             ),
             Self::DuplicatedBlocksSave { tag, type_code } => {
-                write!(f, "{}: {type_code} 的位号 {tag} 重复，禁止保存", self.code())
+                write!(
+                    f,
+                    "{}: {type_code} 的位号 {tag} 重复，禁止保存",
+                    self.code()
+                )
             }
+            Self::UnresolvedText { handle } => write!(
+                f,
+                "{}: 对象 {handle} 的位号文字未同步，请核对标注归属或撤销改号",
+                self.code()
+            ),
             Self::NoRule { type_code } => {
                 write!(f, "{}: {type_code} 没有生效的位号规则", self.code())
             }

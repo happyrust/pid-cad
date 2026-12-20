@@ -16,9 +16,8 @@ use super::style::{
 use super::{export_modal, Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
 use crate::io::pid_convert::{
-    accept_author_handles, deduplicate_author_tags, expand_author_member_handles,
-    recognise_sppid_sheet, reject_author_handles, summarize_author_review,
-    sync_paired_canvas_tag_texts, ConfidenceThresholds, TitleBlockInfo,
+    accept_author_handles, expand_author_member_handles, recognise_sppid_sheet,
+    reject_author_handles, summarize_author_review, ConfidenceThresholds, TitleBlockInfo,
 };
 use crate::io::pid_view_filter::{switch_role, switch_sheet_layer, PidViewSummary};
 use crate::pid::persist::PidAuthor;
@@ -341,7 +340,7 @@ fn set_facet(app: &mut OpenCADStudio, facet: ReviewFacet) {
     app.pid_shell.review.facet = facet;
 }
 
-fn select_and_focus_handle(app: &mut OpenCADStudio, handle: document::Handle) {
+pub(super) fn select_and_focus_handle(app: &mut OpenCADStudio, handle: document::Handle) {
     app.pid_shell.review.selected_queue_handle = Some(handle);
     let i = app.active_tab;
     if i >= app.tabs.len() || app.tabs[i].is_start {
@@ -545,8 +544,14 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 return Task::none();
             }
             app.push_undo_snapshot(i, "PIDREVIEW_DEDUP");
-            let renamed = deduplicate_author_tags(&mut app.tabs[i].scene.document);
-            let synced = sync_paired_canvas_tag_texts(&mut app.tabs[i].scene.document);
+            let owners = crate::io::pid_convert::promote::deduplicate_tag_owners(
+                &mut app.tabs[i].scene.document,
+            );
+            let renamed = owners.len();
+            let synced = crate::io::pid_convert::promote::sync_edited_canvas_tags(
+                &mut app.tabs[i].scene.document,
+                &owners,
+            );
             if renamed > 0 || !synced.is_empty() {
                 let changes: Vec<_> = synced
                     .iter()
@@ -924,6 +929,15 @@ fn review_toolbar<'a>(
             None,
             ButtonTone::Secondary,
             Some(send(Message::ToggleConfidenceTint)),
+        ),
+        action_button(
+            theme,
+            "图例映射",
+            None,
+            ButtonTone::Secondary,
+            Some(AppMessage::PidShell(ShellMessage::Mapping(
+                super::mapping::Message::FromReview
+            )))
         ),
         action_button(
             theme,

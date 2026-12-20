@@ -449,8 +449,7 @@ fn loose_prims(
             // vessel -- and no pipe.
             _ if too_long => {
                 if prim.kind == PrimKind::Poly && prim.pts.first() != prim.pts.last() {
-                    let pipe_source =
-                        rules.pipe_stub_mm > 0.0 && rules.is_pipe_source_layer(layer);
+                    let pipe_source = rules.pipe_stub_mm > 0.0 && rules.is_pipe_source_layer(layer);
                     for piece in prim.pts.windows(2) {
                         if let Some(run) = AxisRun::of(piece[0], piece[1]) {
                             out.runs.push(SheetRun {
@@ -1168,6 +1167,8 @@ pub(super) struct Exploded {
     /// The bubbles whose tag named a component, as indices into the
     /// `bubbles` the pass was given.
     pub(super) named_by_bubble: Vec<usize>,
+    /// (component in this result, bubble in the caller's recognition).
+    pub(super) tag_sources: Vec<(usize, usize)>,
 }
 
 /// Components of loose geometry, named by the tag beside them or by the
@@ -1445,6 +1446,12 @@ pub(super) fn exploded_symbols(
     let mut nearby: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     let mut unknown_locations: BTreeMap<String, Vec<ExceptionLocation>> = BTreeMap::new();
     let mut symbols = Vec::new();
+    let mut tag_sources = Vec::new();
+    let mut record_source = |component: usize, namer: usize| {
+        if let Some(index) = namer.checked_sub(lettering.len()) {
+            tag_sources.push((component, bubbles[index].symbol));
+        }
+    };
     let scale = |b: (f64, f64, f64, f64)| (b.0 * upm, b.1 * upm, b.2 * upm, b.3 * upm);
     // Strokes of the components that became symbols (named, ignored or
     // boxed): the second pass leaves them alone.
@@ -1462,11 +1469,13 @@ pub(super) fn exploded_symbols(
         }
         if let Some((ri, k, d, more)) = claimed.get(&ci) {
             let rule = &rules.tag_classes[*ri];
+            record_source(symbol_index, *k);
             let mut tag = namers[*k].value.to_string();
             let mut tag_handles: Vec<Handle> = namers[*k].handle.into_iter().collect();
             for &m in more {
                 tag.push_str(" + ");
                 tag.push_str(namers[m].value);
+                record_source(symbol_index, m);
                 tag_handles.extend(namers[m].handle);
             }
             symbols.push((
@@ -1601,7 +1610,8 @@ pub(super) fn exploded_symbols(
             handles,
             claim,
             ports: component_ports,
-        } in recovered_symbols(&loose, &in_symbol, rules, shape_rules, &namers, &mut taken) {
+        } in recovered_symbols(&loose, &in_symbol, rules, shape_rules, &namers, &mut taken)
+        {
             if claim.is_some() || comp.named(shape_rules).is_some() {
                 recovered_symbol_handles.extend(handles.iter().copied());
             }
@@ -1613,6 +1623,7 @@ pub(super) fn exploded_symbols(
                 comp.strokes()
             );
             if let Some((ri, k, d)) = claim {
+                record_source(symbol_index, k);
                 let rule = &rules.tag_classes[ri];
                 symbols.push((
                     Recognized {
@@ -1799,6 +1810,7 @@ pub(super) fn exploded_symbols(
         ports,
         pipe_strokes,
         named_by_bubble,
+        tag_sources,
     }
 }
 

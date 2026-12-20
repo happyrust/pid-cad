@@ -346,6 +346,7 @@ mod tests {
         Recognition {
             units_per_mm: 2.0,
             symbols,
+            tag_bubbles: BTreeMap::new(),
             unknown_blocks: BTreeMap::from([("MYSTERY on 0".to_string(), 2)]),
             unknown_shapes: vec![UnknownShape {
                 id: "abc123".to_string(),

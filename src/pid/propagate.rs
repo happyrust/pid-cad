@@ -470,10 +470,10 @@ fn occupant_of(
 /// `save_to_bytes`），判定发生在任何写盘动作**之前**，所以冲突时不会
 /// 产生新文件，也不会碰同目录已有的 `.bak`（`VAL-SEM-039`）。
 ///
-/// 只解码记录本身（[`decode`]），不走 [`PidAuthor::load`] —— `tag_status`
-/// 永远在主记录上，`props_ref` 指向的溢出 XRecord 与门禁无关，省掉一次
-/// 每个实体的 XRecord 查找。
+/// 优先报告已有重号。只有人工改号的记录需要检查图面标注，
+/// 包括属性溢出到 XRecord 的记录。
 pub fn gate_save(doc: &Document) -> Result<(), PidError> {
+    let mut unresolved = None;
     for entity in doc.entities() {
         let Some(record) = entity.common().extended_data.get_record(PID_AUTHOR_APP) else {
             continue;
@@ -487,6 +487,41 @@ pub fn gate_save(doc: &Document) -> Result<(), PidError> {
                 type_code: author.type_code,
             }));
         }
+        if unresolved.is_some()
+            || author.tag_source != "manual"
+            || matches!(
+                author.topology.as_str(),
+                super::topology::ROLE_CONNECTOR_IN | super::topology::ROLE_CONNECTOR_OUT
+            )
+        {
+            continue;
+        }
+        let handle = entity.common().handle;
+        let props = if PidAuthor::props_are_inline(entity) {
+            author.props
+        } else {
+            PidAuthor::load(doc, handle)
+                .map(|a| a.props)
+                .unwrap_or_default()
+        };
+        if !props.contains("_tag_handles") {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&props) else {
+            continue;
+        };
+        let prior = map
+            .get("_canvas_tag")
+            .or_else(|| map.get("_source_tag"))
+            .and_then(|v| v.as_str());
+        if map.contains_key("_tag_handles")
+            && (map.contains_key("_tag_sync_pending") || prior.is_some_and(|tag| tag != author.tag))
+        {
+            unresolved = Some(handle);
+        }
+    }
+    if let Some(handle) = unresolved {
+        return Err(PidError::Tag(TagError::UnresolvedText { handle }));
     }
     Ok(())
 }

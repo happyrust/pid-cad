@@ -1,0 +1,695 @@
+use super::super::style::{
+    action_button, badge, bare_button, card_style, input_style, panel_style, pid_tooltip, ui_font,
+    ButtonTone,
+};
+use super::*;
+use crate::ui::style::pid_tokens::{ColorToken as C, PidTheme};
+use iced::widget::{
+    button, column, container, row, scrollable, svg, text, text_input, tooltip, Space,
+};
+use iced::{alignment, font, Fill, Length};
+use std::fmt::Write;
+
+fn send(m: Message) -> AppMessage {
+    AppMessage::PidShell(Shell::Mapping(m))
+}
+fn ctrl<'a>(
+    theme: PidTheme,
+    s: impl Into<String>,
+    m: Message,
+    primary: bool,
+    locked: Option<&str>,
+) -> Element<'a, AppMessage> {
+    let s = s.into();
+    let hint = locked.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "{} · {}",
+            s,
+            match &m {
+                Message::Commit => "仅应用到预览中列出的对象",
+                Message::Preview => "查看变更、图纸和受保护的例外",
+                Message::Undo => "恢复上次映射和对应对象",
+                Message::Locate => "在原图选中来源图元",
+                Message::Refresh => "重新读取元件库并检查失效绑定",
+                Message::Save => "将草稿与已应用的映射分别保存",
+                Message::Missing => "保存意向元件和缺件原因",
+                Message::Csv => "在图纸目录生成缺件明细",
+                Message::Preset => "只向当前工程保存本组规则",
+                Message::UsePreset => "检查已有工程规则",
+                Message::Ignore => "记录忽略原因并保留原图",
+                Message::Restore => "恢复已忽略的来源",
+                Message::Range(_) => "限定应用对象",
+                Message::Zoom(_) => "调整原图显示比例",
+                Message::Select(_) => "切换当前实例",
+                _ => "查看或调整当前映射",
+            }
+        )
+    });
+    let id = match &m {
+        Message::Preview => Some("preview"),
+        Message::Commit => Some("commit"),
+        Message::Cancel => Some("cancel"),
+        Message::Undo => Some("undo"),
+        Message::Save => Some("save"),
+        Message::Refresh => Some("refresh"),
+        Message::Locate => Some("locate"),
+        Message::Missing => Some("missing"),
+        Message::Csv => Some("csv"),
+        _ => None,
+    };
+    let control = pid_tooltip(
+        theme,
+        action_button(
+            theme,
+            s,
+            None,
+            if primary {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Secondary
+            },
+            locked.is_none().then(|| send(m)),
+        ),
+        hint,
+        tooltip::Position::Bottom,
+    );
+    if let Some(id) = id {
+        crate::ui::wrap_bar::PosReport::owned(format!("PID_MAPPING:{id}"), control).into()
+    } else {
+        control
+    }
+}
+fn title<'a>(theme: PidTheme, s: impl Into<String>) -> Element<'a, AppMessage> {
+    text(s.into())
+        .font(ui_font(theme, font::Weight::Semibold))
+        .size(15)
+        .color(C::TextPrimary.color(theme))
+        .into()
+}
+fn caption<'a>(theme: PidTheme, s: impl Into<String>) -> Element<'a, AppMessage> {
+    text(s.into())
+        .font(ui_font(theme, font::Weight::Normal))
+        .size(12)
+        .color(C::TextSecondary.color(theme))
+        .into()
+}
+fn hex(color: iced::Color) -> String {
+    let [r, g, b, _] = color.into_rgba8();
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+fn drawing<'a>(
+    theme: PidTheme,
+    ink: &[Stroke],
+    context: &[Stroke],
+    ports: &[Point],
+    zoom: f32,
+    height: f32,
+) -> Element<'a, AppMessage> {
+    let Some((l, b, r, t)) = bounds(ink) else {
+        return caption(theme, "无可用轮廓");
+    };
+    let span = (r - l).max(t - b).max(0.001);
+    let z = if context.is_empty() { 1.4 } else { 3.5 } / f64::from(zoom);
+    let width = span * z;
+    let center = ((l + r) * 0.5, (b + t) * 0.5);
+    let mut out = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}'>",
+        -width / 2.,
+        -width / 2.,
+        width,
+        width
+    );
+    for (lines, color) in [(context, C::LineProcess), (ink, C::Accent)] {
+        let _ = write!(
+            out,
+            "<path stroke='{}' stroke-width='{}' fill='none' d='",
+            hex(color.color(theme)),
+            width / 130.
+        );
+        for &((x, y), (a, b)) in lines {
+            let _ = write!(
+                out,
+                "M{} {}L{} {} ",
+                x - center.0,
+                center.1 - y,
+                a - center.0,
+                center.1 - b
+            );
+        }
+        out.push_str("'/>");
+    }
+    for &(x, y) in ports {
+        let _ = write!(
+            out,
+            "<circle cx='{}' cy='{}' r='{}' fill='{}'/>",
+            x - center.0,
+            center.1 - y,
+            width / 42.,
+            hex(C::Success.color(theme))
+        );
+    }
+    out.push_str("</svg>");
+    svg(svg::Handle::from_memory(out.into_bytes()))
+        .width(Fill)
+        .height(height)
+        .into()
+}
+fn flag<'a>(theme: PidTheme, s: &str) -> Element<'a, AppMessage> {
+    let (c, b) = match s {
+        "冲突" => (C::Danger, C::DangerSoft),
+        "已确认" => (C::Success, C::SuccessSoft),
+        "已忽略" => (C::TextSecondary, C::BgRaised),
+        _ => (C::Amber, C::AmberSoft),
+    };
+    badge(theme, s, c, b, false)
+}
+pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+    let theme = app.pid_shell.theme;
+    let st = &app.pid_shell.mapping;
+    let lib = &app.pid_symbols;
+    let bc = &app.pid_shell.batch_convert;
+    let lock = if app.read_only || app.collab.readonly {
+        Some("当前只读，请进入可编辑会话")
+    } else if bc.running || app.pid_shell.export_modal.running {
+        Some("请等待识别或导出完成")
+    } else {
+        None
+    };
+    let mut head = row![
+        title(theme, "图例映射"),
+        caption(
+            theme,
+            format!("{} 张图纸 · {} 处来源", st.versions.len(), st.rows.len())
+        ),
+        Space::new().width(Fill),
+        ctrl(
+            theme,
+            "撤销",
+            Message::Undo,
+            false,
+            lock.or(st.undo.is_none().then_some("暂无可撤销的映射"))
+        ),
+        ctrl(
+            theme,
+            "暂存草稿",
+            Message::Save,
+            false,
+            lock.or(st.selected().is_none().then_some("请先选择源符号"))
+        ),
+        ctrl(theme, "刷新元件库", Message::Refresh, false, None)
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+    if st.batch {
+        head = head.push(action_button(
+            theme,
+            "批量结果",
+            None,
+            ButtonTone::Subtle,
+            Some(AppMessage::PidShell(Shell::Show(PidScreen::BatchConvert))),
+        ))
+    }
+    let mut page = column![head]
+        .spacing(10)
+        .padding(14)
+        .width(Fill)
+        .height(Fill);
+    if app.read_only || app.collab.readonly {
+        page = page.push(caption(
+            theme,
+            "当前为只读会话，可查看图例，不能应用或保存映射",
+        ));
+    }
+    if !st.note.is_empty() {
+        page = page.push(caption(theme, st.note.clone()));
+    }
+    if bc.running || st.rows.is_empty() {
+        return page
+            .push(
+                container(
+                    column![
+                        title(
+                            theme,
+                            if bc.running {
+                                "正在识别图例"
+                            } else {
+                                "暂无可映射的源符号"
+                            }
+                        ),
+                        caption(
+                            theme,
+                            if bc.running {
+                                "返回队列查看进度或取消转换"
+                            } else {
+                                "请添加 DWG 或 DXF 图纸并开始识别，也可以从图纸核对页反查。"
+                            }
+                        ),
+                        action_button(
+                            theme,
+                            "返回批量转换",
+                            None,
+                            ButtonTone::Primary,
+                            Some(AppMessage::PidShell(Shell::Show(PidScreen::BatchConvert)))
+                        )
+                    ]
+                    .spacing(16),
+                )
+                .center(Fill),
+            )
+            .into();
+    }
+    let statuses: Vec<_> = st
+        .rows
+        .iter()
+        .map(|s| status(s, st.book.get(s), lib, &st.ts))
+        .collect();
+    let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (i, s) in st.rows.iter().enumerate() {
+        let d = st.book.get(s);
+        let extra = d.filter(|d| d.exception).map(|_| i);
+        groups
+            .entry((s.group(), statuses[i], extra))
+            .or_default()
+            .push(i);
+    }
+    let mut filters = row![].spacing(4);
+    for f in ["", "待确认", "冲突", "待补库", "待复核", "已确认", "已忽略"] {
+        let n = groups
+            .keys()
+            .filter(|(_, k, _)| f.is_empty() || f == *k)
+            .count();
+        let label = format!("{} {n}", if f.is_empty() { "全部" } else { f });
+        let color = if st.filter == f {
+            C::Accent
+        } else {
+            C::TextSecondary
+        };
+        filters = filters.push(
+            button(text(label).size(12).color(color.color(theme)))
+                .padding(5)
+                .style(bare_button)
+                .on_press(send(Message::Filter(f.into()))),
+        );
+    }
+    let mut list = column![].spacing(6);
+    for ((_, status, _), ids) in &groups {
+        if !st.filter.is_empty() && st.filter != *status {
+            continue;
+        }
+        let i = ids[0];
+        let s = &st.rows[i];
+        let active = ids.contains(&st.pos);
+        let n = ids
+            .iter()
+            .map(|&j| &st.rows[j].path)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let inner = row![
+            container(drawing(theme, &s.ink, &[], &[], 1., 36.)).width(46),
+            column![
+                caption(theme, s.name.clone()),
+                caption(theme, format!("{n} 图 · {} 处", ids.len()))
+            ]
+            .width(Fill),
+            flag(theme, status)
+        ]
+        .align_y(alignment::Vertical::Center)
+        .spacing(6);
+        list = list.push(
+            button(container(inner).padding(9).style(move |_| {
+                card_style(
+                    theme,
+                    if active { C::AccentSoft } else { C::BgPanel },
+                    if active { C::Accent } else { C::Border },
+                )
+            }))
+            .padding(0)
+            .width(Fill)
+            .style(bare_button)
+            .on_press(send(Message::Select(i))),
+        );
+    }
+    let left = container(
+        column![
+            title(theme, "源符号"),
+            filters.wrap(),
+            scrollable(list).height(Fill)
+        ]
+        .spacing(8),
+    )
+    .padding(10)
+    .width(Length::FillPortion(27))
+    .height(Fill)
+    .style(move |_| panel_style(theme));
+    let Some(s) = st.selected() else {
+        return page
+            .push(row![
+                left,
+                container(caption(theme, "当前筛选下没有图例")).center(Fill)
+            ])
+            .into();
+    };
+    let ids = groups.values().find(|v| v.contains(&st.pos)).unwrap();
+    let j = ids.iter().position(|&i| i == st.pos).unwrap_or_default();
+    let mut middle = column![
+        row![
+            title(theme, "原图与元件对照"),
+            Space::new().width(Fill),
+            ctrl(theme, "定位原图", Message::Locate, false, None)
+        ]
+        .align_y(alignment::Vertical::Center),
+        row![
+            ctrl(
+                theme,
+                "上一处",
+                Message::Select(ids[(j + ids.len() - 1) % ids.len()]),
+                false,
+                None
+            ),
+            caption(theme, format!("{} / {}", j + 1, ids.len())),
+            ctrl(
+                theme,
+                "下一处",
+                Message::Select(ids[(j + 1) % ids.len()]),
+                false,
+                None
+            ),
+            Space::new().width(Fill),
+            ctrl(theme, "−", Message::Zoom(0.8), false, None),
+            ctrl(theme, "＋", Message::Zoom(1.25), false, None)
+        ]
+        .spacing(5)
+        .align_y(alignment::Vertical::Center),
+        caption(
+            theme,
+            format!(
+                "{} · {} · 图层 {}",
+                s.path.file_name().unwrap_or_default().to_string_lossy(),
+                s.tag,
+                s.layer
+            )
+        ),
+        drawing(theme, &s.ink, &s.context, &s.ports, st.zoom, 190.),
+        caption(
+            theme,
+            format!(
+                "位置 {:.2}, {:.2} · {}°{} · {} 个来源连接点",
+                s.at.0,
+                s.at.1,
+                s.angle,
+                if s.mirrored { " · 镜像" } else { "" },
+                s.ports.len()
+            )
+        ),
+        caption(
+            theme,
+            format!(
+                "关联管线 {} · 识别置信度 {:.0}%",
+                if s.lines.is_empty() {
+                    "尚未确定".into()
+                } else {
+                    s.lines.join("、")
+                },
+                s.confidence * 100.
+            )
+        )
+    ]
+    .spacing(10);
+    if s.ignored && st.book.get(s).is_none() {
+        middle = middle.push(caption(
+            theme,
+            "已按图层、非业务图块或识别规则忽略。选择恢复可重新核对。",
+        ));
+    }
+    if let Some(d) = st.book.get(s) {
+        match &d.choice {
+            Choice::Ignore(reason) => {
+                middle = middle.push(caption(theme, format!("忽略原因 · {reason}")))
+            }
+            Choice::Bound(t) if !st.ts.contains(t) => {
+                middle = middle.push(flag(theme, "原元件已移除或换版，请重新核对"))
+            }
+            Choice::Missing { intent, reason } => {
+                middle = middle.push(caption(theme, format!("待补库 · {intent} · {reason}")))
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = st.pick.and_then(|i| st.ts.get(i)) {
+        if let Some(def) = lib.symbol(&t.block) {
+            let ports: Vec<_> = def.ports.iter().map(|p| (p.at[0], p.at[1])).collect();
+            let directions = def
+                .ports
+                .iter()
+                .map(|p| {
+                    use crate::pid::symbols::PortDir;
+                    match p.direction {
+                        PortDir::In => "流入",
+                        PortDir::Out => "流出",
+                        PortDir::Bidir => "双向",
+                        PortDir::Unknown => "待核",
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            middle = middle.push(caption(
+                theme,
+                format!("目标连接点 {} 个 · {}", ports.len(), directions),
+            ));
+            middle = middle.push(
+                row![
+                    column![
+                        caption(theme, "源符号"),
+                        drawing(theme, &s.ink, &[], &s.ports, 1., 90.)
+                    ]
+                    .width(Fill),
+                    column![
+                        caption(theme, t.title.clone()),
+                        drawing(theme, &symbol_strokes(def), &[], &ports, 1., 90.)
+                    ]
+                    .width(Fill)
+                ]
+                .spacing(8),
+            );
+            let info = recommend(s, lib, std::slice::from_ref(t), "");
+            if let Some(candidate) = info.first() {
+                middle = middle.push(caption(
+                    theme,
+                    format!("匹配依据 · {}", candidate.reasons.join("，")),
+                ));
+                if let Some(msg) = &candidate.conflict {
+                    middle = middle.push(flag(theme, msg));
+                }
+            }
+            middle = middle.push(caption(
+                theme,
+                format!(
+                    "{} · {} · {} · 版本 {}",
+                    t.standard,
+                    label(&t.kind),
+                    t.spec,
+                    &t.revision[..8]
+                ),
+            ));
+        }
+    }
+    if st.project_choices.contains_key(&s.group()) && st.book.get(s).is_none() {
+        middle = middle.push(caption(theme, "已有本项目规则 · 核对后可预览应用"));
+    }
+    let middle = container(scrollable(middle))
+        .padding(14)
+        .width(Length::FillPortion(43))
+        .height(Fill)
+        .style(move |_| panel_style(theme));
+    let mut right = column![
+        title(theme, "平台元件"),
+        caption(
+            theme,
+            format!("{} · 选择元件与适用类型", lib.current_standard())
+        ),
+        text_input("搜索名称、别名、规格或类型", &st.query)
+            .on_input(|s| send(Message::Query(s)))
+            .style(move |g, s| input_style(theme, g, s))
+            .padding(8)
+    ]
+    .spacing(9);
+    if let Some(msg) = &st.library_error {
+        right = right.push(caption(theme, msg.clone()));
+    }
+    let mut choices = column![].spacing(5);
+    let available = recommend(s, lib, &st.ts, &st.query);
+    if available.is_empty() {
+        choices = choices.push(caption(theme, "没有匹配项，可登记待补库"));
+    }
+    for c in available {
+        let Some(i) = st.ts.iter().position(|t| *t == c.target) else {
+            continue;
+        };
+        let t = &st.ts[i];
+        let selected = st.pick == Some(i);
+        let def = lib.symbol(&t.block).unwrap();
+        let visual = crate::ui::window::pid_palette::symbol_icon(
+            &def.geometry,
+            36.,
+            C::TextPrimary.color(theme),
+        );
+        let summary = column![
+            caption(theme, format!("{} · {}", t.title, label(&t.kind))),
+            caption(
+                theme,
+                format!(
+                    "{} 个连接点 {} {}",
+                    def.ports.len(),
+                    t.spec,
+                    c.conflict.as_deref().unwrap_or("")
+                )
+            )
+        ]
+        .spacing(2);
+        choices = choices.push(
+            button(
+                container(row![visual, summary].spacing(7))
+                    .padding(8)
+                    .width(Fill)
+                    .style(move |_| {
+                        card_style(
+                            theme,
+                            if selected { C::AccentSoft } else { C::BgPanel },
+                            if selected { C::Accent } else { C::Border },
+                        )
+                    }),
+            )
+            .width(Fill)
+            .padding(0)
+            .style(bare_button)
+            .on_press(send(Message::Pick(i))),
+        );
+    }
+    right = right
+        .push(scrollable(choices).height(202))
+        .push(
+            text_input("意向元件", &st.intent)
+                .on_input(|v| send(Message::Intent(v)))
+                .style(move |g, s| input_style(theme, g, s))
+                .padding(7),
+        )
+        .push(
+            text_input("缺件、改类或忽略原因", &st.reason)
+                .on_input(|v| send(Message::Reason(v)))
+                .style(move |g, s| input_style(theme, g, s))
+                .padding(7),
+        )
+        .push(
+            row![
+                ctrl(theme, "登记待补库", Message::Missing, false, lock),
+                ctrl(theme, "导出清单", Message::Csv, false, None)
+            ]
+            .spacing(5)
+            .wrap(),
+        )
+        .push(
+            row![
+                ctrl(theme, "忽略", Message::Ignore, false, lock),
+                ctrl(theme, "恢复", Message::Restore, false, lock)
+            ]
+            .spacing(5),
+        )
+        .push(
+            row![
+                ctrl(theme, "另存项目规则", Message::Preset, false, lock),
+                ctrl(theme, "复用规则", Message::UsePreset, false, lock),
+                ctrl(theme, "移除规则", Message::ClearPreset, false, lock),
+                ctrl(theme, "重读草稿", Message::Reload, false, None),
+                ctrl(theme, "恢复旧版", Message::Revert, false, lock)
+            ]
+            .spacing(5)
+            .wrap(),
+        );
+    let right = container(scrollable(right))
+        .padding(12)
+        .width(Length::FillPortion(30))
+        .height(Fill)
+        .style(move |_| panel_style(theme));
+    page = page.push(
+        row![left, middle, right]
+            .spacing(10)
+            .width(Fill)
+            .height(Fill),
+    );
+    if let Some((_, p)) = &st.pending {
+        let target = match p.decision.as_ref().map(|d| &d.choice) {
+            Some(Choice::Bound(t)) => format!("{} · {}", t.title, label(&t.kind)),
+            Some(Choice::Missing { intent, .. }) => format!("待补库 · {intent}"),
+            Some(Choice::Ignore(_)) => "忽略".into(),
+            Some(Choice::ReviewAgain) => "恢复核对".into(),
+            None => "恢复核对".into(),
+        };
+        let drawing_count = p
+            .affected
+            .iter()
+            .map(|&idx| &st.rows[idx].path)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let mut details = column![].spacing(3);
+        for &i in &p.affected {
+            let s = &st.rows[i];
+            let old = match st.book.get(s).map(|d| &d.choice) {
+                Some(Choice::Bound(t)) => t.title.clone(),
+                _ => statuses[i].to_owned(),
+            };
+            details = details.push(caption(
+                theme,
+                format!(
+                    "{}  {}  ({:.1}, {:.1})  {} → {} · {} 条关联管线待核",
+                    s.path.file_name().unwrap_or_default().to_string_lossy(),
+                    s.tag,
+                    s.at.0,
+                    s.at.1,
+                    old,
+                    target,
+                    s.lines.len()
+                ),
+            ));
+        }
+        page = page.push(
+            row![
+                column![
+                    title(
+                        theme,
+                        format!(
+                            "影响 {drawing_count} 张图纸 · {} 处 · 已保护 {} 处例外",
+                            p.affected.len(),
+                            p.protected
+                        )
+                    ),
+                    scrollable(details).height(82)
+                ]
+                .width(Fill),
+                ctrl(theme, "取消", Message::Cancel, false, None),
+                ctrl(theme, "确认应用", Message::Commit, true, lock)
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        );
+    } else {
+        let mut bar = row![flag(theme, statuses[st.pos]), Space::new().width(Fill)]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center);
+        for scope in [Scope::One, Scope::Sheet, Scope::Batch] {
+            let label = if scope == st.selected_scope() {
+                format!("● {}", scope.title())
+            } else {
+                scope.title().into()
+            };
+            bar = bar.push(ctrl(theme, label, Message::Range(scope), false, None));
+        }
+        page = page.push(bar.push(ctrl(
+            theme,
+            "预览影响",
+            Message::Preview,
+            true,
+            lock.or(st.pick.is_none().then_some("请选择元件及适用类型")),
+        )));
+    }
+    page.into()
+}

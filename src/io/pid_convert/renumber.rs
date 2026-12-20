@@ -18,7 +18,7 @@ use crate::pid::topology::{TopologyTable, ROLE_PIPE_SEGMENT, TYPE_PIPE_SEGMENT};
 use super::external_props::normalize_lookup_key;
 use super::promote::{
     has_native_pid_semantics, promote_semantics_to_author, promote_sheet_to_author,
-    resolve_owning_author_handles, sync_author_after_edit, sync_paired_canvas_tag_texts,
+    resolve_owning_author_handles, sync_author_after_edit,
 };
 use super::ConvertOptions;
 
@@ -476,7 +476,12 @@ pub fn plan_or_apply_sheet_renumber(
     }
 
     let _ = sync_author_after_edit(doc);
-    let synced_th = sync_paired_canvas_tag_texts(doc);
+    let owners: Vec<_> = sym_plans
+        .iter()
+        .filter(|p| p.changed)
+        .map(|p| p.handle)
+        .collect();
+    let synced_th = super::promote::sync_edited_canvas_tags(doc, &owners);
     for th in synced_th {
         modified_handles.insert(th);
     }
