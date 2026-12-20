@@ -443,7 +443,7 @@ pub(crate) struct InlineStroke {
 pub(crate) struct InlineSource {
     pub(crate) archive_sha256: String,
     pub(crate) symbol_sha256: String,
-    view: u32,
+    pub(crate) view: u32,
     evidence_sha256: String,
     definition_sha256: String,
 }

@@ -49,6 +49,7 @@ struct Entry {
     ports: Vec<NativePoint>,
     error: Option<String>,
     source_ports: Option<usize>,
+    port_sheet: Option<u32>,
     anchors: Vec<Value>,
 }
 
@@ -191,7 +192,7 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
     let mut entries = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     let mut errors = Vec::new();
-    let mut sources = BTreeSet::new();
+    let mut sources: BTreeMap<String, Vec<(String, Option<u32>)>> = BTreeMap::new();
     let mut reviewed_count = 0;
     for e in file.entries {
         let key = hash(format!("{}\0{}", file.standard_id, e.path));
@@ -312,7 +313,10 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
             geometry: e.geometry,
             ports,
         };
-        sources.insert(e.sha256);
+        sources
+            .entry(e.sha256)
+            .or_default()
+            .push((block.clone(), e.port_sheet));
         if mapping {
             aliases.insert(e.path.replace('/', "\\"), block.clone());
         }
@@ -340,8 +344,58 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
         reviewed_count += 1;
         let p = lib.inline_mm(&id).ok_or("缺少已验证的接管规格")?;
         let src = p.source.as_ref().ok_or("缺少来源")?;
-        if src.archive_sha256 != file.archive || !sources.contains(&src.symbol_sha256) {
-            return Err("已验证规格来源与清册不一致".into());
+        let Some([(reference_id, point_view)]) = sources.get(&src.symbol_sha256).map(Vec::as_slice)
+        else {
+            return Err("已验规格必须对应唯一来源".into());
+        };
+        let reference = entries.get(reference_id).ok_or("已验规格缺少目录条目")?;
+        let definition = lib.symbol(&id).ok_or("已验规格缺少图形")?;
+        let family = p.family.as_deref().ok_or("未核实的阀门类型")?;
+        let expected_path = match family {
+            "G1" => "Piping/Valves/2 Way Common/Globe Valve Type 1.sym",
+            "G2" => "Piping/Valves/2 Way Common/Globe Valve Type 2.sym",
+            _ => return Err("未核实的阀门类型".into()),
+        };
+        let raw = &reference.preview;
+        let same_point =
+            |a: &[f64; 2], b: &[f64; 2]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-7);
+        let matching_geometry = raw.geometry.len() == definition.geometry.len()
+            && raw
+                .geometry
+                .iter()
+                .zip(&definition.geometry)
+                .all(|(a, b)| match (a, b) {
+                    (Geometry::Line { from: l1, to: l2 }, Geometry::Line { from: r1, to: r2 }) => {
+                        same_point(l1, r1) && same_point(l2, r2)
+                    }
+                    _ => false,
+                });
+        let matching_points = raw.ports.len() == 2
+            && raw
+                .ports
+                .iter()
+                .zip(&definition.ports)
+                .enumerate()
+                .all(|(index, (a, b))| {
+                    a.name == format!("P{}", index + 1) && same_point(&a.at, &b.at)
+                });
+        if src.archive_sha256 != file.archive
+            || reference.path != expected_path
+            || reference.kind != "VALVE_GLOBE"
+            || !reference.mapping
+            || *point_view != Some(src.view)
+            || src.view != 6
+            || id
+                != format!(
+                    "PID_SYM_valve_globe_{}_{}",
+                    family.to_ascii_lowercase(),
+                    p.angle_deg
+                )
+            || lib.types_of(&id) != ["VALVE"]
+            || !matching_geometry
+            || !matching_points
+        {
+            return Err("已验证规格与目录内的来源、用途、视图或连接点不一致".into());
         }
     }
     if reviewed_count != 5 || entries.values().filter(|e| e.role == "placeholder").count() != 1 {
@@ -611,6 +665,52 @@ mod tests {
         assert_eq!(p.1, prev.1);
         install(&root, &back, true, &prev).unwrap();
         assert!(verify(&root, &lib).is_ok());
+        // A second valid-looking reference must not borrow the reviewed source identity.
+        let original_data: Value = serde_json::from_str(&read(&path).unwrap()).unwrap();
+        let source = original_data["reviewed"]["inline_mm"][0]["source"]["symbol_sha256"].clone();
+        let source_index = original_data["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|row| row["sha256"] == source)
+            .unwrap();
+        let other_index = if source_index == 0 { 1 } else { 0 };
+        let mut duplicate = original_data.clone();
+        duplicate["entries"][other_index]["sha256"] = source;
+        assert!(
+            load(&duplicate.to_string()).is_err(),
+            "duplicate accepted source"
+        );
+        let mut shifted = original_data.clone();
+        shifted["entries"][source_index]["ports"][0]["at"][0] = json!(999.);
+        assert!(
+            load(&shifted.to_string()).is_err(),
+            "shifted point accepted"
+        );
+        let mut swapped = original_data.clone();
+        swapped["entries"][source_index]["geometry"][0]["from"][0] = json!(777.);
+        assert!(
+            load(&swapped.to_string()).is_err(),
+            "replaced outline accepted"
+        );
+        let mut wrong_view = original_data.clone();
+        wrong_view["entries"][source_index]["port_sheet"] = json!(404);
+        assert!(
+            load(&wrong_view.to_string()).is_err(),
+            "wrong connection view accepted"
+        );
+        let mut wrong_type = original_data.clone();
+        wrong_type["reviewed"]["symbol_type_map"][0]["types"] = json!(["EQUIPMENT"]);
+        assert!(
+            load(&wrong_type.to_string()).is_err(),
+            "wrong placement type accepted"
+        );
+        let mut wrong_scope = original_data.clone();
+        wrong_scope["entries"][source_index]["error"] = json!("ambiguous");
+        assert!(
+            load(&wrong_scope.to_string()).is_err(),
+            "pending reference accepted"
+        );
         let mut tampered: Value = serde_json::from_str(&read(&path).unwrap()).unwrap();
         tampered["entries"][0]["path"] = json!("changed.sym");
         assert!(load(&tampered.to_string()).is_err());
