@@ -615,6 +615,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_guard_rejects_a_replaced_drawing_before_publication() {
+        let path = std::env::temp_dir().join(format!("source-guard-{}.dwg", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        drop(file);
+        std::fs::write(&path, b"old").unwrap();
+        let hash = crate::io::recovery::sha256_file(&path).unwrap();
+        let guard = super::SourceGuard {
+            path: &path,
+            sha256: &hash,
+        };
+        assert!(guard.check().is_ok());
+        std::fs::write(&path, b"new").unwrap();
+        assert!(guard.check().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(guard.check().is_err());
+    }
+
+    #[test]
     fn reject_cross_directory_duplicate_case_and_format_before_writing() {
         for second in ["other/SHEET.dxf", "in/SHEET.dwg", "in/sheet.dxf"] {
             let files = [PathBuf::from("in/SHEET.dxf"), PathBuf::from(second)];

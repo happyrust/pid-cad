@@ -1962,75 +1962,134 @@ fn dual_sources(
 type XmlRepLink = (String, u32, String);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn extract_attr_value<'a>(line: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{attr}=\"");
-    let idx = line.find(&needle)?;
-    let rest = &line[idx + needle.len()..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+fn parse_xml_rep_links(data_xml: &[u8]) -> Result<Vec<XmlRepLink>, String> {
+    let text = std::str::from_utf8(
+        data_xml
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(data_xml),
+    )
+    .map_err(|e| format!("invalid UTF-8 in _Data.xml: {e}"))?;
+    let xml = roxmltree::Document::parse(text).map_err(|e| format!("invalid _Data.xml: {e}"))?;
+    let mut representations = BTreeMap::new();
+    let mut models = BTreeMap::new();
+    let mut graphics = BTreeSet::new();
+    for record in xml.root_element().children().filter(|n| n.is_element()) {
+        match record.tag_name().name() {
+            "PIDRepresentation" => {
+                let mut uid = None;
+                let mut oid = None;
+                for field in record.children().filter(|n| n.is_element()) {
+                    let (slot, key) = match field.tag_name().name() {
+                        "IObject" => (&mut uid, "UID"),
+                        "IDrawingRepresentation" => (&mut oid, "GraphicOID"),
+                        _ => continue,
+                    };
+                    let value = field
+                        .attribute(key)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| format!("missing PIDRepresentation {key}"))?;
+                    if slot.replace(value).is_some() {
+                        return Err(format!("duplicate PIDRepresentation {key}"));
+                    }
+                }
+                let uid = uid.ok_or("missing representation UID")?;
+                let oid = oid
+                    .ok_or("missing GraphicOID")?
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid GraphicOID for {uid}"))?;
+                if !graphics.insert(oid) || representations.insert(uid, oid).is_some() {
+                    return Err(format!(
+                        "duplicate PIDRepresentation UID or GraphicOID: {uid}/{oid}"
+                    ));
+                }
+            }
+            "Rel" => {
+                for rel in record.children().filter(|n| {
+                    n.is_element()
+                        && n.tag_name().name() == "IRel"
+                        && n.attribute("DefUID") == Some("DrawingItems")
+                }) {
+                    let rep = rel
+                        .attribute("UID1")
+                        .filter(|v| !v.trim().is_empty())
+                        .ok_or("missing DrawingItems UID1")?;
+                    let model = rel
+                        .attribute("UID2")
+                        .filter(|v| !v.trim().is_empty())
+                        .ok_or("missing DrawingItems UID2")?;
+                    if models.insert(rep, model).is_some() {
+                        return Err(format!("duplicate DrawingItems for {rep}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut links = Vec::with_capacity(representations.len());
+    for (uid, oid) in representations {
+        let model = models
+            .remove(uid)
+            .ok_or_else(|| format!("missing DrawingItems for {uid}"))?;
+        links.push((uid.to_owned(), oid, model.to_owned()));
+    }
+    if let Some(uid) = models.keys().next() {
+        return Err(format!("DrawingItems without representation: {uid}"));
+    }
+    Ok(links)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_xml_rep_links(data_xml: &[u8]) -> Result<Vec<XmlRepLink>, String> {
-    let body = data_xml
-        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-        .unwrap_or(data_xml);
-    let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8 in _Data.xml: {e}"))?;
-
-    let mut rep_goid: BTreeMap<String, u32> = BTreeMap::new();
-    let mut rep_to_model: BTreeMap<String, String> = BTreeMap::new();
-
-    let mut in_rep = false;
-    let mut cur_rep_uid: Option<String> = None;
-    let mut cur_goid: Option<u32> = None;
-
-    let mut in_rel = false;
-    let mut cur_uid1: Option<String> = None;
-    let mut cur_uid2: Option<String> = None;
-    let mut cur_def: Option<String> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line == "<PIDRepresentation>" {
-            in_rep = true;
-            cur_rep_uid = None;
-            cur_goid = None;
-        } else if line == "</PIDRepresentation>" {
-            if let (Some(ru), Some(go)) = (cur_rep_uid.take(), cur_goid.take()) {
-                rep_goid.insert(ru, go);
-            }
-            in_rep = false;
-        } else if in_rep {
-            if line.starts_with("<IObject ") {
-                cur_rep_uid = extract_attr_value(line, "UID").map(str::to_string);
-            } else if line.starts_with("<IDrawingRepresentation ") {
-                cur_goid = extract_attr_value(line, "GraphicOID").and_then(|s| s.parse().ok());
-            }
-        } else if line == "<Rel>" {
-            in_rel = true;
-            cur_uid1 = None;
-            cur_uid2 = None;
-            cur_def = None;
-        } else if line == "</Rel>" {
-            if cur_def.as_deref() == Some("DrawingItems") {
-                if let (Some(u1), Some(u2)) = (cur_uid1.take(), cur_uid2.take()) {
-                    rep_to_model.insert(u1, u2);
-                }
-            }
-            in_rel = false;
-        } else if in_rel && line.starts_with("<IRel ") {
-            cur_uid1 = extract_attr_value(line, "UID1").map(str::to_string);
-            cur_uid2 = extract_attr_value(line, "UID2").map(str::to_string);
-            cur_def = extract_attr_value(line, "DefUID").map(str::to_string);
+fn missing_xml_bindings(
+    links: &[XmlRepLink],
+    attributes: &BTreeMap<u32, (String, String)>,
+) -> Vec<String> {
+    let xml_oids: BTreeSet<_> = links.iter().map(|(_, oid, _)| *oid).collect();
+    let mut missing = Vec::new();
+    for (oid, (model, drawing)) in attributes {
+        if !model.is_empty() && !drawing.is_empty() && !xml_oids.contains(oid) {
+            missing.push(format!("GraphicOID {oid}: .pid binding missing in XML"));
         }
     }
+    missing
+}
 
-    let mut out = Vec::with_capacity(rep_goid.len());
-    for (rep_uid, goid) in rep_goid {
-        let model_uid = rep_to_model.get(&rep_uid).cloned().unwrap_or_default();
-        out.push((rep_uid, goid, model_uid));
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn binding_records_are_structural_and_unique() {
+    let rep = r#"<PIDRepresentation><IObject UID="r1"/><IDrawingRepresentation GraphicOID="1"/></PIDRepresentation>"#;
+    let rel = r#"<Rel><IRel UID1="r1" UID2="m1" DefUID="DrawingItems"/></Rel>"#;
+    let check =
+        |body: &str| parse_xml_rep_links(format!("<Container>{body}</Container>").as_bytes());
+    let one = format!("{rep}{rel}");
+    let two = format!(
+        "{}{}",
+        one.replace("><", ">\n<"),
+        one.replace("r1", "r2")
+            .replace("m1", "m2")
+            .replace("GraphicOID=\"1\"", "GraphicOID=\"2\"")
+    );
+    let parsed = check(&two).unwrap();
+    assert_eq!(parsed.len(), 2);
+    let attrs = BTreeMap::from([
+        (1, ("m1".to_owned(), "r1".to_owned())),
+        (2, ("m2".to_owned(), "r2".to_owned())),
+        (3, (String::new(), String::new())),
+    ]);
+    assert!(missing_xml_bindings(&parsed, &attrs).is_empty());
+    assert_eq!(missing_xml_bindings(&parsed[..1], &attrs).len(), 1);
+    assert_eq!(parsed, check(&two.replace('\n', "")).unwrap());
+    for bad in [
+        format!("{one}{rep}"),
+        format!("{one}{rel}"),
+        format!("{one}{}", rep.replace("r1", "r2")),
+        two.replace("r2", "r1"),
+        two.replace("GraphicOID=\"2\"", ""),
+        two.replace("GraphicOID=\"2\"", "GraphicOID=\"1\""),
+        format!("{one}{}", rel.replace("r1", "r3")),
+        format!("{one}{}", rep.replace('1', "2")),
+    ] {
+        assert!(check(&bad).is_err(), "{bad}");
     }
-    Ok(out)
 }
 
 /// Verify cross-file `UID`/`GraphicOID` 100% alignment, `a`-level re-read/index
@@ -2104,7 +2163,19 @@ pub fn verify_dual_bundle(
             if let Some(row) = decode_attribute_row(payload) {
                 let model_id = row.text("ModelID").unwrap_or_default().to_string();
                 let drawing_id = row.text("DrawingID").unwrap_or_default().to_string();
-                attr_by_oid.insert(row.described, (model_id, drawing_id));
+                // Ignore seed decoration without a binding. Do not overwrite an earlier link.
+                if model_id.is_empty() && drawing_id.is_empty() {
+                    continue;
+                }
+                if attr_by_oid
+                    .insert(row.described, (model_id, drawing_id))
+                    .is_some()
+                {
+                    return Err(format!(
+                        "duplicate .pid binding for GraphicOID {}",
+                        row.described
+                    ));
+                }
             }
         }
     }
@@ -2115,6 +2186,8 @@ pub fn verify_dual_bundle(
     let mut missing_graphic_oids_in_pid = Vec::new();
     let mut missing_model_uids_in_pid = Vec::new();
     let mut mismatched_links = Vec::new();
+
+    mismatched_links.extend(missing_xml_bindings(&rep_links, &attr_by_oid));
 
     for (rep_uid, goid, model_uid) in &rep_links {
         let on_sheet = sheet_goids.contains(goid);
@@ -2261,13 +2334,23 @@ pub fn convert_path_to_dir(
     for f in files {
         let stem = super::delivery::sheet_stem(&f)?;
         let checks = summary.checks_by_sheet.entry(stem.to_owned()).or_default();
-        let result = crate::io::load_file(&f)
-            .map_err(|e| format!("load failed: {e}"))
-            .and_then(|doc| {
-                super::delivery::export_selected_document(
-                    &doc, stem, out_dir, opts, false, true, false, checks,
-                )
-            });
+        let result = crate::io::recovery::sha256_file(&f).and_then(|sha256| {
+            let doc = crate::io::load_file(&f).map_err(|e| format!("load failed: {e}"))?;
+            super::delivery::export_checked_document(
+                &doc,
+                stem,
+                out_dir,
+                opts,
+                false,
+                true,
+                false,
+                checks,
+                Some(super::delivery::SourceGuard {
+                    path: &f,
+                    sha256: &sha256,
+                }),
+            )
+        });
         summary.strict_pairs_checked += usize::from(checks.strict_vendor != CheckOutcome::NotRun);
         summary.plots_checked += usize::from(checks.plot != CheckOutcome::NotRun);
         match result {

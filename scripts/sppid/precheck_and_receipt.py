@@ -351,19 +351,52 @@ def _slot_status_lower(row: dict[str, Any] | None) -> str:
 
 
 def evaluate_receipt(manifest_path: Path, receipt_path: Path) -> tuple[int, dict[str, Any]]:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    def invalid(reason: str):
+        return 1, {"channel_valid": False, "reason": reason}
 
-    expected_sha = manifest.get("manifest_sha256")
-    actual_sha = receipt.get("manifest_sha256")
-    if expected_sha and actual_sha != expected_sha:
-        return 1, {
-            "channel_valid": False,
-            "reason": f"manifest_sha256 mismatch: expected {expected_sha}, got {actual_sha}",
-        }
+    def keyed(rows, kind):
+        if not isinstance(rows, list):
+            raise ValueError(f"{kind} must be an array")
+        index = {}
+        for row in rows:
+            slot = row.get("slot") if isinstance(row, dict) else None
+            if not isinstance(slot, str) or not slot.strip() or slot != slot.strip():
+                raise ValueError(f"invalid {kind} slot")
+            if slot in index:
+                raise ValueError(f"duplicate {kind} slot: {slot}")
+            index[slot] = row
+        return index
 
-    results = {str(r.get("slot")): r for r in (receipt.get("results") or []) if isinstance(r, dict)}
-    expected_slots = [str(s["slot"]) for s in (manifest.get("slots") or [])]
+    try:
+        manifest, receipt = (
+            json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+            for path in (manifest_path, receipt_path)
+        )
+        if not isinstance(manifest, dict) or not isinstance(receipt, dict):
+            return invalid("manifest and receipt must be objects")
+        expected_sha = manifest.get("manifest_sha256")
+        if not isinstance(expected_sha, str) or not expected_sha.strip() or receipt.get("manifest_sha256") != expected_sha:
+            return invalid("manifest_sha256 mismatch or missing")
+        slots = keyed(manifest.get("slots"), "manifest")
+        if not slots:
+            return invalid("empty manifest")
+        if manifest.get("package_kind") == "converted_pilot":
+            keys = [row.get("archetype_key", slot) for slot, row in slots.items()]
+            if not all(isinstance(k, str) and k.strip() for k in keys) or len(set(keys)) != len(keys):
+                return invalid("invalid or duplicate pilot archetype")
+        expected_slots = list(slots)
+        results = keyed(receipt.get("results", []), "receipt")
+        if results.keys() - slots.keys():
+            return invalid("unknown receipt slot")
+        for slot, row in results.items():
+            status = _slot_status_lower(row)
+            if status not in ("accepted", "rejected", "pending"):
+                return invalid(f"unknown status for {slot}")
+            flag = row.get("accepted")
+            if flag is not None and (not isinstance(flag, bool) or status != ("accepted" if flag else "rejected")):
+                return invalid(f"conflicting acceptance for {slot}")
+    except (ValueError, OSError) as exc:
+        return invalid(str(exc))
 
     pending_slots = [sl for sl in expected_slots if _slot_status_lower(results.get(sl)) == "pending"]
     if pending_slots:
