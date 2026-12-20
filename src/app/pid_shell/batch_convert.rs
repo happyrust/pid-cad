@@ -811,7 +811,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             bc.status_error = None;
             Task::perform(
                 async move {
-                    let task = || -> Result<_, String> {
+                    let cancelled = token.clone();
+                    let task = move || -> Result<_, String> {
                         std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
                         let mut random = [0; 8];
                         getrandom::fill(&mut random).map_err(|e| e.to_string())?;
@@ -819,13 +820,13 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                             "AutoPID-sheets-{:016x}",
                             u64::from_le_bytes(random)
                         ));
-                        crate::io::pid_convert::sheet_split::prepare(
+                        crate::io::pid_convert::sheet_split::prepare_pending(
                             &paths,
                             &folder,
                             process,
                             false,
                             || {
-                                if token.load(Ordering::Acquire) {
+                                if cancelled.load(Ordering::Acquire) {
                                     Err("分幅已取消".to_owned())
                                 } else {
                                     Ok(())
@@ -833,8 +834,21 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                             },
                         )
                     };
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
-                        .unwrap_or_else(|_| Err("分幅读取异常，原始图纸未修改。".into()));
+                    // Keep CAD parsing off the event loop so Cancel can run
+                    // while the next sheet is being written.
+                    let (sender, receiver) = iced::futures::channel::oneshot::channel();
+                    let worker = std::thread::Builder::new()
+                        .name("pid-sheet-preview".into())
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn(move || {
+                            let _ = sender.send(task());
+                        });
+                    let result = match worker {
+                        Ok(_) => receiver
+                            .await
+                            .unwrap_or_else(|_| Err("分幅读取异常，原始图纸未修改。".into())),
+                        Err(e) => Err(format!("无法启动分幅任务：{e}")),
+                    };
                     (token, result)
                 },
                 |(token, result)| send(Message::FramesReady(token, result.map(Box::new))),
@@ -856,7 +870,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             }
             match result {
                 Err(reason) => bc.status_error = Some(reason),
-                Ok(plan) => {
+                Ok(mut plan) => {
+                    plan.accept();
                     bc.inputs = plan.paths.clone();
                     bc.prepared = Some(plan);
                     bc.preview_only = true;
@@ -1698,8 +1713,8 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         let options: Element<'_, AppMessage> = if let Some(set) = &bc.prepared {
             row![
                 text(format!(
-                    "已分幅 · 本次可选 {} 幅 · 待核 {} 幅 · 排除 {} 幅",
-                    set.paths.len(),
+                    "已选 {} 幅 · 原清单待核 {} 幅 · 筛选排除 {} 幅",
+                    bc.inputs.len(),
                     set.warnings,
                     set.excluded
                 ))

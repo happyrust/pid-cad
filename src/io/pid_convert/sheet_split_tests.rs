@@ -147,3 +147,79 @@ fn a_declared_number_does_not_inherit_another_frames_revision() {
     );
     assert_ne!(rec.title_block.revision.as_deref(), Some("B"));
 }
+
+#[test]
+fn a_cancelled_split_leaves_no_partial_input_directory() {
+    use std::cell::Cell;
+    let tmp = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
+    let input = tmp.0.join("drawing.dwg");
+    let mut doc = Document::new();
+    frame(&mut doc, 0., "DEMO-DWG-A-001-0");
+    frame(&mut doc, 700., "DEMO-DWG-A-002-0");
+    let bytes = DwgWriter::write_to_vec(&doc).unwrap();
+    fs::write(&input, &bytes).unwrap();
+    let folder = tmp.0.join("split");
+    let calls = Cell::new(0);
+    let result = prepare(std::slice::from_ref(&input), &folder, false, true, || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            return Err("cancelled".into());
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert!(!folder.exists());
+    assert_eq!(fs::read(&input).unwrap(), bytes);
+    let prepared = prepare(
+        std::slice::from_ref(&input),
+        &folder,
+        false,
+        true,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(prepared.paths.len(), 2);
+    let before = fs::read(&prepared.manifest).unwrap();
+    assert!(prepare(&[input], &folder, false, true, || Ok(())).is_err());
+    assert_eq!(fs::read(&prepared.manifest).unwrap(), before);
+}
+
+#[test]
+fn stale_source_is_refused_before_publishing_the_split() {
+    let tmp = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
+    let input = tmp.0.join("a.dwg");
+    let mut doc = Document::new();
+    frame(&mut doc, 0., "DEMO-DWG-A-001-0");
+    fs::write(&input, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
+    let split = tmp.0.join("split");
+    let result = prepare(std::slice::from_ref(&input), &split, false, false, || {
+        if split.join("drawings/a.dwg").exists() {
+            fs::write(&input, b"updated").unwrap();
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!split.exists());
+    assert_eq!(fs::read(input).unwrap(), b"updated");
+}
+
+#[test]
+fn late_cancellation_preserves_unrelated_files() {
+    let tmp = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
+    let source = tmp.0.join("drawing.dwg");
+    let mut doc = Document::new();
+    frame(&mut doc, 0., "DEMO-DWG-A-001-0");
+    fs::write(&source, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
+    let folder = tmp.0.join("split");
+    let unrelated = folder.join("other.txt");
+    let result = prepare(std::slice::from_ref(&source), &folder, false, true, || {
+        if folder.join("sheets.json").exists() {
+            fs::write(&unrelated, b"keep").unwrap();
+            return Err("cancelled".into());
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+}
