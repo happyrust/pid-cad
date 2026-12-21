@@ -443,13 +443,12 @@ def validate_inventory(catalog, lock):
     require(
         isinstance(catalog, dict)
         and isinstance(lock, dict)
-        and catalog.keys() == {"1", "2", "3"}
         and lock["contract"] == "issue282-1"
         and lock["catalog"] == qa.signature(catalog),
         "unrelated corpus",
     )
     require(lock["approved"] is False and lock["blind_verified"] is False, "wrong evidence stage")
-    for key, count in (("1", 8), ("2", 475), ("3", 2)):
+    for key, count in qa.inventory_sizes(catalog).items():
         require(
             len(catalog[key]) == count
             and all(
@@ -554,9 +553,21 @@ def alias_map(frames, refs, tables, previous, artifacts):
     return result
 
 
-def review(prior, roots, pins):
+def rebind_catalog(original, updated):
+    """Link the current seven-item pilot inventory to the exact archived campaign."""
+    require(
+        qa.inventory_sizes(updated)["1"] == 7
+        and updated["retired_copy"]["previous"] == qa.signature(original),
+        "unrelated previous inventory",
+    )
+    return updated
+
+
+def review(prior, roots, pins, *, current=None):
     qa.disjoint([prior, *roots.values()])
     catalog, frames, refs, earlier = check_dossier(prior, pins)
+    if current is not None:
+        catalog = rebind_catalog(catalog, current)
     qa.verify_sources(catalog, roots)
     tables = read_registry([roots["3"] / row["rel"] for row in catalog["3"]])
     old = qa.pinned(prior / "reports/pair-A-1.json", pins["reports/pair-A-1.json"])
@@ -610,7 +621,7 @@ def screen_sources(root, catalog, lock):
     Only exact byte reuse can be detected here. Family separation, absence of
     prior exposure and independent custody still require separate evidence.
     """
-    known = {row["sha256"] for group in catalog.values() for row in group}
+    known = {row["sha256"] for key in ("1", "2", "3") for row in catalog[key]}
     known.update(lock["pilot"].values())
     known.update(lock["denied"])
     for row in lock["sheets"].values():
@@ -648,6 +659,10 @@ def main(argv=None):
         type=Path,
         help="Instead of SQ1–3, screen a separate DWG-only directory for known byte copies",
     )
+    parser.add_argument(
+        "--current-index", type=Path, help="Pinned, re-catalogued inventory after pilot copy retirement"
+    )
+    parser.add_argument("--current-sha")
     parser.add_argument("--pins-sha", required=True, help="Externally recorded SHA-256 of the pins JSON")
     args = parser.parse_args(argv)
     try:
@@ -655,7 +670,11 @@ def main(argv=None):
         out = qa.corpus.checked(args.out)
         require(not out.exists(), "new output required")
         roots = {str(i): p for i, p in enumerate((args.sq1, args.sq2, args.sq3), 1) if p}
+        require(
+            bool(args.current_index) == bool(args.current_sha), "current catalog requires external digest"
+        )
         if args.screen_dwg:
+            require(not args.current_index, "screen from the complete historical freeze")
             require(not roots, "separate holdout from source and reference trees")
             qa.disjoint([args.screen_dwg, prior, args.pins, out])
         else:
@@ -670,6 +689,12 @@ def main(argv=None):
             validate_inventory(catalog, lock)
             result = screen_sources(qa.corpus.checked(args.screen_dwg), catalog, lock)
             result["source"] = qa.signature(pins)
+        elif args.current_index:
+            qa.disjoint([*roots.values(), prior, args.pins, args.current_index, out])
+            current = qa.pinned(args.current_index, args.current_sha)
+            result = review(prior, roots, pins, current=current)
+            require(qa.sha(qa.regular(args.current_index)) == args.current_sha, "changed current index")
+            result["current_index"] = args.current_sha
         else:
             result = review(prior, roots, pins)
         require(qa.pinned(args.pins, args.pins_sha) == pins, "receipt drift")

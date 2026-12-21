@@ -1,5 +1,7 @@
 # #282 正向识别与独立验收结项计划
 
+> **2026-12-21 范围更新 · [D282-06](../../evidence/2026-12-21-issue-282/process-scope.md)**　项目方已确认首图副本为直接复制后移除，原历史两份只计一个内容版本。按原图号、图名、图签修订或日期逐版核，保留历史件。4 幅图例、3 幅平衡表无需智能化。原 93 幅加 F03-S002 工艺流程图共 94 幅，3 幅工艺原理流程图另列待明确。下列旧分母与异常数是历史实测。此后按[更新清单](../../evidence/2026-12-21-issue-282/process-scope.csv)核智能化范围，原始失败和其他必验条件保留。
+
 2026-12-21 · D282-04 计划版 · 证据基线 `36708e5ec` · **OPEN，未签收**
 
 [原单及关闭规则](https://github.com/happyrust/pid-cad/issues/282) · [当前分工](https://github.com/happyrust/pid-cad/issues/195) · [带位号对象范围](https://github.com/happyrust/pid-cad/issues/184#issuecomment-7908429432) · [上轮实测](https://github.com/happyrust/pid-cad/issues/282#issuecomment-7913421238)

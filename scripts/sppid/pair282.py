@@ -160,13 +160,104 @@ def bundle(out, token, expected):
     return values
 
 
+def retire_pilot_copy(previous, current):
+    """Record the operator-confirmed deletion of one identical pilot copy only."""
+    require(
+        isinstance(previous, dict)
+        and isinstance(current, dict)
+        and previous.keys() == current.keys() == {"1", "2", "3"},
+        "invalid transition",
+    )
+    require(
+        len(previous["1"]) == 8
+        and len(current["1"]) == 7
+        and all(previous[k] == current[k] and len(current[k]) == n for k, n in (("2", 475), ("3", 2))),
+        "not a pilot-only change",
+    )
+    original = previous["1"]
+    require(
+        all(
+            isinstance(x, dict)
+            and isinstance(x.get("rel"), str)
+            and x["rel"]
+            and type(x.get("size")) is int
+            and x["size"] >= 0
+            and isinstance(x.get("sha256"), str)
+            and re.fullmatch("[a-f0-9]{64}", x["sha256"])
+            for x in original
+        ),
+        "invalid old pilot record",
+    )
+    require(
+        len({x["rel"].casefold() for x in original}) == 8
+        and original == sorted(original, key=lambda x: x["rel"].casefold()),
+        "invalid pilot roster",
+    )
+    pids = [row for row in original if Path(row["rel"]).suffix.lower() == ".pid"]
+    dwgs = [row for row in original if Path(row["rel"]).suffix.lower() == ".dwg"]
+    require(len(dwgs) == 1 and len(pids) == 2, "unexpected original pilot files")
+    name = Path(dwgs[0]["rel"]).stem
+    retained = [p for p in pids if Path(p["rel"]).stem == name]
+    require(len(retained) == 1, "ambiguous pilot name")
+    keep = retained[0]
+    removed = next(p for p in pids if p != keep)
+    path = Path(removed["rel"])
+    require(
+        path.parent == Path(keep["rel"]).parent
+        and path.stem == name + " - 副本"
+        and type(keep["size"]) is int
+        and keep["size"] > 0
+        and keep["size"] == removed["size"]
+        and re.fullmatch("[0-9a-f]{64}", keep["sha256"])
+        and keep["sha256"] == removed["sha256"],
+        "not the confirmed identical copy",
+    )
+    require(current["1"] == [x for x in original if x != removed], "other pilot content changed")
+    return {**current, "retired_copy": {"previous": signature(previous), "removed": dict(removed)}}
+
+
+def inventory_sizes(index):
+    """Legacy catalogs still require eight files. Seven requires a bound transition."""
+    keys = {"1", "2", "3"}
+    require(
+        isinstance(index, dict) and index.keys() in (keys, keys | {"retired_copy"}),
+        "unexpected catalog groups",
+    )
+    if "retired_copy" in index:
+        receipt = index["retired_copy"]
+        require(
+            isinstance(receipt, dict) and isinstance(receipt.get("removed"), dict), "bad retirement receipt"
+        )
+        require(
+            isinstance(index["1"], list)
+            and len(index["1"]) == 7
+            and all(
+                isinstance(x, dict) and isinstance(x.get("rel"), str)
+                for x in [*index["1"], receipt["removed"]]
+            ),
+            "invalid retired entry or pilot group",
+        )
+        live = {k: index[k] for k in keys}
+        original = {
+            **live,
+            "1": sorted([*live["1"], receipt["removed"]], key=lambda x: x["rel"].casefold()),
+        }
+        require(retire_pilot_copy(original, live) == index, "retirement or prior catalog mismatch")
+    sizes = {"1": 7 if "retired_copy" in index else 8, "2": 475, "3": 2}
+    require(
+        all(isinstance(index[k], list) and len(index[k]) == n for k, n in sizes.items()),
+        "invalid group size",
+    )
+    return sizes
+
+
 def verify_sources(index, groups):
     """Check the complete SQ1-3 catalog against its independently held pin."""
     disjoint(groups.values())
     deny = set()
     raw = {}
     pilot = {}
-    for k, count in (("1", 8), ("2", 475), ("3", 2)):
+    for k, count in inventory_sizes(index).items():
         root = groups[k]
         rows = index[k]
         expected = {r["rel"]: (r["size"], r["sha256"]) for r in rows}
@@ -276,7 +367,10 @@ def references(index, groups, historical):
                 row["issues"].append("duplicate_" + key)
     first = [groups["1"] / r["rel"] for r in index["1"]]
     pair_pid = [sha(regular(p)) for p in first if p.suffix.lower() == ".pid"]
-    require(len(pair_pid) == 2 and len(set(pair_pid)) == 1, "first PID mismatch")
+    require(
+        len(pair_pid) == (1 if inventory_sizes(index)["1"] == 7 else 2) and len(set(pair_pid)) == 1,
+        "first PID mismatch",
+    )
     first_xml = {sha(regular(p)) for p in first if p.suffix.lower() == ".xml"}
     match = [
         k
@@ -789,7 +883,7 @@ def pilot_evidence(groups, report):
     }
 
 
-def catalog(roots):
+def catalog(roots, *, previous=None):
     """Create an initial local snapshot without copying any private files."""
     disjoint(roots.values())
     index = {}
@@ -799,6 +893,8 @@ def catalog(roots):
             require(p.stat().st_nlink == 1, "hard-linked catalog entry")
             rows.append({"rel": p.relative_to(root).as_posix(), "size": p.stat().st_size, "sha256": sha(p)})
         index[group] = sorted(rows, key=lambda x: x["rel"].casefold())
+    if previous is not None:
+        index = retire_pilot_copy(previous, index)
     verify_sources(index, roots)
     return index
 
@@ -1223,6 +1319,12 @@ def main(argv=None):
         p = cmds.add_parser(action)
         p.add_argument("--out", type=Path, required=True)
         if action == "catalog":
+            p.add_argument(
+                "--retire-copy-from",
+                type=Path,
+                help="Original eight-item pilot catalog, after confirmed copy removal",
+            )
+            p.add_argument("--previous-sha", help="External digest of that original catalog")
             for k in ("sq1", "sq2", "sq3"):
                 p.add_argument("--" + k, type=Path, required=True)
         if action in ("freeze", "references", "pair", "bindings"):
@@ -1260,7 +1362,12 @@ def main(argv=None):
             for parent in (args.sq1, args.sq2, args.sq3):
                 require(not out.is_relative_to(parent), "output inside corpus")
         if args.action == "catalog":
-            save(out, catalog({"1": args.sq1, "2": args.sq2, "3": args.sq3}))
+            require(
+                bool(args.retire_copy_from) == bool(args.previous_sha),
+                "both previous snapshot and digest required",
+            )
+            old = pinned(args.retire_copy_from, args.previous_sha) if args.retire_copy_from else None
+            save(out, catalog({"1": args.sq1, "2": args.sq2, "3": args.sq3}, previous=old))
             return 0
         if args.action == "pair":
             lock = pinned(args.lock, args.lock_sha)
