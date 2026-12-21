@@ -1147,10 +1147,71 @@ fn bind_roundtrip_library_revision_and_source_guard() {
     recognize(&mut reopened, std::slice::from_ref(&path));
     send(&mut reopened, M::FromBatch);
     assert!(reopened.pid_shell.mapping.snapshot(&path).is_some());
+    // Both output selections must be valid before the mapping changes.
+    // Otherwise a missing seed could mask a stale preflight.
+    let out = dir.0.join("restored");
+    let seed = dir.0.join("template.pid");
+    fs::write(
+        &seed,
+        crate::io::pid_convert::export::tests::build_synthetic_seed_pid_bytes(),
+    )
+    .unwrap();
     let _ = export_modal::open_for(&mut reopened, ExportScope::Batch);
+    let options = &mut reopened.pid_shell.export_modal;
+    options.out_dir = out.to_string_lossy().into_owned();
+    if !Path::new(&options.seed_path).is_file() {
+        options.seed_path = seed.to_string_lossy().into_owned();
+    }
+    let before = export_modal::compute_preflight(&reopened);
+    assert!(before.can_export, "{before:?}");
+    let revision = reopened.pid_shell.mapping.serial;
     send(&mut reopened, M::Restore);
     send(&mut reopened, M::Commit);
-    assert!(!export_modal::compute_preflight(&reopened).can_export);
+
+    let stale = export_modal::compute_preflight(&reopened);
+    assert_ne!(reopened.pid_shell.mapping.serial, revision);
+    assert!(!stale.can_export && !stale.can_export_valid_only);
+    assert_eq!(stale.valid_batch_count, 0);
+    assert!(stale.exclusions.iter().any(|s| s.contains("映射已变更")));
+    for write_pid in [true, false] {
+        reopened.pid_shell.export_modal.write_pid = write_pid;
+        for action in [Export::StartExport, Export::StartExportValidOnly] {
+            export(&mut reopened, action);
+            let modal = &reopened.pid_shell.export_modal;
+            assert!(modal.result.is_none());
+            assert!(modal
+                .error
+                .as_deref()
+                .is_some_and(|s| s.contains("映射已变更")));
+            assert!(!out.exists(), "stale export wrote files: {stale:?}");
+        }
+    }
+
+    for write_pid in [false, true] {
+        let _ = export_modal::update(&mut reopened, Export::Close);
+        let _ = export_modal::open_for(&mut reopened, ExportScope::Batch);
+        let target = out.join(if write_pid { "dual" } else { "xml" });
+        let options = &mut reopened.pid_shell.export_modal;
+        options.write_pid = write_pid;
+        options.out_dir = target.to_string_lossy().into_owned();
+        let fresh = export_modal::compute_preflight(&reopened);
+        assert!(fresh.can_export, "{fresh:?}");
+        export(&mut reopened, Export::StartExport);
+        let modal = &reopened.pid_shell.export_modal;
+        assert!(modal.error.is_none(), "{:?}", modal.error);
+        let result = modal.result.as_ref().unwrap();
+        assert_eq!(result.files_written, 3 + usize::from(write_pid));
+        assert_eq!(result.pid_files, usize::from(write_pid));
+        assert_eq!(result.a_b_verified, write_pid);
+        assert!(result.strict_vendor_ok && result.items_written > 0);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), result.files_written);
+        for (file, digest) in &result.artifacts {
+            assert_eq!(&crate::io::recovery::sha256_file(file).unwrap(), digest);
+        }
+        assert!(fs::read_to_string(target.join("mapping-version_Data.xml"))
+            .unwrap()
+            .contains("BV0201501A"));
+    }
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
