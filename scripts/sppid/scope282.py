@@ -1,7 +1,7 @@
 """Issue #282. Apply the confirmed process-only scope to sealed all-sheet observations.
 
-This read-only overlay keeps the original 93-sheet benchmark, the additional
-flow sheet, neighbouring principle sheets and excluded diagnostics separate.
+The smart scope consists of the original 93 process sheets plus the one flow
+sheet. Retain all ten excluded drawings and their historical diagnostics.
 Never feeds a reference or an approval into the production recognizer.
 """
 
@@ -33,7 +33,7 @@ def classify(row):
     if kind == "flow" and label.endswith("工艺流程图"):
         return "flow"
     if kind == "principle" and label.endswith("工艺原理流程图"):
-        return "principle"
+        return "excluded"
     if (
         kind in {"balance", "legend"}
         and "流程图" not in label
@@ -180,7 +180,7 @@ def assess_sheet(frame, observations, labels, bounds, report, refs):
         "source_revision": frame["revision"],
         "alerts": sorted(observations),
     }
-    if bucket not in CORE | {"principle"}:
+    if bucket not in CORE:
         return row
     # Assess what the forward route reported independently of title matching.
     evidence = title282.check({**frame, "kind": "process"}, report, labels, bounds)
@@ -350,8 +350,7 @@ def summarize(rows):
     """Keep unfiltered route findings even when a drawing leaves smart scope."""
     require(
         len(rows) == 104
-        and Counter(x["scope"] for x in rows.values())
-        == {"process": 93, "flow": 1, "principle": 3, "excluded": 7},
+        and Counter(x["scope"] for x in rows.values()) == {"process": 93, "flow": 1, "excluded": 10},
         "unconfirmed scope change",
     )
     by_ref = defaultdict(list)
@@ -367,8 +366,6 @@ def summarize(rows):
     for label, allowed in (
         ("legacy", {"process"}),
         ("core", CORE),
-        ("principle", {"principle"}),
-        ("expanded", CORE | {"principle"}),
         ("excluded", {"excluded"}),
     ):
         chosen = [r for r in rows.values() if r["scope"] in allowed]

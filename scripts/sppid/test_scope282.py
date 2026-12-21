@@ -155,7 +155,7 @@ def test_scope_respects_titles_and_does_not_overwrite_legacy():
     for kind, label, expected in [
         ("process", "冷却工艺及自控流程图", "process"),
         ("flow", "工艺流程图", "flow"),
-        ("principle", "工艺原理流程图", "principle"),
+        ("principle", "工艺原理流程图", "excluded"),
         ("balance", "物料平衡表", "excluded"),
         ("legend", "", "excluded"),
         ("legend", "工艺流程图", "conflict"),
@@ -380,7 +380,7 @@ def test_excluded_diagnostics_stay_visible_and_do_not_hide_process_failures():
     import scope282 as scope
 
     rows = {}
-    for kind, count in (("process", 93), ("flow", 1), ("principle", 3), ("excluded", 7)):
+    for kind, count in (("process", 93), ("flow", 1), ("excluded", 10)):
         for i in range(count):
             rows[kind + str(i)] = {
                 "scope": kind,
@@ -396,7 +396,10 @@ def test_excluded_diagnostics_stay_visible_and_do_not_hide_process_failures():
     results = scope.summarize(rows)
     assert results["legacy"]["total"] == 93 and results["core"]["total"] == 94
     assert results["core"]["alerts"] == {"title_review": 1}
-    assert results["expanded"]["total"] == 97 and results["excluded"]["total"] == 7
+    assert "expanded" not in results and "principle" not in results
+    assert results["excluded"]["total"] == 10
+    assert results["core"]["bindings"] == 188
+    assert results["core"]["total"] + results["excluded"]["total"] == len(rows)
     assert results["excluded"]["alerts"] == {"proof_failed": 1, "items_skipped": 3}
     rows["flow0"]["scope"] = "excluded"
     with pytest.raises(ValueError):
@@ -500,3 +503,19 @@ def test_untrusted_scope_cannot_become_exclusion():
     assert scope.classify({"kind": "balance", "title": "管道流程图"}) == "conflict"
     with pytest.raises(ValueError):
         scope.summarize({})
+
+
+def test_principle_exclusion_keeps_diagnostics_and_skips_smart_pairing():
+    import scope282 as scope
+
+    frame = {"kind": "principle", "title": "工艺原理流程图", "number": "F-009", "revision": "0"}
+    report = {"drawing_number": "F-009", "drawing_title": frame["title"]}
+    result = scope.assess_sheet(frame, ["items_skipped"], [], [0, 0, 1, 1], report, {})
+    assert result["scope"] == "excluded" and not result["approved"]
+    assert result["alerts"] == ["items_skipped"]
+    assert "candidate" not in result and "review" not in result
+    assert result["source_title"] == frame["title"]
+    # Changing only the class or only the caption must not exclude a process drawing.
+    assert scope.classify(dict(frame, title="工艺流程图")) == "conflict"
+    assert scope.classify(dict(frame, kind="process")) == "conflict"
+    assert scope.classify(dict(frame, kind="flow", title="工艺流程图")) == "flow"
