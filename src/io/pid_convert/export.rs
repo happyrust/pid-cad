@@ -2517,53 +2517,10 @@ pub fn convert_path_to_dir(
     Ok(summary)
 }
 
-/// Validate `<stem>_Data.xml` and `<stem>_Meta.xml` bytes against `#111` `StrictVendor` rules (`#141`).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn verify_published_xml_pair(
-    stem: &str,
-    expected_plant: &str,
-    data_xml: &[u8],
-    meta_xml: &[u8],
-) -> Result<(), String> {
-    use crate::io::pid_publish_check::{
-        check_publish_xml_bytes, default_publish_spec, CheckOptions, PublishXmlKind,
-    };
-
-    let spec = default_publish_spec();
-    let chk = CheckOptions {
-        expected_plant: (!expected_plant.trim().is_empty()).then(|| expected_plant.to_string()),
-        ..CheckOptions::default()
-    };
-    let v_data = check_publish_xml_bytes(
-        &format!("{stem}_Data.xml"),
-        PublishXmlKind::Data,
-        data_xml,
-        spec,
-        &chk,
-    );
-    if let Some(first) = v_data.first() {
-        return Err(format!(
-            "{stem}_Data.xml StrictVendor violations ({}): {:?}",
-            v_data.len(),
-            first
-        ));
-    }
-    let v_meta = check_publish_xml_bytes(
-        &format!("{stem}_Meta.xml"),
-        PublishXmlKind::Meta,
-        meta_xml,
-        spec,
-        &chk,
-    );
-    if let Some(first) = v_meta.first() {
-        return Err(format!(
-            "{stem}_Meta.xml StrictVendor violations ({}): {:?}",
-            v_meta.len(),
-            first
-        ));
-    }
-    Ok(())
-}
+pub(super) mod receipt;
+#[cfg(not(target_arch = "wasm32"))]
+pub use receipt::{verify_batch_dir_strict, verify_published_xml_pair};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_and_verify_dual_bundle(
@@ -2617,70 +2574,6 @@ pub fn export_author_document_to_dir(
 ) -> Result<ConvertSheetReport, String> {
     let dual = super::promote::save_author_document_to_dual(doc, stem, opts)?;
     write_and_verify_dual_bundle(dual, stem, out_dir, opts, verify_strict)
-}
-
-/// Run `StrictVendor` XML checks (and `a/b` dual verification checks when `.pid` was emitted)
-/// across every converted sheet in `out_dir` (`#141`).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn verify_batch_dir_strict(
-    out_dir: &Path,
-    expected_plant: &str,
-    summary: &BatchConvertSummary,
-) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-    if summary.files_converted != summary.sheets.len() || summary.files_failed != 0 {
-        return Err("批次包含失败图纸或回执不完整".into());
-    }
-    for sheet in &summary.sheets {
-        let stem = &sheet.drawing_name;
-        for suffix in ["_Data.xml", "_Meta.xml", "_Coverage.json"] {
-            if !summary
-                .files_sha256
-                .contains_key(&format!("{stem}{suffix}"))
-            {
-                return Err(format!("missing receipt for {stem}{suffix}"));
-            }
-        }
-    }
-    let mut xml_pairs_checked = 0;
-    for (name, digest) in &summary.files_sha256 {
-        if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
-            return Err(format!("invalid output name in receipt: {name}"));
-        }
-        let path = out_dir.join(name);
-        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if format!("{:x}", Sha256::digest(&bytes)) != *digest {
-            return Err(format!("output changed since export: {name}"));
-        }
-        if let Some(stem) = name.strip_suffix("_Data.xml") {
-            let meta = format!("{stem}_Meta.xml");
-            if !summary.files_sha256.contains_key(&meta) {
-                return Err(format!("missing receipt for {meta}"));
-            }
-            let meta_raw =
-                std::fs::read(out_dir.join(&meta)).map_err(|e| format!("read {meta}: {e}"))?;
-            verify_published_xml_pair(stem, expected_plant, &bytes, &meta_raw)?;
-            xml_pairs_checked += 1;
-        }
-    }
-    if xml_pairs_checked == 0 || xml_pairs_checked != summary.sheets.len() {
-        return Err(format!(
-            "expected {} current XML pairs, found {xml_pairs_checked}",
-            summary.sheets.len()
-        ));
-    }
-    for sheet in &summary.sheets {
-        let name = &sheet.drawing_name;
-        if let Some(ref ver) = sheet.pid_verification {
-            if !ver.is_cross_file_and_a_valid() {
-                return Err(format!("{name}: a-level dual check failed: {ver:?}"));
-            }
-            if ver.b_level_pdf_bytes.is_some() && !ver.is_b_plot_valid() {
-                return Err(format!("{name}: b-level PDF check failed: {ver:?}"));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Load a CAD drawing (`.dxf` or `.dwg`) and save it as a standard binary `.dwg` (`AC1032`) (`#140`).
@@ -3231,6 +3124,176 @@ pub(crate) mod tests {
             std::fs::remove_file(second).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue283_rejects_incomplete_or_inconsistent_batch_receipts() {
+        use super::super::delivery::Stage;
+        use std::fs;
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let input = root.0.join("TEST.dxf");
+        crate::io::save(&build_synthetic_sheet(), &input).unwrap();
+        let opts = ConvertOptions {
+            seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+            verify_plot_pdf: true,
+            ..Default::default()
+        };
+        let out = root.0.join("out");
+        let batch = convert_path_to_dir(&input, &out, &opts).unwrap();
+        let verify = |b: &BatchConvertSummary| verify_batch_dir_strict(&out, "P01", b);
+        verify(&batch).unwrap();
+        let mut missed = Vec::new();
+        let mut reject = |label, b: &BatchConvertSummary| {
+            if verify(b).is_ok() {
+                missed.push(label);
+            }
+        };
+        for name in ["TEST.pid", "TEST.pidplot.pdf", "TEST_Coverage.json"] {
+            let path = out.join(name);
+            let original = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            let mut incomplete = batch.clone();
+            incomplete.files_sha256.remove(name).unwrap();
+            reject(name, &incomplete);
+            fs::write(path, original).unwrap();
+        }
+        let mut inconsistent = batch.clone();
+        inconsistent.pid_files_written = 0;
+        reject("pid count", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.plots_checked = 0;
+        reject("plot count", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.strict_pairs_checked = 0;
+        reject("strict count", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.total_items_written += 1;
+        reject("item count", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.checks_by_sheet.get_mut("TEST").unwrap().plot = CheckOutcome::Failed;
+        reject("failed plot", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.errors.push("interrupted".into());
+        reject("batch error", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.sheets[0].pid_verification = None;
+        reject("dropped verification", &inconsistent);
+        let mut inconsistent = batch.clone();
+        inconsistent.sheets[0].doc_uid = "A".repeat(32);
+        reject("wrong document", &inconsistent);
+        fs::write(out.join("earlier.txt"), b"keep").unwrap();
+        verify(&batch).unwrap();
+        let mut inconsistent = batch.clone();
+        inconsistent.files_sha256.insert(
+            "earlier.txt".into(),
+            crate::io::recovery::sha256_file(&out.join("earlier.txt")).unwrap(),
+        );
+        reject("unexpected receipt", &inconsistent);
+        assert_eq!(fs::read(out.join("earlier.txt")).unwrap(), b"keep");
+        assert!(
+            missed.is_empty(),
+            "accepted invalid receipt cases: {missed:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue283_rechecks_physical_files_even_with_updated_digests() {
+        use super::super::delivery::Stage;
+        use std::fs;
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let input = root.0.join("PAIR.dxf");
+        crate::io::save(&build_synthetic_sheet(), &input).unwrap();
+        let opts = ConvertOptions {
+            seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+            verify_plot_pdf: true,
+            ..Default::default()
+        };
+        let out = root.0.join("out");
+        let batch = convert_path_to_dir(&input, &out, &opts).unwrap();
+        verify_batch_dir_strict(&out, "P01", &batch).unwrap();
+        let other = convert_document_to_dual(&build_synthetic_sheet(), "OTHER", &opts).unwrap();
+        let plot = fs::read(out.join("PAIR.pidplot.pdf")).unwrap();
+        let mut damaged = plot.clone();
+        damaged[..5].fill(b'X');
+        let mut missed = Vec::new();
+        for (name, replacement) in [
+            ("PAIR_Coverage.json", b"{}".to_vec()),
+            ("PAIR_Meta.xml", other.publish.meta_xml),
+            ("PAIR_Data.xml", other.publish.data_xml),
+            ("PAIR.pid", other.pid_bytes.unwrap()),
+            ("PAIR.pidplot.pdf", damaged),
+            ("PAIR.pidplot.pdf", plot[..plot.len() / 2].to_vec()),
+        ] {
+            let file = out.join(name);
+            let original = fs::read(&file).unwrap();
+            fs::write(&file, replacement).unwrap();
+            let mut modified = batch.clone();
+            modified.files_sha256.insert(
+                name.into(),
+                crate::io::recovery::sha256_file(&file).unwrap(),
+            );
+            if verify_batch_dir_strict(&out, "P01", &modified).is_ok() {
+                missed.push(name);
+            }
+            fs::write(file, original).unwrap();
+        }
+        verify_batch_dir_strict(&out, "P01", &batch).unwrap();
+        assert!(missed.is_empty(), "accepted changed artifacts: {missed:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue283_coverage_and_receipt_must_match_the_xml_counts() {
+        use std::fs;
+        let root = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
+        let input = root.0.join("COUNTS.dxf");
+        crate::io::save(&build_synthetic_sheet(), &input).unwrap();
+        let out = root.0.join("out");
+        let summary = convert_path_to_dir(&input, &out, &ConvertOptions::default()).unwrap();
+        let path = out.join("COUNTS_Coverage.json");
+        let mut accepted = Vec::new();
+        for kind in ["objects", "relations"] {
+            let mut changed = summary.clone();
+            if kind == "objects" {
+                changed.sheets[0].total_items_written += 1;
+                changed.total_items_written += 1;
+            } else {
+                changed.sheets[0].total_relations_written += 1;
+                changed.total_relations_written += 1;
+            }
+            let mut report = serde_json::to_vec_pretty(&changed.sheets[0]).unwrap();
+            report.push(b'\n');
+            fs::write(&path, report).unwrap();
+            changed.files_sha256.insert(
+                "COUNTS_Coverage.json".to_owned(),
+                crate::io::recovery::sha256_file(&path).unwrap(),
+            );
+            if verify_batch_dir_strict(&out, "P01", &changed).is_ok() {
+                accepted.push(kind);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted wrong XML counts: {accepted:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue283_strict_batch_accepts_pid_without_pdf() {
+        let root = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
+        let input = root.0.join("PAIR.dxf");
+        crate::io::save(&build_synthetic_sheet(), &input).unwrap();
+        let opts = ConvertOptions {
+            seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+            ..Default::default()
+        };
+        let out = root.0.join("out");
+        let batch = convert_path_to_dir(&input, &out, &opts).unwrap();
+        assert_eq!(batch.files_sha256.len(), 4);
+        verify_batch_dir_strict(&out, "P01", &batch).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

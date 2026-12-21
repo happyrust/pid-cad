@@ -377,6 +377,28 @@ fn s05_invalid_output_combinations_block_before_writing_single_and_batch() {
 }
 
 #[test]
+fn issue283_review_receipt_and_history_distinguish_check_copies() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let _ = export_modal::open_for(&mut app, ExportScope::Batch);
+    app.pid_shell.export_modal.running = true;
+    let summary = export_modal::ExportSummary {
+        review_only: true,
+        inputs: vec![(std::path::PathBuf::from("sheet.dwg"), String::new())],
+        files_written: 5,
+        strict_checks: 1,
+        plot_checks: 1,
+        ..Default::default()
+    };
+    let _ = export_modal::update(&mut app, Export::Finished(0, Ok(Box::new(summary))));
+    assert!(says(&app, "核对副本已生成"));
+    assert!(!says(&app, "已发布图纸"));
+    assert!(says(&app, "核对副本 · 规范校验"));
+    let recent = &app.pid_shell.batch_convert.recent_batches[0];
+    assert!(recent.label.contains("核对副本"));
+}
+
+#[test]
 fn full_export_counts_receipts_and_ignores_old_completions() {
     let _one = crate::headless_ui_lock();
     let dir = Scratch::new();

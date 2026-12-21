@@ -29,7 +29,7 @@ pub struct SheetReceipt {
     pub plot_checked: bool,
 }
 
-fn check_stem(stem: &str) -> Result<(), String> {
+pub(super) fn check_stem(stem: &str) -> Result<(), String> {
     let base = stem
         .split('.')
         .next()
@@ -592,7 +592,13 @@ fn publish_checked(
     let files = checked_targets(out_dir, &names)?;
     let bundle = &dual.publish;
     checks.strict_vendor = CheckOutcome::Failed;
-    verify_published_xml_pair(stem, &opts.plant, &bundle.data_xml, &bundle.meta_xml)?;
+    super::export::receipt::check_pair(
+        stem,
+        &opts.plant,
+        &bundle.data_xml,
+        &bundle.meta_xml,
+        Some(&dual.report),
+    )?;
     checks.strict_vendor = CheckOutcome::Passed;
     let stage = Stage::new(out_dir)?;
     if write_xml {
@@ -632,6 +638,29 @@ fn publish_checked(
     for name in &names {
         let bytes =
             fs::read(stage.0.join(name)).map_err(|e| format!("读取暂存文件 {name} 失败：{e}"))?;
+        // Derive the receipt only from the exact bytes that passed verification.
+        let expected = if name.ends_with("_Data.xml") {
+            Some(bundle.data_xml.as_slice())
+        } else if name.ends_with("_Meta.xml") {
+            Some(bundle.meta_xml.as_slice())
+        } else if name.ends_with("_Coverage.json") {
+            Some(coverage.as_slice())
+        } else if name.ends_with(".pid") {
+            Some(dual.pid_bytes.as_deref().ok_or("缺少智能图纸")?)
+        } else if name.ends_with(".pidplot.pdf") {
+            let len = dual
+                .report
+                .pid_verification
+                .as_ref()
+                .and_then(|v| v.b_level_pdf_bytes);
+            super::export::receipt::verify_pdf(stem, &bytes, len)?;
+            None
+        } else {
+            return Err(format!("未知导出文件：{name}"));
+        };
+        if expected.is_some_and(|original| bytes != original) {
+            return Err(format!("暂存文件与已校验内容不符：{name}"));
+        }
         sha256.push(format!("{:x}", Sha256::digest(&bytes)));
     }
     if let Some(source) = source {

@@ -1030,7 +1030,11 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                         bc.recent_batches.insert(
                             0,
                             batch_convert::RecentBatchEntry {
-                                label: format!("已导出 {} 张图纸", files.len()),
+                                label: if summary.review_only {
+                                    format!("核对副本 · {} 张图纸", files.len())
+                                } else {
+                                    format!("已导出 {} 张图纸", files.len())
+                                },
                                 file_count: files.len(),
                                 files,
                                 output_dir: summary.out_dir.clone(),
@@ -1587,7 +1591,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             .font(ui_font(theme, font::Weight::Normal))
             .color(ColorToken::TextSecondary.color(theme)),
             text(format!(
-                "已发布图纸 · 规范校验：{} · 出图校验：{}",
+                "{} · 规范校验：{} · 出图校验：{}",
+                if sum.review_only {
+                    "核对副本"
+                } else {
+                    "已导出图纸"
+                },
                 checks(sum.strict_checks),
                 checks(sum.plot_checks)
             ))
