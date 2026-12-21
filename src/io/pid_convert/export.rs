@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+#[path = "publish_pressure.rs"]
+mod publish_pressure;
+
 use document::Document;
 use serde::{Deserialize, Serialize};
 
@@ -1104,6 +1107,7 @@ fn build_core_conversion(
     let mut all_ports: Vec<(f64, f64)> = Vec::new();
     let mut placed_symbols: Vec<PlacedSymbolRef> = Vec::new();
 
+    let set_pressures = publish_pressure::values(doc, &rec.symbols);
     for (idx, sym) in rec.symbols.iter().enumerate() {
         if !sym.known || tier_rank(sym.tier) < tier_rank(opts.min_tier) {
             dwg.unmapped.push(UnmappedItem {
@@ -1144,6 +1148,12 @@ fn build_core_conversion(
                     tf.clone(),
                 );
             }
+        }
+        if let Some(pressure) = set_pressures.get(&idx) {
+            attrs.insert(
+                ("IPressureReliefItem".into(), "ReliefPressure".into()),
+                pressure.clone(),
+            );
         }
         if let Some(model) = super::recognize::legacy_headers::valve_model(sym) {
             attrs.insert(
