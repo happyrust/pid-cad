@@ -95,7 +95,7 @@ def strokes(entities):
     """Group coincident straight spans without discarding source provenance."""
     lines = defaultdict(list)
     for e in entities:
-        if e["kind"] not in ("LINE", "LWPOLYLINE") or e.get("closed") or e.get("width", 0):
+        if e["kind"] not in ("LINE", "LWPOLYLINE") or e.get("closed") or decisions.has_width(e):
             continue
         points = e["points"]
         for index, (a, b) in enumerate(zip(points, points[1:])):
@@ -161,7 +161,8 @@ def independent_dxf(path):
         elif item["kind"] == "LWPOLYLINE":
             item.update(points=[list(p) for p in entity.get_points("xy")],
                         bulges=[p[0] for p in entity.get_points("b")],
-                        width=d.const_width, closed=entity.closed)
+                        width=d.const_width, closed=entity.closed,
+                        vertex_widths=[list(p) for p in entity.get_points("se")])
         elif item["kind"] in ("CIRCLE", "ARC"):
             item.update(at=list(d.center)[:2], r=d.radius)
             if item["kind"] == "ARC":

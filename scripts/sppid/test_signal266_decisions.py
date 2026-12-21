@@ -518,3 +518,48 @@ def test_duplicate_or_forged_site_rows_never_verify():
                   "unread": 0, "metrics": entries}
         with pytest.raises(ValueError):
             m.site_summary(record, {"drawings": 1})
+
+
+@pytest.mark.parametrize("vertex_widths", [
+    [(0, 0.6), (0, 0)],
+    [(0.6, 0), (0, 0)],
+    [(0, 0), (0.6, 0.6)],
+    [(0, 0), (0, 0)],
+])
+def test_vertex_widths_filter_signal_candidates_and_decisions(tmp_path, vertex_widths):
+    """Per-vertex widths can be the only width on an open process polyline."""
+    import ezdxf
+
+    doc = ezdxf.new("R2018", units=4)
+    line = doc.modelspace().add_lwpolyline(
+        [(i, 0, start, end) for i, (start, end) in enumerate(vertex_widths)], format="xyse")
+    file = tmp_path / "width.dxf"
+    doc.saveas(file)
+    entity, = audit.independent_dxf(file)
+    assert entity["id"] == line.dxf.handle
+    assert entity["width"] == 0
+    wide = any(start or end for start, end in vertex_widths)
+    assert bool(audit.strokes([entity])) == (not wide)
+    sources, items = fixture()
+    for route in audit.ROUTES:
+        sources[route][2] = dict(entity, id="3")
+    rows = audit.decisions.blank(items)
+    rows[0] = decision()
+    if wide:
+        with pytest.raises(ValueError, match="invalid path geometry"):
+            audit.decisions.adjudicate(sources, items, rows)
+    else:
+        totals, approved = audit.decisions.adjudicate(sources, items, rows)
+        assert totals["confirmed"] == len(approved) == 1
+
+
+def test_width_on_a_later_vertex_blocks_the_entire_path():
+    sources, items = fixture()
+    for route in audit.ROUTES:
+        sources[route][2].update(kind="LWPOLYLINE", closed=False, width=0,
+                                 points=[[0, 0], [1, 0], [2, 0]],
+                                 vertex_widths=[[0, 0], [0.3, 0.3], [0, 0]])
+    rows = audit.decisions.blank(items)
+    rows[0] = decision()
+    with pytest.raises(ValueError, match="invalid path geometry"):
+        audit.decisions.adjudicate(sources, items, rows)
