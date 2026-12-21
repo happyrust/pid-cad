@@ -27,6 +27,8 @@ pub mod loops;
 #[cfg(not(target_arch = "wasm32"))]
 mod loose;
 pub mod mapping;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_identity;
 pub mod nozzle;
 pub mod opc;
 pub mod package;
@@ -232,7 +234,9 @@ pub use delivery::{
     preflight_conversion_files, save_authored_files, write_new_output, SheetReceipt,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use delivery::{export_checked_document, prepare_preview_bundle, SourceGuard};
+pub(crate) use delivery::{
+    export_checked_document, load_version_checked, prepare_preview_bundle, SourceGuard,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::{
     convert_document_to_dual, convert_path_to_dir, export_author_document_to_dir,

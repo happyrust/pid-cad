@@ -97,7 +97,8 @@ def _fixture_runner(monkeypatch, case):
                 rows.insert(0, {"file": "A.pid", "published": False})
             if case == "wrong-name":
                 rows[0]["file"] = "B.pid"
-        if stage == "publish" and case in ("ok", "wrong-evidence", "wrong-log", "evidence-no-log"):
+        if stage == "publish" and case in ("ok", "wrong-evidence", "wrong-log", "evidence-no-log",
+                                                   "self-log", "reused-xml", "stale-pid", "no-run-id"):
             import hashlib
             def sha(f):
                 return hashlib.sha256(f.read_bytes()).hexdigest()
@@ -106,6 +107,17 @@ def _fixture_runner(monkeypatch, case):
             receipt = {"source":"SPPID_SPF","run_id":"test-only", "log_sha256":sha(log),
                        "pids":{f.name:sha(f) for f in src.glob("*.pid")},
                        "outputs":{f.name:sha(f) for f in out.glob("*.xml")}}
+            if case == "self-log":
+                log.write_bytes((out / "A_Data.xml").read_bytes())
+                receipt["log_sha256"] = sha(log)
+            if case == "reused-xml":
+                # Same file under a second name cannot prove an independent publication.
+                (out / "A_Data.xml").unlink()
+                (out / "A_Data.xml").hardlink_to(src / "A_Data.xml")
+            if case == "stale-pid":
+                receipt["pids"]["A.pid"] = "0" * 64
+            if case == "no-run-id":
+                receipt["run_id"] = " "
             if case == "wrong-evidence":
                 receipt["outputs"]["A_Meta.xml"] = "0"*64
             if case == "wrong-log":
@@ -138,6 +150,7 @@ def _run(bundle, **kwargs):
 
 @pytest.mark.parametrize("case", [
     "wrong-evidence", "wrong-log", "evidence-no-log",
+    "self-log", "reused-xml", "stale-pid", "no-run-id", "copy-only",
     "dry", "mixed", "unknown", "no-mode", "duplicate", "no-publish-receipt", "fail-open",
     "unpublished", "numeric", "wrong-name", "extra-row", "bad-row", "wrong-meta-uid",
     "wrong-docname", "wrong-meta-file", "wrong-version", "wrong-plant", "wrong-project",

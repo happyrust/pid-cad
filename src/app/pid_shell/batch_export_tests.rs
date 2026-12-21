@@ -611,6 +611,51 @@ fn reviewed_unsaved_tag_matches_single_batch_and_saved_reopen() {
 }
 
 #[test]
+fn issue283_standalone_tab_pins_source_across_export() {
+    let _one = crate::headless_ui_lock();
+    for case in ["unchanged", "replaced", "deleted"] {
+        let dir = Scratch::new();
+        let mut app = launched_default();
+        let file = dir.drawing("standalone");
+        let _ = app.update(AppMessage::TabNew);
+        let i = app.active_tab;
+        app.tabs[i].scene.document = crate::io::load_file(&file).unwrap();
+        app.tabs[i].current_path = Some(file.clone());
+        app.tabs[i].dirty = false;
+        app.tabs[i].disk_fingerprint = crate::io::edit_lock::FileFingerprint::capture(&file).ok();
+        assert!(app.pid_shell.batch_convert.source_versions.is_empty());
+        let out = dir.0.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("prior.pid"), b"prior").unwrap();
+        open_xml(&mut app, ExportScope::SingleTab(i), &out);
+        assert!(export_modal::compute_preflight(&app).can_export);
+        let task = export_modal::update(&mut app, Export::StartExport);
+        assert!(app.pid_shell.export_modal.running);
+        match case {
+            "replaced" => {
+                let mut raw = fs::read(&file).unwrap();
+                raw[0] ^= 1;
+                fs::write(&file, raw).unwrap();
+            }
+            "deleted" => fs::remove_file(&file).unwrap(),
+            _ => {}
+        }
+        app.drive_headless_task(task).unwrap();
+        let modal = &app.pid_shell.export_modal;
+        assert!(!modal.running);
+        assert_eq!(fs::read(out.join("prior.pid")).unwrap(), b"prior");
+        if case == "unchanged" {
+            assert!(modal.error.is_none(), "{:?}", modal.error);
+            assert_eq!(modal.result.as_ref().unwrap().files_written, 3);
+        } else {
+            assert!(modal.error.is_some(), "accepted {case}");
+            assert!(modal.result.is_none());
+            assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
 fn replaced_source_same_size_and_reused_modal_must_recheck() {
     let _one = crate::headless_ui_lock();
     let dir = Scratch::new();

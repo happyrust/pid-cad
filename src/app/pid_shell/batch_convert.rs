@@ -1,5 +1,7 @@
 //! 入口一：批量转换（S01 空态与拖放导入 · S02 转换结果与分面表 · S02b 外置表干跑预览）。
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::io::pid_convert::load_version_checked;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -448,37 +450,6 @@ pub(super) fn load_version(
     expected: Option<&str>,
 ) -> Result<(document::Document, String), String> {
     load_version_checked(path, expected, || Ok(()))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_version_checked(
-    path: &Path,
-    expected: Option<&str>,
-    checkpoint: impl Fn() -> Result<(), String>,
-) -> Result<(document::Document, String), String> {
-    use crate::io::recovery::sha256_file;
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut input = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = input.read(&mut buffer).map_err(|err| err.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        checkpoint()?;
-    }
-    let hash = format!("{:x}", hasher.finalize());
-    if expected.is_some_and(|expected| expected != hash) {
-        return Err("源图纸已换版，请保存并重新识别、预检。".to_owned());
-    }
-    let doc = crate::io::load_file(path)?;
-    if sha256_file(path)? != hash {
-        return Err("读取时源图纸已变更，请重新识别、预检。".to_owned());
-    }
-    Ok((doc, hash))
 }
 
 pub(crate) fn locate_requested_conflict(app: &mut OpenCADStudio) {

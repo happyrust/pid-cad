@@ -458,6 +458,45 @@ pub fn export_preview_bundle(
     prepared.publish().map(|_| ())
 }
 
+/// Pin the file before loading, detect changes during the read, and pass
+/// the same version to the final publication guard in both file entry points.
+pub(crate) fn load_version_checked(
+    path: &Path,
+    expected: Option<&str>,
+    checkpoint: impl Fn() -> Result<(), String>,
+) -> Result<(document::Document, String), String> {
+    use crate::io::recovery::sha256_file;
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Keep the pathname stable across the parser's own file opens.
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let mut input = options.open(path).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = input.read(&mut buffer).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        checkpoint()?;
+    }
+    let hash = format!("{:x}", hasher.finalize());
+    if expected.is_some_and(|expected| expected != hash) {
+        return Err("源图纸已换版，请保存并重新识别、预检。".to_owned());
+    }
+    let doc = crate::io::load_file(path).map_err(|e| format!("load failed: {e}"))?;
+    if sha256_file(path)? != hash {
+        return Err("读取时源图纸已变更，请重新识别、预检。".to_owned());
+    }
+    Ok((doc, hash))
+}
+
 /// Check the actual source once more after conversion and verification.
 /// This guard also covers a reviewed in-memory copy of a disk drawing.
 pub(crate) struct SourceGuard<'a> {

@@ -1961,8 +1961,16 @@ fn dual_sources(
 #[cfg(not(target_arch = "wasm32"))]
 type XmlRepLink = (String, u32, String);
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn parse_xml_rep_links(data_xml: &[u8]) -> Result<Vec<XmlRepLink>, String> {
+    parse_document_links(data_xml, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_document_links(
+    data_xml: &[u8],
+    expected_doc: Option<&str>,
+) -> Result<Vec<XmlRepLink>, String> {
     let text = std::str::from_utf8(
         data_xml
             .strip_prefix(&[0xEF, 0xBB, 0xBF])
@@ -1970,11 +1978,34 @@ fn parse_xml_rep_links(data_xml: &[u8]) -> Result<Vec<XmlRepLink>, String> {
     )
     .map_err(|e| format!("invalid UTF-8 in _Data.xml: {e}"))?;
     let xml = roxmltree::Document::parse(text).map_err(|e| format!("invalid _Data.xml: {e}"))?;
+    if let Some(uid) = expected_doc {
+        if uid.trim().is_empty() || xml.root_element().attribute("DocUID") != Some(uid) {
+            return Err("_Data.xml DocUID missing or different from the drawing".into());
+        }
+    }
+    let mut object_uids = BTreeSet::new();
+    let mut targets = BTreeSet::new();
     let mut representations = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut graphics = BTreeSet::new();
     for record in xml.root_element().children().filter(|n| n.is_element()) {
-        match record.tag_name().name() {
+        let kind = record.tag_name().name();
+        for obj in record
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "IObject")
+        {
+            let id = obj
+                .attribute("UID")
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| format!("missing {kind} UID"))?;
+            if !object_uids.insert(id) {
+                return Err(format!("duplicate {kind} UID: {id}"));
+            }
+            if !matches!(kind, "Rel" | "PIDRepresentation" | "PIDDrawing") {
+                targets.insert(id);
+            }
+        }
+        match kind {
             "PIDRepresentation" => {
                 let mut uid = None;
                 let mut oid = None;
@@ -2030,6 +2061,11 @@ fn parse_xml_rep_links(data_xml: &[u8]) -> Result<Vec<XmlRepLink>, String> {
         let model = models
             .remove(uid)
             .ok_or_else(|| format!("missing DrawingItems for {uid}"))?;
+        if !targets.contains(model) {
+            return Err(format!(
+                "GraphicOID {oid}: DrawingItems {uid} references missing model {model}"
+            ));
+        }
         links.push((uid.to_owned(), oid, model.to_owned()));
     }
     if let Some(uid) = models.keys().next() {
@@ -2046,7 +2082,14 @@ fn missing_xml_bindings(
     let xml_oids: BTreeSet<_> = links.iter().map(|(_, oid, _)| *oid).collect();
     let mut missing = Vec::new();
     for (oid, (model, drawing)) in attributes {
-        if !model.is_empty() && !drawing.is_empty() && !xml_oids.contains(oid) {
+        if model.trim().is_empty() != drawing.trim().is_empty() {
+            let field = if model.trim().is_empty() {
+                "ModelID"
+            } else {
+                "DrawingID"
+            };
+            missing.push(format!("GraphicOID {oid}: .pid binding missing {field}"));
+        } else if !model.is_empty() && !xml_oids.contains(oid) {
             missing.push(format!("GraphicOID {oid}: .pid binding missing in XML"));
         }
     }
@@ -2060,7 +2103,8 @@ fn binding_records_are_structural_and_unique() {
     let rel = r#"<Rel><IRel UID1="r1" UID2="m1" DefUID="DrawingItems"/></Rel>"#;
     let check =
         |body: &str| parse_xml_rep_links(format!("<Container>{body}</Container>").as_bytes());
-    let one = format!("{rep}{rel}");
+    let model = r#"<PIDValve><IObject UID="m1"/></PIDValve>"#;
+    let one = format!("{rep}{rel}{model}");
     let two = format!(
         "{}{}",
         one.replace("><", ">\n<"),
@@ -2092,6 +2136,50 @@ fn binding_records_are_structural_and_unique() {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn issue283_binding_targets_must_exist_and_may_be_shared() {
+    let model = r#"<PIDValve><IObject UID="m"/></PIDValve>"#;
+    let first = r#"<PIDRepresentation><IObject UID="a"/><IDrawingRepresentation GraphicOID="1"/></PIDRepresentation><Rel><IRel DefUID="DrawingItems" UID1="a" UID2="m"/></Rel>"#;
+    let second = first.replace("\"a\"", "\"b\"").replace("\"1\"", "\"2\"");
+    let check =
+        |body: &str| parse_xml_rep_links(format!("<Container>{body}</Container>").as_bytes());
+    let valid = format!("{first}{second}{model}");
+    let links = check(&valid).unwrap();
+    assert_eq!(links.len(), 2);
+    assert_eq!(links, check(&valid.replace("><", ">\r\n  <")).unwrap());
+    for invalid in [
+        first.to_owned(),
+        format!("{first}{model}{model}"),
+        format!("{first}{}", model.replace("\"m\"", "\"a\"")),
+        format!(
+            "{first}{}",
+            first.replace("GraphicOID=\"1\"", "GraphicOID=\"2\"")
+        ),
+        format!("{}{}", first.replace("UID2=\"m\"", "UID2=\"a\""), model),
+    ] {
+        assert!(check(&invalid).is_err(), "accepted {invalid}");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn issue283_reverse_check_keeps_incomplete_bindings_in_scope() {
+    let attrs = BTreeMap::from([
+        (1, ("m".to_owned(), String::new())),
+        (2, (String::new(), "r".to_owned())),
+        (3, (String::new(), String::new())),
+        (4, ("n".to_owned(), "s".to_owned())),
+    ]);
+    let errors = missing_xml_bindings(&[], &attrs);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    for id in [1, 2, 4] {
+        assert!(errors
+            .iter()
+            .any(|e| e.contains(&format!("GraphicOID {id}"))));
+    }
+}
+
 /// Verify cross-file `UID`/`GraphicOID` 100% alignment, `a`-level re-read/index
 /// consistency, and optional `b`-level CAD load + `pid-plot` PDF rendering (`#130`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -2105,31 +2193,40 @@ pub fn verify_dual_bundle(
     use crate::io::pid_write::{load_seed_from_bytes, verify_package_index_consistency};
     use pid_parse::parsers::attribute_rows::decode_attribute_row;
     use pid_parse::parsers::sheet_records::{
-        decode_iglines, decode_iglinestrings, decode_igsymbols, decode_igtextboxes,
-        parse_live_psm_header, SheetChain,
+        decode_dependency_objects, decode_iglines, decode_iglinestrings, decode_igpoints,
+        decode_igsymbols, decode_igtextboxes, parse_live_psm_header, SheetChain,
     };
     use pid_parse::{build_normalized_geometry, SummaryPropertyValue};
 
-    let rep_links = parse_xml_rep_links(data_xml)?;
+    let rep_links = parse_document_links(data_xml, Some(doc_uid))?;
     let reparsed = load_seed_from_bytes(pid_bytes)?;
 
-    let spid_matches_doc_uid = reparsed
+    let parsed_id = reparsed
         .parsed
         .summary
         .as_ref()
         .and_then(|s| s.user_properties.get("_SPID"))
-        .is_some_and(|v| {
-            matches!(
-                v,
-                SummaryPropertyValue::Lpstr(t) | SummaryPropertyValue::Lpwstr(t) if t == doc_uid
-            )
+        .and_then(|v| match v {
+            SummaryPropertyValue::Lpstr(t) | SummaryPropertyValue::Lpwstr(t) => Some(t.as_str()),
+            _ => None,
         });
+    let native_id = reparsed
+        .get_stream("/\x05DocumentSummaryInformation")
+        .and_then(|s| super::native_identity::unicode_spid(&s.data));
+    let spid_matches_doc_uid = parsed_id.or(native_id.as_deref()) == Some(doc_uid)
+        && native_id.as_deref().is_none_or(|uid| uid == doc_uid);
 
     let mut sheet_goids: BTreeSet<u32> = BTreeSet::new();
     for (path, raw) in &reparsed.streams {
         let trimmed = path.trim_start_matches('/');
         if trimmed.contains('/') || !trimmed.starts_with("Sheet") {
             continue;
+        }
+        for r in decode_igpoints(&raw.data) {
+            sheet_goids.insert(r.oid);
+        }
+        for r in decode_dependency_objects(&raw.data) {
+            sheet_goids.insert(r.oid);
         }
         for r in decode_iglines(&raw.data) {
             sheet_goids.insert(r.oid);
@@ -2146,7 +2243,17 @@ pub fn verify_dual_bundle(
     }
 
     let mut attr_by_oid: BTreeMap<u32, (String, String)> = BTreeMap::new();
-    if let Some(uda) = reparsed.get_stream("/Unclustered Dynamic Attributes") {
+    // Native drawings can cluster attributes in several root record chains.
+    // Nested JSite symbol definitions use a different OID space.
+    for (path, uda) in &reparsed.streams {
+        let name = path.trim_start_matches('/');
+        if name.contains('/')
+            || !(name == "Unclustered Dynamic Attributes"
+                || name.starts_with("PSMcluster")
+                || name.starts_with("Sheet"))
+        {
+            continue;
+        }
         for start in SheetChain::walk(&uda.data).starts {
             let Some(hdr) = parse_live_psm_header(&uda.data, start) else {
                 continue;
@@ -2161,11 +2268,33 @@ pub fn verify_dual_bundle(
                 continue;
             };
             if let Some(row) = decode_attribute_row(payload) {
+                if row.class != "P&IDAttributes" {
+                    continue;
+                }
+                // Relationship, drawing and label rows also carry IDs. Only
+                // Symbol and Connector rows describe published graphics.
+                let kind = row.text("DrawingItemType").unwrap_or_default();
                 let model_id = row.text("ModelID").unwrap_or_default().to_string();
                 let drawing_id = row.text("DrawingID").unwrap_or_default().to_string();
-                // Ignore seed decoration without a binding. Do not overwrite an earlier link.
-                if model_id.is_empty() && drawing_id.is_empty() {
+                if !matches!(kind, "Symbol" | "Connector") {
+                    if kind.is_empty() && !drawing_id.is_empty() && !model_id.is_empty() {
+                        return Err(format!(
+                            "GraphicOID {}: missing DrawingItemType",
+                            row.described
+                        ));
+                    }
                     continue;
+                }
+                for key in ["ModelID", "DrawingID", "DrawingItemType"] {
+                    if row.fields.iter().filter(|f| f.name == key).count() > 1 {
+                        return Err(format!("GraphicOID {}: duplicate {key}", row.described));
+                    }
+                }
+                if model_id.trim().is_empty() && drawing_id.trim().is_empty() {
+                    return Err(format!(
+                        "GraphicOID {}: missing ModelID and DrawingID",
+                        row.described
+                    ));
                 }
                 if attr_by_oid
                     .insert(row.described, (model_id, drawing_id))
@@ -2231,8 +2360,14 @@ pub fn verify_dual_bundle(
         std::fs::create_dir_all(work_dir)
             .map_err(|e| format!("create plot dir {}: {e}", work_dir.display()))?;
         let pid_path = work_dir.join(format!("{stem}.pid"));
-        if !pid_path.is_file() {
-            std::fs::write(&pid_path, pid_bytes)
+        if pid_path.try_exists().map_err(|e| e.to_string())? {
+            if std::fs::read(&pid_path).map_err(|e| e.to_string())? != pid_bytes {
+                return Err(format!("{stem}: staged .pid differs from verified bytes"));
+            }
+        } else {
+            use std::io::Write;
+            std::fs::File::create_new(&pid_path)
+                .and_then(|mut f| f.write_all(pid_bytes))
                 .map_err(|e| format!("write {}: {e}", pid_path.display()))?;
         }
 
@@ -2241,6 +2376,7 @@ pub fn verify_dual_bundle(
         b_level_cad_entities = Some(cad_doc.model_space_entities().count());
 
         let pdf_path = work_dir.join(format!("{stem}.pidplot.pdf"));
+        super::delivery::require_unused(&pdf_path)?;
         let receipt = crate::io::pid_pdf::plot_pdf(&pid_path, &pdf_path)?;
         let pdf_raw = std::fs::read(&pdf_path)
             .map_err(|e| format!("read plotted PDF {}: {e}", pdf_path.display()))?;
@@ -2334,23 +2470,23 @@ pub fn convert_path_to_dir(
     for f in files {
         let stem = super::delivery::sheet_stem(&f)?;
         let checks = summary.checks_by_sheet.entry(stem.to_owned()).or_default();
-        let result = crate::io::recovery::sha256_file(&f).and_then(|sha256| {
-            let doc = crate::io::load_file(&f).map_err(|e| format!("load failed: {e}"))?;
-            super::delivery::export_checked_document(
-                &doc,
-                stem,
-                out_dir,
-                opts,
-                false,
-                true,
-                false,
-                checks,
-                Some(super::delivery::SourceGuard {
-                    path: &f,
-                    sha256: &sha256,
-                }),
-            )
-        });
+        let result =
+            super::delivery::load_version_checked(&f, None, || Ok(())).and_then(|(doc, sha256)| {
+                super::delivery::export_checked_document(
+                    &doc,
+                    stem,
+                    out_dir,
+                    opts,
+                    false,
+                    true,
+                    false,
+                    checks,
+                    Some(super::delivery::SourceGuard {
+                        path: &f,
+                        sha256: &sha256,
+                    }),
+                )
+            });
         summary.strict_pairs_checked += usize::from(checks.strict_vendor != CheckOutcome::NotRun);
         summary.plots_checked += usize::from(checks.plot != CheckOutcome::NotRun);
         match result {
@@ -3193,6 +3329,59 @@ pub(crate) mod tests {
         assert_eq!(ver.sppid_native_c1_status, "unverified_no_sppid_runner");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue283_pid_reconciliation_uses_the_xml_document_and_current_bytes() {
+        let doc = build_synthetic_sheet();
+        let opts = ConvertOptions {
+            seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+            ..Default::default()
+        };
+        let dual = convert_document_to_dual(&doc, "BIND", &opts).unwrap();
+        let uid = &dual.report.doc_uid;
+        let pid = dual.pid_bytes.as_deref().unwrap();
+        let xml = std::str::from_utf8(&dual.publish.data_xml).unwrap();
+        let check = |data: &str| verify_dual_bundle(uid, data.as_bytes(), pid, None, "BIND");
+        let good = check(xml).unwrap();
+        assert!(good.is_cross_file_and_a_valid());
+        let flat = xml.lines().map(str::trim).collect::<String>();
+        assert_eq!(good.xml_rep_count, check(&flat).unwrap().xml_rep_count);
+        assert!(check(&flat).unwrap().is_cross_file_and_a_valid());
+        let other = xml.replacen(&format!("DocUID=\"{uid}\""), "DocUID=\"other\"", 1);
+        assert_ne!(other, xml);
+        assert!(!check(&other).is_ok_and(|r| r.is_cross_file_and_a_valid()));
+        let links = parse_xml_rep_links(xml.as_bytes()).unwrap();
+        let (rep, oid, model) = &links[0];
+        let another = &links.iter().find(|l| &l.2 != model).unwrap().2;
+        let mismatched = xml.replace(
+            &format!("UID1=\"{rep}\" UID2=\"{model}\""),
+            &format!("UID1=\"{rep}\" UID2=\"{another}\""),
+        );
+        let bad = check(&mismatched).unwrap();
+        assert!(!bad.is_cross_file_and_a_valid());
+        assert!(bad
+            .mismatched_links
+            .iter()
+            .any(|s| s.contains(&oid.to_string())));
+        let absent = xml.replace(
+            &format!("GraphicOID=\"{oid}\""),
+            "GraphicOID=\"4294967295\"",
+        );
+        let bad = check(&absent).unwrap();
+        assert!(bad.missing_graphic_oids_in_pid.contains(&u32::MAX));
+        assert!(bad
+            .mismatched_links
+            .iter()
+            .any(|s| s.contains(&oid.to_string())));
+        let dir = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
+        let old = dir.0.join("BIND.pid");
+        std::fs::write(&old, build_synthetic_seed_pid_bytes()).unwrap();
+        let original = std::fs::read(&old).unwrap();
+        assert!(verify_dual_bundle(uid, xml.as_bytes(), pid, Some(&dir.0), "BIND").is_err());
+        assert_eq!(std::fs::read(old).unwrap(), original);
+        assert!(!dir.0.join("BIND.pidplot.pdf").exists());
     }
 
     /// 合成图直接导出后把 `.pid` 读回来核对图面：写出去的符号、管线、文字都找得到，

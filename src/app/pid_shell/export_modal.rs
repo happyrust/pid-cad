@@ -260,6 +260,8 @@ pub(super) fn matching_tab(app: &OpenCADStudio, path: &std::path::Path) -> Optio
 #[derive(Clone)]
 struct ReviewSnapshot {
     stamp: Revision,
+    #[cfg(not(target_arch = "wasm32"))]
+    source_hash: Option<String>,
     doc: Option<Arc<document::Document>>,
     authored: bool,
     error: Option<String>,
@@ -298,11 +300,28 @@ impl ReviewSnapshot {
                 error = Some("打开的图纸已换版，请重新打开并预检".into());
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let source_hash = t.current_path.as_ref().and_then(|path| {
+            if let Some(hash) = app.pid_shell.batch_convert.source_versions.get(path) {
+                return Some(hash.clone());
+            }
+            // A standalone tab never entered the batch queue. Pin the disk
+            // version now, separately from the possibly edited document.
+            match crate::io::recovery::sha256_file(path) {
+                Ok(hash) => Some(hash),
+                Err(err) => {
+                    error = Some(format!("无法核对源图纸，请重新打开并预检。{err}"));
+                    None
+                }
+            }
+        });
         if t.history.pending.is_some() {
             error = Some("图纸编辑尚未结束，请提交修改并重新预检".into());
         }
         Self {
             stamp: Revision::capture(app, i),
+            #[cfg(not(target_arch = "wasm32"))]
+            source_hash,
             doc,
             authored,
             error,
@@ -740,18 +759,10 @@ fn export_with_scope(
                 .flatten()
                 .zip(tab.current_path.as_ref())
                 .map(|(hash, p)| (p.clone(), hash.to_owned()));
-            let doc = app
-                .pid_shell
-                .export_modal
-                .reviewed
-                .values()
-                .next()
-                .and_then(|snap| snap.doc.clone());
+            let snapshot = app.pid_shell.export_modal.reviewed.values().next();
+            let doc = snapshot.and_then(|snap| snap.doc.clone());
             let input_path = tab.current_path.clone();
-            let expected = input_path
-                .as_ref()
-                .and_then(|p| bc.source_versions.get(p))
-                .cloned();
+            let expected = snapshot.and_then(|snap| snap.source_hash.clone());
             let edited = tab.dirty;
             let authored = source == Some(None)
                 || crate::io::pid_convert::promote::is_reviewed(&tab.scene.document);
