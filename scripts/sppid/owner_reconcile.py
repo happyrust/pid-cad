@@ -7,12 +7,14 @@ Data-only comparison explains UID churn. Neither can authorize submission.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
 import hashlib
-from html import escape
 import json
-from pathlib import Path
 import sys
+import uuid
+from collections import Counter, defaultdict
+from dataclasses import asdict
+from html import escape
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import owner_baseline as ob
@@ -92,6 +94,147 @@ def _endpoint_check(doc, pipes):
     return endpoints
 
 
+def _strict_counts(events):
+    result = Counter()
+    for item in events:
+        kind = item.kind
+        if kind in {"ADDED_REL", "MISSING_REL", "REL_DIFF"}:
+            group = item.target
+        elif kind in {"MISSING_OBJECT", "ADDED_OBJECT"}:
+            group = item.location
+        else:
+            group = "field"
+        result[f"{kind}:{group}"] += 1
+    return dict(sorted(result.items()))
+
+
+def _pipeline_evidence(plant, reference, actual, uid_map, old, new):
+    """Explain only the candidate's deterministic UID. Never remap the strict input."""
+    namespace = uuid.uuid5(uuid.uuid5(uuid.NAMESPACE_DNS, "pid-parse/pipeline"), plant)
+
+    def links(doc, selected):
+        found = defaultdict(list)
+        for (kind, source, target), edge in sorted(doc.rels.items()):
+            if kind == "PipingConnectors" and target in selected:
+                found[target].append(
+                    {
+                        "uid": edge.rel_uid,
+                        "connector": source,
+                        "attributes": edge.extra_attrs,
+                    }
+                )
+        return found
+
+    ref_links = links(reference, set(uid_map.values()))
+    gen_links = links(actual, set(uid_map))
+    for uid, other in sorted(uid_map.items()):
+        name = actual.objects[uid].name
+        yield {
+            "candidate_uid": uid,
+            "reference_uid": other,
+            "matches_synthesis": uid == uuid.uuid5(namespace, name).hex.upper(),
+            "same_endpoints": bool(new[uid]) and new[uid] == old[other],
+            "reference_links": ref_links[other],
+            "candidate_links": gen_links[uid],
+        }
+
+
+def by_kind(rows):
+    combined = Counter()
+    for row in rows:
+        combined.update(row["strict_by_kind"])
+    return dict(sorted(combined.items()))
+
+
+def backup_summary(rows):
+    matched = [row for row in rows if row["pid_in_backup"]]
+    return {
+        "compared": len(matched),
+        "strict_by_kind": by_kind(matched),
+        **{
+            key: sum(row[key] for row in matched)
+            for key in (
+                "strict_data_diffs",
+                "bytes_equal",
+                "content_equal",
+                "data_equal",
+                "meta_equal",
+            )
+        },
+    }
+
+
+def meta_origins(root):
+    """Identify deterministic writer values by replay, never by the shape of a UID."""
+    roles = {
+        "DocumentVersion": "version",
+        "DocumentRevision": "revision",
+        "File": "file",
+        "VersionedDoc": "rel/versioned-doc",
+        "RevisedDocument": "rel/revised-document",
+        "FileComposition": "rel/file-composition",
+    }
+    result = {}
+    for element in root:
+        kind = (
+            element.tag if element.tag != "Rel" else element.find("IRel").get("DefUID")
+        )
+        if kind not in roles:
+            continue
+        payload = f"{root.get('DocUID')}/{roles[kind]}"
+        value = uuid.uuid5(uuid.NAMESPACE_OID, payload).hex.upper()
+        actual = element.find("IObject").get("UID")
+        origin = "unverified"
+        if actual == value:
+            origin = "synthetic"
+        elif kind in {"File", "FileComposition"}:
+            owner_id = f"AAAD{value[:8]}-{value[8:12]}-{value[12:16]}-{value[16:]}"
+            if actual == owner_id:
+                origin = "synthetic_owner_v2"
+        result[kind] = origin
+    return result
+
+
+def _unambiguous_pipelines(reference, candidate):
+    """Count names across the whole drawing, including already shared identities."""
+    matches = xml_diff._align_pipeline_uids(reference, candidate)
+    for doc in (reference, candidate):
+        names = Counter(
+            obj.name for obj in doc.objects.values() if obj.cls == "PIDPipeline"
+        )
+        matches = {
+            key: value
+            for key, value in matches.items()
+            if names[candidate.objects[key].name] == 1
+        }
+    return matches
+
+
+def _link_counts(lines):
+    """Compare the same connector within a diagnostic pair, without erasing strict events."""
+    counts = {
+        "paired": 0,
+        "changed_uid": 0,
+        "changed_attributes": 0,
+        "reference_only": 0,
+        "candidate_only": 0,
+    }
+    for line in lines:
+        ref, gen = (
+            {x["connector"]: x for x in line[key]}
+            for key in ("reference_links", "candidate_links")
+        )
+        counts["reference_only"] += len(ref.keys() - gen.keys())
+        counts["candidate_only"] += len(gen.keys() - ref.keys())
+        for key in ref.keys() & gen.keys():
+            counts["paired"] += 1
+            counts["changed_uid"] += ref[key]["uid"] != gen[key]["uid"]
+            counts["changed_attributes"] += (
+                ref[key]["attributes"] != gen[key]["attributes"]
+            )
+    return counts
+
+
 def compare_pair(owner, candidate, spec=None):
     spec = spec or xml_spec_check.load_spec()
     d, m, ref_sha, ref_problems = _pair(owner, spec)
@@ -99,16 +242,32 @@ def compare_pair(owner, candidate, spec=None):
     reference = xml_diff.parse_data_xml(owner)
     actual = xml_diff.parse_data_xml(candidate)
     strict = xml_diff.diff_data_docs(reference, actual, strict_pipeline_uid=True)
-    diagnostic = xml_diff.diff_data_docs(reference, actual)
-    uid_map = xml_diff._align_pipeline_uids(reference, actual)
+    uid_map = _unambiguous_pipelines(reference, actual)
+    # A partial name match is unsafe. Keep the full strict diagnostic if any
+    # proposed match is ambiguous in the original drawing.
+    if uid_map != xml_diff._align_pipeline_uids(reference, actual):
+        diagnostic = strict
+        uid_map = {}
+    else:
+        diagnostic = xml_diff.diff_data_docs(reference, actual)
     old = _endpoint_check(reference, set(uid_map.values()))
     new = _endpoint_check(actual, set(uid_map))
     link_mismatch = sum(
         not new[uid] or new[uid] != old[other] for uid, other in uid_map.items()
     )
-    rel_uid = sum(
-        reference.rels[k].rel_uid != actual.rels[k].rel_uid
-        for k in reference.rels.keys() & actual.rels.keys()
+    relation_identity = [
+        {
+            "definition": key[0],
+            "from": key[1],
+            "to": key[2],
+            "reference_uid": reference.rels[key].rel_uid,
+            "candidate_uid": actual.rels[key].rel_uid,
+        }
+        for key in sorted(reference.rels.keys() & actual.rels.keys())
+        if reference.rels[key].rel_uid != actual.rels[key].rel_uid
+    ]
+    lineage = list(
+        _pipeline_evidence(d.get("Plant"), reference, actual, uid_map, old, new)
     )
     meta1, meta2 = _meta_fields(m), _meta_fields(n)
     different = [
@@ -140,8 +299,31 @@ def compare_pair(owner, candidate, spec=None):
         "meta_equal": meta_equal,
         "content_equal": source and meta_equal,
         "strict_data_diffs": len(strict),
-        "relation_uid_diffs": rel_uid,
+        "strict_events": [asdict(row) for row in strict],
+        "strict_by_kind": _strict_counts(strict),
+        "pipeline_evidence": lineage,
+        "candidate_synthesized_pipelines": sum(
+            row["matches_synthesis"] for row in lineage
+        ),
+        "relation_uid_diffs": len(relation_identity),
+        "relation_identity": relation_identity,
+        "meta_evidence": [
+            {
+                "field": ".".join(filter(None, k)),
+                "reference": meta1.get(k),
+                "candidate": meta2.get(k),
+            }
+            for k in sorted(meta1.keys() | meta2.keys())
+            if meta1.get(k) != meta2.get(k)
+            and k[-1].casefold() not in {"loginuser", "loginpwd"}
+        ],
         "data_header_changes": header,
+        "data_header_evidence": [
+            {"field": k, "reference": d.get(k), "candidate": g.get(k)}
+            for k in header
+            if k.casefold() not in {"loginuser", "loginpwd"}
+        ],
+        "candidate_meta_origins": meta_origins(n),
         "meta_changes": different,
         "diagnostic_data_diffs": len(diagnostic),
         "matched_pipeline_names": len(uid_map),
@@ -229,11 +411,17 @@ def _report(dest, summary, rows):
         )
     parts = [
         '<!doctype html><html lang="zh"><meta charset="utf-8"><title>SPF 文件对账</title>',
-        "<style>body{font:16px/1.6 system-ui;color:#183534;margin:4%}table{border-collapse:collapse;width:100%}"
-        "td,th{text-align:left;border-bottom:1px solid #ccc;padding:6px}th{background:#daeae6;position:sticky;top:0}</style>",
+        (
+            "<style>body{font:16px/1.6 system-ui;color:#183534;margin:4%}table{border-collapse:collapse;width:100%}"
+            "td,th{text-align:left;border-bottom:1px solid #ccc;padding:6px}th{background:#daeae6;position:sticky;top:0}</style>"
+        ),
         "<h1>SPF 历史文件对账</h1><p>仅供诊断，未授权外部送测。严格比较保留所有身份。按名比较单列管线差异。</p>",
         "<p>可比 {compared} 对　原始字节相同 {bytes_equal} 对　双文件内容相同 {content_equal} 对　"
         "候选严格格式通过 {strict_format_pairs} 对</p>".format(**summary),
+        "<p>按名诊断中，同一管段的挂接共 {paired} 条，其中关系 UID 变化 {changed_uid} 条，"
+        "附加属性变化 {changed_attributes} 条。此项不从严格差异中抵扣。</p>".format(
+            **summary["diagnostic_links"]
+        ),
         '<p><a href="fields.csv">字段</a>　<a href="meta.csv">版本</a>　<a href="issues.csv">输入异常</a></p>',
         "<table><tr><th>图</th><th>严格 Data 差异</th><th>按名差异</th><th>Meta 差异字段</th><th>内容相同</th></tr>",
     ]
@@ -315,6 +503,26 @@ def run(reference, candidate, output, backups=None):
         raise ValueError("inputs changed during comparison")
     summary = {
         "compared": len(rows),
+        "strict_by_kind": by_kind(rows),
+        "diagnostic_links": _link_counts(
+            line for row in rows for line in row["pipeline_evidence"]
+        ),
+        "meta_field_counts": dict(
+            sorted(
+                Counter(field for row in rows for field in row["meta_changes"]).items()
+            )
+        ),
+        "backup_subset": backup_summary(rows) if backups else None,
+        "candidate_meta_origins": dict(
+            Counter(
+                f"{kind}:{origin}"
+                for row in rows
+                for kind, origin in row["candidate_meta_origins"].items()
+            )
+        ),
+        "candidate_synthesized_pipelines": sum(
+            row["candidate_synthesized_pipelines"] for row in rows
+        ),
         "reference_documents": len(a),
         "candidate_documents": len(b),
         "issues": sorted(issues),
