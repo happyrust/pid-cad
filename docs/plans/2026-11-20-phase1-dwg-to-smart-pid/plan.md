@@ -1,5 +1,7 @@
 # 阶段一总目录索引与可回溯推进台账（`2026-11-20-phase1-dwg-to-smart-pid`）
 
+> **2026-12-21 · [#282 正向识别与独立验收结项计划](11-issue-282-closeout.md)**　先核原图带位号对象、首图与两图九组，再做全量、留出集和同版复验。现有读数与正式关闭条件分列。
+
 > **2026-12-19 · [长期验收计划](10-phase1-acceptance.md)**　按同版候选分别验证图集、首图、界面和外部接收。新增 [#257 位号冲突](https://github.com/happyrust/pid-cad/issues/257) 与 [#258 浏览器回归](https://github.com/happyrust/pid-cad/issues/258)。
 
 > **2026-12-19 · 图号复验 89/89**　[分幅 #250](https://github.com/happyrust/pid-cad/issues/250) 与 [页间图号 #248](https://github.com/happyrust/pid-cad/issues/248) 已在 `73af4a275` 加本地改动上核对。104 幅清单一致，93 幅工艺候选中桌面预检通过 59 幅，另有 34 幅位号重号。详见[分幅和图签实测](readings.md)及[整改计划](09-phase1-connection-and-sheet-recovery.md)。
