@@ -164,13 +164,19 @@ impl State {
         self.zoom = 1.;
         let Some(s) = self.rows.get(i) else { return };
         let key = s.id();
+        let decision = self.book.get(s);
+        // Drafts carry the editor fields, but the saved exception still
+        // determines which instance can be restored without changing peers.
+        if decision.is_some_and(|d| d.exception || matches!(d.choice, Choice::Ignore(_))) {
+            self.scope = Some(Scope::One);
+        }
         if let Some(d) = self.store.data.drafts.get(&key) {
             self.intent = d.intent.clone();
             self.reason = d.reason.clone();
             self.pick = self.ts.iter().position(|t| Some(t) == d.choice.as_ref());
             return;
         }
-        if let Some(d) = self.book.get(s) {
+        if let Some(d) = decision {
             self.reason = d.reason.clone();
             match &d.choice {
                 Choice::Bound(t) => self.pick = self.ts.iter().position(|v| v == t),
@@ -180,9 +186,6 @@ impl State {
                     self.intent = intent.clone();
                     self.reason = reason.clone();
                 }
-            }
-            if d.exception || matches!(d.choice, Choice::Ignore(_)) {
-                self.scope = Some(Scope::One)
             }
         } else {
             self.intent = if s.family.is_empty() {
@@ -940,5 +943,75 @@ pub(super) struct MappedDocument(pub Arc<Document>);
 impl std::fmt::Debug for MappedDocument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MappedDocument")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_selection_keeps_per_instance_exceptions() {
+        let lib = SymbolLibrary::load(include_str!("../../../../assets/pid-symbols.json")).unwrap();
+        let mut state = State::default();
+        for handle in [1, 2] {
+            state.rows.push(Source {
+                handle,
+                path: PathBuf::from("source.dxf"),
+                ..Default::default()
+            });
+        }
+        let first = &state.rows[0];
+        assert_eq!(first.group(), state.rows[1].group());
+        state.store.data.drafts.insert(
+            first.id(),
+            Draft {
+                intent: "待核用途".into(),
+                reason: "草稿说明".into(),
+                ..Default::default()
+            },
+        );
+        let mut decision = Decision {
+            choice: Choice::Ignore("图例".into()),
+            exception: false,
+            reason: "已保存说明".into(),
+            group: first.group(),
+        };
+        for (choice, exception, one) in [
+            (Choice::Ignore("图例".into()), false, true),
+            (
+                Choice::Missing {
+                    intent: "阀门".into(),
+                    reason: "待补".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                Choice::Missing {
+                    intent: "阀门".into(),
+                    reason: "待补".into(),
+                },
+                false,
+                false,
+            ),
+        ] {
+            decision.choice = choice;
+            decision.exception = exception;
+            state
+                .book
+                .items
+                .insert(state.rows[0].id(), decision.clone());
+            state.choose(0, &lib);
+            assert_eq!(state.reason, "草稿说明");
+            assert_eq!(state.intent, "待核用途");
+            let preview = state
+                .book
+                .preview(&state.rows, 0, state.selected_scope(), None, String::new())
+                .unwrap();
+            assert_eq!(preview.affected, if one { vec![0] } else { vec![0, 1] });
+            state.choose(1, &lib);
+            assert_eq!(state.selected_scope(), Scope::Sheet);
+        }
     }
 }

@@ -29,7 +29,7 @@ pub struct SheetReceipt {
     pub plot_checked: bool,
 }
 
-fn check_stem(stem: &str) -> Result<(), String> {
+pub(super) fn check_stem(stem: &str) -> Result<(), String> {
     let base = stem
         .split('.')
         .next()
@@ -458,6 +458,45 @@ pub fn export_preview_bundle(
     prepared.publish().map(|_| ())
 }
 
+/// Pin the file before loading, detect changes during the read, and pass
+/// the same version to the final publication guard in both file entry points.
+pub(crate) fn load_version_checked(
+    path: &Path,
+    expected: Option<&str>,
+    checkpoint: impl Fn() -> Result<(), String>,
+) -> Result<(document::Document, String), String> {
+    use crate::io::recovery::sha256_file;
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Keep the pathname stable across the parser's own file opens.
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let mut input = options.open(path).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = input.read(&mut buffer).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        checkpoint()?;
+    }
+    let hash = format!("{:x}", hasher.finalize());
+    if expected.is_some_and(|expected| expected != hash) {
+        return Err("源图纸已换版，请保存并重新识别、预检。".to_owned());
+    }
+    let doc = crate::io::load_file(path).map_err(|e| format!("load failed: {e}"))?;
+    if sha256_file(path)? != hash {
+        return Err("读取时源图纸已变更，请重新识别、预检。".to_owned());
+    }
+    Ok((doc, hash))
+}
+
 /// Check the actual source once more after conversion and verification.
 /// This guard also covers a reviewed in-memory copy of a disk drawing.
 pub(crate) struct SourceGuard<'a> {
@@ -553,7 +592,13 @@ fn publish_checked(
     let files = checked_targets(out_dir, &names)?;
     let bundle = &dual.publish;
     checks.strict_vendor = CheckOutcome::Failed;
-    verify_published_xml_pair(stem, &opts.plant, &bundle.data_xml, &bundle.meta_xml)?;
+    super::export::receipt::check_pair(
+        stem,
+        &opts.plant,
+        &bundle.data_xml,
+        &bundle.meta_xml,
+        Some(&dual.report),
+    )?;
     checks.strict_vendor = CheckOutcome::Passed;
     let stage = Stage::new(out_dir)?;
     if write_xml {
@@ -593,6 +638,29 @@ fn publish_checked(
     for name in &names {
         let bytes =
             fs::read(stage.0.join(name)).map_err(|e| format!("读取暂存文件 {name} 失败：{e}"))?;
+        // Derive the receipt only from the exact bytes that passed verification.
+        let expected = if name.ends_with("_Data.xml") {
+            Some(bundle.data_xml.as_slice())
+        } else if name.ends_with("_Meta.xml") {
+            Some(bundle.meta_xml.as_slice())
+        } else if name.ends_with("_Coverage.json") {
+            Some(coverage.as_slice())
+        } else if name.ends_with(".pid") {
+            Some(dual.pid_bytes.as_deref().ok_or("缺少智能图纸")?)
+        } else if name.ends_with(".pidplot.pdf") {
+            let len = dual
+                .report
+                .pid_verification
+                .as_ref()
+                .and_then(|v| v.b_level_pdf_bytes);
+            super::export::receipt::verify_pdf(stem, &bytes, len)?;
+            None
+        } else {
+            return Err(format!("未知导出文件：{name}"));
+        };
+        if expected.is_some_and(|original| bytes != original) {
+            return Err(format!("暂存文件与已校验内容不符：{name}"));
+        }
         sha256.push(format!("{:x}", Sha256::digest(&bytes)));
     }
     if let Some(source) = source {
@@ -613,6 +681,24 @@ fn publish_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_guard_rejects_a_replaced_drawing_before_publication() {
+        let path = std::env::temp_dir().join(format!("source-guard-{}.dwg", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        drop(file);
+        std::fs::write(&path, b"old").unwrap();
+        let hash = crate::io::recovery::sha256_file(&path).unwrap();
+        let guard = super::SourceGuard {
+            path: &path,
+            sha256: &hash,
+        };
+        assert!(guard.check().is_ok());
+        std::fs::write(&path, b"new").unwrap();
+        assert!(guard.check().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(guard.check().is_err());
+    }
 
     #[test]
     fn reject_cross_directory_duplicate_case_and_format_before_writing() {

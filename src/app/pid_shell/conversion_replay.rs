@@ -190,6 +190,14 @@ fn s05_replay_real_dxf() {
     render_once(&app);
     app.drive_headless_task(task).unwrap();
     let modal = &app.pid_shell.export_modal;
+    if std::env::var_os("OCS_REPLAY_EXPECT_REJECTION").is_some() {
+        assert!(modal.open && !modal.running && modal.result.is_none());
+        let error = modal.error.as_deref().expect("expected a refused export");
+        assert!(says(&app, "导出失败"));
+        std::fs::write(dir.join("rejection.txt"), error).unwrap();
+        capture(&app, &dir, "S05-refused.png");
+        return;
+    }
     assert!(
         modal.open && !modal.running && modal.error.is_none(),
         "{:?}",

@@ -43,6 +43,7 @@ IFILE_FILEPATH_ATTR_RE = re.compile(r'(<IFile\b[^>]*?\bFilePath=)"[^"]*"')
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from build_submission_converted import SLOT_DEFS  # noqa: E402
 import xml_diff  # noqa: E402
 import xml_spec_check  # noqa: E402
 import owner_baseline as _owner  # noqa: E402
@@ -132,7 +133,7 @@ def _pair_identity(data: Path, meta: Path) -> tuple[str, ...]:
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError("ambiguous runner receipt")
+        raise ValueError("duplicate JSON field in receipt or manifest")
     return fields
 
 
@@ -300,6 +301,14 @@ def run_precheck(
                     if set(published) != expected:
                         errors.append("publish: missing or extra XML companions")
                         return 1, report
+                    # Re-published bytes can be identical. The publication must
+                    # still be independent of every input (including hard links).
+                    inputs = ((bundle_dir / name).stat() for name in source)
+                    input_ids = {(st.st_dev, st.st_ino) for st in inputs}
+                    outputs = ((out / name).stat() for name in published)
+                    if any((st.st_dev, st.st_ino) in input_ids for st in outputs):
+                        errors.append("publish: output aliases the input")
+                        return 1, report
                     count = 0
                     for stem in sorted(stems):
                         actual = validate_pair(out, stem, errors)
@@ -350,21 +359,78 @@ def _slot_status_lower(row: dict[str, Any] | None) -> str:
     return "pending"
 
 
+def _json_object(raw: str) -> dict[str, Any]:
+    obj = json.loads(raw, object_pairs_hook=_unique_fields)
+    if not isinstance(obj, dict):
+        raise ValueError("manifest and receipt must be objects")
+    return obj
+
+
+def _slot_index(rows: Any, kind: str) -> dict[str, dict[str, Any]]:
+    if not isinstance(rows, list):
+        raise ValueError(f"{kind} must be an array")
+    index = {}
+    for row in rows:
+        slot = row.get("slot") if isinstance(row, dict) else None
+        if not isinstance(slot, str) or not slot.strip() or slot != slot.strip():
+            raise ValueError(f"invalid {kind} slot")
+        if slot in index:
+            raise ValueError(f"duplicate {kind} slot: {slot}")
+        index[slot] = row
+    return index
+
+
+def _manifest_slots(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    slots = _slot_index(manifest.get("slots"), "manifest")
+    if not slots:
+        raise ValueError("empty manifest")
+    canonical = json.dumps(manifest["slots"], sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(canonical).hexdigest() != manifest.get("manifest_sha256"):
+        raise ValueError("canonical manifest_sha256 mismatch")
+    if manifest.get("precheck_passed") is not True:
+        raise ValueError("manifest precheck_passed is not True")
+    if manifest.get("package_kind") == "converted_pilot":
+        if manifest.get("round") != "1B" or not 5 <= len(slots) <= len(SLOT_DEFS):
+            raise ValueError("invalid converted pilot round or slot count")
+        # Older builds support only the first 5, 6, or 7 definitions.
+        for name, _, key, _ in SLOT_DEFS[:len(slots)]:
+            if name not in slots or slots[name].get("archetype_key") != key:
+                raise ValueError(f"missing or mismatched pilot archetype: {name}")
+    return slots
+
+
+def _receipt_rows(
+    manifest: dict[str, Any], slots: dict[str, dict[str, Any]], receipt: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    for field in ("manifest_sha256", "package_kind", "round"):
+        if receipt.get(field) != manifest.get(field):
+            raise ValueError(f"{field} mismatch")
+    results = _slot_index(receipt.get("results", []), "receipt")
+    if results.keys() - slots.keys():
+        raise ValueError("unknown receipt slot")
+    for slot, row in results.items():
+        status = _slot_status_lower(row)
+        if status not in ("accepted", "rejected", "pending"):
+            raise ValueError(f"unknown status for {slot}")
+        flag = row.get("accepted")
+        if flag is not None and (
+            not isinstance(flag, bool) or status != ("accepted" if flag else "rejected")
+        ):
+            raise ValueError(f"conflicting acceptance for {slot}")
+    return results
+
+
 def evaluate_receipt(manifest_path: Path, receipt_path: Path) -> tuple[int, dict[str, Any]]:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    try:
+        manifest = _json_object(manifest_path.read_text(encoding="utf-8"))
+        slots = _manifest_slots(manifest)
+        receipt = _json_object(receipt_path.read_text(encoding="utf-8"))
+        results = _receipt_rows(manifest, slots, receipt)
+    except (ValueError, OSError) as exc:
+        return 1, {"channel_valid": False, "reason": str(exc)}
 
-    expected_sha = manifest.get("manifest_sha256")
-    actual_sha = receipt.get("manifest_sha256")
-    if expected_sha and actual_sha != expected_sha:
-        return 1, {
-            "channel_valid": False,
-            "reason": f"manifest_sha256 mismatch: expected {expected_sha}, got {actual_sha}",
-        }
-
-    results = {str(r.get("slot")): r for r in (receipt.get("results") or []) if isinstance(r, dict)}
-    expected_slots = [str(s["slot"]) for s in (manifest.get("slots") or [])]
-
+    expected_sha = manifest["manifest_sha256"]
+    expected_slots = list(slots)
     pending_slots = [sl for sl in expected_slots if _slot_status_lower(results.get(sl)) == "pending"]
     if pending_slots:
         return 2, {
@@ -407,7 +473,7 @@ def evaluate_receipt(manifest_path: Path, receipt_path: Path) -> tuple[int, dict
             and (not slot_ok_map["05-binary-dwg-direct"])
         ):
             diag_hints.append("binary_dwg_entity_decode_divergence")
-        all_ok = bool(arch_acc) and all(arch_acc.values())
+        all_ok = len(arch_acc) == len(SLOT_DEFS) and all(arch_acc.values())
         if all_ok:
             next_actions.append("phase1-external-acceptance-complete")
         return 0, {
@@ -541,44 +607,32 @@ def audit_submission_packages(submissions_root: Path) -> tuple[int, dict[str, An
         mp = pdir / "submission-manifest.json"
         rp = pdir / "receipt.json"
 
-        raw_m = mp.read_text(encoding="utf-8")
-        if HOST_PATH_LEAK_RE.search(raw_m):
-            pkg_errors.append(f"{pname}: host path leak detected in submission-manifest.json")
-
-        manifest = json.loads(raw_m)
-        pkind = str(manifest.get("package_kind") or f"round{manifest.get('round', 1)}_subtraction")
-        plant = manifest.get("plant")
-        if manifest.get("precheck_passed") is not True:
-            pkg_errors.append(f"{pname}: manifest precheck_passed is not True")
-
-        slots = manifest.get("slots") or []
-        canon_slots = json.dumps(slots, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        calc_m_sha = hashlib.sha256(canon_slots).hexdigest()
-        decl_m_sha = str(manifest.get("manifest_sha256") or "")
-        if calc_m_sha != decl_m_sha:
-            pkg_errors.append(
-                f"{pname}: canonical manifest_sha256 mismatch (expected {decl_m_sha[:16]}, got {calc_m_sha[:16]})"
-            )
-
-        receipt_state = "missing"
-        if not rp.is_file():
-            pkg_errors.append(f"{pname}: missing receipt.json")
-        else:
+        receipt_state = "missing" if not rp.is_file() else "invalid"
+        manifest: dict[str, Any] = {}
+        slot_index: dict[str, dict[str, Any]] = {}
+        try:
+            raw_m = mp.read_text(encoding="utf-8")
+            if HOST_PATH_LEAK_RE.search(raw_m):
+                pkg_errors.append(f"{pname}: host path leak detected in submission-manifest.json")
+            manifest = _json_object(raw_m)
+            slot_index = _manifest_slots(manifest)
+            if not rp.is_file():
+                raise ValueError("missing receipt.json")
             raw_r = rp.read_text(encoding="utf-8")
             if HOST_PATH_LEAK_RE.search(raw_r):
                 pkg_errors.append(f"{pname}: host path leak detected in receipt.json")
-            rec = json.loads(raw_r)
-            if str(rec.get("manifest_sha256") or "") != decl_m_sha:
-                pkg_errors.append(f"{pname}: receipt.json manifest_sha256 mismatch")
-            rec_rows = {
-                str(r.get("slot")): r for r in (rec.get("results") or []) if isinstance(r, dict)
-            }
-            exp_slot_names = [str(s.get("slot")) for s in slots]
-            if set(rec_rows.keys()) != set(exp_slot_names):
+            rows = _receipt_rows(manifest, slot_index, _json_object(raw_r))
+            if rows.keys() != slot_index.keys():
                 pkg_errors.append(f"{pname}: receipt.json slot list does not match manifest slots")
-            statuses = [_slot_status_lower(rec_rows.get(sn)) for sn in exp_slot_names]
-            receipt_state = "pending" if any(st == "pending" for st in statuses) else "completed"
+            pending = any(_slot_status_lower(rows.get(name)) == "pending" for name in slot_index)
+            receipt_state = "pending" if pending else "completed"
+        except (ValueError, OSError) as exc:
+            pkg_errors.append(f"{pname}: {exc}")
 
+        pkind = str(manifest.get("package_kind") or f"round{manifest.get('round', 1)}_subtraction")
+        plant = manifest.get("plant")
+        decl_m_sha = str(manifest.get("manifest_sha256") or "")
+        slots = slot_index.values()
         p_files = 0
         p_bytes = 0
         for s in slots:

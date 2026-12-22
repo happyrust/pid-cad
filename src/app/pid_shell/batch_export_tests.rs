@@ -377,6 +377,28 @@ fn s05_invalid_output_combinations_block_before_writing_single_and_batch() {
 }
 
 #[test]
+fn issue283_review_receipt_and_history_distinguish_check_copies() {
+    let _one = crate::headless_ui_lock();
+    let mut app = launched_default();
+    let _ = export_modal::open_for(&mut app, ExportScope::Batch);
+    app.pid_shell.export_modal.running = true;
+    let summary = export_modal::ExportSummary {
+        review_only: true,
+        inputs: vec![(std::path::PathBuf::from("sheet.dwg"), String::new())],
+        files_written: 5,
+        strict_checks: 1,
+        plot_checks: 1,
+        ..Default::default()
+    };
+    let _ = export_modal::update(&mut app, Export::Finished(0, Ok(Box::new(summary))));
+    assert!(says(&app, "核对副本已生成"));
+    assert!(!says(&app, "已发布图纸"));
+    assert!(says(&app, "核对副本 · 规范校验"));
+    let recent = &app.pid_shell.batch_convert.recent_batches[0];
+    assert!(recent.label.contains("核对副本"));
+}
+
+#[test]
 fn full_export_counts_receipts_and_ignores_old_completions() {
     let _one = crate::headless_ui_lock();
     let dir = Scratch::new();
@@ -608,6 +630,51 @@ fn reviewed_unsaved_tag_matches_single_batch_and_saved_reopen() {
         String::from_utf8_lossy(&fs::read(out.join("reviewed_Data.xml")).unwrap())
             .contains("BV0201598A")
     );
+}
+
+#[test]
+fn issue283_standalone_tab_pins_source_across_export() {
+    let _one = crate::headless_ui_lock();
+    for case in ["unchanged", "replaced", "deleted"] {
+        let dir = Scratch::new();
+        let mut app = launched_default();
+        let file = dir.drawing("standalone");
+        let _ = app.update(AppMessage::TabNew);
+        let i = app.active_tab;
+        app.tabs[i].scene.document = crate::io::load_file(&file).unwrap();
+        app.tabs[i].current_path = Some(file.clone());
+        app.tabs[i].dirty = false;
+        app.tabs[i].disk_fingerprint = crate::io::edit_lock::FileFingerprint::capture(&file).ok();
+        assert!(app.pid_shell.batch_convert.source_versions.is_empty());
+        let out = dir.0.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("prior.pid"), b"prior").unwrap();
+        open_xml(&mut app, ExportScope::SingleTab(i), &out);
+        assert!(export_modal::compute_preflight(&app).can_export);
+        let task = export_modal::update(&mut app, Export::StartExport);
+        assert!(app.pid_shell.export_modal.running);
+        match case {
+            "replaced" => {
+                let mut raw = fs::read(&file).unwrap();
+                raw[0] ^= 1;
+                fs::write(&file, raw).unwrap();
+            }
+            "deleted" => fs::remove_file(&file).unwrap(),
+            _ => {}
+        }
+        app.drive_headless_task(task).unwrap();
+        let modal = &app.pid_shell.export_modal;
+        assert!(!modal.running);
+        assert_eq!(fs::read(out.join("prior.pid")).unwrap(), b"prior");
+        if case == "unchanged" {
+            assert!(modal.error.is_none(), "{:?}", modal.error);
+            assert_eq!(modal.result.as_ref().unwrap().files_written, 3);
+        } else {
+            assert!(modal.error.is_some(), "accepted {case}");
+            assert!(modal.result.is_none());
+            assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+        }
+    }
 }
 
 #[test]
@@ -1102,10 +1169,71 @@ fn bind_roundtrip_library_revision_and_source_guard() {
     recognize(&mut reopened, std::slice::from_ref(&path));
     send(&mut reopened, M::FromBatch);
     assert!(reopened.pid_shell.mapping.snapshot(&path).is_some());
+    // Both output selections must be valid before the mapping changes.
+    // Otherwise a missing seed could mask a stale preflight.
+    let out = dir.0.join("restored");
+    let seed = dir.0.join("template.pid");
+    fs::write(
+        &seed,
+        crate::io::pid_convert::export::tests::build_synthetic_seed_pid_bytes(),
+    )
+    .unwrap();
     let _ = export_modal::open_for(&mut reopened, ExportScope::Batch);
+    let options = &mut reopened.pid_shell.export_modal;
+    options.out_dir = out.to_string_lossy().into_owned();
+    if !Path::new(&options.seed_path).is_file() {
+        options.seed_path = seed.to_string_lossy().into_owned();
+    }
+    let before = export_modal::compute_preflight(&reopened);
+    assert!(before.can_export, "{before:?}");
+    let revision = reopened.pid_shell.mapping.serial;
     send(&mut reopened, M::Restore);
     send(&mut reopened, M::Commit);
-    assert!(!export_modal::compute_preflight(&reopened).can_export);
+
+    let stale = export_modal::compute_preflight(&reopened);
+    assert_ne!(reopened.pid_shell.mapping.serial, revision);
+    assert!(!stale.can_export && !stale.can_export_valid_only);
+    assert_eq!(stale.valid_batch_count, 0);
+    assert!(stale.exclusions.iter().any(|s| s.contains("映射已变更")));
+    for write_pid in [true, false] {
+        reopened.pid_shell.export_modal.write_pid = write_pid;
+        for action in [Export::StartExport, Export::StartExportValidOnly] {
+            export(&mut reopened, action);
+            let modal = &reopened.pid_shell.export_modal;
+            assert!(modal.result.is_none());
+            assert!(modal
+                .error
+                .as_deref()
+                .is_some_and(|s| s.contains("映射已变更")));
+            assert!(!out.exists(), "stale export wrote files: {stale:?}");
+        }
+    }
+
+    for write_pid in [false, true] {
+        let _ = export_modal::update(&mut reopened, Export::Close);
+        let _ = export_modal::open_for(&mut reopened, ExportScope::Batch);
+        let target = out.join(if write_pid { "dual" } else { "xml" });
+        let options = &mut reopened.pid_shell.export_modal;
+        options.write_pid = write_pid;
+        options.out_dir = target.to_string_lossy().into_owned();
+        let fresh = export_modal::compute_preflight(&reopened);
+        assert!(fresh.can_export, "{fresh:?}");
+        export(&mut reopened, Export::StartExport);
+        let modal = &reopened.pid_shell.export_modal;
+        assert!(modal.error.is_none(), "{:?}", modal.error);
+        let result = modal.result.as_ref().unwrap();
+        assert_eq!(result.files_written, 3 + usize::from(write_pid));
+        assert_eq!(result.pid_files, usize::from(write_pid));
+        assert_eq!(result.a_b_verified, write_pid);
+        assert!(result.strict_vendor_ok && result.items_written > 0);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), result.files_written);
+        for (file, digest) in &result.artifacts {
+            assert_eq!(&crate::io::recovery::sha256_file(file).unwrap(), digest);
+        }
+        assert!(fs::read_to_string(target.join("mapping-version_Data.xml"))
+            .unwrap()
+            .contains("BV0201501A"));
+    }
     assert_eq!(fs::read(path).unwrap(), original);
 }
 

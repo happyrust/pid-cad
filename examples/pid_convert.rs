@@ -22,8 +22,8 @@ use OpenCADStudio::io::pid_convert::{
     extract_io_list_from_path, extract_lines_from_path, extract_loops_from_receipt,
     extract_nozzles_from_path, extract_relief_from_path, extract_specialties_from_path,
     extract_tie_ins_from_path, extract_utilities_from_path, extract_valves_from_path,
-    preflight_conversion_files, save_cad_file_as_binary_dwg, write_bom_schedule_file,
-    write_new_output, write_pid_cause_effect_file, write_pid_diff_file,
+    preflight_conversion_files, save_cad_file_as_binary_dwg, verify_batch_dir_strict,
+    write_bom_schedule_file, write_new_output, write_pid_cause_effect_file, write_pid_diff_file,
     write_pid_drawing_index_file, write_pid_equipment_file, write_pid_hazop_file,
     write_pid_insulation_file, write_pid_io_list_file, write_pid_line_list_file,
     write_pid_loops_file, write_pid_nozzle_file, write_pid_relief_file, write_pid_specialty_file,
@@ -1044,6 +1044,12 @@ fn main() {
 
     match convert_path_to_dir(&effective_input, out_dir, &opts) {
         Ok(summary) => {
+            if summary.files_converted > 0 && summary.files_failed == 0 {
+                if let Err(err) = verify_batch_dir_strict(out_dir, &opts.plant, &summary) {
+                    eprintln!("pid_convert: {err}");
+                    std::process::exit(1);
+                }
+            }
             if let Some(ref sjson) = args.summary_json {
                 if let Err(err) = write_new_output(sjson, |p| {
                     let txt = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;

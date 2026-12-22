@@ -269,7 +269,7 @@ def test_evaluate_receipt_supports_converted_pilot_archetypes_and_boolean_accept
     assert "investigate-03-legacy-exploded-shape-direct" in ev1["next_round_actions"]
     assert "investigate-06-pid-inapp-edit-save" in ev1["next_round_actions"]
 
-    # All 6 accepted -> phase1-external-acceptance-complete
+    # All 6 legacy slots can be accepted without completing the eight-slot pilot.
     for row in bool_rec["results"]:
         row["accepted"] = True
         row["error_code"] = None
@@ -290,9 +290,9 @@ def test_evaluate_receipt_supports_converted_pilot_archetypes_and_boolean_accept
         == 0
     )
     ev2 = json.loads(eval_p.read_text(encoding="utf-8"))
-    assert ev2["all_archetypes_accepted"] is True
+    assert ev2["all_archetypes_accepted"] is False
     assert ev2["archetype_acceptance"]["C6_pid_inapp_edit_save_accepted"] is True
-    assert ev2["next_round_actions"] == ["phase1-external-acceptance-complete"]
+    assert ev2["next_round_actions"] == []
 
 
 def test_build_submission_converted_supports_eight_slots_gates_external_props_and_derives_cross_slot_diagnostics(
