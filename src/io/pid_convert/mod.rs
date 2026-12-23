@@ -13,6 +13,7 @@ pub mod diff;
 pub mod drawing_index;
 pub mod drc;
 pub mod equipment;
+mod equipment_recovery;
 pub mod export;
 pub mod external_props;
 pub mod find;
@@ -46,6 +47,12 @@ pub mod tie_in;
 pub mod trace;
 pub mod utility;
 pub mod valve_mto;
+#[cfg(not(target_arch = "wasm32"))]
+mod working;
+#[cfg(not(target_arch = "wasm32"))]
+pub use working::export_working_copy;
+mod valve_notes;
+mod valve_recovery;
 
 pub use cause_effect::{
     analyze_pid_cause_effect, cause_effect_row_matches_query, format_pid_cause_effect_delimited,

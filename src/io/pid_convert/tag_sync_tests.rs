@@ -473,3 +473,20 @@ fn real_tag_sync_inventory() {
     );
     assert_eq!(drift, 0);
 }
+
+#[test]
+fn attached_size_or_reuse_annotation_survives_a_manual_valve_rename() {
+    for (old, new, suffix) in [
+        ("BV00121A", "BV00121B", "（利旧）"),
+        ("GLV00077", "GLV00123", "(利旧)"),
+        ("BV12345", "BV12347", "  1\""),
+    ] {
+        let mut doc = Document::new();
+        let h = label(&mut doc, &format!("{old}{suffix}"));
+        let valve = owner(&mut doc, old, &[h], false);
+        retag(&mut doc, valve, new);
+        assert_eq!(sync_paired_canvas_tag_texts(&mut doc), vec![h]);
+        assert_eq!(value(&doc, h), format!("{new}{suffix}"));
+        assert!(sync_paired_canvas_tag_texts(&mut doc).is_empty());
+    }
+}

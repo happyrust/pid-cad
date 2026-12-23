@@ -86,6 +86,23 @@ def orientation(record, first, directory):
     return token or "branch"
 
 
+def check_reversal_inputs(entries):
+    sources = [row["source"] for row in entries]
+    identities = {(s["stem"], s["handle"]) for s in sources}
+    if len(sources) != 8 or len(identities) != len(sources):
+        raise ValueError("missing or duplicated reversal")
+    if len({s["stem"] for s in sources if not s.get("token")}) != 4:
+        raise ValueError("expected short pipes from four different drawings")
+
+
+def check_cohort(cases, counts):
+    """A rebuilt inventory can have fresh display tokens for the same priority case."""
+    priority = [token for token, case in cases.items() if case["identity"].get("priority")]
+    if (len(priority) != 1 or priority[0] in ("A00", "branch")
+            or counts != {"A00": 2, priority[0]: 2, "branch": 4}):
+        raise ValueError("wrong reversal cohort")
+
+
 def verify(first, second, reversals, seals):
     roots = [audit.checked(p) for p in (first, second, reversals)]
     if any(p.samefile(q) for i, p in enumerate(roots) for q in roots[:i]):
@@ -106,13 +123,10 @@ def verify(first, second, reversals, seals):
     }
     audit.verify(reversals, seals[2])
     entries = audit.load_json(reversals / "observed.json")
-    identities = {(r["source"]["stem"], r["source"]["handle"]) for r in entries}
-    if len(entries) != 8 or len(identities) != len(entries):
-        raise ValueError("missing or duplicated reversal")
+    check_reversal_inputs(entries)
     counts = Counter(orientation(row, a, reversals / ("pair-%03d" % i))
                      for i, row in enumerate(entries, 1))
-    if counts != {"A00": 2, "C24": 2, "branch": 4}:
-        raise ValueError("wrong reversal cohort")
+    check_cohort(a["cases"], counts)
     result["reversals"] = dict(counts)
     result["blocked_flows"] = sum(flow["status"] != "single_edit"
                                   for case in a["cases"].values() for flow in case["flows"].values())

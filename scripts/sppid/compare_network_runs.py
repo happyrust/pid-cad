@@ -121,6 +121,12 @@ def loops_in(batch):
     return output["dwg"]
 
 
+def case_identity(item, manifest):
+    if item["stem"] == "A00" and "first_source" in manifest:
+        return dict(item, first_source=manifest["first_source"])
+    return item
+
+
 def inspect(folder, trusted):
     audit.verify(folder, trusted)
     cases = audit.private_inputs(folder / "cases.json")
@@ -141,7 +147,8 @@ def inspect(folder, trusted):
         obj = audit.load_json(folder / "result" / (token + ".json"))
         if token in result or obj["identity"] != item:
             raise ValueError("ambiguous case mapping")
-        result[token] = {"identity": item, "flows": summarize_routes(folder, obj)}
+        identity = case_identity(item, cases)
+        result[token] = {"identity": identity, "flows": summarize_routes(folder, obj)}
     if len(result) != 9 or "A00" not in result or sum(bool(x["identity"].get("priority")) for x in result.values()) != 1:
         raise ValueError("expected eight candidates and a separate first drawing")
     return {"cases": result, "inputs": inputs, "loops": loops_in(folder), "programs": cases["programs"],

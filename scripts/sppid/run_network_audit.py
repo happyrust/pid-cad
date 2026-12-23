@@ -233,6 +233,58 @@ def frozen(args):
                 resource_hashes=resources, resources=fingerprint(resources))
 
 
+def read_first_source(path, trusted):
+    raw = checked(path).read_bytes()
+    if not trusted or hashlib.sha256(raw).hexdigest() != trusted:
+        raise ValueError("untrusted first source")
+    return pair.readjson(raw)
+
+
+def check_first_source(path, source):
+    """The independently recorded text entity must still be unique on this DXF."""
+    import ezdxf
+
+    if digest(checked(path)) != source["dxf"]:
+        raise ValueError("first drawing DXF changed")
+    labels = [v["handle"] for v in audit.source_valves(ezdxf.readfile(path))
+              if v["name"] == source["name"]]
+    if labels != [source["handle"]]:
+        raise ValueError("missing or ambiguous original valve label")
+
+
+def first_target(report, source=None):
+    """Pin the valve to the source, independent of the connectivity under test."""
+    if report.get("public_smoke") or report.get("reviewed_new_receiver") is not True:
+        raise ValueError("need an approved, unambiguous reviewed first drawing")
+    if source is not None:
+        if (not source.get("handle", "").strip() or not audit.TAG.fullmatch(source.get("name", ""))
+                or any(not source.get(k) or source[k] != report["inputs_sha256"][k] for k in ("dwg", "dxf"))):
+            raise ValueError("first source identity or revision changed")
+    names = []
+    for fmt in ("dwg", "dxf"):
+        route = report["routes"].get(fmt)
+        if not route:
+            raise ValueError("missing reviewed first drawing route")
+        matches = []
+        for valve in route["topology"]["valve_end_review"]:
+            if valve["model"] != "Ball valve" or audit.nominal(valve["diameter"]) != 100:
+                continue
+            if source is None:
+                # The legacy report pre-dates the branch fix. Never relax this
+                # selector to 'any DN100 valve' when a source pin is absent.
+                if sorted(audit.nominal(b["diameter"]) or 0 for b in valve["bindings"]) != [100, 150]:
+                    continue
+            name = route["records"][valve["owner_uid"]]["fields"]["IObject"]["Name"]
+            if source is None or name == source["name"]:
+                matches.append(name)
+        if len(matches) != 1 or not audit.TAG.fullmatch(matches[0]):
+            raise ValueError("missing or ambiguous first drawing target")
+        names.append(matches[0])
+    if names[0] != names[1]:
+        raise ValueError("first drawing targets differ across formats")
+    return names[0]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("corpus", "full", "selection", "references", "backups", "programs", "dwg", "dxf",
@@ -242,6 +294,8 @@ def main(argv=None):
     prior.add_argument("--aliases", type=Path)
     prior.add_argument("--baseline", type=Path, help="sealed prior run retaining all original cases")
     p.add_argument("--baseline-seal")
+    p.add_argument("--first-source", type=Path, help="independent DWG/DXF fingerprints, label and handle")
+    p.add_argument("--first-source-seal", help="trusted SHA-256 of the independent source record")
     args = p.parse_args(argv)
     for key, path in vars(args).items():
         if isinstance(path, Path):
@@ -266,12 +320,16 @@ def main(argv=None):
     args.expected = first["inputs_sha256"]
     args.receiver = first["receiver"]
     args.plant = first["plant"]
-    target = [v["owner_uid"] for v in first["routes"]["dwg"]["topology"]["valve_end_review"]
-              if v["model"] == "Ball valve" and audit.nominal(v["diameter"]) == 100
-              and sorted(audit.nominal(b["diameter"]) or 0 for b in v["bindings"]) == [100, 150]]
-    if len(target) != 1 or first.get("public_smoke") or not first.get("reviewed_new_receiver"):
-        raise ValueError("need an approved, unambiguous reviewed first drawing")
-    tag = first["routes"]["dwg"]["records"][target[0]]["fields"]["IObject"]["Name"]
+    if bool(args.first_source) != bool(args.first_source_seal):
+        p.error("both first source and trusted digest required")
+    source = None
+    if args.first_source:
+        source = read_first_source(args.first_source, args.first_source_seal)
+        check_first_source(args.dxf, source)
+    tag = first_target(first, source)
+    source_pin = None if source is None else {"handle": source["handle"], "seal": args.first_source_seal}
+    if args.baseline and previous.get("first_source") != source_pin:
+        raise ValueError("first source changed since baseline")
     sheets = audit.check_sheets(load(args.full), load(args.selection))
     baseline = frozen(args)
     work = audit.fresh(args.out)
@@ -285,6 +343,8 @@ def main(argv=None):
                    for c in load(args.aliases)["samples"] if c["stem"] != "A00"}
     samples = sample_list(report, args.expected, tag, aliases)
     manifest = dict(baseline, samples=samples)
+    if source_pin is not None:
+        manifest["first_source"] = source_pin
     if args.baseline:
         audit.lock_samples(previous, samples, baseline["resources"])
         manifest["baseline_seal"] = args.baseline_seal
@@ -301,6 +361,8 @@ def main(argv=None):
                 trial(args, work, inputs, stem, names, mode, ext, n)
     if baseline != frozen(args):
         raise ValueError("resource drift")
+    if source_pin is not None and digest(args.first_source) != args.first_source_seal:
+        raise ValueError("first source changed during run")
     audit.summarize(argparse.Namespace(cases=work / "cases.json", trials=work, programs=args.programs,
                                        controls=work / "controls", checker=CHECKER, plant=args.plant,
                                        dwg_seal=seals[0], dxf_seal=seals[1], out=work / "result"))

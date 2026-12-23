@@ -222,8 +222,8 @@ pub(crate) fn valve_model(s: &ConvertedSymbol) -> Option<&'static str> {
         return None;
     }
     match s.layer.as_str() {
-        "ball-valve" if tag.starts_with("BV") => Some("Ball valve"),
-        "globe-valve" if tag.starts_with("GLV") => Some("Globe valve"),
+        "ball-valve" if tag.starts_with("BV") || tag.starts_with("FBV") => Some("Ball valve"),
+        "globe-valve" if tag.starts_with("GLV") || tag.starts_with("ATV") => Some("Globe valve"),
         _ => None,
     }
 }

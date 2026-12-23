@@ -43,6 +43,23 @@ fn replacement(raw: &str, previous: Option<&str>, desired: &str) -> Option<Strin
     {
         return None;
     }
+    if let Some(old) = previous {
+        if let Some(label) = super::super::valve_notes::parse(core) {
+            if label.token.eq_ignore_ascii_case(old) && (label.token != core || label.token != old)
+            {
+                if desired == old {
+                    return Some(raw.to_owned());
+                }
+                let start = label.token.as_ptr() as usize - raw.as_ptr() as usize;
+                return Some(format!(
+                    "{}{}{}",
+                    &raw[..start],
+                    desired,
+                    &raw[start + label.token.len()..]
+                ));
+            }
+        }
+    }
     let matches =
         |tag: &str| core == tag || core.split_whitespace().collect::<Vec<_>>().join("-") == tag;
     if (previous == Some(desired) && matches(desired)) || core == desired {
@@ -73,7 +90,12 @@ fn plan(
         .map(|s| parse_handle(s.trim()))
         .collect::<Option<Vec<_>>>()?;
     let line = |h: Handle, old: Option<&str>, new: &str| {
-        if h == owner || claims.get(&h)?.len() != 1 || new.trim().is_empty() {
+        let text_owner = h == owner
+            && parse_props_map(&auth.props)
+                .get("_source_label_owner")
+                .and_then(|v| v.as_bool())
+                == Some(true);
+        if (h == owner && !text_owner) || claims.get(&h)?.len() != 1 || new.trim().is_empty() {
             return None;
         }
         Some((h, replacement(text_value(doc, h)?, old, new)?))

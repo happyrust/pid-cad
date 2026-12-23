@@ -151,3 +151,93 @@ fn legacy_undelimited_drawing_numbers_in_a_titled_frame_are_preserved() {
     label(&mut d, "ABC23018", (720.0, 15.0), None);
     assert_eq!(number(&d), None);
 }
+
+#[test]
+fn frame_attributes_supply_the_current_title_without_leaking_related_drawings() {
+    use document::entities::{AttributeEntity, Insert};
+
+    let mut doc = sheet();
+    let mut frame = Insert::new("图框_A3", Vector3::new(900., 0., 0.));
+    for (key, value) in [
+        ("相关图纸图纸名称1", "其他设备的工艺及自控流程图"),
+        ("图纸名称", "进料工艺流程图"),
+        ("图号", "DWG-X-101"),
+        ("版次", "B"),
+    ] {
+        let mut attr = AttributeEntity::simple(key, value);
+        attr.insertion_point = Vector3::new(824., 31., 0.);
+        frame.attributes.push(attr);
+    }
+    doc.add_entity(EntityType::Insert(frame)).unwrap();
+    let result = recognise_sppid_sheet(
+        &doc,
+        default_legend_class_map(),
+        ConfidenceThresholds::default(),
+    );
+    assert_eq!(
+        result.title_block.drawing_title.as_deref(),
+        Some("进料工艺流程图")
+    );
+    assert_eq!(
+        result.title_block.drawing_number.as_deref(),
+        Some("DWG-X-101")
+    );
+    assert_eq!(result.title_block.revision.as_deref(), Some("B"));
+}
+
+#[test]
+fn frame_attributes_do_not_mix_two_frames_or_read_an_invisible_title() {
+    use document::entities::{AttributeEntity, Insert};
+    for hidden in [false, true] {
+        let mut d = sheet();
+        for i in 0..if hidden { 1 } else { 2 } {
+            let mut frame = Insert::new("图框", Vector3::new(900., 0., 0.));
+            let mut title = AttributeEntity::simple("图纸名称", "工艺流程图");
+            title.flags.invisible = hidden;
+            frame.attributes.push(title);
+            frame
+                .attributes
+                .push(AttributeEntity::simple("文件号", format!("DWG-X-10{i}")));
+            d.add_entity(EntityType::Insert(frame)).unwrap();
+        }
+        let result = recognise_sppid_sheet(
+            &d,
+            default_legend_class_map(),
+            ConfidenceThresholds::default(),
+        );
+        assert!(result.title_block.drawing_title.is_none());
+        assert!(result.title_block.drawing_number.is_none());
+    }
+}
+
+#[test]
+fn legacy_attached_valve_note_is_not_part_of_the_item_name() {
+    let mut d = sheet();
+    for (a, b) in [
+        ((110., 99.), (110., 101.)),
+        ((114., 99.), (114., 101.)),
+        ((110., 99.), (114., 101.)),
+        ((110., 101.), (114., 99.)),
+    ] {
+        d.add_entity(EntityType::Line(Line::from_points(
+            Vector3::new(a.0, a.1, 0.),
+            Vector3::new(b.0, b.1, 0.),
+        )))
+        .unwrap();
+    }
+    label(&mut d, "GLV00123B（利旧）", (112., 103.), None);
+    let rec = recognise_sppid_sheet(
+        &d,
+        default_legend_class_map(),
+        ConfidenceThresholds::default(),
+    );
+    assert!(
+        rec.symbols
+            .iter()
+            .any(|s| s.sppid_class == "PIDPipingComponent"
+                && s.tag.as_deref() == Some("GLV00123B")
+                && s.description.as_deref() == Some("利旧")),
+        "{:?}",
+        rec.symbols
+    );
+}

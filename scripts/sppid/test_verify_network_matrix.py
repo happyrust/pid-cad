@@ -54,3 +54,30 @@ def test_delivery_rejects_changed_bytes_and_wrong_inventory(tmp_path, fault):
         (out / "S.pid").write_bytes(b"wrong")
     with pytest.raises(ValueError):
         matrix.delivery(tmp_path, "dwg", {"S"})
+
+
+@pytest.mark.parametrize("token", ["C24", "R007"])
+def test_rebuilt_reversal_cohort_uses_pinned_priority_identity(token):
+    rows = {"A00": {"identity": {"stem": "A00"}},
+            token: {"identity": {"stem": "F02", "priority": True}},
+            "C28": {"identity": {"stem": "F03", "priority": False}}}
+    matrix.check_cohort(rows, {"A00": 2, token: 2, "branch": 4})
+    with pytest.raises(ValueError):
+        matrix.check_cohort(rows, {"A00": 2, "C28": 2, "branch": 4})
+    rows["C28"]["identity"]["priority"] = True
+    with pytest.raises(ValueError):
+        matrix.check_cohort(rows, {"A00": 2, token: 2, "branch": 4})
+
+
+def test_rebuilt_branch_reversals_must_cover_four_separate_sheets():
+    rows = [{"source": {"stem": stem, "handle": str(i)}}
+            for i, stem in enumerate(("F01", "F02", "F03", "F04"))]
+    rows.extend({"source": {"stem": "A00", "token": "A00", "handle": str(i)}} for i in range(2))
+    rows.extend({"source": {"stem": "F05", "token": "R007", "handle": str(i)}} for i in range(2))
+    matrix.check_reversal_inputs(rows)
+    rows[1]["source"]["stem"] = "F01"
+    with pytest.raises(ValueError, match="four"):
+        matrix.check_reversal_inputs(rows)
+    rows[1]["source"]["handle"] = "0"
+    with pytest.raises(ValueError, match="duplicated"):
+        matrix.check_reversal_inputs(rows)

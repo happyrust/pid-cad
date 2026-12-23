@@ -350,9 +350,63 @@ pub fn pair_cross_sheet_connectors(sheets: &[ConvertSheetReport]) -> CrossSheetO
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceConflict {
+    pub type_code: String,
+    pub tag: String,
+    pub source_handles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkingReview {
+    pub old_tag: String,
+    pub new_tag: String,
+    pub label_handle: String,
+    pub source_conflicts: Vec<SourceConflict>,
+    pub engineering_approved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveredItem {
+    pub tag: String,
+    pub class: String,
+    pub source: String,
+    pub owner: String,
+    pub labels: Vec<String>,
+    pub at: (f64, f64),
+    pub confidence: f64,
+}
+
+impl RecoveredItem {
+    fn for_symbol(s: &super::recognize::ConvertedSymbol) -> Option<Self> {
+        if !(s.source_block.starts_with("schedule ")
+            || matches!(
+                s.source_block.as_str(),
+                "shape labelled pipe gap" | "shape recovered valve" | "shape paired valve"
+            ))
+        {
+            return None;
+        }
+        Some(Self {
+            tag: s.tag.clone()?,
+            class: s.sppid_class.clone(),
+            source: s.source_block.clone(),
+            owner: format!("{:X}", s.entity_handle?),
+            labels: s.tag_handles.iter().map(|h| format!("{h:X}")).collect(),
+            at: s.at,
+            confidence: s.confidence,
+        })
+    }
+}
+
 /// Structured per-sheet conversion & coverage report written to `<stem>_Coverage.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConvertSheetReport {
+    /// Individually traceable additions from incomplete symbols or equipment tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_items: Vec<RecoveredItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_copy: Option<WorkingReview>,
     pub drawing_name: String,
     /// Source geometry for the explicitly reviewed receiver, never published as model ports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1064,9 +1118,10 @@ fn build_core_conversion(
     doc_name: &str,
     opts: &ConvertOptions,
     seed_reserved_oids: Option<(u32, &BTreeSet<u32>)>,
+    recognized: Option<SheetRecognition>,
 ) -> Result<CoreConversionState, String> {
     let map = default_legend_class_map();
-    let mut rec = recognise_sppid_sheet(doc, map, opts.thresholds);
+    let mut rec = recognized.unwrap_or_else(|| recognise_sppid_sheet(doc, map, opts.thresholds));
     let ordinary_symbols = rec.symbols.len();
     if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
         if seed_reserved_oids.is_none()
@@ -1160,14 +1215,11 @@ fn build_core_conversion(
                 ("IPipingComponent".into(), "PipModelCode".into()),
                 model.into(),
             );
-            if let Some(nd) = &sym.nominal_diameter {
-                attrs.insert(
-                    ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
-                    nd.clone(),
-                );
-            }
         }
-        if sym.sppid_class == "PIDNozzle" {
+        if sym.sppid_class == "PIDPipingComponent" && sym.description.as_deref() == Some("利旧") {
+            super::valve_notes::apply_reuse(&mut attrs);
+        }
+        if matches!(sym.sppid_class.as_str(), "PIDNozzle" | "PIDPipingComponent") {
             if let Some(ref nd) = sym.nominal_diameter {
                 attrs.insert(
                     (
@@ -1426,6 +1478,11 @@ fn build_core_conversion(
     let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
 
     let report = ConvertSheetReport {
+        working_copy: None,
+        recovered_items: placed_symbols
+            .iter()
+            .filter_map(|p| RecoveredItem::for_symbol(&rec.symbols[p.sym_idx]))
+            .collect(),
         drawing_name: effective_doc_name,
         receiver_review: opts.reviewed_new_receiver.as_ref().and_then(|_| {
             let receiver = rec.symbols.last()?;
@@ -1463,7 +1520,16 @@ pub fn convert_document_to_publish(
     doc_name: &str,
     opts: &ConvertOptions,
 ) -> Result<(ExportBundle, ConvertSheetReport), String> {
-    let mut state = build_core_conversion(doc, doc_name, opts, None)?;
+    publish_recognized(doc, doc_name, opts, None)
+}
+
+fn publish_recognized(
+    doc: &Document,
+    doc_name: &str,
+    opts: &ConvertOptions,
+    recognized: Option<SheetRecognition>,
+) -> Result<(ExportBundle, ConvertSheetReport), String> {
+    let mut state = build_core_conversion(doc, doc_name, opts, None, recognized)?;
     let eff_map = resolve_effective_class_map(opts)?;
     let (mut bundle, var_res) = export_drawing_bundle_with_map(&state.dwg, &eff_map)?;
     state.report.variant_resolution = var_res;
@@ -1590,6 +1656,53 @@ pub(super) fn compute_representation_uid_map(
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn draw_run(
+    inc: &mut crate::io::pid_write::PidWriteIncrements,
+    layout: &SheetLayout,
+    line_style_id: u32,
+    graphic_oid: u32,
+    source: &[(f64, f64)],
+    looks: &[Option<super::loose::SourceLook>],
+) -> Stroke {
+    use crate::io::pid_write::{AddedLineSpec, AddedPolylineSpec};
+    let mm_per_unit = layout.mm_per_unit();
+    let mapped_pts: Vec<(f64, f64)> = source.iter().map(|&p| layout.map(p)).collect();
+    let pens: Vec<Option<LineLook>> = looks
+        .iter()
+        .map(|look| look.as_ref().map(|look| look.written(mm_per_unit)))
+        .collect();
+    let stretches = stretches_by_pen(&pens);
+    let length = |stretch: &(usize, usize, Option<&LineLook>)| {
+        polyline_length(&mapped_pts[stretch.0..=stretch.1])
+    };
+    let own = (0..stretches.len())
+        .max_by(|a, b| length(&stretches[*a]).total_cmp(&length(&stretches[*b])));
+    for (index, (from, to, pen)) in stretches.iter().enumerate() {
+        let preferred_oid = (Some(index) == own).then_some(graphic_oid);
+        let points = &mapped_pts[*from..=*to];
+        if let [start_mm, end_mm] = *points {
+            inc.lines.push(AddedLineSpec {
+                preferred_oid,
+                start_mm,
+                end_mm,
+                style_index: line_style_id,
+                look: pen.cloned(),
+            });
+        } else {
+            inc.polylines.push(AddedPolylineSpec {
+                preferred_oid,
+                vertices_mm: points.to_vec(),
+                style_index: line_style_id,
+                look: pen.cloned(),
+            });
+        }
+    }
+    own.map_or_else(Vec::new, |index| {
+        source[stretches[index].0..=stretches[index].1].to_vec()
+    })
+}
+
 /// Convert an in-memory `Document` into publish XML plus synchronized `.pid` bytes (`#130`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn convert_document_to_dual(
@@ -1597,14 +1710,23 @@ pub fn convert_document_to_dual(
     doc_name: &str,
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
+    convert_recognized(doc, doc_name, opts, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn convert_recognized(
+    doc: &Document,
+    doc_name: &str,
+    opts: &ConvertOptions,
+    recognized: Option<SheetRecognition>,
+) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        AddedAttributeSpec, AddedLineSpec, AddedPolylineSpec, AddedSymbolSpec, PidWriteIncrements,
-        SeedOidPool,
+        AddedAttributeSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
     if !opts.wants_dual_pid() {
-        let (publish, report) = convert_document_to_publish(doc, doc_name, opts)?;
+        let (publish, report) = publish_recognized(doc, doc_name, opts, recognized)?;
         return Ok(DualConvertBundle {
             publish,
             pid_bytes: None,
@@ -1632,8 +1754,13 @@ pub fn convert_document_to_dual(
     // 新图形的编号排在图纸的编号段里已用编号的后面，和 SPPID 自己存的图一样；属性行另有自己的段
     let min_next_oid = pool.next_graphic_oid();
 
-    let mut state =
-        build_core_conversion(doc, doc_name, opts, Some((min_next_oid, pool.used_oids())))?;
+    let mut state = build_core_conversion(
+        doc,
+        doc_name,
+        opts,
+        Some((min_next_oid, pool.used_oids())),
+        recognized,
+    )?;
 
     let layout = SheetLayout::new(&paper, page_mm);
     let sym_dir = opts
@@ -1770,40 +1897,14 @@ pub fn convert_document_to_dual(
     // `run_drawn` 记各条管线自己的图形是原图上的哪几个点
     let mut run_drawn: Vec<Stroke> = Vec::new();
     for (pr, looks) in state.placed_runs.iter().zip(loose_strokes.run_looks()) {
-        let mapped_pts: Vec<(f64, f64)> = pr.points.iter().map(|&p| layout.map(p)).collect();
-        let pens: Vec<Option<LineLook>> = looks
-            .iter()
-            .map(|look| look.as_ref().map(|look| look.written(mm_per_unit)))
-            .collect();
-        let stretches = stretches_by_pen(&pens);
-        let length = |stretch: &(usize, usize, Option<&LineLook>)| {
-            polyline_length(&mapped_pts[stretch.0..=stretch.1])
-        };
-        let own = (0..stretches.len())
-            .max_by(|a, b| length(&stretches[*a]).total_cmp(&length(&stretches[*b])));
-        for (index, (from, to, pen)) in stretches.iter().enumerate() {
-            let preferred_oid = (Some(index) == own).then_some(pr.graphic_oid);
-            let points = &mapped_pts[*from..=*to];
-            if let [start_mm, end_mm] = *points {
-                inc.lines.push(AddedLineSpec {
-                    preferred_oid,
-                    start_mm,
-                    end_mm,
-                    style_index: line_style_id,
-                    look: pen.cloned(),
-                });
-            } else {
-                inc.polylines.push(AddedPolylineSpec {
-                    preferred_oid,
-                    vertices_mm: points.to_vec(),
-                    style_index: line_style_id,
-                    look: pen.cloned(),
-                });
-            }
-        }
-        run_drawn.push(own.map_or_else(Vec::new, |index| {
-            pr.points[stretches[index].0..=stretches[index].1].to_vec()
-        }));
+        run_drawn.push(draw_run(
+            &mut inc,
+            &layout,
+            line_style_id,
+            pr.graphic_oid,
+            &pr.points,
+            &looks,
+        ));
 
         if let Some(item) = item_by_goid.get(&pr.graphic_oid) {
             let rep_uid = rep_uid_map

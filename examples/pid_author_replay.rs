@@ -3,8 +3,13 @@
 use std::{fs, path::PathBuf};
 use OpenCADStudio::io::{load_file, pid_convert::*};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
-    let usage="pid_author_replay <input.dwg|input.dxf> <blank.pid> <symbols> <new-directory> <old-tag> <new-tag> [approved-receiver]";
+    let args = std::env::args_os().skip(1);
+    let mut args = args.peekable();
+    let working = args.peek().is_some_and(|v| v == "--working-copy");
+    if working {
+        args.next();
+    }
+    let usage="pid_author_replay [--working-copy] <input.dwg|input.dxf> <blank.pid> <symbols> <new-directory> <old-tag> <new-tag> [approved-receiver]";
     let file = PathBuf::from(args.next().ok_or(usage)?);
     let seed = PathBuf::from(args.next().ok_or(usage)?);
     let symbols = PathBuf::from(args.next().ok_or(usage)?);
@@ -34,6 +39,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify_plot_pdf: true,
         ..Default::default()
     };
+    if working {
+        let receipt = export_working_copy(&file, &route, &opt, &old, &new)?;
+        let review = receipt
+            .report
+            .working_copy
+            .as_ref()
+            .ok_or("missing review report")?;
+        println!(
+            "{ext}: changed_labels=1 source_conflicts={} strict={} plot={} files={}",
+            review.source_conflicts.len(),
+            receipt.strict_checked,
+            receipt.plot_checked,
+            receipt.files.len()
+        );
+        return Ok(());
+    }
     let mut doc = load_file(&file)?;
     let first = promote_sheet_to_author(&mut doc, &opt)?;
     let again = promote_sheet_to_author(&mut doc, &opt)?;
@@ -68,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = sync_author_after_edit(&mut doc);
     fs::create_dir(&route)?;
     let modified = route.join(format!("saved.{ext}"));
-    OpenCADStudio::io::save_as_version(&doc, &modified, document::DxfVersion::AC1032)
+    OpenCADStudio::io::save_as_version(&doc, &modified, doc.version)
         .map_err(|e| format!("{e:?}"))?;
     let cold = load_file(&modified)?;
     if PidAuthor::load(&cold, h).is_none_or(|b| b.tag != a.tag) {

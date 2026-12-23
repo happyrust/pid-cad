@@ -37,7 +37,7 @@ fn two_lines(reverse: bool) -> (Document, Handle, Handle) {
     }
     let valve = insert(&mut doc, "BALL VALVE TYPE 2", 100., 100.);
     let opc = insert(&mut doc, "_OFF-UNIT SQ", 170., 100.);
-    text(&mut doc, "BV0201501A", 96., 106.);
+    text(&mut doc, "BV9809501A", 96., 106.);
     text(&mut doc, "DWG-0201-09", 165., 106.);
     text(&mut doc, "FROM UNIT", 166., 92.);
     text(&mut doc, LINE_B, 60., 103.);
@@ -546,4 +546,309 @@ fn verify_original_pair_after_promotion() {
             first_route = Some(totals);
         }
     }
+}
+
+#[test]
+fn matching_pipe_gap_and_size_recover_a_valve_but_plain_breaks_and_crossings_do_not() {
+    use super::super::export::convert_document_to_publish;
+    for mode in 0..4 {
+        let mut d = Document::new();
+        stroke(&mut d, 10., 47., 50.);
+        stroke(&mut d, 53., 98., 50.);
+        text(&mut d, "BV00123G", 48., 45.);
+        if mode != 1 {
+            text(&mut d, "6\" NO", 49., 53.);
+        }
+        if mode == 2 {
+            d.add_entity(EntityType::Line(Line::from_points(
+                Vector3::new(50., 44., 0.),
+                Vector3::new(50., 58., 0.),
+            )))
+            .unwrap();
+        }
+        if mode == 3 {
+            text(&mut d, "BV00124G", 48., 45.);
+        }
+        let (dual, _) = convert_document_to_publish(&d, "GAP", &ConvertOptions::default()).unwrap();
+        let xml = String::from_utf8_lossy(&dual.data_xml);
+        assert_eq!(xml.contains("Name=\"BV00123G\""), mode == 0, "mode {mode}");
+        if mode == 0 {
+            assert!(xml.contains("NominalDiameter=\"6 in\""));
+            assert!(xml.contains("PipModelCode=\"Ball valve\""));
+        }
+    }
+}
+
+#[test]
+fn a_tag_only_export_keeps_the_direct_pipe_bends_and_endpoint_counts() {
+    for reverse in [false, true] {
+        let (mut doc, _valve, _) = two_lines(reverse);
+        stroke(&mut doc, 5., 20., 100.);
+        let opts = ConvertOptions::default();
+        let original = super::super::export::convert_document_to_publish(&doc, "ROUTE", &opts)
+            .unwrap()
+            .1;
+        promote_sheet_to_author(&mut doc, &opts).unwrap();
+        let after = save_author_document_to_dual(&doc, "ROUTE", &opts).unwrap();
+        assert_eq!(
+            after.report.piping_synthesis.piping_connectors,
+            original.piping_synthesis.piping_connectors
+        );
+        assert_eq!(
+            after.report.piping_synthesis.endpoint_connections,
+            original.piping_synthesis.endpoint_connections
+        );
+    }
+}
+
+#[test]
+fn an_equipment_schedule_needs_a_separate_flow_label_and_local_geometry() {
+    for mode in 0..4 {
+        let mut doc = Document::new();
+        text(&mut doc, "%%UP-501A/B", 30., 160.);
+        text(&mut doc, "计量注入泵", 30., 155.);
+        if mode != 1 {
+            text(&mut doc, "%%UP-501A", 50., 64.);
+        }
+        if mode != 2 {
+            let mut circle = document::entities::Circle::new();
+            circle.center = Vector3::new(51., 56., 0.);
+            circle.radius = 4.;
+            doc.add_entity(EntityType::Circle(circle)).unwrap();
+            stroke(&mut doc, 24., 47., 56.);
+            stroke(&mut doc, 55., 72., 56.);
+        }
+        if mode == 3 {
+            text(&mut doc, "%%UP-501A", 50., 62.);
+        }
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let hits: Vec<_> = rec
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.sppid_class == "PIDMechanicalEquipment" && s.tag.as_deref() == Some("P-501A")
+            })
+            .collect();
+        assert_eq!(hits.len(), usize::from(mode == 0), "mode {mode}");
+        if let Some(hit) = hits.first() {
+            assert!(hit.ports.is_empty());
+            assert_eq!(hit.variant_id.as_deref(), Some("PIDMechanicalEquipment#02"));
+            assert!(hit
+                .symbol_path
+                .as_deref()
+                .unwrap()
+                .ends_with("Metering Pump.sym"));
+            assert_ne!(hit.tag_handles[0], hit.entity_handle.unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_bent_source_keeps_its_vertices_and_a_stale_port_stays_open() {
+    let (mut doc, valve, _) = two_lines(false);
+    let line = Line::from_points(Vector3::new(20., 100., 0.), Vector3::new(20., 62., 0.));
+    let mut line = line;
+    line.common.layer = "11".into();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let opts = ConvertOptions::default();
+    let direct = super::super::export::convert_document_to_publish(&doc, "ELBOW", &opts)
+        .unwrap()
+        .1;
+    promote_sheet_to_author(&mut doc, &opts).unwrap();
+    let dual = save_author_document_to_dual(&doc, "ELBOW", &opts).unwrap();
+    assert_eq!(
+        dual.report.piping_synthesis.piping_connectors,
+        direct.piping_synthesis.piping_connectors
+    );
+    let mut table = TopologyTable::load(&doc);
+    let fit = table
+        .fittings
+        .iter_mut()
+        .find(|f| f.handle == handle_text(valve))
+        .unwrap();
+    fit.ports.insert(VALVE_PORT_NAMES[0].into(), None);
+    table.store(&mut doc);
+    let changed = save_author_document_to_dual(&doc, "ELBOW", &opts).unwrap();
+    assert_eq!(changed.report.piping_synthesis.piping_ports, 1);
+}
+
+#[test]
+fn working_export_retains_source_duplicates_and_rejects_new_collisions() {
+    let (mut original, valve, _) = two_lines(false);
+    let opts = ConvertOptions::default();
+    let other = insert(&mut original, "BALL VALVE TYPE 2", 100., 180.);
+    text(&mut original, "BV9809501A", 96., 186.);
+    insert(&mut original, "BALL VALVE TYPE 2", 100., 236.);
+    text(&mut original, "BV9809502A", 96., 242.);
+    let mut promoted = original.clone();
+    promote_sheet_to_author(&mut promoted, &opts).unwrap();
+    for h in [valve, other] {
+        assert_eq!(
+            PidAuthor::load(&promoted, h).unwrap().tag_status,
+            "duplicated"
+        );
+    }
+    assert!(save_author_document_to_dual(&promoted, "DUP", &opts).is_err());
+    let copy =
+        super::super::working::prepare(&original, &opts, "BV9809502A", "BV9809503A").unwrap();
+    assert_eq!(copy.conflicts.len(), 1);
+    assert_eq!(copy.conflicts[0].source_handles.len(), 2);
+    let work = copy.export(&copy.drawing, "DUP", &opts).unwrap();
+    let xml = String::from_utf8_lossy(&work.publish.data_xml);
+    assert_eq!(xml.matches("Name=\"BV9809501A\"").count(), 2);
+    assert!(xml.contains("Name=\"BV9809503A\""));
+    assert!(crate::pid::propagate::gate_save(&promoted).is_err());
+    assert!(super::super::working::prepare(&original, &opts, "BV9809502A", "BV9809501A").is_err());
+    assert!(super::super::working::prepare(&original, &opts, "BV9809501A", "BV9809503A").is_err());
+    assert!(super::super::working::prepare(&promoted, &opts, "BV9809502A", "BV9809503A").is_err());
+    assert!(copy.export(&original, "DUP", &opts).is_err());
+}
+
+#[test]
+fn working_copy_reopens_the_edited_text_and_preserves_the_graph() {
+    let (original, _, _) = two_lines(false);
+    let opts = ConvertOptions::default();
+    let before = super::super::export::convert_document_to_publish(&original, "WORK", &opts)
+        .unwrap()
+        .1;
+    let copy =
+        super::super::working::prepare(&original, &opts, "BV9809501A", "BV9809701A").unwrap();
+    let current = copy.export(&copy.drawing, "WORK", &opts).unwrap();
+    assert_eq!(
+        before.piping_synthesis.endpoint_connections,
+        current.report.piping_synthesis.endpoint_connections
+    );
+    assert_eq!(
+        before.piping_synthesis.piping_connectors,
+        current.report.piping_synthesis.piping_connectors
+    );
+    let mut other = copy.drawing.clone();
+    stroke(&mut other, 10., 12., 38.);
+    assert!(copy.export(&other, "WORK", &opts).is_err());
+}
+
+#[test]
+fn a_paired_tag_rename_preserves_source_routing_but_not_a_stale_peer() {
+    let (mut doc, valve, _) = two_lines(false);
+    let opts = ConvertOptions::default();
+    let direct = super::super::export::convert_document_to_publish(&doc, "TAGS", &opts)
+        .unwrap()
+        .1;
+    promote_sheet_to_author(&mut doc, &opts).unwrap();
+    let mut a = PidAuthor::load(&doc, valve).unwrap();
+    a.tag = "BV9809599A".into();
+    a.tag_source = "manual".into();
+    a.store(&mut doc, valve);
+    assert_eq!(sync_paired_canvas_tag_texts(&mut doc).len(), 1);
+    sync_author_after_edit(&mut doc);
+    let saved = save_author_document_to_dual(&doc, "TAGS", &opts).unwrap();
+    assert_eq!(saved.report.doc_uid, direct.doc_uid);
+    assert_eq!(
+        saved.report.piping_synthesis.endpoint_connections,
+        direct.piping_synthesis.endpoint_connections
+    );
+    assert!(String::from_utf8_lossy(&saved.publish.data_xml).contains("BV9809599A"));
+    let mut table = TopologyTable::load(&doc);
+    let item = table
+        .fittings
+        .iter_mut()
+        .find(|f| f.handle == handle_text(valve))
+        .unwrap();
+    item.ports.insert(VALVE_PORT_NAMES[0].into(), None);
+    table.store(&mut doc);
+    assert!(replay::replay(&doc, &opts, &BTreeMap::new()).is_none());
+    let other = save_author_document_to_dual(&doc, "TAGS", &opts).unwrap();
+    assert_eq!(other.report.piping_synthesis.piping_ports, 1);
+}
+
+#[test]
+fn shallow_drafting_skew_is_tolerated_only_at_an_aligned_break() {
+    for (amount, expected) in [(0.035, true), (1.2, false)] {
+        let mut doc = Document::new();
+        stroke(&mut doc, 5., 47., 50.);
+        let mut line = Line::from_points(
+            Vector3::new(53., 50., 0.),
+            Vector3::new(78., 50. + amount, 0.),
+        );
+        line.common.layer = "11".into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        text(&mut doc, "BV01432", 49., 45.);
+        text(&mut doc, "4\" NO", 49., 53.);
+        let result = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let recovered = result
+            .symbols
+            .iter()
+            .find(|s| s.tag.as_deref() == Some("BV01432"));
+        assert_eq!(recovered.is_some(), expected);
+        if let Some(v) = recovered {
+            assert!(v.ports.is_empty());
+        }
+    }
+}
+
+#[test]
+fn vertical_pipe_gap_requires_one_size_between_the_pipes_or_beside_the_tag() {
+    for mode in 0..4 {
+        let mut doc = Document::new();
+        for (y1, y2) in [(12., 46.6), (53.4, 82.)] {
+            let mut line = Line::from_points(Vector3::new(50., y1, 0.), Vector3::new(50., y2, 0.));
+            line.common.layer = "11".into();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        text(&mut doc, "BV03121", 57., 49.);
+        if mode != 1 {
+            text(&mut doc, "6\" NO", 53.6, 45.4);
+        }
+        if mode == 2 {
+            text(&mut doc, "8\" LO", 53.7, 45.1);
+        }
+        if mode == 3 {
+            stroke(&mut doc, 20., 80., 50.);
+        }
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let s = rec
+            .symbols
+            .iter()
+            .find(|s| s.tag.as_deref() == Some("BV03121"));
+        assert_eq!(s.is_some(), mode == 0, "mode {mode}");
+        if let Some(item) = s {
+            assert!(item.ports.is_empty());
+            assert_eq!(item.nominal_diameter.as_deref(), Some("6 in"));
+        }
+    }
+}
+#[test]
+fn a_named_valve_block_can_have_an_offset_insertion_point() {
+    for mode in 0..3 {
+        let mut doc = Document::new();
+        stroke(&mut doc, 12., 47.35, 50.);
+        stroke(&mut doc, 52.65, 85., 50.);
+        text(&mut doc, "BV03018", 45.4, 43.);
+        if mode != 1 {
+            insert(&mut doc, "手动阀门-球阀-常开", 49.3, 51.1);
+        }
+        if mode == 2 {
+            insert(&mut doc, "手动阀门-球阀-常开", 49.4, 51.2);
+        }
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let hits = rec
+            .symbols
+            .iter()
+            .filter(|s| s.known && s.tag.as_deref() == Some("BV03018"))
+            .count();
+        assert_eq!(hits, usize::from(mode == 0), "mode {mode}");
+        assert_eq!(rec.confidence_summary.total_symbols(), rec.symbols.len());
+        if mode == 0 {
+            assert!(rec.symbols.iter().all(|s| s.known));
+            assert_eq!(rec.confidence_summary.unmapped_blocks, 0);
+        }
+    }
+}
+
+#[test]
+fn a_working_edit_cannot_collide_with_the_second_member_of_a_slash_label() {
+    let (mut doc, _, _) = two_lines(false);
+    text(&mut doc, "BV9809701A/B", 65., 205.);
+    let opts = ConvertOptions::default();
+    assert!(super::super::working::prepare(&doc, &opts, "BV9809501A", "BV9809701B").is_err());
 }

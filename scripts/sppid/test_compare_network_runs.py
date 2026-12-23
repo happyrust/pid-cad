@@ -157,3 +157,18 @@ def test_missing_and_swapped_port_numbers_remain_unresolved():
     state = {"status": "single_edit", "direct": a, "edited": deepcopy(a)}
     r = {"cases": {"A": {"identity": "T", "flows": {"plain": state}}}, "loops": {}, "resources": "S"}
     assert audit.compare(r, r)["unresolved"] == [["A", "plain"]]
+
+
+def test_changed_first_source_cannot_reuse_an_earlier_case_identity():
+    item = {"stem": "A00", "name": "BV12345"}
+    pin = {"seal": "receipt", "handle": "1A"}
+    manifest = {"first_source": pin}
+    old = audit.case_identity(item, manifest)
+    assert old["first_source"] == pin and "first_source" not in item
+    assert audit.case_identity(item, {}) == item
+    other = {"stem": "F01"}
+    assert audit.case_identity(other, manifest) == other
+    previous = {"resources": "r", "cases": {"A00": {"identity": old, "flows": {}}}}
+    updated = {"resources": "r", "cases": {"A00": {"identity": item, "flows": {}}}}
+    with pytest.raises(ValueError, match="case or input"):
+        audit.compare(previous, updated)

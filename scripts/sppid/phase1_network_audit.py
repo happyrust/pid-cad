@@ -534,7 +534,9 @@ def relation_signature(item):
         return {"state": target["state"]}
     v = target["review"]
     ports = [{"pipe": b["segment_diameter"], "port": b["diameter"],
-              "line": b["line"], "size": b["size_check"]} for b in v["bindings"]]
+              "line": b["line"], "size": b["size_check"],
+              "opposite": (b.get("other_end") or {}).get("owner_class") or
+                          (b.get("other_end") or {}).get("class")} for b in v["bindings"]]
     return {"state": target["state"], "model": v["model"], "dn": v["diameter"],
             "issues": sorted(v["issues"]), "ports": sorted(ports, key=pair.compact)}
 

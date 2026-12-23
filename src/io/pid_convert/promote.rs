@@ -338,12 +338,7 @@ pub fn reject_author_handles(doc: &mut Document, handles: &[Handle]) -> (usize, 
     let mut removed = 0usize;
     for h in owners {
         if PidAuthor::load(doc, h).is_some() {
-            crate::scene::view::dispatch::set_entity_xdata(
-                doc,
-                h,
-                crate::pid::persist::PID_AUTHOR_APP,
-                None,
-            );
+            remove_author_record(doc, h);
             removed += 1;
         }
     }
@@ -359,6 +354,23 @@ fn remember_source_tag(props: &mut serde_json::Map<String, serde_json::Value>, t
     props
         .entry("_source_tag")
         .or_insert_with(|| serde_json::json!(tag));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "promote_paths.rs"]
+mod paths;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "promote_replay.rs"]
+mod replay;
+
+fn remove_author_record(doc: &mut Document, h: Handle) {
+    crate::scene::view::dispatch::set_entity_xdata(
+        doc,
+        h,
+        crate::pid::persist::PID_AUTHOR_APP,
+        None,
+    );
 }
 
 #[path = "tag_text.rs"]
@@ -679,6 +691,24 @@ pub fn promote_sheet_to_author(
         }
 
         let mut pmap = parse_props_map(&author.props);
+        if (sym.source_block == "shape labelled pipe gap"
+            || (sym.source_block.starts_with("schedule ") && sym.source_block.ends_with(" label")))
+            && sym.tag_handles.as_slice() == [raw_h]
+        {
+            pmap.insert("_source_label_owner".into(), serde_json::json!(true));
+        }
+        if sym.source_block.starts_with("schedule ")
+            || sym.source_block == "shape labelled pipe gap"
+            || matches!(
+                sym.source_block.as_str(),
+                "shape paired valve" | "shape recovered valve"
+            )
+        {
+            pmap.insert(
+                "_recognition_basis".into(),
+                serde_json::json!(sym.source_block),
+            );
+        }
         if index >= ordinary_count {
             pmap.insert(
                 "_reviewed_receiver".into(),
@@ -784,6 +814,11 @@ pub fn promote_sheet_to_author(
         pmap.remove("_valve_model");
         if let Some(name) = model {
             pmap.insert("_valve_model".into(), serde_json::json!(name));
+        }
+        if sym.sppid_class == "PIDPipingComponent" && sym.description.as_deref() == Some("利旧") {
+            pmap.insert("_source_reused".into(), serde_json::json!(true));
+        } else {
+            pmap.remove("_source_reused");
         }
         if let Some(ref desc) = sym.description {
             pmap.entry("说明".to_string())
@@ -2245,7 +2280,7 @@ pub fn save_author_document_to_dual(
     opts: &ConvertOptions,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
-        AddedAttributeSpec, AddedLineSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
+        AddedAttributeSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
     };
     use pid_parse::{PidWriter, WritePlan};
 
@@ -2266,6 +2301,9 @@ pub fn save_author_document_to_dual(
     };
     let upm = guess_units_per_mm(doc).max(1e-6);
     let reviewed = reviewed_draws(doc, opts)?;
+    if let Some((rec, options)) = replay::replay(doc, opts, &reviewed) {
+        return super::export::convert_recognized(doc, doc_name, &options, Some(rec));
+    }
     let mut seed_opt = if opts.wants_dual_pid() {
         Some(load_configured_seed(doc, opts)?)
     } else {
@@ -2300,12 +2338,14 @@ pub fn save_author_document_to_dual(
         lettered: Vec<u64>,
     }
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
+    let mut recovered_items = Vec::new();
     let mut topo = TopologyTable::load(doc);
     // 写进 .pid 的位号文字，核对图面时要知道它们各自照的是原图哪处字
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
+    let mut drawn_sources = Vec::new();
     let mut loose = LooseCensus::default();
     let mut run_inputs: Vec<PipeRunInput> = Vec::new();
-    // 每一段管线记在原图哪个实体名下，和 `seg_draws` 一一对应（一段就是一条只有一段的管线）
+    // Before joining, each span still owns exactly one source entity.
     let mut seg_entities: Vec<Vec<Option<u64>>> = Vec::new();
 
     let handles_and_geom: Vec<_> = doc
@@ -2480,6 +2520,11 @@ pub fn save_author_document_to_dual(
                 );
             }
         }
+        if sppid_cls == "PIDPipingComponent"
+            && pmap.get("_source_reused").and_then(|v| v.as_bool()) == Some(true)
+        {
+            super::valve_notes::apply_reuse(&mut attrs);
+        }
         if let Some(model) = pmap.get("_valve_model").and_then(|v| v.as_str()) {
             attrs.insert(
                 ("IPipingComponent".into(), "PipModelCode".into()),
@@ -2526,7 +2571,13 @@ pub fn save_author_document_to_dual(
                 let r = 4.0 * upm;
                 (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
             });
-        let ports = if let Some(sym) = reviewed.get(&h) {
+        let ports = if pmap
+            .get("_recognition_basis")
+            .and_then(|s| s.as_str())
+            .is_some_and(|v| v.starts_with("schedule ") || v == "shape labelled pipe gap")
+        {
+            Vec::new()
+        } else if let Some(sym) = reviewed.get(&h) {
             sym.ports.clone()
         } else {
             vec![
@@ -2554,6 +2605,21 @@ pub fn save_author_document_to_dual(
                 .unwrap_or_default()
         };
         let mut lettered = handles_in("_tag_handles");
+        if let Some(source) = pmap.get("_recognition_basis").and_then(|v| v.as_str()) {
+            recovered_items.push(super::export::RecoveredItem {
+                tag: auth.tag.clone(),
+                class: item.class.clone(),
+                source: source.to_owned(),
+                owner: handle_text(h),
+                labels: lettered.iter().map(|v| format!("{v:X}")).collect(),
+                at,
+                confidence: pmap
+                    .get("_confidence")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_default(),
+            });
+        }
         lettered.extend(handles_in("_member_handles"));
         sym_draws.push(AuthorSymDraw {
             graphic_oid: goid,
@@ -2582,11 +2648,18 @@ pub fn save_author_document_to_dual(
         &mut endpoints,
         snap_tol,
     );
-    ownership::rejoin_straight_runs(&mut run_inputs, &mut seg_entities, &mut bindings);
-    let seg_draws: Vec<_> = run_inputs
-        .iter()
-        .filter_map(|r| r.graphic_oid.map(|o| (o, r.start, r.end)))
-        .collect();
+    let run_lines: Vec<Stroke> = if editor {
+        ownership::rejoin_straight_runs(&mut run_inputs, &mut seg_entities, &mut bindings);
+        run_inputs.iter().map(|r| vec![r.start, r.end]).collect()
+    } else {
+        paths::join(
+            doc,
+            &topo,
+            &mut run_inputs,
+            &mut seg_entities,
+            &mut bindings,
+        )
+    };
     let mut piping_stats = crate::io::pid_publish::relations::synthesize_bound_network(
         &mut dwg,
         &mut alloc,
@@ -2638,7 +2711,12 @@ pub fn save_author_document_to_dual(
 
     let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
 
-    let mut authored_title = TitleBlockInfo::default();
+    let mut authored_title =
+        if !editor && !topo.pipe_segments.is_empty() && !has_native_pid_semantics(doc) {
+            recognise_sppid_sheet(doc, default_legend_class_map(), opts.thresholds).title_block
+        } else {
+            TitleBlockInfo::default()
+        };
     // A short editor line number is an explicit owner, not a parsed SPPID label.
     // Attach only connectors created from this sheet's authored segments.
     if editor {
@@ -2717,6 +2795,8 @@ pub fn save_author_document_to_dual(
     }
     let sym_total: usize = exported_by_class.values().sum();
     let mut report = ConvertSheetReport {
+        recovered_items,
+        working_copy: None,
         receiver_review: reviewed
             .values()
             .find(|v| v.sppid_class == "PIDProcessVessel")
@@ -2849,16 +2929,24 @@ pub fn save_author_document_to_dual(
             }
         }
 
-        // 管线一段写一条直线，从这里起按次序排
-        let first_run_line = inc.lines.len();
-        for &(goid, a, b) in &seg_draws {
-            inc.lines.push(AddedLineSpec {
-                preferred_oid: Some(goid),
-                start_mm: layout.map(a),
-                end_mm: layout.map(b),
-                style_index: line_style_id,
-                look: None,
-            });
+        let used: BTreeSet<u64> = sym_draws
+            .iter()
+            .flat_map(|sd| expand_author_member_handles(doc, &[sd.entity]))
+            .map(|handle| handle.value())
+            .collect();
+        let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
+            .made_from(&seg_entities)
+            .scaled(layout.mm_per_unit());
+        let mut drawn_runs = Vec::new();
+        for ((run, points), looks) in run_inputs
+            .iter()
+            .zip(&run_lines)
+            .zip(loose_strokes.run_looks())
+        {
+            let goid = run.graphic_oid.ok_or("管段缺少图形编号。")?;
+            let drawn =
+                super::export::draw_run(&mut inc, &layout, line_style_id, goid, points, &looks);
+            drawn_runs.push((goid, drawn));
             if let Some(item) = item_by_goid.get(&goid) {
                 let rep_uid = rep_uid_map
                     .get(&(item.uid.clone(), goid))
@@ -2875,26 +2963,18 @@ pub fn save_author_document_to_dual(
             }
         }
 
-        // 没识别的图形（罐体轮廓、说明、引线、线号）照原样带进去；图框和标题栏用原图的就一起带，用模板的就不带
-        let used: BTreeSet<u64> = sym_draws
-            .iter()
-            .flat_map(|sd| expand_author_member_handles(doc, &[sd.entity]))
-            .map(|handle| handle.value())
-            .collect();
-        let run_lines: Vec<Stroke> = seg_draws.iter().map(|&(_, a, b)| vec![a, b]).collect();
+        drawn_sources = drawn_runs;
         let pool = SeedOidPool::from_seed(seed_pkg);
         let first_new = pool.next_graphic_oid();
         let named = 2 * inc.symbols.len()
             + inc.lines.len()
+            + inc.polylines.len()
             + labels.written()
             + if pool.attributes_have_own_segment() {
                 0
             } else {
                 inc.attributes.len()
             };
-        let loose_strokes = LooseStrokes::new(doc, &paper, &border.frame, &used, &run_lines)
-            .made_from(&seg_entities)
-            .scaled(layout.mm_per_unit());
         pool.check_capacity(
             inc.symbols.len() + inc.lines.len() + inc.polylines.len() + labels.written(),
             inc.attributes.len(),
@@ -2913,13 +2993,6 @@ pub fn save_author_document_to_dual(
         if let Some(barrel) = barrel {
             barrel.align(&mut inc.lines[first_loose..], &placed_faces);
         }
-        // 管线一段一段照画它的那条原图线的粗细、虚实画；块引用里的、原图上也没有线顺着它的还是 Normal
-        for (at, looks) in loose_strokes.run_looks().iter().enumerate() {
-            if let Some(Some(look)) = looks.first() {
-                inc.lines[first_run_line + at].look = Some(look.written(layout.mm_per_unit()));
-            }
-        }
-
         placed_labels = labels.finish();
         inc.texts
             .extend(placed_labels.iter().map(|label| label.spec.clone()));
@@ -2960,13 +3033,8 @@ pub fn save_author_document_to_dual(
             });
         }
         sources.extend(placed_labels.iter().map(SourceGraphic::from));
-        for run in &run_inputs {
-            if let Some(oid) = run.graphic_oid {
-                sources.push(SourceGraphic::Run {
-                    oid,
-                    points: vec![run.start, run.end],
-                });
-            }
+        for (oid, points) in drawn_sources {
+            sources.push(SourceGraphic::Run { oid, points });
         }
     }
 

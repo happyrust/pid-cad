@@ -182,3 +182,49 @@ pub(super) fn from_drawing(texts: &[SheetText], corner: &[&SheetText]) -> SheetN
         .find(|set| !set.is_empty())
         .map_or(SheetNumber::Unstated, unique)
 }
+
+/// In a split DWG the current sheet's title can be stored entirely on a
+/// frame INSERT. Keep its attributes together, apart from equipment tags
+/// and from similarly named "related drawing" attributes on that frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn frame_fields(doc: &Document) -> Option<super::TitleBlockInfo> {
+    let mut frames = doc.model_space_entities().filter_map(|entity| {
+        let EntityType::Insert(frame) = entity else {
+            return None;
+        };
+        let block = frame.block_name.to_ascii_uppercase();
+        if !(block.contains("图框")
+            || block.contains("TITLEBLOCK")
+            || block.contains("TITLE_BLOCK"))
+            || !super::super::loose::is_shown(doc, entity)
+        {
+            return None;
+        }
+        let mut info = super::TitleBlockInfo::default();
+        for attr in &frame.attributes {
+            let value = attr.value.trim();
+            if !attr.is_visible() || value.is_empty() || attr.common.invisible {
+                continue;
+            }
+            let field = match attr.tag.trim().to_ascii_uppercase().as_str() {
+                "图纸名称" | "图名" | "DRAWING_TITLE" | "DWG_TITLE" => {
+                    &mut info.drawing_title
+                }
+                "图号" | "文件号" | "图纸编号" | "DWG_NO" => &mut info.drawing_number,
+                "版次" | "REV" | "REVISION" => &mut info.revision,
+                _ => continue,
+            };
+            if field.as_deref().is_some_and(|v| v != value) {
+                return Some(super::TitleBlockInfo::default());
+            }
+            *field = Some(value.to_owned());
+        }
+        Some(info)
+    });
+    let mut info = frames.next()?;
+    if frames.next().is_some() || info.drawing_title.is_none() {
+        return None;
+    }
+    info.drawing_number = Some(code(info.drawing_number.as_deref()?)?);
+    Some(info)
+}

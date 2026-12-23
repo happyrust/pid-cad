@@ -650,6 +650,11 @@ fn equipment_class_for_prefix(pfx: &str) -> (&'static str, &'static str) {
 
 fn parse_valve_tag(s: &str) -> Option<(String, String)> {
     let t = s.trim();
+    if let Some(label) = super::valve_notes::parse(t) {
+        let tag = label.token.to_ascii_uppercase();
+        let len = tag.bytes().take_while(u8::is_ascii_alphabetic).count();
+        return Some((tag[..len].to_owned(), tag));
+    }
     if t.starts_with("DWG-") || t.contains('=') || t.contains('"') || is_sppid_line_label(t) {
         return None;
     }
@@ -1361,6 +1366,7 @@ pub fn recognise_sppid_sheet(
         claimed_text[ti] = true;
         symbols[si].tag = Some(norm_tag.clone());
         symbols[si].tag_handles = vec![texts[ti].handle];
+        super::valve_notes::apply(&mut symbols[si], &texts[ti].value);
     }
 
     // Pass 3b: Nozzle nominal diameter callout pairing (`DN50`, `2"`, `1-1/2"`, etc., `L3-5`).
@@ -1505,19 +1511,49 @@ pub fn recognise_sppid_sheet(
         }
     }
 
+    if all_texts.iter().all(|t| t.origin == TextOrigin::Legacy) {
+        let before_unknown = symbols.iter().filter(|s| !s.known).count();
+        super::valve_recovery::recover(doc, map, &mut symbols, thresholds);
+        let resolved = before_unknown.saturating_sub(symbols.iter().filter(|s| !s.known).count());
+        summary.unmapped_blocks = summary.unmapped_blocks.saturating_sub(resolved);
+        super::equipment_recovery::recover(doc, &mut symbols, thresholds, &pipe_segments);
+        summary.high = 0;
+        summary.medium = 0;
+        summary.low = 0;
+        for symbol in &symbols {
+            match symbol.tier {
+                ConfidenceTier::High => summary.high += 1,
+                ConfidenceTier::Medium => summary.medium += 1,
+                ConfidenceTier::Low => summary.low += 1,
+            }
+        }
+    }
     let (mut title_block, observed) = extract_title_block(&all_texts, sheet_bounds, upm);
     let number = match sheet_number::declared(doc) {
         #[cfg(not(target_arch = "wasm32"))]
         SheetNumber::Unstated if all_texts.iter().all(|t| t.origin == TextOrigin::Legacy) => {
-            match super::sheet_split::project_header(doc) {
+            let mut identity = match super::sheet_split::project_header(doc) {
                 Some((number, revision)) => {
-                    if revision.is_some() {
-                        title_block.revision = revision;
-                    }
+                    title_block.revision = revision.or(title_block.revision);
                     SheetNumber::Confirmed(number)
                 }
                 None => observed,
+            };
+            if let Some(frame) = sheet_number::frame_fields(doc) {
+                let agrees = match &identity {
+                    SheetNumber::Confirmed(number) => frame.drawing_number.as_ref() == Some(number),
+                    SheetNumber::Unresolved => false,
+                    SheetNumber::Unstated => true,
+                };
+                if agrees {
+                    title_block.drawing_title = frame.drawing_title;
+                    title_block.revision = title_block.revision.or(frame.revision);
+                    if let Some(id) = frame.drawing_number {
+                        identity = SheetNumber::Confirmed(id);
+                    }
+                }
             }
+            identity
         }
         SheetNumber::Unstated => observed,
         declared => declared,
@@ -1793,6 +1829,11 @@ fn fuse_legacy_autocad_recognition(
         return None;
     }
 
+    for symbol in &mut fused_syms {
+        if let Some(raw) = symbol.tag.clone() {
+            super::valve_notes::apply(symbol, &raw);
+        }
+    }
     let before = fused_syms.len();
     legacy_headers::refine_valves(doc, &mut fused_syms);
     if before > fused_syms.len() {

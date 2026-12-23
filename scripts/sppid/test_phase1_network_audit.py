@@ -477,6 +477,8 @@ def test_pinned_run_seal_is_metadata_not_a_resource(monkeypatch, tmp_path):
                  {"model": "Ball valve", "owner_uid": "V", "diameter": "4 in",
                   "bindings": [{"diameter": "100 mm"}, {"diameter": "150 mm"}]}]},
                  "records": {"V": {"fields": {"IObject": {"Name": "BV1234"}}}}}}}
+    first["routes"]["dxf"] = deepcopy(first["routes"]["dwg"])
+
     def fake_load(path):
         return first if path == inputs["first-report"] else {"samples": [sample]}
 
@@ -494,3 +496,156 @@ def test_pinned_run_seal_is_metadata_not_a_resource(monkeypatch, tmp_path):
     monkeypatch.setattr(audit, "fresh", lambda dest: dest)
     runner.main([*flags, "--baseline-seal", "independent"])
     assert manifest == dict(resources="unchanged", samples=[sample], baseline_seal="independent")
+
+
+def _reviewed_report():
+    valve = {"model": "Ball valve", "diameter": "4 in", "owner_uid": "v",
+             "bindings": [{"diameter": "100 mm"}, {"diameter": "100 mm"}]}
+    route = {"topology": {"valve_end_review": [valve]},
+             "records": {"v": {"fields": {"IObject": {"Name": "BV10001"}}}}}
+    return {"reviewed_new_receiver": True, "public_smoke": False,
+            "inputs_sha256": {"dwg": "a", "dxf": "b"},
+            "routes": {"dwg": route, "dxf": deepcopy(route)}}
+
+
+def _first_identity():
+    return {"name": "BV10001", "handle": "1F", "dwg": "a", "dxf": "b"}
+
+
+def test_reviewed_first_uses_frozen_source_even_when_pipe_sizes_change():
+    import run_network_audit as runner
+
+    report = _reviewed_report()
+    for other in ("150 mm", "100 mm", None):
+        for route in report["routes"].values():
+            route["topology"]["valve_end_review"][0]["bindings"][1]["diameter"] = other
+        assert runner.first_target(report, _first_identity()) == "BV10001"
+
+
+def test_legacy_first_requires_one_mixed_size_target_per_route():
+    import run_network_audit as runner
+
+    report = _reviewed_report()
+    with pytest.raises(ValueError):
+        runner.first_target(report)
+    for route in report["routes"].values():
+        route["topology"]["valve_end_review"][0]["bindings"][1]["diameter"] = "150 mm"
+    assert runner.first_target(report) == "BV10001"
+    report["routes"]["dxf"]["records"]["v"]["fields"]["IObject"]["Name"] = "BV10002"
+    with pytest.raises(ValueError):
+        runner.first_target(report)
+
+
+@pytest.mark.parametrize("fault", ["smoke", "unreviewed", "dwg", "dxf", "name", "ambiguous",
+                                   "model", "size", "missing_route", "blank_handle"])
+def test_frozen_first_rejects_replacement_or_ambiguous_target(fault):
+    import run_network_audit as runner
+
+    report, source = _reviewed_report(), _first_identity()
+    route = report["routes"]["dxf"]
+    valve = route["topology"]["valve_end_review"][0]
+    if fault == "smoke":
+        report["public_smoke"] = True
+    elif fault == "unreviewed":
+        report["reviewed_new_receiver"] = False
+    elif fault in ("dwg", "dxf"):
+        source[fault] = "wrong"
+    elif fault == "name":
+        source["name"] = "BV10002"
+    elif fault == "ambiguous":
+        route["topology"]["valve_end_review"].append(deepcopy(valve))
+    elif fault == "model":
+        valve["model"] = "Globe valve"
+    elif fault == "size":
+        valve["diameter"] = "2 in"
+    elif fault == "missing_route":
+        del report["routes"]["dxf"]
+    else:
+        source["handle"] = ""
+    with pytest.raises(ValueError):
+        runner.first_target(report, source)
+
+
+@pytest.mark.parametrize("fault", ["wrong_handle", "duplicate", "missing", "source_changed"])
+def test_first_source_text_must_be_unique_and_bound_to_its_handle(tmp_path, monkeypatch, fault):
+    import sys
+    from types import SimpleNamespace
+
+    import run_network_audit as runner
+
+    source = _first_identity()
+    rows = [dict(name=source["name"], handle=source["handle"])]
+    if fault == "duplicate":
+        rows.append(dict(name=source["name"], handle="2B"))
+    elif fault == "missing":
+        rows.clear()
+    # Unit tests do not require the optional CAD reader. Real DXF inputs are
+    # exercised by the private corpus run.
+    monkeypatch.setitem(sys.modules, "ezdxf", SimpleNamespace(readfile=lambda path: rows))
+    monkeypatch.setattr(audit, "source_valves", iter)
+    path = tmp_path / "source.dxf"
+    path.write_bytes(b"independent drawing")
+    source["dxf"] = runner.digest(path)
+    if fault == "wrong_handle":
+        source["handle"] = "ABCDEF"
+    if fault == "source_changed":
+        source["dxf"] = "changed"
+    with pytest.raises(ValueError):
+        runner.check_first_source(path, source)
+
+
+def test_source_pin_must_be_present_and_sealed_before_it_is_used(tmp_path):
+    import json
+    import run_network_audit as runner
+
+    path = tmp_path / "source.json"
+    source = _first_identity()
+    path.write_text(json.dumps(source), encoding="utf-8")
+    seal = runner.digest(path)
+    assert runner.read_first_source(path, seal) == source
+    path.write_text(json.dumps(dict(source, handle="2A")), encoding="utf-8")
+    with pytest.raises(ValueError, match="untrusted"):
+        runner.read_first_source(path, seal)
+
+
+def test_same_nominal_size_does_not_make_a_second_label_the_target():
+    import run_network_audit as runner
+
+    report = _reviewed_report()
+    for route in report["routes"].values():
+        valves = route["topology"]["valve_end_review"]
+        valves.insert(0, dict(valves[0], owner_uid="unrelated"))
+        route["records"]["unrelated"] = {"fields": {"IObject": {"Name": "BV10002"}}}
+    assert runner.first_target(report, _first_identity()) == "BV10001"
+
+
+@pytest.mark.parametrize("peer", [
+    {"class": "PIDPipingBranchPoint"},
+    {"class": "PIDPipingPort", "owner_class": "PIDInlineInstrument"},
+])
+def test_reexport_losing_the_other_end_is_not_a_stable_pipe(peer):
+    binding = dict(segment_diameter="DN25", diameter="1 in", line="L1",
+                   size_check="equivalent", other_end=peer)
+    review = dict(model="Ball valve", diameter="1 in", issues=[], bindings=[binding])
+    direct = {"target": {"state": "recorded", "review": review, "geometry": []},
+              "render": "image", "hashes": {".pid": "example"}}
+    edited = deepcopy(direct)
+    edited["target"]["review"]["bindings"][0]["other_end"] = None
+    records = [dict(round=n, format=fmt, flow="ordinary", direct=direct, edited=edited)
+               for n in (1, 2) for fmt in ("dwg", "dxf")]
+    assert audit.compare_flow(records)["ordinary"]["changed_endpoints"] is True
+    records[-1]["edited"] = direct
+    assert not audit.compare_flow(records)["ordinary"]["agreement"]["edited"]["endpoint_agreement"]
+
+
+def test_local_ids_do_not_change_the_semantics_of_an_opposite_port():
+    other = {"class": "PIDPipingPort", "owner_class": "PIDNozzle", "uid": "U1", "owner_uid": "O1"}
+    binding = dict(segment_diameter="DN25", diameter="1 in", line="L1",
+                   size_check="equivalent", other_end=other)
+    review = dict(model="Ball valve", diameter="1 in", issues=[], bindings=[binding])
+    item = {"target": {"state": "recorded", "review": review}}
+    expected = audit.relation_signature(item)
+    other.update(uid="U2", owner_uid="O2")
+    assert audit.relation_signature(item) == expected
+    other.update(owner_class="PIDPipingComponent")
+    assert audit.relation_signature(item) != expected
