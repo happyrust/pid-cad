@@ -200,7 +200,7 @@ pub fn export_handover_package_from_sheets(
         rejected.pid_files_written = 0;
         rejected.pdf_files_plotted = 0;
         let bytes = serde_json::to_vec_pretty(&rejected).map_err(|e| e.to_string())?;
-        let diagnostic = Stage::new(parent_dir(out_dir)?)?;
+        let diagnostic = Stage::new(parent_dir(out_dir))?;
         let name = "handover_manifest.json";
         std::fs::write(diagnostic.0.join(name), bytes).map_err(|e| e.to_string())?;
         std::fs::create_dir(out_dir).map_err(|e| e.to_string())?;
