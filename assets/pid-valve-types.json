@@ -1,0 +1,89 @@
+{
+  "standard": "default_ansi_si",
+  "schema": "04.02.17.01",
+  "map_software": "10.00.36.0023",
+  "tool_schema": "07.01.00.00",
+  "valves": [
+    {
+      "family": "gate",
+      "kind": "VALVE_GATE",
+      "component_type": 18,
+      "description": "Gate valve",
+      "leaf": "GAT",
+      "ports": 6,
+      "default_variant": "PIDPipingComponent#11",
+      "views": [
+        {
+          "path": "Piping/Valves/2 Way Common/Gate Valve Type 1.sym",
+          "connection_type": 10001
+        },
+        {
+          "path": "Piping/Valves/2 Way Common/Gate Valve Type 2.sym",
+          "connection_type": 10000
+        }
+      ]
+    },
+    {
+      "family": "globe-valve",
+      "kind": "VALVE_GLOBE",
+      "component_type": 28,
+      "description": "Globe valve",
+      "leaf": "GLO",
+      "ports": 2,
+      "default_variant": "PIDPipingComponent#06",
+      "views": [
+        {
+          "path": "Piping/Valves/2 Way Common/Globe Valve Type 1.sym",
+          "connection_type": 10001
+        },
+        {
+          "path": "Piping/Valves/2 Way Common/Globe Valve Type 2.sym",
+          "connection_type": 10000
+        }
+      ]
+    },
+    {
+      "family": "ball-valve",
+      "kind": "VALVE_BALL",
+      "component_type": 23,
+      "description": "Ball valve",
+      "leaf": "BALL",
+      "ports": 2,
+      "default_variant": "PIDPipingComponent#01",
+      "views": [
+        {
+          "path": "Piping/Valves/2 Way Common/Ball Valve Type 1.sym",
+          "connection_type": 10001
+        },
+        {
+          "path": "Piping/Valves/2 Way Common/Ball Valve Type 2.sym",
+          "connection_type": 10000
+        }
+      ]
+    }
+  ],
+  "required": [
+    "FunctionArea",
+    "ItemTag",
+    "Name",
+    "OptionCode",
+    "PipingComponentCode",
+    "SubFunctionArea",
+    "TagSequenceNo",
+    "ConfigurationType1",
+    "ConnectionType",
+    "DriveModel",
+    "LengthofExtensionStem",
+    "NominalDiameter",
+    "OpeningAction",
+    "Rating",
+    "ScheduleOrThickness"
+  ],
+  "optional": [
+    "CommodityCode",
+    "ModelCode",
+    "InstallationTypes",
+    "InsulPurpose",
+    "InsulThick"
+  ]
+}

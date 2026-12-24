@@ -21,6 +21,7 @@ from native import build, decode_view, encode, inspect_sources
 from observations import ARCHIVE, DRAWINGS, attributes, collect, member, require, rows
 from properties import source_properties
 from run_paths import check_run
+from valve_profile import VALVE_PROFILE, check_fields, check_map
 
 STANDARD = "default_ansi_si"
 TYPES = {
@@ -84,9 +85,60 @@ def title(path):
     return EXTRA_NAMES.get(name, NAMES.get(name, name))
 
 
+def component_type(path, props, index):
+    """Only the six reviewed identities have a checked native type and end style."""
+    kind = props.get("_Item Type")
+    for family in VALVE_PROFILE["valves"]:
+        for view in family["views"]:
+            if path != view["path"]:
+                continue
+            expected = ("PipingComp", "6", "1", str(family["component_type"]))
+            require(STANDARD == VALVE_PROFILE["standard"] and index is not None and
+                    norm(index.get("CatalogItem", "")) == path and
+                    tuple(index.get(k) for k in ("ItemType", "Class", "Subclass", "Type")) == expected,
+                    f"{path}: missing or inconsistent catalogue identity")
+            require(tuple(str(props.get(k)) for k in ("_Item Type", "PipingCompClass",
+                    "PipingCompSubclass", "PipingCompType")) == expected and
+                    str(props.get("ConnectionType")) == str(view["connection_type"]) and
+                    str(props.get("_ConnectPoints")) == str(family["ports"]),
+                    f"{path}: native valve type, end style or point count changed")
+            return family["kind"], dict(component_class=6, component_subclass=1,
+                                        component_type=family["component_type"],
+                                        connection_type=view["connection_type"])
+    # Keep previously supported catalogue entries outside the reviewed six unchanged.
+    if kind == "PipingComp" and str(props.get("PipingCompClass")) == "6" and "/Valves/" in path:
+        return {"23": "VALVE_BALL", "28": "VALVE_GLOBE"}.get(str(props.get("PipingCompType")), "VALVE"), None
+    return TYPES.get(kind), None
+
+
 def identity(library, path):
     require(norm(path) == path and "\0" not in library + path, "invalid source identity")
     return digest((library + "\0" + path).encode())
+
+
+def changed_valve_entries(previous, candidate):
+    """Return stable references that need review before a project switches revisions."""
+    for catalog in (previous, candidate):
+        require(catalog.get("schema") == "autopid.library.v1" and
+                catalog.get("standard_id") == STANDARD and catalog.get("archive") == ARCHIVE,
+                "incompatible library revision")
+    paths = {view["path"] for family in VALVE_PROFILE["valves"] for view in family["views"]}
+
+    def select(catalog):
+        result = {}
+        for row in catalog["entries"]:
+            path = row["path"]
+            if path not in paths:
+                continue
+            require(path not in result and row.get("id") == identity(STANDARD, path),
+                    "ambiguous or changed catalogue identity")
+            result[path] = tuple(row.get(k) for k in (
+                "sha256", "view_sha256", "role", "type_code", "valve", "ports", "anchors",
+                "geometry", "port_sheet", "source_ports", "error"))
+        return result
+
+    left, right = select(previous), select(candidate)
+    return sorted(path for path in paths if left.get(path) != right.get(path))
 
 
 def rows_by_source(pairs):
@@ -268,12 +320,15 @@ def load_resources(z, backup):
     with ZipFile(io.BytesIO(backup.read(member(backup, "RefData~4~804.zip", 16 * 1024**2)))) as a:
         require(db == a.read("SPPIDDataMap.xml"), "wrong data map")
     x = ET.fromstring(db)
+    check_map(x, VALVE_PROFILE)
     resources = dict(map_sha256=digest(db), map_version=x.get("SoftwareVersion"),
                      classes=len(list(x.iter("SPMapClassDef"))), properties=len(list(x.iter("SPMapPropertyDef"))))
-    for name in ("ItemTagFormat.xml", "ItemTagValidation.xml", "ObjectAttrValidation.xml", "InsulationSpec.isl"):
-        raw = resource(z, prefix + name)
+    fields = ("ItemTagFormat.xml", "ItemTagValidation.xml", "ObjectAttrValidation.xml")
+    roots = {name: ET.fromstring(resource(z, prefix + name)) for name in (*fields, "InsulationSpec.isl")}
+    check_fields(*(roots[name] for name in fields), VALVE_PROFILE)
+    for name, root in roots.items():
         resources[name] = [dict(tag=e.tag, attrs={k: v for k, v in e.attrib.items()
-                           if k not in ("ActiveProjectName", "ProgID")}) for e in ET.fromstring(raw).iter()]
+                           if k not in ("ActiveProjectName", "ProgID")}) for e in root.iter()]
     data = resource(z, prefix + "rules.rul")
     try:
         text = data.decode("utf-8-sig")
@@ -328,9 +383,7 @@ def assemble(z, primary, reader, out):
                 origin, ports, port_sheet = connections(b, sheets, int(p.get("_ConnectPoints") or 0))
             except (ValueError, KeyError, OSError, struct.error, TypeError) as exc:
                 reason = str(exc)
-            code = TYPES.get(kind)
-            if kind == "PipingComp" and str(p.get("PipingCompClass")) == "6" and "/Valves/" in path:
-                code = {"23": "VALVE_BALL", "28": "VALVE_GLOBE"}.get(str(p.get("PipingCompType")), "VALVE")
+            code, valve = component_type(path, p, index.get(path))
             anchors = [m for m in marks if "Text" in m["primitive"]]
             entries.append(dict(id=identity(STANDARD, path), path=path, title=title(path), role=role,
                                 sha256=native[path], view_sha256=view["view_sha256"], kind=kind, type_code=code,
@@ -338,6 +391,11 @@ def assemble(z, primary, reader, out):
                                 index=index.get(path), source_ports=int(p.get("_ConnectPoints") or 0), ports=ports,
                                 origin_mm=origin, port_sheet=port_sheet, error=reason, anchors=anchors,
                                 geometry=preview_geometry(marks, origin), marks=marks))
+            if valve is not None:
+                entries[-1]["valve"] = valve
+    require({e["path"] for e in entries if "valve" in e} ==
+            {v["path"] for f in VALVE_PROFILE["valves"] for v in f["views"]},
+            "incomplete valve catalogue")
     overview["roles"] = role_counts(entries)
     overview["points"] = sum(len(e["ports"]) for e in entries)
     overview["unresolved"] = sum(bool(e["error"]) for e in entries if e["role"] != "placeholder")

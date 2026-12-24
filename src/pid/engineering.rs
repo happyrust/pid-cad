@@ -44,6 +44,7 @@ struct Entry {
     view_sha256: String,
     role: String,
     type_code: Option<String>,
+    valve: Option<super::valve::NativeValve>,
     usage: u64,
     geometry: Vec<Geometry>,
     ports: Vec<NativePoint>,
@@ -69,8 +70,12 @@ pub struct Reference {
     pub path: String,
     pub role: String,
     pub kind: String,
+    /// Present only for checked references in a typed project catalogue.
+    pub valve: Option<super::valve::NativeValve>,
     pub search: String,
     pub revision: String,
+    source_sha256: String,
+    valve_points_verified: bool,
     pub usage: u64,
     pub note: String,
     pub anchors: usize,
@@ -137,6 +142,7 @@ pub fn project_types() -> Result<TypeLib, String> {
     for (code, name, parent) in [
         ("FITTING", "管件", "EQUIPMENT"),
         ("VALVE", "阀门", "FITTING"),
+        ("VALVE_GATE", "闸阀", "VALVE"),
         ("VALVE_GLOBE", "截止阀", "VALVE"),
         ("VALVE_BALL", "球阀", "VALVE"),
         ("NOZZLE", "管口", "EQUIPMENT"),
@@ -168,6 +174,25 @@ pub fn project_types() -> Result<TypeLib, String> {
                 ValueType::Text,
             ));
         }
+        if code == "VALVE" {
+            let profile = super::valve::profile();
+            node.groups.push(PropertyGroup::new(
+                "项目阀门属性",
+                profile.required.iter().chain(&profile.optional).cloned(),
+            ));
+            for field in profile.required.iter().chain(&profile.optional) {
+                let element = match field.as_str() {
+                    "ConnectionType" => DataElement::enumeration(
+                        field,
+                        "连接型式",
+                        ["10000", "10001", "10002", "10003"],
+                    ),
+                    "NominalDiameter" => DataElement::new(field, "公称直径", ValueType::Text),
+                    _ => DataElement::new(field, field, ValueType::Text),
+                };
+                node.elements.push(element);
+            }
+        }
         nodes.push(node);
     }
     TypeLib::new(nodes).map_err(|e| e.to_string())
@@ -176,7 +201,7 @@ pub fn project_types() -> Result<TypeLib, String> {
 pub fn load(text: &str) -> Result<SymbolLibrary, String> {
     let file: File = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if file.schema != SCHEMA
-        || file.standard_id != "default_ansi_si"
+        || file.standard_id != super::valve::profile().standard
         || file.archive != ARCHIVE
         || file.entries.len() != 728
         || file.reviewed["standard"] != "ANSI_SI_REVIEWED"
@@ -194,11 +219,37 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
     let mut errors = Vec::new();
     let mut sources: BTreeMap<String, Vec<(String, Option<u32>)>> = BTreeMap::new();
     let mut reviewed_count = 0;
+    // Old v1 catalogues have no per-reference valve evidence. Once any
+    // evidence is present, all six reviewed identities must agree.
+    let typed_valves =
+        file.entries.iter().any(|e| e.valve.is_some()) || file.types.contains("VALVE_GATE");
+    let mut checked_valves = BTreeSet::new();
     for e in file.entries {
         let key = hash(format!("{}\0{}", file.standard_id, e.path));
         let block = format!("PID_REF_{key}");
         let kind = e.type_code.unwrap_or_default();
         let empty = e.role == "placeholder";
+        if let Some(valve) = &e.valve {
+            if e.role != "element"
+                || !valve.validate(&e.path, &kind, e.source_ports)
+                || (e.error.is_none()
+                    && (e.port_sheet != Some(6)
+                        || !e
+                            .ports
+                            .iter()
+                            .enumerate()
+                            .all(|(i, p)| p.number as usize == i + 1)))
+            {
+                return Err(format!(
+                    "{} · 阀门类型、连接型式或点页与标准定义不一致",
+                    e.title
+                ));
+            }
+            checked_valves.insert(e.path.clone());
+        } else if kind == "VALVE_GATE" || (typed_valves && super::valve::by_path(&e.path).is_some())
+        {
+            return Err(format!("{} · 缺少阀门类型依据", e.title));
+        }
         if key != e.id
             || e.path.contains(['\\', ':', '\0'])
             || !e.path.to_ascii_lowercase().ends_with(".sym")
@@ -234,6 +285,7 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
                             | "SIGNAL_LINE"
                             | "SYSTEM"
                             | "VALVE"
+                            | "VALVE_GATE"
                             | "VALVE_BALL"
                             | "VALVE_GLOBE"
                             | "VESSEL"
@@ -304,6 +356,13 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
             serde_json::to_vec(&(revision, &e.ports, &e.anchors, &e.geometry, &e.error))
                 .map_err(|e| e.to_string())?,
         );
+        let revision = match &e.valve {
+            Some(valve) => hash(
+                serde_json::to_vec(&(revision, valve, e.port_sheet, e.source_ports))
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => revision,
+        };
         let search =
             format!("{} {} {} {} {}", e.path, e.title, e.code, e.role, kind).to_lowercase();
         let preview = SymbolDefinition {
@@ -314,7 +373,7 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
             ports,
         };
         sources
-            .entry(e.sha256)
+            .entry(e.sha256.clone())
             .or_default()
             .push((block.clone(), e.port_sheet));
         if mapping {
@@ -327,8 +386,11 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
                 path: e.path,
                 role: e.role,
                 kind,
+                valve: e.valve,
                 search,
                 revision,
+                source_sha256: e.sha256,
+                valve_points_verified: e.error.is_none() && e.port_sheet == Some(6),
                 usage: e.usage,
                 note: note.into(),
                 anchors: e.anchors.len(),
@@ -339,6 +401,9 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
     }
     if !errors.is_empty() {
         return Err(format!("拒绝 {} 项 · {}", errors.len(), errors.join(" / ")));
+    }
+    if typed_valves && checked_valves.len() != 6 {
+        return Err("项目库缺少已核阀门条目".into());
     }
     for id in lib.block_names() {
         reviewed_count += 1;
@@ -410,6 +475,65 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
         types,
     }));
     Ok(lib)
+}
+
+impl Catalogue {
+    /// Check a relative reference against this catalogue, never another project's fallback.
+    pub fn verified_valve(&self, path: &str, kind: &str, root: &Path) -> Result<(), String> {
+        let path = path.replace('\\', "/");
+        let (family, _) = super::valve::by_path(&path).ok_or("未核实的阀门引用")?;
+        let key = format!("PID_REF_{}", hash(format!("{}\0{path}", self.standard)));
+        let entry = self.entries.get(&key).ok_or("项目库缺少阀门条目")?;
+        if self.standard != super::valve::profile().standard
+            || entry.path != path
+            || entry.kind != kind
+            || kind != family.kind
+            || entry
+                .valve
+                .as_ref()
+                .is_none_or(|v| !v.validate(&path, kind, Some(entry.preview.ports.len())))
+            || !entry.valve_points_verified
+            || entry.role != "element"
+            || entry.usage == 0
+        {
+            return Err("项目阀门定义、用途或连接点缺证".into());
+        }
+        let root = root.canonicalize().map_err(|_| "无法核对项目符号目录")?;
+        let file = root
+            .join(path)
+            .canonicalize()
+            .map_err(|_| "项目库缺少阀门原件")?;
+        if !file.starts_with(&root)
+            || !file.is_file()
+            || fs::metadata(&file).map_err(|_| "无法核对原件")?.len() > LIMIT
+            || hash(fs::read(&file).map_err(|_| "无法读取阀门原件")?) != entry.source_sha256
+        {
+            return Err("阀门原件与项目锁定版本不符".into());
+        }
+        Ok(())
+    }
+}
+
+/// Compare the checked valve dependencies before changing the project pin.
+/// Stable reference IDs survive an upgrade. Revisions include geometry, port
+/// declarations and type metadata, so a changed body cannot inherit approval.
+pub fn valve_changes(current: &Catalogue, next: &Catalogue) -> Result<Vec<String>, String> {
+    if current.standard != next.standard {
+        return Err("无法跨标准复用原有阀门映射".into());
+    }
+    let mut changed = Vec::new();
+    for view in super::valve::profile().valves.iter().flat_map(|v| &v.views) {
+        let key = format!(
+            "PID_REF_{}",
+            hash(format!("{}\0{}", current.standard, view.path))
+        );
+        let old = current.entries.get(&key);
+        let new = next.entries.get(&key);
+        if old.map(|r| &r.revision) != new.map(|r| &r.revision) {
+            changed.push(view.path.clone());
+        }
+    }
+    Ok(changed)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -492,6 +616,47 @@ pub fn preview(dir: &Path, path: &Path, in_use: bool) -> Result<(Option<Pin>, Pi
             revision: c.revision.clone(),
         },
     ))
+}
+
+#[derive(Debug)]
+pub struct ValvePreview {
+    pub pins: (Option<Pin>, Pin),
+    pub changed_paths: Vec<String>,
+}
+
+/// Read-only upgrade impact for the project-library review step. The same
+/// expected pins must still be supplied to install after the review.
+pub fn preview_valve_changes(
+    dir: &Path,
+    path: &Path,
+    in_use: bool,
+) -> Result<ValvePreview, String> {
+    let pins = preview(dir, path, in_use)?;
+    let old = resolve(dir)?;
+    let new = load(&read(path)?)?;
+    let next = new.catalogue().ok_or("缺少项目清册")?;
+    if next.revision != pins.1.revision
+        || old
+            .as_ref()
+            .and_then(SymbolLibrary::catalogue)
+            .map(|c| &c.revision)
+            != pins.0.as_ref().map(|p| &p.revision)
+    {
+        return Err("项目或元件库已变化，请重新预览".into());
+    }
+    let changes = match old.as_ref().and_then(SymbolLibrary::catalogue) {
+        Some(current) => valve_changes(current, next)?,
+        None => next
+            .entries
+            .values()
+            .filter(|e| e.valve.is_some())
+            .map(|e| e.path.clone())
+            .collect(),
+    };
+    Ok(ValvePreview {
+        pins,
+        changed_paths: changes,
+    })
 }
 
 pub fn install(
@@ -604,9 +769,136 @@ mod tests {
     fn library_dependencies_are_resolved_without_changing_the_legacy_tree() {
         let project = project_types().unwrap();
         assert!(project.contains("VALVE_BALL"));
+        assert_eq!(
+            project.ancestors("VALVE_GATE"),
+            ["VALVE_GATE", "VALVE", "FITTING", "EQUIPMENT"]
+        );
+        assert!(!TypeLib::embedded().contains("VALVE_GATE"));
+        let (field, owner) = project
+            .effective_element("VALVE_GATE", "ConnectionType")
+            .unwrap();
+        assert_eq!(owner, "VALVE");
+        assert_eq!(field.options.len(), 4);
+        assert_eq!(
+            project
+                .effective_element("VALVE_GLOBE", "FITTING_DN")
+                .unwrap()
+                .1,
+            "FITTING"
+        );
+        assert!(project.data_elements("VALVE_BALL").is_empty());
         assert!(project.contains("SIGNAL_LINE"));
         assert_eq!(project.ancestors("VALVE_BALL")[1], "VALVE");
         assert!(!TypeLib::embedded().contains("VALVE_BALL"));
+    }
+
+    #[test]
+    fn valve_upgrade_keeps_identity_but_requires_new_review() {
+        let make = |version: &str| {
+            let path = "Piping/Valves/2 Way Common/Gate Valve Type 2.sym";
+            let id = hash(format!("default_ansi_si\0{path}"));
+            let key = format!("PID_REF_{id}");
+            let reference = Reference {
+                preview: SymbolDefinition {
+                    id,
+                    label: "synthetic".into(),
+                    default_scale: 1.,
+                    geometry: vec![],
+                    ports: vec![],
+                },
+                path: path.into(),
+                role: "element".into(),
+                kind: "VALVE_GATE".into(),
+                valve: None,
+                search: String::new(),
+                revision: version.into(),
+                source_sha256: hash(version),
+                valve_points_verified: false,
+                usage: 1,
+                note: String::new(),
+                anchors: 0,
+                point_info: vec![],
+                mapping: false,
+            };
+            Catalogue {
+                standard: "default_ansi_si".into(),
+                revision: version.into(),
+                entries: BTreeMap::from([(key, reference)]),
+                aliases: BTreeMap::new(),
+                types: project_types().unwrap(),
+            }
+        };
+        let old = make("old");
+        let mut next = make("new");
+        assert!(valve_changes(&old, &old).unwrap().is_empty());
+        assert_eq!(valve_changes(&old, &next).unwrap().len(), 1);
+        assert_eq!(old.entries.keys().next(), next.entries.keys().next());
+        next.standard = "other".into();
+        assert!(valve_changes(&old, &next).is_err());
+        assert_eq!(old.revision, "old");
+    }
+
+    #[test]
+    fn valve_project_pin_rejects_wrong_library_and_changed_bytes() {
+        let dir = std::env::temp_dir().join(format!("pid-271-library-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let view = &crate::pid::valve::profile().valves[0].views[1];
+        let path = view.path.clone();
+        let id = hash(format!("default_ansi_si\0{path}"));
+        let file = dir.join(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"trusted").unwrap();
+        let reference = Reference {
+            preview: SymbolDefinition {
+                id: id.clone(),
+                label: "synthetic".into(),
+                default_scale: 1.,
+                geometry: vec![],
+                ports: (1..=6)
+                    .map(|n| PortDef {
+                        name: format!("P{n}"),
+                        at: [0., 0.],
+                        port_type: PortKind::Unknown,
+                        direction: PortDir::Unknown,
+                    })
+                    .collect(),
+            },
+            path: path.clone(),
+            role: "element".into(),
+            kind: "VALVE_GATE".into(),
+            valve: Some(crate::pid::valve::NativeValve {
+                component_class: 6,
+                component_subclass: 1,
+                component_type: 18,
+                connection_type: 10000,
+            }),
+            search: String::new(),
+            revision: "v1".into(),
+            source_sha256: hash(b"trusted"),
+            valve_points_verified: true,
+            usage: 1,
+            note: String::new(),
+            anchors: 0,
+            point_info: vec![],
+            mapping: false,
+        };
+        let mut catalog = Catalogue {
+            standard: "default_ansi_si".into(),
+            revision: "v1".into(),
+            entries: BTreeMap::from([(format!("PID_REF_{id}"), reference)]),
+            aliases: BTreeMap::new(),
+            types: project_types().unwrap(),
+        };
+        assert!(catalog.verified_valve(&path, "VALVE_GATE", &dir).is_ok());
+        assert!(catalog.verified_valve(&path, "VALVE_GLOBE", &dir).is_err());
+        catalog.standard = "other".into();
+        assert!(catalog.verified_valve(&path, "VALVE_GATE", &dir).is_err());
+        catalog.standard = "default_ansi_si".into();
+        fs::write(&file, b"changed").unwrap();
+        assert!(catalog.verified_valve(&path, "VALVE_GATE", &dir).is_err());
+        fs::remove_file(&file).unwrap();
+        assert!(catalog.verified_valve(&path, "VALVE_GATE", &dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

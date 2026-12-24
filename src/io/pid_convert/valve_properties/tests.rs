@@ -1,0 +1,647 @@
+use super::*;
+use crate::io::pid_publish::{classes::materialize_export_item_with_map, default_class_map};
+use serde_json::json;
+
+fn gate() -> ExportItem {
+    ExportItem {
+        class: "PIDPipingComponent".into(),
+        uid: "synthetic-1".into(),
+        name: Some("Example007B".into()),
+        variant_id: Some("PIDPipingComponent#11".into()),
+        symbol_path: Some(r"Piping\Valves\2 Way Common\Gate Valve Type 2.sym".into()),
+        graphic_oids: vec![71],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn gate_model_is_a_candidate_only_and_never_a_tag_lookup() {
+    let item = gate();
+    let map = default_class_map();
+    let before = materialize_export_item_with_map(&item, map).unwrap().0;
+    let review = inspect(&item, Some("VALVE_GATE"), map).unwrap();
+    assert_eq!(review.tag.as_deref(), Some("Example007B"));
+    assert_eq!(review.candidate.as_deref(), Some("Gate valve"));
+    assert_eq!(review.model, FieldState::Missing);
+    assert_eq!(review.diameter, FieldState::Missing);
+    assert!(review.blocks_handover());
+    assert_eq!(
+        before,
+        materialize_export_item_with_map(&item, map).unwrap().0
+    );
+    let attrs = &before
+        .iter()
+        .find(|(i, _)| i == "IPipingComponent")
+        .unwrap()
+        .1;
+    assert!(attrs
+        .iter()
+        .any(|(k, v)| k == "PipModelCode" && v.is_empty()));
+    let mut prefix = ExportItem {
+        name: Some("GV1234".into()),
+        ..Default::default()
+    };
+    prefix.class = item.class;
+    assert!(inspect(&prefix, None, map).is_none());
+}
+
+#[test]
+fn same_path_is_not_a_unique_class_or_variant() {
+    let map = default_class_map();
+    let mut item = gate();
+    assert!(inspect(&item, None, map).unwrap().candidate.is_none());
+    for id in ["#11", "#31", "#46"] {
+        item.variant_id = Some(format!("PIDPipingComponent{id}"));
+        let row = inspect(&item, Some("VALVE_GATE"), map).unwrap();
+        assert_eq!(row.candidate.as_deref(), Some("Gate valve"));
+    }
+    item.variant_id = None;
+    assert!(inspect(&item, Some("VALVE_GATE"), map)
+        .unwrap()
+        .candidate
+        .is_none());
+    item.variant_id = Some("PIDPipingComponent#01".into());
+    assert!(inspect(&item, Some("VALVE_GATE"), map)
+        .unwrap()
+        .candidate
+        .is_none());
+    assert!(inspect(&gate(), Some("VALVE_BALL"), map)
+        .unwrap()
+        .candidate
+        .is_none());
+}
+
+#[test]
+fn same_name_changed_mapping_and_wrong_enum_are_rejected() {
+    let mut map = default_class_map().clone();
+    let idx = map
+        .variants
+        .iter()
+        .position(|v| v.variant_id == "PIDPipingComponent#11")
+        .unwrap();
+    map.variants[idx]
+        .codelist_values
+        .remove("IPipingComponent.PipingComponentType3");
+    assert!(inspect(&gate(), Some("VALVE_GATE"), &map)
+        .unwrap()
+        .candidate
+        .is_none());
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipingComponent".into(), "PipingComponentType3".into()),
+        "@wrong".into(),
+    );
+    assert!(inspect(&item, Some("VALVE_GATE"), default_class_map())
+        .unwrap()
+        .candidate
+        .is_none());
+    let mut duplicate = default_class_map().clone();
+    duplicate.variants.push(duplicate.variants[idx].clone());
+    assert!(inspect(&gate(), Some("VALVE_GATE"), &duplicate)
+        .unwrap()
+        .candidate
+        .is_none());
+}
+
+#[test]
+fn explicit_clear_and_existing_value_survive_promotion() {
+    for value in ["", "independent"] {
+        let mut props =
+            json!({"_valve_model":value, "__overrides":["_valve_model"], "公称直径":"1/2 in"});
+        remember_model(props.as_object_mut().unwrap(), Some("Globe valve"));
+        assert_eq!(props["_valve_model"], value);
+        let mut item = gate();
+        item.attributes.insert(
+            ("IPipingComponent".into(), "PipModelCode".into()),
+            value.into(),
+        );
+        item.attributes.insert(
+            ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+            "1/2 in".into(),
+        );
+        let row = inspect(&item, Some("VALVE_GATE"), default_class_map()).unwrap();
+        assert_eq!(
+            row.model,
+            if value.is_empty() {
+                FieldState::Empty
+            } else {
+                FieldState::Value
+            }
+        );
+        assert!(row.blocks_handover());
+    }
+}
+
+#[test]
+fn direct_and_author_review_agree_after_reopen_without_using_the_prefix() {
+    let mut item = gate();
+    item.name = Some("GLV0001Z".into());
+    let kind = recognized_kind("gate", "shape strokes").unwrap();
+    assert!(recognized_kind("block-valve", "shape strokes").is_none());
+    assert!(recognized_kind("gate", "gate valve type 2").is_none());
+    let mut props = json!({"_variant_id":item.variant_id, "_symbol_path":item.symbol_path,
+                           "_sppid_class":item.class,"_valve_kind":kind});
+    let mut direct = Inputs::default();
+    direct.recognized(&item, Some(kind));
+    let reopened: Value = serde_json::from_str(&props.to_string()).unwrap();
+    let mut author = Inputs::default();
+    author.authored(&item, "VALVE", reopened.as_object().unwrap());
+    let r = direct.reviews(std::slice::from_ref(&item), default_class_map());
+    assert_eq!(
+        r,
+        author.reviews(std::slice::from_ref(&item), default_class_map())
+    );
+    assert_eq!(r[0].candidate.as_deref(), Some("Gate valve"));
+    props.as_object_mut().unwrap().remove("_variant_id");
+    let mut missing = Inputs::default();
+    missing.authored(&item, "VALVE", props.as_object().unwrap());
+    let result = missing.reviews(&[item], default_class_map());
+    assert!(result[0].candidate.is_none() && result[0].blocks_handover());
+}
+
+#[test]
+fn attributed_model_and_unit_conflicts_do_not_rewrite_the_source() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "1/2 in".into(),
+    );
+    let mut inputs = Inputs::default();
+    inputs.recognized(&item, Some("VALVE_GATE"));
+    item.attributes.insert(
+        ("IPipingComponent".into(), "PipModelCode".into()),
+        "Ball valve".into(),
+    );
+    let r = inputs.reviews(std::slice::from_ref(&item), default_class_map());
+    assert_eq!(r[0].model_source, Origin::External);
+    assert_eq!(r[0].diameter_source, Origin::Recognition);
+    assert!(r[0].issues.iter().any(|s| s == "model_conflict"));
+    for raw in [
+        "0 mm", "1/0 in", "50", "1.5 MPa", "NaN mm", "-2 mm", "1//2 in", "1-2/2 in", "1..5 in",
+    ] {
+        assert!(!valid_diameter(raw), "{raw}");
+    }
+    for raw in ["1-1/2 in", "1 1/2 in", "1/2 in", "0.5 in", "25 mm", "6 in"] {
+        assert!(valid_diameter(raw), "{raw}");
+    }
+}
+
+#[test]
+fn legacy_or_reused_graphics_cannot_silently_claim_a_valve_kind() {
+    let item = gate();
+    let mut legacy = Inputs::default();
+    let props = json!({"_variant_id":item.variant_id, "_symbol_path":item.symbol_path,"_sppid_class":item.class});
+    legacy.authored(&item, "FITTING", props.as_object().unwrap());
+    let r = legacy.reviews(&[item], default_class_map());
+    assert_eq!(r[0].kind, None);
+    assert_eq!(r[0].candidate, None);
+    assert!(r[0].blocks_handover());
+}
+
+#[test]
+fn verified_globe_and_ball_share_the_report_without_changing_size() {
+    for (kind, name, id, path) in [
+        ("VALVE_GLOBE", "Globe valve", "06", "Globe Valve Type 1.sym"),
+        ("VALVE_BALL", "Ball valve", "01", "Ball Valve Type 2.sym"),
+    ] {
+        let mut item = gate();
+        item.variant_id = Some(format!("PIDPipingComponent#{id}"));
+        item.symbol_path = Some(format!("Piping/Valves/2 Way Common/{path}"));
+        item.attributes.insert(
+            ("IPipingComponent".into(), "PipModelCode".into()),
+            name.into(),
+        );
+        item.attributes.insert(
+            ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+            "25 mm".into(),
+        );
+        let r = inspect(&item, Some(kind), default_class_map()).unwrap();
+        assert_eq!(r.candidate.as_deref(), Some(name));
+        assert!(r.issues.is_empty());
+        assert!(
+            r.blocks_handover(),
+            "other required fields are not yet attested"
+        );
+    }
+}
+
+#[test]
+fn class_map_identity_is_not_authority_to_assign_the_source_type() {
+    let item = gate();
+    let check = |family: &str| {
+        author_kind(
+            Some(family),
+            &item.class,
+            item.variant_id.as_deref(),
+            item.symbol_path.as_deref(),
+        )
+    };
+    assert_eq!(check("VALVE_GATE"), Some("VALVE_GATE"));
+    assert_eq!(check("VALVE_GLOBE"), None);
+    let mut map = default_class_map().clone();
+    map.schema_version += 1;
+    let reviewed = inspect(&item, Some("VALVE_GATE"), &map).unwrap();
+    assert!(reviewed.candidate.is_none());
+}
+
+#[test]
+fn stale_mappings_and_external_overrides_cannot_erase_an_explicit_clear() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipingComponent".into(), "PipModelCode".into()),
+        "".into(),
+    );
+    let props = json!({"_valve_model":"","__overrides":["_valve_model"],"_valve_kind":"VALVE_GATE",
+        "_variant_id":item.variant_id, "_symbol_path":item.symbol_path,"_sppid_class":item.class});
+    let mut inputs = Inputs::default();
+    inputs.authored(&item, "VALVE", props.as_object().unwrap());
+    item.attributes.insert(
+        ("IPipingComponent".into(), "PipModelCode".into()),
+        "Gate valve".into(),
+    );
+    let row = inputs.reviews(&[item], default_class_map()).pop().unwrap();
+    assert!(row.issues.iter().any(|x| x == "explicit_override_conflict"));
+    assert_eq!(row.model_source, Origin::External);
+}
+
+#[test]
+fn invalid_three_level_chain_is_not_a_candidate() {
+    let mut item = gate();
+    item.class = "PIDInlineInstrument".into();
+    let row = inspect(&item, Some("VALVE_GATE"), default_class_map()).unwrap();
+    assert!(row.candidate.is_none());
+    let mut orphan = gate();
+    orphan.symbol_path = Some(r"Piping\Valves\2 Way Common\Gate Valve Type 1.sym".into());
+    assert!(inspect(&orphan, Some("VALVE_GATE"), default_class_map())
+        .unwrap()
+        .candidate
+        .is_none());
+    let mut props =
+        json!({"_variant_id":"", "_symbol_path":orphan.symbol_path,"_sppid_class":orphan.class});
+    assert!(require_selectors(props.as_object().unwrap()).is_err());
+    props["_variant_id"] = json!("PIDPipingComponent#11");
+    assert!(require_selectors(props.as_object().unwrap()).is_ok());
+}
+
+#[test]
+fn changing_the_project_rule_does_not_leak_into_the_next_instance() {
+    let mut a = gate();
+    let mut b = a.clone();
+    b.uid = "synthetic-2".into();
+    b.name = Some("Example007C".into());
+    let mut inputs = Inputs::default();
+    inputs.recognized(&a, Some("VALVE_GATE"));
+    inputs.recognized(&b, Some("VALVE_GATE"));
+    a.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "2 in".into(),
+    );
+    let r = inputs.reviews(&[a, b], default_class_map());
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].diameter_source, Origin::External);
+    assert_eq!(r[1].diameter_source, Origin::Missing);
+    assert_ne!(r[0].tag, r[1].tag);
+}
+
+#[test]
+fn explicit_model_cannot_give_a_gate_two_artificial_faces() {
+    let mut props = json!({"_valve_model":"Gate valve", "__overrides":["_valve_model"]});
+    remember_model(props.as_object_mut().unwrap(), None);
+    assert_eq!(props["_valve_model"], "Gate valve");
+    assert!(!legacy_faces(props.as_object().unwrap()));
+    props["_valve_model"] = json!("");
+    remember_model(props.as_object_mut().unwrap(), Some("Ball valve"));
+    assert_eq!(props["_valve_model"], "");
+    assert!(legacy_faces(props.as_object().unwrap()));
+    let old = json!({"_valve_model":"Globe valve"});
+    assert!(legacy_faces(old.as_object().unwrap()));
+}
+
+#[test]
+fn pending_project_instances_are_counted_once_even_with_multiple_reasons() {
+    let row = inspect(&gate(), Some("VALVE_GATE"), default_class_map()).unwrap();
+    assert!(row.issues.len() >= 2);
+    let pending = project_blockers(&[row.clone(), row], |_, _| panic!("no complete attributes"));
+    assert_eq!(pending.values().sum::<usize>(), 2);
+}
+
+#[test]
+fn valve_candidate_does_not_change_the_materialized_bundle() {
+    use crate::io::pid_publish::{export_drawing_bundle_with_map, ExportDrawing, UidAllocator};
+    let mut uids = UidAllocator::new("LOCAL", "SYNTHETIC");
+    let mut drawing =
+        ExportDrawing::new("LOCAL", uids.alloc_primary_uid(None, "sheet"), "SYNTHETIC");
+    let mut item = gate();
+    item.uid = uids.alloc_primary_uid(None, "sample");
+    drawing.items.push(item);
+    let map = default_class_map();
+    let before = export_drawing_bundle_with_map(&drawing, map).unwrap().0;
+    let mut input = Inputs::default();
+    input.recognized(&drawing.items[0], Some("VALVE_GATE"));
+    let audit = input.reviews(&drawing.items, map);
+    let after = export_drawing_bundle_with_map(&drawing, map).unwrap().0;
+    assert_eq!(before, after);
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].graphic_oids, vec![71]);
+    let xml = std::str::from_utf8(&after.data_xml).unwrap();
+    assert!(xml.contains("PipModelCode=\"\""));
+    assert!(!xml.contains("PipModelCode=\"Gate valve\""));
+    assert!(xml.contains("PipingComponentType3="));
+    assert!(!xml.contains("NominalDiameter="));
+    assert_eq!(
+        serde_json::from_str::<Vec<ValveReview>>(&serde_json::to_string(&audit).unwrap()).unwrap(),
+        audit
+    );
+}
+
+#[test]
+fn same_tag_overlay_must_not_authorize_two_distinct_valves() {
+    let mut a = gate();
+    let mut b = gate();
+    b.uid = "synthetic-2".into();
+    b.graphic_oids = vec![72];
+    let mut inputs = Inputs::default();
+    for item in [&mut a, &mut b] {
+        inputs.recognized(item, Some("VALVE_GATE"));
+        item.attributes.insert(
+            ("IPipingComponent".into(), "PipModelCode".into()),
+            "Gate valve".into(),
+        );
+        item.attributes.insert(
+            ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+            "50 mm".into(),
+        );
+    }
+    let rows = inputs.reviews(&[a, b], default_class_map());
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r.issues.iter().any(|s| s == "external_tag_ambiguous")));
+}
+
+#[test]
+fn repeated_promotion_cannot_silently_drop_unmarked_legacy_edits() {
+    let mut p = json!({"_valve_model":"custom", "公称直径":"", "ModelCode":"local"});
+    remember_model(p.as_object_mut().unwrap(), Some("Ball valve"));
+    assert_eq!(p["_valve_model"], "custom");
+    assert_eq!(p["ModelCode"], "local");
+    assert_eq!(p["公称直径"], "");
+    let mut automatic = json!({});
+    remember_model(automatic.as_object_mut().unwrap(), Some("Ball valve"));
+    remember_model(automatic.as_object_mut().unwrap(), None);
+    assert!(automatic.get("_valve_model").is_none());
+    assert!(!legacy_faces(automatic.as_object().unwrap()));
+}
+
+#[test]
+fn ownership_and_required_fields_are_checked_independently() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "25 mm".into(),
+    );
+    let mut inputs = Inputs::default();
+    let mut props = json!({
+        "_sppid_class":item.class, "_variant_id":item.variant_id, "_symbol_path":item.symbol_path,
+        "_valve_kind":"VALVE_GATE", "ModelCode":"a local field", "Name":"Valve",
+        "DriveModel":"", "ConnectionType":"10001", "公称直径":"25 mm",
+        "__overrides":["公称直径","DriveModel"]
+    });
+    inputs.authored(&item, "FITTING", props.as_object().unwrap());
+    let row = inputs
+        .reviews(std::slice::from_ref(&item), default_class_map())
+        .pop()
+        .unwrap();
+    assert_eq!(row.model, FieldState::Missing);
+    assert_eq!(row.diameter_source, Origin::Override);
+    assert!(row.issues.iter().any(|v| v == "connection_type_conflict"));
+    let pending = |key: &str| row.unverified_required.iter().any(|name| name == key);
+    assert!(pending("TagSequenceNo"));
+    assert!(!pending("NominalDiameter"));
+    assert!(!pending("ModelCode"));
+    assert!(pending("DriveModel"));
+    props["ConnectionType"] = json!("10000");
+    inputs.authored(&item, "FITTING", props.as_object().unwrap());
+    let report = inputs.reviews(&[item], default_class_map()).pop().unwrap();
+    assert!(!report
+        .issues
+        .iter()
+        .any(|v| v == "connection_type_conflict"));
+}
+
+#[test]
+fn wrong_class_of_an_existing_author_is_not_upgraded() {
+    let item = gate();
+    let mut inputs = Inputs::default();
+    let props = json!({"_sppid_class":item.class,"_variant_id":item.variant_id,
+                     "_symbol_path":item.symbol_path,"_valve_kind":"VALVE_GATE"});
+    inputs.authored(&item, "VALVE_BALL", props.as_object().unwrap());
+    let row = inputs.reviews(&[item], default_class_map()).pop().unwrap();
+    assert_eq!(row.candidate, None);
+    assert!(row.issues.iter().any(|x| x == "author_type_conflict"));
+}
+
+#[test]
+fn absent_and_explicitly_cleared_fields_remain_distinct_for_a_confirmed_instance() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipingComponent".into(), "PipModelCode".into()),
+        "Gate valve".into(),
+    );
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "25 mm".into(),
+    );
+    let mut props = json!({"_sppid_class":item.class,"_variant_id":item.variant_id,
+        "_symbol_path":item.symbol_path,"_valve_kind":"VALVE_GATE"});
+    for key in &valve::profile().required {
+        props[key.as_str()] = json!("supplied");
+    }
+    props["ConnectionType"] = json!("10000");
+    props["ItemTag"] = json!(item.name);
+    props["NominalDiameter"] = json!("25 mm");
+    let mut inputs = Inputs::default();
+    inputs.authored(&item, "VALVE", props.as_object().unwrap());
+    let approved = inputs.reviews(std::slice::from_ref(&item), default_class_map());
+    assert_eq!(
+        project_blockers(&approved, |_, _| Ok(()))
+            .values()
+            .sum::<usize>(),
+        0
+    );
+    assert_eq!(
+        project_blockers(&approved, |_, _| Err("wrong_library".into()))["wrong_library"],
+        1
+    );
+    props["Name"] = json!("");
+    inputs.authored(&item, "VALVE", props.as_object().unwrap());
+    let empty = inputs.reviews(std::slice::from_ref(&item), default_class_map());
+    assert_eq!(empty[0].unverified_required, ["Name"]);
+    assert_eq!(
+        project_blockers(&empty, |_, _| Ok(()))
+            .values()
+            .sum::<usize>(),
+        1
+    );
+    props["Name"] = json!("Valve");
+    props["ItemTag"] = json!("other");
+    inputs.authored(&item, "VALVE", props.as_object().unwrap());
+    let conflict = inputs.reviews(&[item], default_class_map());
+    assert_eq!(
+        project_blockers(&conflict, |_, _| Ok(()))
+            .values()
+            .sum::<usize>(),
+        1
+    );
+}
+
+#[test]
+fn changing_external_attributes_never_overwrites_an_explicit_author_value() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "25 mm".into(),
+    );
+    let props = json!({"_sppid_class":item.class, "_variant_id":item.variant_id,
+        "_symbol_path":item.symbol_path,"_valve_kind":"VALVE_GATE","__overrides":["公称直径"]});
+    let mut inputs = Inputs::default();
+    inputs.authored(&item, "VALVE", props.as_object().unwrap());
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "50 mm".into(),
+    );
+    assert!(inputs
+        .validate_overlay(std::slice::from_ref(&item))
+        .is_err());
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "25 mm".into(),
+    );
+    assert!(inputs.validate_overlay(&[item]).is_ok());
+}
+
+#[test]
+fn newly_seen_type_resolution_does_not_reuse_unknown_source_paths() {
+    let mut item = gate();
+    let v = inspect(&item, Some("VALVE_GATE"), default_class_map()).unwrap();
+    assert_eq!(v.native_type, Some(18));
+    assert_eq!(v.connection_type, Some(10000));
+    assert_eq!(v.leaf.as_deref(), Some("GAT"));
+    item.symbol_path = Some("other/Gate Valve Type 2.sym".into());
+    let row = inspect(&item, Some("VALVE_GATE"), default_class_map()).unwrap();
+    assert!(row.native_type.is_none() && row.leaf.is_none());
+}
+
+#[test]
+fn explicit_native_type_conflicts_override_a_matching_graphic() {
+    let item = gate();
+    let mut inputs = Inputs::default();
+    let mut props = json!({"_sppid_class":item.class,"_variant_id":item.variant_id,
+        "_symbol_path":item.symbol_path,"_valve_kind":"VALVE_GATE",
+        "PipingCompClass":"6","PipingCompSubclass":"1","PipingCompType":18});
+    inputs.authored(&item, "FITTING", props.as_object().unwrap());
+    let row = inputs
+        .reviews(std::slice::from_ref(&item), default_class_map())
+        .pop()
+        .unwrap();
+    assert_eq!(row.native_type, Some(18));
+    for name in ["PipingCompClass", "PipingCompSubclass", "PipingCompType"] {
+        let old = props[name].clone();
+        props[name] = json!("23");
+        inputs.authored(&item, "FITTING", props.as_object().unwrap());
+        let review = inputs
+            .reviews(std::slice::from_ref(&item), default_class_map())
+            .pop()
+            .unwrap();
+        assert!(
+            review.candidate.is_none() && review.issues.iter().any(|i| i == "native_type_conflict")
+        );
+        props[name] = old;
+    }
+}
+
+#[test]
+fn a_changed_external_key_is_blocked_before_drawing_materialization() {
+    let mut first = gate();
+    let mut second = gate();
+    second.name = Some("Example-007B".into());
+    second.uid = "synthetic-2".into();
+    let mut inputs = Inputs::default();
+    inputs.recognized(&first, Some("VALVE_GATE"));
+    inputs.recognized(&second, Some("VALVE_GATE"));
+    first.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "50 mm".into(),
+    );
+    assert!(inputs.validate_overlay(&[first, second]).is_err());
+}
+
+#[test]
+fn malformed_or_inconsistent_overlay_is_always_unresolved() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "25 mm".into(),
+    );
+    let mut inputs = Inputs::default();
+    let props = json!({"_variant_id":item.variant_id,"_symbol_path":item.symbol_path,"_sppid_class":item.class,
+        "_valve_kind":"VALVE_GATE","NominalDiameter":"50 mm"});
+    inputs.authored(&item, "FITTING", props.as_object().unwrap());
+    let row = inputs
+        .reviews(std::slice::from_ref(&item), default_class_map())
+        .pop()
+        .unwrap();
+    assert!(row.issues.iter().any(|x| x == "instance_diameter_conflict"));
+}
+
+#[test]
+fn compatible_old_reference_cannot_supply_a_new_type_without_evidence() {
+    let mut p = json!({"_sppid_class":"PIDPipingComponent","_variant_id":"PIDPipingComponent#11",
+        "_symbol_path":gate().symbol_path,"_valve_kind":"VALVE_GATE","PipingCompType":28});
+    let mut i = Inputs::default();
+    i.authored(&gate(), "FITTING", p.as_object().unwrap());
+    assert_eq!(i.reviews(&[gate()], default_class_map())[0].candidate, None);
+    p["PipingCompType"] = json!(18);
+    p["ConnectionType"] = json!("");
+    i.authored(&gate(), "VALVE_GATE", p.as_object().unwrap());
+    assert!(i.reviews(&[gate()], default_class_map())[0]
+        .issues
+        .iter()
+        .any(|x| x == "connection_type_conflict"));
+}
+
+#[test]
+fn template_mapping_cannot_be_used_to_assert_a_real_project_connection() {
+    let mut item = gate();
+    item.attributes.insert(
+        ("IPipingComponent".into(), "PipModelCode".into()),
+        "Gate valve".into(),
+    );
+    item.attributes.insert(
+        ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+        "25 mm".into(),
+    );
+    let mut inputs = Inputs::default();
+    inputs.recognized(&item, Some("VALVE_GATE"));
+    let row = inputs.reviews(&[item], default_class_map()).pop().unwrap();
+    assert_eq!(row.connection_type, Some(10000));
+    assert!(row
+        .unverified_required
+        .iter()
+        .any(|x| x == "ConnectionType"));
+}
+
+#[test]
+fn a_manual_model_after_promotion_is_never_new_geometry() {
+    let mut p = json!({"_valve_kind":"VALVE_GATE"});
+    remember_model(p.as_object_mut().unwrap(), None);
+    p["_valve_model"] = json!("Gate valve");
+    p["__overrides"] = json!(["_valve_model"]);
+    assert!(!legacy_faces(p.as_object().unwrap()));
+    p["_legacy_valve_faces"] = json!("false");
+    assert!(!legacy_faces(p.as_object().unwrap()));
+    let mut existing = json!({"_valve_kind":"VALVE_BALL"});
+    remember_model(existing.as_object_mut().unwrap(), Some("Ball valve"));
+    existing["_valve_model"] = json!("");
+    assert!(legacy_faces(existing.as_object().unwrap()));
+}

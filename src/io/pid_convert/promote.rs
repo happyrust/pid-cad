@@ -619,6 +619,7 @@ pub fn promote_sheet_to_author(
             symbol_member_handles.insert(Handle::new(mh));
         }
 
+        let valve_kind = super::valve_properties::recognized_kind(&sym.layer, &sym.source_block);
         let model = super::recognize::legacy_headers::valve_model(sym);
         let faces = model.and_then(|_| {
             ownership::Faces::from_members(
@@ -679,7 +680,17 @@ pub fn promote_sheet_to_author(
         let is_update = existing.is_some();
         let mut author = existing.unwrap_or_default();
 
-        author.type_code = type_code.to_string();
+        // The legacy family "gate" lacks the "-valve" suffix. Do not
+        // reinterpret existing generic records or change their tag scope.
+        let valve_type = super::valve_properties::author_kind(
+            valve_kind,
+            &sym.sppid_class,
+            sym.variant_id.as_deref(),
+            sym.symbol_path.as_deref(),
+        );
+        if !is_update || valve_type.is_none() || author.type_code.is_empty() {
+            author.type_code = type_code.to_owned();
+        }
         if author.tag_source == "manual" {
             report.manual_tags_preserved += 1;
         } else {
@@ -811,10 +822,12 @@ pub fn promote_sheet_to_author(
         } else {
             faces
         };
-        pmap.remove("_valve_model");
-        if let Some(name) = model {
-            pmap.insert("_valve_model".into(), serde_json::json!(name));
+        if let Some(kind) = valve_type {
+            pmap.insert("_valve_kind".into(), serde_json::json!(kind));
+        } else {
+            pmap.remove("_valve_kind");
         }
+        super::valve_properties::remember_model(&mut pmap, model);
         if sym.sppid_class == "PIDPipingComponent" && sym.description.as_deref() == Some("利旧") {
             pmap.insert("_source_reused".into(), serde_json::json!(true));
         } else {
@@ -2339,6 +2352,7 @@ pub fn save_author_document_to_dual(
     }
     let mut sym_draws: Vec<AuthorSymDraw> = Vec::new();
     let mut recovered_items = Vec::new();
+    let mut valve_inputs = super::valve_properties::Inputs::default();
     let mut topo = TopologyTable::load(doc);
     // 写进 .pid 的位号文字，核对图面时要知道它们各自照的是原图哪处字
     let mut placed_labels: Vec<PlacedLabel> = Vec::new();
@@ -2448,6 +2462,17 @@ pub fn save_author_document_to_dual(
                     kind.role() == auth.topology && kind.type_code() == auth.type_code
                 })
             });
+        if crate::pid::valve::by_kind(&auth.type_code).is_some()
+            || pmap.contains_key("_valve_kind")
+            || pmap
+                .get("_symbol_path")
+                .and_then(|v| v.as_str())
+                .and_then(crate::pid::valve::by_path)
+                .is_some()
+        {
+            super::valve_properties::require_selectors(&pmap)
+                .map_err(|reason| format!("对象 {:X} · {reason}", h.value()))?;
+        }
         let explicit_cls = pmap
             .get("_sppid_class")
             .and_then(|v| v.as_str())
@@ -2561,6 +2586,7 @@ pub fn save_author_document_to_dual(
             attributes: attrs,
         };
         populate_item_tag_attributes(&mut item);
+        valve_inputs.authored(&item, &auth.type_code, &pmap);
 
         *exported_by_class.entry(sppid_cls.clone()).or_default() += 1;
         let bbox = pmap
@@ -2710,6 +2736,9 @@ pub fn save_author_document_to_dual(
     }
 
     let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
+    if external_props_applied.is_some() {
+        valve_inputs.validate_overlay(&dwg.items)?;
+    }
 
     let mut authored_title =
         if !editor && !topo.pipe_segments.is_empty() && !has_native_pid_semantics(doc) {
@@ -2794,7 +2823,9 @@ pub fn save_author_document_to_dual(
         }
     }
     let sym_total: usize = exported_by_class.values().sum();
+    let eff_map = resolve_effective_class_map(opts)?;
     let mut report = ConvertSheetReport {
+        valve_reviews: valve_inputs.reviews(&dwg.items, &eff_map),
         recovered_items,
         working_copy: None,
         receiver_review: reviewed
@@ -2845,7 +2876,6 @@ pub fn save_author_document_to_dual(
         pid_verification: None,
     };
 
-    let eff_map = resolve_effective_class_map(opts)?;
     let (mut publish, var_res) = export_drawing_bundle_with_map(&dwg, &eff_map)?;
     report.variant_resolution = var_res;
 

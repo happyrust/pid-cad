@@ -755,7 +755,7 @@ pub(super) fn export_bindings(
                 } else {
                     let props = parse_props_map(&auth.props);
                     let control = is_control_valve(&endpoints[symbol].sppid_class, &props);
-                    if !control && props.get("_valve_model").and_then(|v| v.as_str()).is_none() {
+                    if !control && !crate::io::pid_convert::valve_properties::legacy_faces(&props) {
                         continue;
                     }
                     let Some(bbox) = props

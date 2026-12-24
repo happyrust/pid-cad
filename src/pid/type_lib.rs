@@ -490,6 +490,18 @@ impl TypeLib {
             .find(|element| element.code == code)
     }
 
+    /// Locate the closest declaration without changing the local-only group API.
+    /// A declaration does not copy a property value from a connected pipe.
+    pub fn effective_element(&self, type_code: &str, code: &str) -> Option<(&DataElement, &str)> {
+        let mut node = self.get(type_code)?;
+        loop {
+            if let Some(element) = node.elements.iter().find(|e| e.code == code) {
+                return Some((element, &node.type_code));
+            }
+            node = self.get(node.parent.as_deref()?)?;
+        }
+    }
+
     /// 解析生效的位号规则，返回 `(规则, 生效来源类型编码)`。
     ///
     /// 本类型没有规则就沿 `parent` 上溯，取最近一个非 `None` 的定义；全链

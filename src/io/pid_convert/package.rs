@@ -42,12 +42,21 @@ pub struct HandoverSheetDrcEntry {
     pub summary: DrcSummary,
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 /// Top-level `handover_manifest.json` emitted by `PIDPACKAGE` / `--export-package`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HandoverManifest {
     pub schema_version: u32,
     pub plant: String,
     pub handover_ready: bool,
+    /// Unresolved instances in the explicitly selected project library.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub valve_review_blockers: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub valve_review_reasons: std::collections::BTreeMap<String, usize>,
     pub strict_vendor_passed: bool,
     pub sheets_exported: usize,
     pub pid_files_written: usize,
@@ -182,6 +191,28 @@ pub fn export_handover_package_from_sheets(
     if !manifest.conversion_errors.is_empty() {
         return Err(manifest.conversion_errors.join("\n"));
     }
+    if pkg_opts.strict_gate && manifest.valve_review_blockers > 0 {
+        // Keep the rejection report only. No staged CAD/XML file becomes a delivery.
+        let mut rejected = manifest.clone();
+        rejected.files.clear();
+        rejected.manifest_sha256.clear();
+        rejected.sheets_exported = 0;
+        rejected.pid_files_written = 0;
+        rejected.pdf_files_plotted = 0;
+        let bytes = serde_json::to_vec_pretty(&rejected).map_err(|e| e.to_string())?;
+        let diagnostic = Stage::new(parent_dir(out_dir)?)?;
+        let name = "handover_manifest.json";
+        std::fs::write(diagnostic.0.join(name), bytes).map_err(|e| e.to_string())?;
+        std::fs::create_dir(out_dir).map_err(|e| e.to_string())?;
+        if let Err(e) = diagnostic.publish_relative(&[out_dir.join(name)], Some(out_dir)) {
+            let _ = std::fs::remove_dir(out_dir);
+            return Err(e);
+        }
+        return Err(format!(
+            "项目阀门属性待核 {} 项 · {:?}，请检查单图属性核对记录",
+            manifest.valve_review_blockers, manifest.valve_review_reasons
+        ));
+    }
     let mut targets: Vec<_> = manifest
         .files
         .iter()
@@ -279,6 +310,39 @@ fn build_package(
     let mut pid_files_written = 0usize;
     let mut pdf_files_plotted = 0usize;
     let mut strict_vendor_passed = true;
+    let mut valve_review_blockers = 0;
+    let mut valve_review_reasons = std::collections::BTreeMap::<String, usize>::new();
+    let project = std::env::var_os("OCS_PID_SYM_PROJECT");
+    let project_root = pkg_opts
+        .convert
+        .sym_library_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let project_mode = project.is_some() || project_root.is_some();
+    let mut library = None;
+    let mut checked = BTreeSet::new();
+    let mut verify = |path: &str, kind: &str| -> Result<(), String> {
+        let root = project_root.ok_or("symbol_root_missing")?;
+        let dir = project
+            .as_deref()
+            .map(Path::new)
+            .ok_or("project_pin_missing")?;
+        let selected = library.get_or_insert_with(|| crate::pid::engineering::resolve(dir));
+        let catalogue = selected
+            .as_ref()
+            .map_err(|_| "project_pin_invalid")?
+            .as_ref()
+            .and_then(|lib| lib.catalogue())
+            .ok_or("project_pin_missing")?;
+        let key = (path.to_owned(), kind.to_owned());
+        if !checked.contains(&key) {
+            catalogue.verified_valve(path, kind, root)?;
+            checked.insert(key);
+        }
+        Ok(())
+    };
     let mut conversion_errors = Vec::new();
 
     for (sh, stem) in sheets.iter().zip(stems.iter()) {
@@ -290,6 +354,14 @@ fn build_package(
         };
         match res {
             Ok(rep) => {
+                if project_mode {
+                    for (reason, count) in
+                        super::valve_properties::project_blockers(&rep.valve_reviews, &mut verify)
+                    {
+                        valve_review_blockers += count;
+                        *valve_review_reasons.entry(reason).or_default() += count;
+                    }
+                }
                 sheets_exported += 1;
                 if let Some(ref ver) = rep.pid_verification {
                     pid_files_written += 1;
@@ -436,6 +508,7 @@ fn build_package(
     let incomplete_sis_interlocks =
         sis_rep.summary.missing_actuator_count + sis_rep.summary.orphan_actuator_count;
     let handover_ready = strict_vendor_passed
+        && valve_review_blockers == 0
         && drc_total_errors == 0
         && relief_rep.summary.unsealed_valve_violations == 0
         && incomplete_sis_interlocks == 0
@@ -445,6 +518,8 @@ fn build_package(
         schema_version: 5,
         plant: pkg_opts.convert.plant.clone(),
         handover_ready,
+        valve_review_blockers,
+        valve_review_reasons,
         strict_vendor_passed,
         sheets_exported,
         pid_files_written,

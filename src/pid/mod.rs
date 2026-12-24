@@ -26,6 +26,7 @@ pub mod tag_engine;
 pub mod tag_rule;
 pub mod topology;
 pub mod type_lib;
+pub mod valve;
 
 pub use collab_state::{FileCollabState, QueuedOp, PID_AUTHOR_COLLAB, PID_AUTHOR_COLLAB_QUEUE};
 pub use graph_data::{

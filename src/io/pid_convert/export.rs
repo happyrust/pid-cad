@@ -405,6 +405,9 @@ pub struct ConvertSheetReport {
     /// Individually traceable additions from incomplete symbols or equipment tables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_items: Vec<RecoveredItem>,
+    /// Diagnostic candidates for the three reviewed families, before XML defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub valve_reviews: Vec<super::valve_properties::ValveReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_copy: Option<WorkingReview>,
     pub drawing_name: String,
@@ -1105,6 +1108,7 @@ struct PlacedRunRef {
 }
 
 struct CoreConversionState {
+    valve_inputs: super::valve_properties::Inputs,
     ordinary_symbols: usize,
     rec: SheetRecognition,
     dwg: ExportDrawing,
@@ -1162,6 +1166,7 @@ fn build_core_conversion(
     let mut all_ports: Vec<(f64, f64)> = Vec::new();
     let mut placed_symbols: Vec<PlacedSymbolRef> = Vec::new();
 
+    let mut valve_inputs = super::valve_properties::Inputs::default();
     let set_pressures = publish_pressure::values(doc, &rec.symbols);
     for (idx, sym) in rec.symbols.iter().enumerate() {
         if !sym.known || tier_rank(sym.tier) < tier_rank(opts.min_tier) {
@@ -1242,6 +1247,10 @@ fn build_core_conversion(
             attributes: attrs,
         };
         populate_item_tag_attributes(&mut item);
+        valve_inputs.recognized(
+            &item,
+            super::valve_properties::recognized_kind(&sym.layer, &sym.source_block),
+        );
 
         *exported_by_class
             .entry(sym.sppid_class.clone())
@@ -1476,8 +1485,12 @@ fn build_core_conversion(
     };
 
     let external_props_applied = apply_configured_external_props(&mut dwg, opts)?;
+    if external_props_applied.is_some() {
+        valve_inputs.validate_overlay(&dwg.items)?;
+    }
 
     let report = ConvertSheetReport {
+        valve_reviews: Vec::new(),
         working_copy: None,
         recovered_items: placed_symbols
             .iter()
@@ -1505,6 +1518,7 @@ fn build_core_conversion(
     };
 
     Ok(CoreConversionState {
+        valve_inputs,
         ordinary_symbols,
         rec,
         dwg,
@@ -1531,6 +1545,7 @@ fn publish_recognized(
 ) -> Result<(ExportBundle, ConvertSheetReport), String> {
     let mut state = build_core_conversion(doc, doc_name, opts, None, recognized)?;
     let eff_map = resolve_effective_class_map(opts)?;
+    state.report.valve_reviews = state.valve_inputs.reviews(&state.dwg.items, &eff_map);
     let (mut bundle, var_res) = export_drawing_bundle_with_map(&state.dwg, &eff_map)?;
     state.report.variant_resolution = var_res;
     bundle.coverage_json = serde_json::to_string_pretty(&state.report)
@@ -1973,6 +1988,7 @@ pub(super) fn convert_recognized(
         .map_err(|e| format!("write .pid bytes for {doc_name}: {e}"))?;
 
     let eff_map = resolve_effective_class_map(opts)?;
+    state.report.valve_reviews = state.valve_inputs.reviews(&state.dwg.items, &eff_map);
     let (mut publish, var_res) = export_drawing_bundle_with_map(&state.dwg, &eff_map)?;
     state.report.variant_resolution = var_res;
 
@@ -2700,6 +2716,10 @@ pub fn save_cad_file_as_binary_dwg(input: &Path, dwg_out: &Path) -> Result<(), S
     }
     crate::io::save_as_version(&doc, dwg_out, document::DxfVersion::AC1032)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "valve_properties/roundtrip.rs"]
+mod valve_roundtrip;
 
 #[cfg(test)]
 pub(crate) mod tests {
