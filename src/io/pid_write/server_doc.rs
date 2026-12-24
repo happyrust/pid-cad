@@ -14,18 +14,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pid_parse::parsers::psm_tables::{parse_psm_roots, parse_psm_space_map, SPACE_MAP_MAGIC};
 use pid_parse::parsers::sheet_records::{
-    decode_igarc_at, decode_igcircle_at, decode_igline_at, decode_iglinestring_at,
-    decode_igtextbox_at, jsheet_oids, parse_live_psm_header, SheetChain, PSM_TYPE_CODE_IGARC2D,
-    PSM_TYPE_CODE_IGBOUNDARY2D, PSM_TYPE_CODE_IGBSPCURVE2D, PSM_TYPE_CODE_IGCIRCLE2D,
-    PSM_TYPE_CODE_IGDIMENSION, PSM_TYPE_CODE_IGELLIPSE2D, PSM_TYPE_CODE_IGELLIPTICALARC2D,
-    PSM_TYPE_CODE_IGLINE2D, PSM_TYPE_CODE_IGLINESTRING2D, PSM_TYPE_CODE_IGRECTANGLE2D,
-    PSM_TYPE_CODE_IGTEXTBOX, PSM_TYPE_CODE_JSHEET,
+    decode_igarc_at, decode_igcircle_at, decode_igellipticalarc_at, decode_igline_at,
+    decode_iglinestring_at, decode_igtextbox_at, parse_live_psm_header, SheetChain,
+    PSM_TYPE_CODE_IGARC2D, PSM_TYPE_CODE_IGBOUNDARY2D, PSM_TYPE_CODE_IGBSPCURVE2D,
+    PSM_TYPE_CODE_IGCIRCLE2D, PSM_TYPE_CODE_IGDIMENSION, PSM_TYPE_CODE_IGELLIPSE2D,
+    PSM_TYPE_CODE_IGELLIPTICALARC2D, PSM_TYPE_CODE_IGLINE2D, PSM_TYPE_CODE_IGLINESTRING2D,
+    PSM_TYPE_CODE_IGRECTANGLE2D, PSM_TYPE_CODE_IGTEXTBOX, PSM_TYPE_CODE_JSHEET,
 };
 use pid_parse::style_link::DocumentStyleTable;
 use pid_parse::{PidPackage, Uuid};
 
 use super::oid::SeedOidPool;
-use super::records::{encode_freeform_attr_row_record, encode_igline2d_record};
+use super::records::encode_freeform_attr_row_record;
 use super::sheet_table::Extent;
 use super::styles::{LineLook, TextLook, TextStyles};
 
@@ -533,7 +533,7 @@ pub(super) fn find_site_ldc_relation_oid(cluster_bytes: &[u8], server_doc_oid: u
 pub(super) fn select_symbol_sheet_and_body(sym: &PidPackage) -> Option<(u32, Vec<u8>)> {
     let cluster = &sym.get_stream("/PSMcluster0")?.data;
     let body = pid_parse::symbol_library::symbol_geometry_of_package(sym);
-    let shown = body.displayed_primitives();
+    let shown = body.displayed().ok()?;
     let mut strokes: BTreeMap<u32, usize> = BTreeMap::new();
     for styled in &shown {
         if styled.sheet_ref != 0 {
@@ -543,18 +543,21 @@ pub(super) fn select_symbol_sheet_and_body(sym: &PidPackage) -> Option<(u32, Vec
     let sheet = strokes
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        .map(|(sheet, _)| sheet)
-        .or_else(|| jsheet_oids(cluster).into_iter().next())?;
+        .map(|(sheet, _)| sheet)?;
     let layers: BTreeSet<u32> = shown
         .iter()
         .filter(|styled| styled.sheet_ref == sheet)
         .map(|styled| styled.sheet_layer_ref)
         .collect();
-    let records = sym
+    let mut records = sym
         .get_stream(&format!("/Sheet{sheet}"))
-        .map(|stream| extract_symbol_body_records(&stream.data, &layers))
+        .map(|stream| extract_symbol_body_records(&stream.data, &layers, None))
         .unwrap_or_default();
-    Some((sheet, records))
+    // A symbol may keep some or all of its visible strokes in the root
+    // cluster. Only take graphics owned by the selected page. A layer
+    // can be shared by an alternate page or by non-drawing records.
+    records.extend(extract_symbol_body_records(cluster, &layers, Some(sheet)));
+    (!records.is_empty()).then_some((sheet, records))
 }
 
 /// 与旧实现兼容的选页合包辅助（保留供符号本体单测校验）。
@@ -577,7 +580,11 @@ pub(super) fn symbol_definition_with_merged_cluster(sym: &PidPackage) -> Option<
     Some((sheet, merged))
 }
 
-fn extract_symbol_body_records(sheet: &[u8], layers: &BTreeSet<u32>) -> Vec<u8> {
+fn extract_symbol_body_records(
+    sheet: &[u8],
+    layers: &BTreeSet<u32>,
+    required_parent: Option<u32>,
+) -> Vec<u8> {
     let mut records = Vec::new();
     for start in SheetChain::walk(sheet).starts {
         let Some(header) = parse_live_psm_header(sheet, start) else {
@@ -586,17 +593,19 @@ fn extract_symbol_body_records(sheet: &[u8], layers: &BTreeSet<u32>) -> Vec<u8> 
         if !SYMBOL_BODY_TYPES.contains(&header.type_code) {
             continue;
         }
-        let Some(end) = header.body_start.checked_add(header.bytes_to_follow as usize) else {
-            continue;
-        };
-        let Some(layer) = sheet
-            .get(header.body_start..end)
-            .and_then(|payload| payload.get(8..12))
+        let Some(end) = header
+            .body_start
+            .checked_add(header.bytes_to_follow as usize)
         else {
             continue;
         };
-        let layer = u32::from_le_bytes([layer[0], layer[1], layer[2], layer[3]]);
-        if layers.is_empty() || layers.contains(&layer) {
+        let Some(payload) = sheet.get(header.body_start..end) else {
+            continue;
+        };
+        if required_parent.is_some_and(|parent| u32_at(payload, 4) != Some(parent)) {
+            continue;
+        }
+        if payload.len() >= 18 && u32_at(payload, 8).is_some_and(|layer| layers.contains(&layer)) {
             records.extend_from_slice(&sheet[start..end]);
         }
     }
@@ -693,6 +702,18 @@ fn record_extent_and_pen(type_code: u16, rec_bytes: &[u8]) -> (Option<Extent>, u
             } else {
                 (None, 1)
             }
+        }
+        PSM_TYPE_CODE_IGELLIPTICALARC2D => {
+            // A conservative box for the entire rotated ellipse also covers
+            // the swept arc, including the bulge outside its two endpoints.
+            let extent = decode_igellipticalarc_at(rec_bytes, 0).map(|arc| {
+                let (cx, cy) = arc.center;
+                let (x, y) = arc.major_axis;
+                let dx = x.hypot(y * arc.ratio);
+                let dy = y.hypot(x * arc.ratio);
+                (cx - dx, cy - dy, cx + dx, cy + dy)
+            });
+            (extent, 1)
         }
         PSM_TYPE_CODE_IGTEXTBOX => {
             if let Some(tx) = decode_igtextbox_at(rec_bytes, 0) {
@@ -880,6 +901,48 @@ pub(super) struct AddedServerSymbol {
     pub sym_info_oid: u32,
     pub sheet_oid: u32,
     pub body_extent: Option<Extent>,
+}
+
+/// 已校验的本体和样式。先读取所有新引用，再更改种子图纸的身份和站点。
+pub(super) struct SymbolSource {
+    records: Vec<u8>,
+    styles: Option<DocumentStyleTable>,
+}
+
+impl SymbolSource {
+    pub(super) fn read(pkg: &PidPackage) -> Result<Self, String> {
+        let (_, records) = select_symbol_sheet_and_body(pkg)
+            .ok_or_else(|| "项目符号没有可写出的可见图形。".to_string())?;
+        let parts = split_live_records(&records);
+        if parts.is_empty()
+            || parts.iter().all(|(kind, part)| {
+                *kind == PSM_TYPE_CODE_IGLINE2D
+                    && (part.len() != 50 || part[18..34] == part[34..50])
+            })
+        {
+            return Err("符号没有有效图形。".into());
+        }
+        if parts.len() == 2 {
+            let mut diagonals = [false; 2];
+            for (kind, part) in &parts {
+                if *kind != PSM_TYPE_CODE_IGLINE2D || part.len() != 50 {
+                    continue;
+                }
+                let value = |at: usize| f64::from_le_bytes(part[at..at + 8].try_into().unwrap());
+                let (x, y) = (value(18), value(26));
+                if x.abs() == 0.002 && y.abs() == 0.002 && value(34) == -x && value(42) == -y {
+                    diagonals[usize::from(x == y)] = true;
+                }
+            }
+            if diagonals == [true, true] {
+                return Err("符号仅含旧版交叉占位。".into());
+            }
+        }
+        let styles = pkg
+            .get_stream("/StyleCluster")
+            .map(|sc| DocumentStyleTable::from_stylecluster_bytes(&sc.data));
+        Ok(Self { records, styles })
+    }
 }
 
 /// 维护全局 `/JSite<server_doc_oid>`（`Server Document`）的增量修改状态。
@@ -1224,38 +1287,50 @@ impl ServerDocumentState {
         target
     }
 
-    /// 把一个符号的定义（来自 `.sym` 包或 fallback 十字线）写入 `Server Document`。
+    /// Match the declared children in drawing order. The writer remaps local
+    /// identities and styles, so those fields cannot identify source geometry.
+    pub(super) fn matches_source(&self, sheet: u32, source: &SymbolSource) -> bool {
+        let records = live_chain_records(&self.cluster_bytes);
+        let mut by_id = BTreeMap::new();
+        for rec in &records {
+            let Some(id) = u32_at(rec.payload, 0) else {
+                return false;
+            };
+            if by_id.insert(id, rec).is_some() {
+                return false;
+            }
+        }
+        let Some(page) = by_id.get(&sheet) else {
+            return false;
+        };
+        let expected = split_live_records(&source.records);
+        if page.type_code != PSM_TYPE_CODE_JSHEET
+            || u32_at(page.payload, 24) != Some(expected.len() as u32)
+        {
+            return false;
+        }
+        let mut ids = BTreeSet::new();
+        expected.iter().enumerate().all(|(i, (kind, raw))| {
+            let Some(id) = u32_at(page.payload, 28 + i * 14) else {
+                return false;
+            };
+            let Some(child) = by_id.get(&id) else {
+                return false;
+            };
+            ids.insert(id)
+                && child.type_code == *kind
+                && u32_at(child.payload, 4) == Some(sheet)
+                && child.payload.get(12..14) == raw.get(12..14)
+                && child.payload.get(18..) == raw.get(18..)
+        })
+    }
+
+    /// The caller must supply a checked native body, including for incremental writes.
     pub(super) fn add_symbol_definition(
         &mut self,
-        sym_pkg: Option<&PidPackage>,
+        source: SymbolSource,
     ) -> Result<AddedServerSymbol, String> {
-        let mut raw_body = Vec::new();
-        let mut src_style_table: Option<DocumentStyleTable> = None;
-        if let Some(sym) = sym_pkg {
-            if let Some((_, records)) = select_symbol_sheet_and_body(sym) {
-                raw_body = records;
-            }
-            if let Some(sc) = sym.get_stream("/StyleCluster") {
-                src_style_table = Some(DocumentStyleTable::from_stylecluster_bytes(&sc.data));
-            }
-        }
-        if raw_body.is_empty() {
-            raw_body.extend_from_slice(&encode_igline2d_record(
-                10,
-                8,
-                1,
-                (-0.002, -0.002),
-                (0.002, 0.002),
-            )?);
-            raw_body.extend_from_slice(&encode_igline2d_record(
-                11,
-                8,
-                1,
-                (-0.002, 0.002),
-                (0.002, -0.002),
-            )?);
-        }
-
+        let (raw_body, src_style_table) = (source.records, source.styles);
         let holder_oid = self.alloc_oid();
         let sym_info_oid = self.alloc_oid();
         let section_oid = self.alloc_oid();
@@ -1543,4 +1618,101 @@ fn serialize_tseg(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod symbol_body_tests {
+    use super::super::records::encode_igline2d_record;
+    use super::*;
+    use pid_parse::PidDocument;
+
+    fn chain(rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = CHAIN_MAGIC.to_le_bytes().to_vec();
+        let count = rows.iter().filter(|row| row[1] & 0x80 == 0).count();
+        data.extend_from_slice(&(count as u32).to_le_bytes());
+        data.extend(rows.concat());
+        data
+    }
+
+    fn line(id: u32, parent: u32, layer: u32) -> Vec<u8> {
+        let mut row =
+            encode_igline2d_record(id, layer, 1, (0., 0.), (0.001 * f64::from(id), 0.001)).unwrap();
+        row[10..14].copy_from_slice(&parent.to_le_bytes());
+        row
+    }
+
+    fn package(root: &[Vec<u8>], sheet: &[Vec<u8>]) -> PidPackage {
+        let mut pkg = PidPackage::new(None, BTreeMap::new(), PidDocument::default());
+        pkg.replace_stream("/PSMcluster0", chain(root));
+        pkg.replace_stream("/Sheet11", chain(sheet));
+        pkg
+    }
+
+    fn ids(pkg: &PidPackage) -> Vec<u32> {
+        let (sheet, bytes) = select_symbol_sheet_and_body(pkg).unwrap();
+        assert_eq!(sheet, 11);
+        split_live_records(&bytes)
+            .iter()
+            .map(|(_, b)| u32_at(b, 0).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reject_an_empty_body_and_the_legacy_cross_in_either_direction() {
+        assert!(SymbolSource::read(&package(&[], &[])).is_err());
+        let diagonal = |id, y: f64| {
+            let mut row = encode_igline2d_record(id, 8, 1, (0.002, y), (-0.002, -y)).unwrap();
+            row[10..14].copy_from_slice(&11u32.to_le_bytes());
+            row
+        };
+        let a = diagonal(15, 0.002);
+        let b = diagonal(16, -0.002);
+        assert!(SymbolSource::read(&package(&[], &[a.clone(), b.clone()])).is_err());
+        assert!(SymbolSource::read(&package(&[b], &[a])).is_err());
+        assert!(SymbolSource::read(&package(&[line(15, 11, 8)], &[])).is_ok());
+    }
+
+    #[test]
+    fn empty_sheet_keeps_its_cluster_strokes_only() {
+        let mut retired = line(44, 11, 8);
+        retired[1] |= 0x80;
+        let mut sym = package(
+            &[line(42, 11, 8), line(43, 19, 8), retired, line(45, 11, 8)],
+            &[],
+        );
+        sym.replace_stream("/Sheet19", chain(&[]));
+        assert_eq!(ids(&sym), [42, 45]);
+    }
+
+    #[test]
+    fn split_sheet_keeps_both_streams_and_skips_hidden_layers() {
+        let mut hidden = encode_default_layer(9, 1);
+        // The existing layer record has a seven-unit name slot.
+        hidden[30..44].copy_from_slice(b"J\0a\0c\0k\0e\0t\0 \0");
+        let sym = package(
+            &[line(40, 11, 8), line(41, 11, 9), hidden],
+            &[line(12, 11, 8)],
+        );
+        assert_eq!(ids(&sym), [12, 40]);
+    }
+
+    #[test]
+    fn no_duplicate_when_only_the_other_sheet_has_a_cluster_stroke() {
+        let mut sym = package(&[line(15, 19, 8)], &[line(20, 11, 8), line(21, 11, 8)]);
+        sym.replace_stream("/Sheet19", chain(&[]));
+        assert_eq!(ids(&sym), [20, 21]);
+    }
+
+    #[test]
+    fn elliptical_end_has_a_finite_display_range() {
+        let mut body = vec![0u8; 18];
+        for d in [std::f64::consts::PI, 0., 0.1, 0.2, 0., -0.02, 0.5] {
+            body.extend_from_slice(&d.to_le_bytes());
+        }
+        body.push(0);
+        let row = wrap_psm_record(PSM_TYPE_CODE_IGELLIPTICALARC2D, &body);
+        let (extent, _) = record_extent_and_pen(PSM_TYPE_CODE_IGELLIPTICALARC2D, &row);
+        let (left, bottom, right, top) = extent.unwrap();
+        assert!(left <= 0.1 && bottom <= 0.181 && right >= 0.109 && top >= 0.219);
+    }
 }

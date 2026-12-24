@@ -3426,6 +3426,7 @@ mod tests {
     #[test]
     fn m5_l2_7_l6_2_edits_tag_adds_and_deletes_symbol_then_saves_back_to_pid_and_passes_ab_roundtrip(
     ) {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let (mut doc, pump_h, valve_h, opc_h) = build_author_test_sheet();
         promote_sheet_to_author(&mut doc, &ConvertOptions::default()).expect("promote");
 
@@ -3620,6 +3621,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn promotes_and_saves_native_autocad_circles_strokes_and_polylines_to_valid_dual_bundle() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use document::entities::{Circle, LwPolyline, LwVertex};
 
         let mut doc = Document::new();
@@ -3781,6 +3783,7 @@ mod tests {
     #[test]
     fn l2_6_real_pid_stroke_group_merges_by_oid_resolves_exact_variant_and_preserves_polyline_pipes(
     ) {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use document::entities::{Circle, LwPolyline, LwVertex};
 
         let mut doc = Document::new();
@@ -3991,6 +3994,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn l2_6_xml_free_bare_pid_merges_placement_runs_pairs_nearby_tags_and_rebuilds_dual() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use document::entities::{LwPolyline, LwVertex};
 
         let mut doc = Document::new();

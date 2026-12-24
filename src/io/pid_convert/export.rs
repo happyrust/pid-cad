@@ -3101,6 +3101,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn delivery_keeps_old_outputs_and_counts_only_the_selected_files() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use super::super::delivery::{export_selected_document, Stage};
         use sha2::{Digest, Sha256};
         use std::fs;
@@ -3240,6 +3241,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn issue283_rejects_incomplete_or_inconsistent_batch_receipts() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use super::super::delivery::Stage;
         use std::fs;
         let root = Stage::new(&std::env::temp_dir()).unwrap();
@@ -3311,6 +3313,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn issue283_rechecks_physical_files_even_with_updated_digests() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use super::super::delivery::Stage;
         use std::fs;
         let root = Stage::new(&std::env::temp_dir()).unwrap();
@@ -3394,6 +3397,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn issue283_strict_batch_accepts_pid_without_pdf() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let root = super::super::delivery::Stage::new(&std::env::temp_dir()).unwrap();
         let input = root.0.join("PAIR.dxf");
         crate::io::save(&build_synthetic_sheet(), &input).unwrap();
@@ -3450,6 +3454,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dual_converts_synthetic_sheet_with_100pct_uid_graphic_oid_and_ab_roundtrip() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let doc = build_synthetic_sheet();
         let seed_bytes = build_synthetic_seed_pid_bytes();
         let opts = ConvertOptions {
@@ -3508,6 +3513,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn issue283_pid_reconciliation_uses_the_xml_document_and_current_bytes() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let doc = build_synthetic_sheet();
         let opts = ConvertOptions {
             seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
@@ -3563,6 +3569,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_pid_a_dual_convert_writes_reads_back_laid_out_as_the_drawing() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let doc = build_synthetic_sheet();
         let opts = ConvertOptions {
             seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
@@ -3591,6 +3598,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn batch_converts_directory_to_quadruple_outputs_with_pid_and_pdf() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let doc = build_synthetic_sheet();
         let seed_bytes = build_synthetic_seed_pid_bytes();
         let tmp = std::env::temp_dir().join(format!("ocs_pid_dual_batch_{}", std::process::id()));
@@ -3854,6 +3862,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn converts_legacy_autocad_blocks_circles_and_two_part_line_numbers_to_valid_dual_bundle() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use document::entities::Circle;
 
         let mut doc = Document::new();
@@ -3972,6 +3981,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn converts_binary_dwg_file_directly_to_valid_dual_bundle() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let doc = build_synthetic_sheet();
         let tmp = std::env::temp_dir().join(format!("ocs_dwg140_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

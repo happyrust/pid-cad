@@ -7570,6 +7570,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn l6_2_pidsavepid_blocks_duplicate_tags_then_writes_valid_dual_pid_and_xml_after_fix() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use pid_parse::{PidDocument, PidPackage, PidWriter, RawStream, WritePlan};
         fn wrap_psm(type_code: u16, payload: &[u8]) -> Vec<u8> {
             let mut v = Vec::with_capacity(6 + payload.len());
@@ -7696,6 +7697,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn issue221_in_place_failure_preserves_all_files_and_dirty_state() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use std::fs;
         let dir = std::env::temp_dir().join(format!("ocs221-save-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -7773,6 +7775,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn pidsavepid_to_a_named_file_leaves_the_pid_the_drawing_came_from_alone() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let dir =
             std::env::temp_dir().join(format!("ocs_pidsavepid_source_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8456,6 +8459,7 @@ mod tests {
     #[test]
     fn l4_6_pidconvert_exports_current_unpromoted_sheet_xml_and_dual_verify_without_mutating_canvas(
     ) {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use crate::io::pid_publish_check::{
             check_publish_xml_bytes, default_publish_spec, CheckOptions, PublishXmlKind,
         };
@@ -8575,6 +8579,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn l4_6_pidconvert_batch_converts_mixed_dxf_and_binary_dwg_directory_with_summary_and_verify() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let root =
             std::env::temp_dir().join(format!("ocs_pidconvert_batch_141_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -8857,6 +8862,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn l6_2_in_app_pid_import_promote_panel_edit_pidinsert_and_pidconvert_roundtrip() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         use crate::io::PID_SEMANTICS_XDATA_APP;
         use crate::scene::view::dispatch::set_entity_xdata;
         use document::entities::{Line, LwPolyline, LwVertex, Text};
