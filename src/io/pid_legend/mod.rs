@@ -72,6 +72,7 @@ mod pairing;
 mod report;
 mod rules;
 mod tags;
+pub(crate) mod valve_tags;
 mod xdata;
 
 pub use blocks::{guess_units_per_mm, symbol_units_per_mm};
@@ -354,7 +355,7 @@ pub fn recognise(doc: &Document, rules: &Rules) -> Recognition {
 pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) -> Recognition {
     let upm = units_per_mm;
     let radius = rules.radius_mm * upm;
-    let lettering = lettering_of(doc);
+    let mut lettering = lettering_of(doc);
     let mut taken_text = vec![false; lettering.len()];
     let manual = recognise_manual_groups(doc, rules, upm, &lettering, &mut taken_text);
     let excluded_handles = manual.excluded_handles;
@@ -726,6 +727,34 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
         tag_rules.push(rule.tag.clone());
     }
 
+    let layer = |i: usize| {
+        doc.get_entity(lettering[i].handle)
+            .map_or("", |e| e.common().layer.as_str())
+    };
+    let split = valve_tags::split_rows(
+        lettering
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !taken_text[*i])
+            .map(|(i, l)| (i, l.value.as_str(), layer(i), l.at)),
+        upm,
+    );
+    let mut continuation = BTreeMap::new();
+    for (top, bottom) in split {
+        let suffix = lettering[bottom].value.clone();
+        lettering[top].value.push_str(&suffix);
+        continuation.insert(lettering[top].handle, lettering[bottom].handle);
+        taken_text[bottom] = true;
+    }
+    for (i, l) in lettering.iter().enumerate() {
+        if valve_tags::token(&l.value).is_some()
+            && doc
+                .get_entity(l.handle)
+                .is_some_and(|e| valve_tags::annotation_layer(&e.common().layer))
+        {
+            taken_text[i] = true;
+        }
+    }
     // ── exploded symbols: connected components of loose strokes
     let mut unknown_shapes = Vec::new();
     let mut exploded_pipe_strokes = Vec::new();
@@ -905,6 +934,13 @@ pub fn recognise_with_units(doc: &Document, rules: &Rules, units_per_mm: f64) ->
         symbols[i].tag_distance_mm = Some(d / upm);
     }
 
+    for s in &mut symbols {
+        if s.tag_handles.len() == 1 {
+            if let Some(&h) = continuation.get(&s.tag_handles[0]) {
+                s.tag_handles.push(h);
+            }
+        }
+    }
     // ── a bubble that names a valve is the valve's label
     // The bubble at an actuator carries the valve's tag and nothing of its
     // own: once a symbol has taken the tag, the bubble is that symbol's

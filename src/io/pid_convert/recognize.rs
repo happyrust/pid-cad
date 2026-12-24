@@ -254,6 +254,23 @@ struct SheetText {
     handle: u64,
 }
 
+use crate::io::pid_legend::valve_tags;
+fn valve_block_rows(texts: &[SheetText], claimed: &mut [bool], upm: f64) -> BTreeMap<usize, usize> {
+    let pairs = valve_tags::split_rows(
+        texts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !claimed[*i])
+            .map(|(i, t)| (i, t.value.as_str(), t.layer.as_str(), t.anchor)),
+        upm,
+    );
+    for &(i, j) in &pairs {
+        claimed[i] = true;
+        claimed[j] = true;
+    }
+    pairs.into_iter().collect()
+}
+
 fn sane(v: f64) -> bool {
     v.is_finite() && v.abs() < 1.0e12
 }
@@ -1038,6 +1055,16 @@ pub fn recognise_sppid_sheet(
         }
     }
 
+    // Reserve a unique two-row process tag before instrument composition.
+    let valve_rows = if symbols
+        .iter()
+        .any(|s| valve_tags::block_family(&s.source_block).is_some())
+    {
+        valve_block_rows(&texts, &mut claimed_text, upm)
+    } else {
+        BTreeMap::new()
+    };
+
     // Pass 1: Compose two-line instrument/control/inline bubble tags and pair with symbols.
     #[derive(Debug)]
     struct BubbleCand {
@@ -1328,6 +1355,16 @@ pub fn recognise_sppid_sheet(
         .iter()
         .enumerate()
         .filter_map(|(ti, t)| {
+            if valve_tags::annotation_layer(&t.layer) {
+                return None;
+            }
+            if let Some(&bottom) = valve_rows.get(&ti) {
+                return Some((
+                    ti,
+                    t.value.clone(),
+                    format!("{}{}", t.value, texts[bottom].value),
+                ));
+            }
             if claimed_text[ti] {
                 return None;
             }
@@ -1340,6 +1377,32 @@ pub fn recognise_sppid_sheet(
     for (vti, (ti, pfx, _)) in valve_texts.iter().enumerate() {
         for &si in &valve_syms {
             let sym = &symbols[si];
+            if let Some(kind) = valve_tags::block_family(&sym.source_block) {
+                // Preserve dedicated control and safety blocks with their
+                // own grammar. A generic process-valve fallback must not
+                // consume a neighbour's instrument or ordinary annotation.
+                if texts[*ti].layer == "12"
+                    && matches!(
+                        pfx.as_str(),
+                        "PT" | "TT" | "PG" | "TG" | "FT" | "LT" | "PI" | "TI" | "FI" | "LI"
+                    )
+                {
+                    continue;
+                }
+                if (kind == "gate"
+                    || valve_tags::family(pfx).is_some()
+                    || valve_texts[vti].2 == "XF00")
+                    && (valve_tags::family(pfx) != Some(kind)
+                        || valve_tags::token(&valve_texts[vti].2).is_none()
+                        || texts[*ti].layer == "12")
+                {
+                    continue;
+                }
+            } else if sym.sppid_class == "PIDPipingComponent"
+                && (valve_texts[vti].2 == "XF00" || valve_tags::family(pfx) == Some("gate"))
+            {
+                continue;
+            }
             let d_mm = point_to_bbox_dist(texts[*ti].anchor, sym.bbox)
                 .min(point_to_bbox_dist(texts[*ti].center, sym.bbox))
                 / upm;
@@ -1360,12 +1423,31 @@ pub fn recognise_sppid_sheet(
             }
         }
     }
+    let manual_edges: Vec<_> = v_edges
+        .iter()
+        .filter(|(_, t, i)| {
+            valve_tags::block_family(&symbols[*i].source_block).is_some()
+                && valve_tags::family(&valve_texts[*t].1).is_some()
+        })
+        .map(|&(_, t, i)| {
+            let anchor = texts[valve_texts[t].0].anchor;
+            let at = symbols[i].at;
+            (t, i, (anchor.0 - at.0).hypot(anchor.1 - at.1) / upm)
+        })
+        .collect();
+    let allowed = valve_tags::aligned_pairs(&manual_edges);
+    v_edges.retain(|&(_, t, i)| {
+        !manual_edges.iter().any(|&(k, b, _)| k == t && b == i) || allowed.contains(&(t, i))
+    });
     for chosen in min_cost_bipartite_match(&v_edges) {
         let (_, vti, si) = v_edges[chosen];
         let (ti, _, ref norm_tag) = valve_texts[vti];
         claimed_text[ti] = true;
         symbols[si].tag = Some(norm_tag.clone());
         symbols[si].tag_handles = vec![texts[ti].handle];
+        if let Some(&bottom) = valve_rows.get(&ti) {
+            symbols[si].tag_handles.push(texts[bottom].handle);
+        }
         super::valve_notes::apply(&mut symbols[si], &texts[ti].value);
     }
 
@@ -1526,6 +1608,19 @@ pub fn recognise_sppid_sheet(
                 ConfidenceTier::Medium => summary.medium += 1,
                 ConfidenceTier::Low => summary.low += 1,
             }
+        }
+    }
+    // Only final owners count. Recovery or legacy fusion may have changed them.
+    let owned: BTreeSet<_> = symbols
+        .iter()
+        .flat_map(|s| s.tag_handles.iter().copied())
+        .collect();
+    for (ti, _, tag) in &valve_texts {
+        if !owned.contains(&texts[*ti].handle)
+            && valve_tags::token(tag).is_some()
+            && !orphan_tags.contains(tag)
+        {
+            orphan_tags.push(tag.clone());
         }
     }
     let (mut title_block, observed) = extract_title_block(&all_texts, sheet_bounds, upm);
@@ -2267,6 +2362,8 @@ mod tests {
         assert_eq!(rec.symbols[2].sppid_class, "PIDInlineInstrument");
         assert_eq!(rec.symbols[2].tag.as_deref(), Some("MOV-0201101C"));
     }
+
+    include!("valve_285_tests.rs");
 
     #[test]
     fn normalizes_spaced_7digit_valve_tags_and_resolves_bipartite_nearest() {

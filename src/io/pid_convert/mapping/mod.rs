@@ -1,7 +1,22 @@
 //! Decisions about drawing symbols. An exported class is not a catalogue identity.
 mod apply;
 mod source;
+mod valve_review;
 pub use apply::*;
+pub use valve_review::*;
+
+/// Keep both original inscriptions for the duplicate audit. A tee of two
+/// loose strokes must not become a confirmed catalogue binding.
+fn unsupported_ball(doc: &document::Document, family: &str, members: &[u64]) -> bool {
+    family == "ball-valve"
+        && members.len() == 2
+        && members.iter().all(|h| {
+            matches!(
+                doc.get_entity(document::Handle::new(*h)),
+                Some(document::EntityType::Line(_))
+            )
+        })
+}
 mod storage;
 use crate::pid::symbols::SymbolLibrary;
 use serde::{Deserialize, Serialize};
@@ -278,6 +293,9 @@ pub fn recommend(s: &Source, lib: &SymbolLibrary, ts: &[Target], query: &str) ->
         if s.mirrored {
             why.push("镜像实例，单独核对流向".into());
         }
+        if let Some(reason) = &s.valve_hold {
+            bad = Some(reason.clone());
+        }
         choices.push(Candidate {
             target: t.clone(),
             score,
@@ -328,8 +346,10 @@ pub struct Preview {
     pub before: u64,
     pub scope: Scope,
     pub affected: Vec<usize>,
+    /// Positions alone are not stable across reloads or a change of sheet.
+    source_ids: Vec<String>,
     pub protected: usize,
-    pub decision: Option<Decision>,
+    pub decision: Option<Box<Decision>>,
 }
 impl Book {
     pub fn get(&self, s: &Source) -> Option<&Decision> {
@@ -349,6 +369,12 @@ impl Book {
         {
             return Err("请填写意向名称或处理原因".into());
         }
+        let binding = matches!(choice, Some(Choice::Bound(_)));
+        if binding {
+            if let Some(reason) = &selected.valve_hold {
+                return Err(reason.clone());
+            }
+        }
         let group = selected.group();
         let mut affected = Vec::new();
         let mut protected = 0;
@@ -360,9 +386,10 @@ impl Book {
                 continue;
             }
             if scope != Scope::One
-                && self
-                    .get(s)
-                    .is_some_and(|d| d.exception || matches!(d.choice, Choice::Ignore(_)))
+                && ((binding && s.valve_hold.is_some())
+                    || self
+                        .get(s)
+                        .is_some_and(|d| d.exception || matches!(d.choice, Choice::Ignore(_))))
             {
                 protected += 1;
                 continue;
@@ -370,18 +397,21 @@ impl Book {
             affected.push(i);
         }
         if affected.is_empty() {
-            return Err("本组均有人工例外，请改用仅此实例".into());
+            return Err("本组均有人工例外或待核项，请逐件复核".into());
         }
         Ok(Preview {
             before: self.revision,
             scope,
+            source_ids: affected.iter().map(|&i| all[i].id()).collect(),
             affected,
             protected,
-            decision: choice.map(|choice| Decision {
-                group,
-                choice,
-                exception: scope == Scope::One,
-                reason,
+            decision: choice.map(|choice| {
+                Box::new(Decision {
+                    group,
+                    choice,
+                    exception: scope == Scope::One,
+                    reason,
+                })
             }),
         })
     }
@@ -389,10 +419,21 @@ impl Book {
         if self.revision != preview.before {
             return Err("映射已变更，请重新预览".into());
         }
+        if preview.source_ids.len() != preview.affected.len() {
+            return Err("预览范围已变化，请重新核对".into());
+        }
         let mut changed = self.items.clone();
-        for &i in &preview.affected {
+        for (&i, id) in preview.affected.iter().zip(&preview.source_ids) {
             let s = all.get(i).ok_or("实例已变化")?;
-            if let Some(decision) = &preview.decision {
+            if s.id() != *id {
+                return Err("图纸版本或实例已变化，请重新预览".into());
+            }
+            if let Some(decision) = preview.decision.as_deref() {
+                if matches!(decision.choice, Choice::Bound(_)) {
+                    if let Some(reason) = &s.valve_hold {
+                        return Err(reason.clone());
+                    }
+                }
                 if decision.group != s.group() {
                     return Err("分组已变化，请重新预览".into());
                 }
@@ -425,6 +466,7 @@ pub fn status(
     ts: &[Target],
 ) -> &'static str {
     match d.map(|d| &d.choice) {
+        Some(Choice::Bound(_)) | None if s.valve_hold.is_some() => "待复核",
         Some(Choice::Bound(t)) => {
             if ts.contains(t) && d.is_some_and(|d| d.group == s.group()) {
                 "已确认"

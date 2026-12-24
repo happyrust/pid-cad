@@ -3,62 +3,7 @@
 use super::recognize::ConvertedSymbol;
 use std::collections::BTreeMap;
 
-#[derive(Debug, PartialEq)]
-pub(super) struct Label<'a> {
-    pub token: &'a str,
-    pub reuse: bool,
-    pub size: Option<String>,
-}
-
-pub(super) fn parse(raw: &str) -> Option<Label<'_>> {
-    let text = raw.trim();
-    let (head, reuse) = match text
-        .strip_suffix("（利旧）")
-        .or_else(|| text.strip_suffix("(利旧)"))
-    {
-        Some(v) => (v.trim_end(), true),
-        None => (text, false),
-    };
-    if text.contains(['\n', '\r']) {
-        return None;
-    }
-    let (token, size) = if let Some((word, trailing)) = head.split_once([' ', '\t']) {
-        let value = trailing.trim().replace('″', "\"");
-        let digits = value.strip_suffix('"')?;
-        if digits.is_empty()
-            || digits.matches('/').count() > 1
-            || !digits.split('/').all(|s| {
-                s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|n| n > 0)
-            })
-        {
-            return None;
-        }
-        (
-            word,
-            Some(crate::io::pid_publish::format_nominal_diameter_attr(
-                &value,
-            )?),
-        )
-    } else {
-        (head, None)
-    };
-    let prefix = token.bytes().take_while(u8::is_ascii_alphabetic).count();
-    if !matches!(
-        token[..prefix].to_ascii_uppercase().as_str(),
-        "BV" | "GLV" | "FBV" | "ATV"
-    ) {
-        return None;
-    }
-    let tail = &token[prefix..];
-    let count = tail.bytes().take_while(u8::is_ascii_digit).count();
-    let suffix = &tail[count..];
-    if !(3..=8).contains(&count)
-        || !(suffix.is_empty() || (suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_uppercase()))
-    {
-        return None;
-    }
-    Some(Label { token, reuse, size })
-}
+pub(super) use crate::io::pid_legend::valve_tags::parse;
 
 pub(super) fn apply(symbol: &mut ConvertedSymbol, text: &str) {
     if symbol.sppid_class != "PIDPipingComponent" || symbol.tag_handles.len() != 1 {

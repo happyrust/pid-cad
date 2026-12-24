@@ -113,7 +113,8 @@ pub(super) fn recover(
     for e in doc.model_space_entities() {
         let common = e.common();
         let h = common.handle.value();
-        if common.invisible
+        if crate::io::pid_legend::valve_tags::annotation_layer(&common.layer)
+            || common.invisible
             || common.layer.eq_ignore_ascii_case("defpoints")
             || doc
                 .layers

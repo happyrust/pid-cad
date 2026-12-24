@@ -106,6 +106,17 @@ pub fn validate(
         return Err("原图分组已变化，请重新核对".into());
     }
     if let Choice::Bound(t) = &d.choice {
+        if let Some(reason) = &s.valve_hold {
+            return Err(reason.clone());
+        }
+        if s.known
+            && (s.family == "gate"
+                || crate::io::pid_legend::valve_tags::block_family(&s.name) == Some("gate"))
+            && !s.name.starts_with("group ")
+            && (s.tag.trim().is_empty() || s.labels.is_empty())
+        {
+            return Err("闸阀缺少有原文来源的唯一位号，请逐件核对".into());
+        }
         if let Some(entry) = lib.reference(&t.block) {
             if !entry.mapping
                 || entry.revision != t.revision
@@ -168,6 +179,9 @@ pub fn materialize(
     let ts = targets(lib);
     for (s, d) in &affected {
         validate(s, d, lib, &ts)?;
+        if matches!(d.choice, Choice::Bound(_)) && unsupported_ball(doc, &s.family, &s.members) {
+            return Err("两条直线缺少球阀本体证据，请核对重叠位号和相邻符号".into());
+        }
         if s.members
             .iter()
             .any(|h| doc.get_entity(Handle::new(*h)).is_none())

@@ -16,6 +16,10 @@ pub struct Source {
     pub handle: u64,
     pub members: Vec<u64>,
     pub labels: Vec<u64>,
+    /// A type choice alone cannot resolve this instance's text or geometry.
+    /// Old saved inventories deserialize with no invented decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valve_hold: Option<String>,
     pub name: String,
     pub layer: String,
     pub family: String,
@@ -298,6 +302,17 @@ pub fn inventory(
                     },
                 );
             }
+        }
+    }
+    // Review by exact source members. Group signatures deliberately do
+    // not carry this decision across a drawing revision or another valve.
+    for row in super::valve_review(doc, rec) {
+        let Some(&h) = row.body.first() else { continue };
+        let Some(source) = by_handle.get_mut(&h) else {
+            continue;
+        };
+        if !matches!(row.state, super::ValveState::Paired) && !source.name.starts_with("group ") {
+            source.valve_hold = Some(row.reason.to_owned());
         }
     }
     let mut out: Vec<_> = by_handle.into_values().collect();

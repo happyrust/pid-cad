@@ -302,6 +302,10 @@ impl Default for ManualGroupRule {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ShapeRules {
+    /// Optional project rule for an unlisted bow tie with a central bar.
+    /// Keep custom dictionaries without this convention opt-in.
+    #[serde(default)]
+    pub gate_body: Option<BlockRule>,
     /// Cluster only sheets that draw on one of these layers (the exploded
     /// family's layers); empty = every sheet.
     pub layers_any: Vec<String>,
@@ -397,6 +401,7 @@ impl Default for ShapeRules {
             assembly_mm: 0.0,
             split_min_strokes: 0,
             recover_min_runs: 0,
+            gate_body: None,
             dictionary: BTreeMap::new(),
         }
     }

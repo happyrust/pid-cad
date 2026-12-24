@@ -3,14 +3,18 @@
 //! pipe, signed by shape, and named by the tag beside them or by the
 //! dictionary -- then a second pass over the strokes the pipe rule took.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use document::types::Vector3;
 use document::{Document, EntityType, Handle};
 
 use super::blocks::{grow, sane};
 use super::pairing::match_pairs;
+#[path = "valve_body.rs"]
+mod valve_body;
+use super::valve_tags;
 use super::*;
+use valve_body::Body;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrimKind {
@@ -231,6 +235,8 @@ pub(super) struct BubbleTag {
 
 /// What can name a component: a piece of lettering, or a bubble's tag.
 struct Namer<'a> {
+    /// Estimated text centre. Used only to inspect an otherwise out-of-range gate.
+    text_mid: Option<Point>,
     /// Where it stands, paper mm.
     at: Point,
     value: &'a str,
@@ -1054,6 +1060,7 @@ pub fn hash_color(hash: u64) -> [u8; 3] {
 }
 
 struct Component {
+    body: Body,
     /// Box in paper mm.
     bbox: (f64, f64, f64, f64),
     centre: (f64, f64),
@@ -1069,6 +1076,11 @@ impl Component {
     /// A component of `idxs` with its box, centre and shape id, unless its
     /// box is too small for a symbol or too big for one.
     fn of(prims: &[Prim], idxs: Vec<usize>, rules: &ShapeRules) -> Option<Component> {
+        let idxs = if rules.gate_body.is_some() && idxs.len() > 4 {
+            valve_body::gate_core(prims, &idxs).unwrap_or(idxs)
+        } else {
+            idxs
+        };
         let bbox = group_bbox(prims, &idxs)?;
         let longest = (bbox.2 - bbox.0).max(bbox.3 - bbox.1);
         if longest < rules.min_box_mm || longest > rules.max_box_mm {
@@ -1078,6 +1090,7 @@ impl Component {
         let sig = signature(prims, &idxs, centre, rules.quantum_mm);
         let hash = fnv1a(sig.as_bytes());
         Some(Component {
+            body: valve_body::inspect(prims, &idxs),
             bbox,
             centre,
             id: format!("{:08x}", (hash >> 32) as u32 ^ hash as u32),
@@ -1090,10 +1103,17 @@ impl Component {
     /// What the dictionary says this shape is: under its id, else under its
     /// family -- a rule for one size of a symbol outranks the rule for all.
     fn named<'a>(&self, rules: &'a ShapeRules) -> Option<&'a BlockRule> {
-        rules
+        let named = rules
             .dictionary
             .get(&self.id)
-            .or_else(|| rules.dictionary.get(&self.family))
+            .or_else(|| rules.dictionary.get(&self.family));
+        named.or_else(|| {
+            if self.body == Body::Gate {
+                rules.gate_body.as_ref().filter(|rule| rule.class == "gate")
+            } else {
+                None
+            }
+        })
     }
 
     fn strokes(&self) -> usize {
@@ -1190,6 +1210,7 @@ pub(super) fn exploded_symbols(
     let namers: Vec<Namer<'_>> = lettering
         .iter()
         .map(|l| Namer {
+            text_mid: l.reads.map(|_| (l.mid.0 / upm, l.mid.1 / upm)),
             at: (l.at.0 / upm, l.at.1 / upm),
             value: l.value.as_str(),
             handle: Some(l.handle),
@@ -1198,6 +1219,7 @@ pub(super) fn exploded_symbols(
             leads: Vec::new(),
         })
         .chain(bubbles.iter().map(|b| Namer {
+            text_mid: None,
             at: (b.at.0 / upm, b.at.1 / upm),
             value: b.value.as_str(),
             handle: None,
@@ -1231,7 +1253,11 @@ pub(super) fn exploded_symbols(
         }
     }
     for idxs in groups {
-        if idxs.is_empty() || (idxs.len() < 2 && prims[idxs[0]].kind != PrimKind::Circle) {
+        if idxs.is_empty()
+            || (idxs.len() < 2
+                && prims[idxs[0]].kind != PrimKind::Circle
+                && valve_body::inspect(prims, &idxs) != Body::Gate)
+        {
             continue;
         }
         if let Some(comp) = Component::of(prims, idxs, shape_rules) {
@@ -1268,6 +1294,8 @@ pub(super) fn exploded_symbols(
             }
         }
     }
+    add_extent_claims(&mut claims, &comps, &namers, rules, shape_rules, &taken);
+    filter_valve_claims(&mut claims, &comps, &namers, rules, shape_rules);
     claims.sort_by(|a, b| a.0.total_cmp(&b.0));
     // First the bubbles that say which valve they name. A bubble's tag goes
     // to the component the bubble is drawn to -- the leader from its rim --
@@ -1336,7 +1364,10 @@ pub(super) fn exploded_symbols(
             let (_, _, ci, ri) = claims[e];
             let rule = &rules.tag_classes[ri];
             lettered(e)
-                && found.contains(rule.class.as_str())
+                && (found.contains(rule.class.as_str())
+                    || (comps[ci].body == Body::Gate && rule.class == "gate")
+                    || (comps[ci].body == Body::Cross && rule.class == "globe-valve")
+                    || (comps[ci].body == Body::Ball && rule.class == "ball-valve"))
                 && !comps[ci]
                     .named(shape_rules)
                     .is_some_and(|named| !named.any_tag && named.class != rule.class)
@@ -1403,7 +1434,12 @@ pub(super) fn exploded_symbols(
         let mut joins: Vec<(f64, usize, usize)> = Vec::new();
         for &(_, k, ci, _) in &claims {
             // A valve its bubble named carries that one tag.
-            if taken[k] || namers[k].bubble || comp_first[ci] || !claimed.contains_key(&ci) {
+            if taken[k]
+                || namers[k].bubble
+                || comp_first[ci]
+                || !claimed.contains_key(&ci)
+                || valve_tags::token(namers[k].value).is_some()
+            {
                 continue;
             }
             let c = &comps[ci];
@@ -1516,13 +1552,17 @@ pub(super) fn exploded_symbols(
                     inner_text: Vec::new(),
                     tag: None,
                     tag_distance_mm: None,
-                    wants_tag: rule.tag.wants_tag(),
+                    wants_tag: rule.class == "gate" || rule.tag.wants_tag(),
                     report_untagged: rule.tag.reports_untagged(),
                     lines: Vec::new(),
                     handles: c.handles(prims),
                     tag_handles: Vec::new(),
                 },
-                rule.tag.clone(),
+                if matches!(rule.class.as_str(), "gate" | "globe-valve" | "ball-valve") {
+                    TagRule::default()
+                } else {
+                    rule.tag.clone()
+                },
             ));
         } else if repeated {
             let (w, h) = c.size();
@@ -1665,13 +1705,17 @@ pub(super) fn exploded_symbols(
                         inner_text: Vec::new(),
                         tag: None,
                         tag_distance_mm: None,
-                        wants_tag: rule.tag.wants_tag(),
+                        wants_tag: rule.class == "gate" || rule.tag.wants_tag(),
                         report_untagged: rule.tag.reports_untagged(),
                         lines: Vec::new(),
                         handles,
                         tag_handles: Vec::new(),
                     },
-                    rule.tag.clone(),
+                    if matches!(rule.class.as_str(), "gate" | "globe-valve" | "ball-valve") {
+                        TagRule::default()
+                    } else {
+                        rule.tag.clone()
+                    },
                 ));
             }
             if symbols.len() > symbol_index {
@@ -2201,6 +2245,8 @@ fn recovered_symbols(
             }
         }
     }
+    add_extent_claims(&mut claims, &comps, namers, rules, shape_rules, taken);
+    filter_valve_claims(&mut claims, &comps, namers, rules, shape_rules);
     claims.sort_by(|a, b| a.0.total_cmp(&b.0));
     let eligible: Vec<usize> = (0..claims.len())
         .filter(|&e| {
@@ -2252,6 +2298,161 @@ fn recovered_symbols(
             }
         })
         .collect()
+}
+
+/// Recover a label starting outside the normal radius only when its
+/// printed extent approaches one unclaimed, marked gate. Do not enlarge
+/// the search for nearby unmarked valves, tables or a second label.
+fn add_extent_claims(
+    claims: &mut Vec<(f64, usize, usize, usize)>,
+    comps: &[Component],
+    namers: &[Namer<'_>],
+    rules: &Rules,
+    shapes: &ShapeRules,
+    taken: &[bool],
+) {
+    if shapes.gate_body.is_none() {
+        return;
+    }
+    let mut extra = Vec::new();
+    for (ri, rule) in rules.tag_classes.iter().enumerate() {
+        if rule.class != "gate" || rule.written != TagWritten::Lettering {
+            continue;
+        }
+        let reach = rule.radius_mm.unwrap_or(rules.radius_mm);
+        if reach <= 0. {
+            continue;
+        }
+        for (k, namer) in namers.iter().enumerate() {
+            let Some(mid) = namer.text_mid else { continue };
+            if taken[k]
+                || !rules.accepts_tag(namer.value)
+                || !shape_matches(&rule.shape, namer.value)
+                || !valve_tags::token(namer.value).is_some_and(|(kind, _)| kind == "gate")
+                || claims
+                    .iter()
+                    .any(|&(_, t, c, _)| t == k && comps[c].body == Body::Gate)
+            {
+                continue;
+            }
+            for (ci, c) in comps.iter().enumerate() {
+                if c.body != Body::Gate
+                    || c.size().0.min(c.size().1) < rule.min_side_mm
+                    || claims.iter().any(|&(_, _, b, _)| b == ci)
+                {
+                    continue;
+                }
+                let distance = namer.distance_to(c);
+                let to_mid = (mid.0 - c.centre.0).hypot(mid.1 - c.centre.1);
+                if distance > reach && to_mid <= reach && distance - to_mid > 0.5 {
+                    extra.push((distance, k, ci, ri));
+                }
+            }
+        }
+    }
+    let ids: Vec<_> = extra.iter().map(|&(_, k, c, _)| (k, c)).collect();
+    let unique = valve_tags::forced(&ids);
+    claims.extend(
+        extra
+            .into_iter()
+            .filter(|&(_, k, c, _)| unique.contains(&(k, c))),
+    );
+}
+
+/// Remove invalid edges *before* the optimal and fallback pairing passes.
+/// Exact ties without a leader remain unclaimed, including their fallback edges.
+fn filter_valve_claims(
+    claims: &mut Vec<(f64, usize, usize, usize)>,
+    comps: &[Component],
+    namers: &[Namer<'_>],
+    rules: &Rules,
+    shapes: &ShapeRules,
+) {
+    let manual = |r: usize| {
+        matches!(
+            rules.tag_classes[r].class.as_str(),
+            "gate" | "ball-valve" | "globe-valve"
+        )
+    };
+    claims.retain(|&(_, k, c, r)| {
+        if !manual(r) {
+            return true;
+        }
+        let kind = rules.tag_classes[r].class.as_str();
+        let named = comps[c]
+            .named(shapes)
+            .map(|n| (n.class.as_str(), n.any_tag));
+        let value = namers[k].value;
+        let prefix = value.bytes().take_while(u8::is_ascii_uppercase).count();
+        // A local explicit tag pattern may name another project family.
+        // Do not interpret a wildcard or an unknown suffix as approval.
+        let custom = prefix > 0
+            && valve_tags::family(&value[..prefix]).is_none()
+            && rules.tag_classes[r].shape.starts_with(&value[..prefix])
+            && !rules.tag_classes[r].shape.contains('*')
+            && valve_tags::serial(&value[prefix..]);
+        (custom || valve_tags::token(value).is_some_and(|(family, _)| family == kind))
+            && valve_body::eligible(comps[c].body, named, kind)
+    });
+    // Where a sheet uses a plain bow tie for several purposes, a marked
+    // gate is stronger evidence than a nearer flexible dictionary entry.
+    // Otherwise the greedy class-presence pass can suppress the whole
+    // neighbouring globe class before the one-to-one solver even runs.
+    let marked: BTreeSet<_> = claims
+        .iter()
+        .filter_map(|&(_, k, c, r)| {
+            (rules.tag_classes[r].class == "gate" && comps[c].body == Body::Gate).then_some(k)
+        })
+        .collect();
+    claims.retain(|&(_, k, c, r)| {
+        rules.tag_classes[r].class != "gate" || !marked.contains(&k) || comps[c].body == Body::Gate
+    });
+    let mut by_tag = BTreeMap::<usize, Vec<(f64, usize)>>::new();
+    let mut by_body = BTreeMap::<usize, Vec<(f64, usize)>>::new();
+    for &(d, k, c, r) in claims.iter() {
+        if manual(r) && comps[c].body != Body::Other {
+            by_tag.entry(k).or_default().push((d, c));
+            by_body.entry(c).or_default().push((d, k));
+        }
+    }
+    for v in by_tag.values_mut().chain(by_body.values_mut()) {
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let ambiguous =
+        |ds: &[(f64, usize)], other: &BTreeMap<usize, Vec<(f64, usize)>>, gate: bool| {
+            if ds.len() < 2 {
+                return false;
+            }
+            let gap = ds[1].0 - ds[0].0;
+            // Do not decide a fork between two otherwise unclaimed marked
+            // gates solely by proximity. In an offset row each label has a
+            // second partner, so preserve the existing global row solver.
+            gap < 1e-5
+                || ((gate || gap < 0.4) && other[&ds[0].1].len() == 1 && other[&ds[1].1].len() == 1)
+        };
+    let disputed: BTreeSet<_> = by_tag
+        .iter()
+        .filter_map(|(&k, d)| ambiguous(d, &by_body, marked.contains(&k)).then_some(k))
+        .collect();
+    let contested: BTreeSet<_> = by_body
+        .iter()
+        .filter_map(|(&c, d)| {
+            // Identical overprinted labels agree on the inscription of a
+            // complete round body, but not its text owner. Keep the body
+            // and both handles in the review and duplicate inventories.
+            let first = &namers[d[0].1];
+            let overprint = comps[c].body == Body::Ball
+                && d.len() > 1
+                && d.iter().all(|&(_, k)| {
+                    namers[k].value == first.value
+                        && namers[k].at == first.at
+                        && namers[k].text_mid == first.text_mid
+                });
+            (!overprint && ambiguous(d, &by_tag, comps[c].body == Body::Gate)).then_some(c)
+        })
+        .collect();
+    claims
+        .retain(|&(_, k, c, r)| !manual(r) || (!disputed.contains(&k) && !contested.contains(&c)));
 }
 
 #[cfg(test)]
