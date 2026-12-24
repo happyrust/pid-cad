@@ -2732,3 +2732,12 @@
 - **唯一失败项与本批无关**：`app::pid_shell::pid_backup_screen::pid_backup_screen_ui4_clear_cache_and_classic_panel_actions_respect_export_busy` 在 `pid_backup_screen.rs:391` 报 `no entry found for key`（界面绘制结果里找不到 `classic_panel` 按钮的位置）；在未含本批的导出线 `e9aeffcad` 上同样失败，属既有问题，待单独排查。
 - **仍未补跑**：全量库测试、9 个真实图纸测试、`fmtcheck` 与第 4 批合入后的量化审计（§67.3 导出线未完成项 1 仍有效）；第 4 批交接文件未写。
 - **推送**：经用户确认，只把 `fix/pid-export-geometry` 作为分支推到 `origin`，不合入 `main`；SPPID 真机验证仍待 `RES-06`。
+
+## 2026-12-24 · 软件安装与原厂互操作任务指引
+
+- **范围**　[分工总览](https://github.com/happyrust/pid-cad/issues/195)、[#106](https://github.com/happyrust/pid-cad/issues/106) 及[本地评估](08-ida-compatibility-assessment.md)。本地文档基线 `077c14d62`，工程读数沿用各自记录的候选。
+- **核对**　已回读 [#195 使用指引](https://github.com/happyrust/pid-cad/issues/195#issuecomment-8022802197)和 50 张开放任务的专用提示，包含元件库总单 [#267](https://github.com/happyrust/pid-cad/issues/267) 及其 13 张子单。逐单移除本轮新增段落及分隔空行后，50 份原正文与写入前一致，标题、状态、标签和验收勾选保留。另 5 张集成、构建、清单、批处理或实窗任务只在总览说明转交办法，原正文未变。
+- **范围限制**　#195 负责阶段调度。#269 等专项的实际分析、原厂往返和发布验收按原单跟踪。未操作虚拟机，本次仓库变更仅含文档与任务指引，未运行代码门禁。
+- **补查**　回读期间另有 [#284](https://github.com/happyrust/pid-cad/issues/284) 纳入本轮。新增段落逐一回读，原正文、勾选、标题、状态与标签保留。累计 51 张任务可从正文直达使用指引。
+- **宿主机安装已结项**　Ghidra 12.2 配 Java 25，PyGhidra 3.2.0 与 JPype 1.7.1 通过依赖检查。自建 C 样例经无界面导入、项目重开及反编译通过。ILSpy 和 ILSpyCmd 11.3.0.10298 已安装，命令行还原自建 C# 样例通过。两份输入均未变化。图形入口只核文件，未做界面交互测试。
+- **可选组件**　IDA Pro 未安装。ida-bridge 0.7.1 的本机启停已验证，未连接 IDA。安装与样例不随仓库发布。

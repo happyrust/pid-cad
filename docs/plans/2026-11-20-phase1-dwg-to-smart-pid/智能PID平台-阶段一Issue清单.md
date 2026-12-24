@@ -2,6 +2,7 @@
 
 > 日期：2026-11-20（**2026-11-23 对账更新**：`#107`–`#176` 及关联单 `#115`–`#117` 均已合入 `main` 并推送至 `pid-cad/main` 关单；仅跟踪总单 `#106` 保持打开等待 `RES-06` 与 `RES-15`；**2026-12-01 同步**：阶段一后续专项 `.pid` 图面保真导出与散线存量图识别深化在本地分支 `fix/pid-export-geometry @ e9aeffcad` 推进，最新进度与未完成项已同步至 `#106` 跟踪评论与 `readings.md` §67）
 > 所属目录：`docs/plans/2026-11-20-phase1-dwg-to-smart-pid/`（跟踪总单：[happyrust/pid-cad#106](https://github.com/happyrust/pid-cad/issues/106)）
+> 2026-12-24 · 新建或拆分原厂兼容任务时，按 [原厂互操作工具指引](https://github.com/happyrust/pid-cad/issues/195#issuecomment-8022802197) 写明疑点、使用条件及独立验证办法。原生 PID 查 #187，发布 XML 查 #191，元件和绘图查 #267。[软件安装与验证记录](08-ida-compatibility-assessment.md)
 > 用途：把《智能PID平台-阶段一实施方案》按计划顺序拆成一张张问题单，并与线上 GitHub Issue 一一绑定。进行中与已完成的单子均在对应小节下维护**「状态与解决记录」**，实现全链路可回溯。
 > 依据：本仓库基线 `main @ 6377fe233` 演进至 `2026-11-23` 最新 `main` 的代码、计划与读数；SPPID 样本（94 对 `.pid` + XML、11 对厂商参考样本、备份包、`.sym`）；解析库由初始 `pid-parse @ a85fa10` 同步升级至 `7cb03e48a`（见 `Cargo.toml`）。
 > 编号规则：`ISSUE-<工作线><序号>`，与实施方案任务编号及线上 GitHub Issue 对应。

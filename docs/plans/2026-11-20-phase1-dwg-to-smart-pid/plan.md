@@ -2,6 +2,7 @@
 
 > 权威目录：`docs/plans/2026-11-20-phase1-dwg-to-smart-pid/`
 > 线上跟踪总单：[happyrust/pid-cad#106](https://github.com/happyrust/pid-cad/issues/106)
+> 2026-12-24 · [#195 原厂互操作工具指引](https://github.com/happyrust/pid-cad/issues/195#issuecomment-8022802197)与[软件安装与验证记录](08-ida-compatibility-assessment.md)。接手原生 PID、发布 XML、元件库和编辑任务时，按各单的触发条件选择验证方法。
 > 维护规则：阶段一所有正在推进与已完成的任务，一律在本台账、同目录对应专项文档以及 `readings.md` 同步登记**日期、提交号、线上 Issue 编号与实测结论**，确保全链路可回溯。
 
 ---
