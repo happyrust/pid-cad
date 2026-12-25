@@ -476,3 +476,219 @@ def test_independent_census_requires_the_pinned_digest_and_ordered_geometry(tmp_
         candidate.compare_bodies(inventory, path, "0" * 64)
     with pytest.raises(candidate.Invalid, match="source_definition"):
         candidate.compare_bodies({"a.sym": inventory["a.sym"][::-1]}, path, digest)
+
+
+def review_valve(model="", tag="V-001", level3="@{5F7F9234-BC29-11D6-BDBC-00104BCC2B69}"):
+    root = candidate.ET.fromstring("""
+    <Container>
+      <PIDPipingComponent><IObject UID="V"/>
+        <IPipingComponent PipingComponentType1="@{81CD9284-BC07-11D6-BDBC-00104BCC2B69}"
+            PipingComponentType2="@{81CD92D2-BC07-11D6-BDBC-00104BCC2B69}"/>
+      </PIDPipingComponent>
+    </Container>""")
+    root.find("PIDPipingComponent/IObject").set("Name", tag)
+    part = root.find("PIDPipingComponent/IPipingComponent")
+    if model is not None:
+        part.set("PipModelCode", model)
+    if level3:
+        part.set("PipingComponentType3", level3)
+    return root
+
+
+@pytest.mark.parametrize("code", [None, "", "  "])
+def test_gate_without_model_text_still_requires_review(code):
+    data = review_valve(model=code)
+    rows = candidate.valve_review(data, {117: ("r", "V")})
+    assert len(rows) == 1
+    assert rows[0]["graphic"] == 117 and rows[0]["ports"] == 0
+
+
+def test_binding_and_label_owner_must_agree_even_for_equal_text():
+    streams = symbol_fixture(BODY)
+    rows = attributes()
+    streams["Unclustered Dynamic Attributes"] = psm(rows)
+    text = bytearray(text_record())
+    struct.pack_into("<II", text, 0, 300, 301)
+    text[12:14] = b"\x10\x00"
+    label = bytearray(98)
+    struct.pack_into("<IIIHHIHIH", label, 0, 301, 6, 0, 0, 2, 101, 1, 67, 1)
+    struct.pack_into("<HHHI", label, 28, 1, 0xfffb, 1, 300)
+    def check():
+        streams["Sheet6"] = psm(symbol_fixture(BODY)["Sheet6"][8:],
+                                pack_record(0x4D, text), pack_record(0xFA, label))
+        pair = candidate.check_pair(*xml_pair(), "SYNTH-001", "P01")
+        return candidate.check_binary(streams, summary(), pair)
+    assert check() == (1, 1)
+    for buf, offset in [(label, 16), (label, 22), (label, 34), (text, 4)]:
+        prior = bytes(buf)
+        struct.pack_into("<I", buf, offset, 777)
+        with pytest.raises(candidate.Invalid, match="label"):
+            check()
+        buf[:] = prior
+
+
+def test_only_confirmed_valve_evidence_counts_and_tag_prefix_is_not_evidence():
+    d = review_valve(model="", tag="GV-001", level3="")
+    d.find("PIDPipingComponent/IPipingComponent").attrib.clear()
+    assert candidate.valve_review(d, {7: ("r", "V")}) == []
+    evidence = {7: "Piping/Valves/2 Way Common/Gate Valve Type 2.sym"}
+    rows = candidate.valve_review(d, {7: ("r", "V")}, evidence)
+    assert [r["graphic"] for r in rows] == [7]
+
+
+def test_pinned_package_must_match_current_bytes(tmp_path):
+    import json
+    import hashlib
+    file = tmp_path / "T.pid"
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open() as doc:
+        doc.new_page().draw_line((20, 20), (120, 100))
+        plot = doc.tobytes()
+    row = {"drawing_name": "T", "plant": "P01", "doc_uid": "X",
+           "pid_verification": {"b_level_pdf_bytes": len(plot)}}
+    hashes = {}
+    for suffix, content in ((".pid", b"p"), ("_Data.xml", b"d"), ("_Meta.xml", b"m"),
+                            ("_Coverage.json", json.dumps(row).encode()), (".pidplot.pdf", plot)):
+        name = "T" + suffix
+        (tmp_path / name).write_bytes(content)
+        hashes[name] = hashlib.sha256(content).hexdigest()
+    report = {"files_sha256": hashes, "files_failed": 0, "files_converted": 1,
+              "sheets": [row], "errors": [], "pid_files_written": 1, "pdf_files_plotted": 1,
+              "plots_checked": 1, "strict_pairs_checked": 1,
+              "checks_by_sheet": {"T": {"plot": "passed", "strict_vendor": "passed"}}}
+    receipt = tmp_path / "batch.json"
+    receipt.write_text(json.dumps(report))
+    pin = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    candidate.check_receipt(file, receipt, pin, "P01", "X")
+    with pytest.raises(candidate.Invalid, match="receipt"):
+        candidate.check_receipt(file, receipt, "0" * 64, "P01", "X")
+    for name in hashes:
+        path = tmp_path / name
+        original = path.read_bytes()
+        path.write_bytes(b"wrong")
+        with pytest.raises(candidate.Invalid, match="receipt"):
+            candidate.check_receipt(file, receipt, pin, "P01", "X")
+        path.write_bytes(original)
+
+
+def test_inspect_rechecks_original_files_and_keeps_symbol_paths_separate(tmp_path, monkeypatch):
+    pid = tmp_path / "SYNTH-001.pid"
+    pid.write_bytes(b"synthetic pid")
+    data, meta = xml_pair()
+    pid.with_name("SYNTH-001_Data.xml").write_bytes(data)
+    pid.with_name("SYNTH-001_Meta.xml").write_bytes(meta)
+    streams = symbol_fixture(BODY)
+    streams["Unclustered Dynamic Attributes"] = psm(attributes())
+    monkeypatch.setattr(candidate, "read_compound", lambda _: (streams, summary()))
+    result = candidate.inspect(pid, "P01")
+    assert result["bindings"] == result["symbols"] == 1
+    assert result["receipt"] == result["source_geometry"] == "NOT_CHECKED"
+    assert not result["valves"] and not result["blocking_graphics"]
+    def change(_):
+        pid.write_bytes(b"changed pid")
+        return streams, summary()
+    monkeypatch.setattr(candidate, "read_compound", change)
+    with pytest.raises(candidate.Invalid, match="file_changed"):
+        candidate.inspect(pid, "P01")
+
+
+def test_valve_reports_distinguish_blank_missing_and_conflicting_types():
+    path = {201: "Piping/Valves/2 Way Common/Gate Valve Type 2.sym"}
+    for model, reason in [(None, "model_missing"), ("", "model_empty"), ("Ball valve", "type_conflict")]:
+        issues = []
+        rows = candidate.valve_review(review_valve(model=model, tag=""),
+                                      {201: ("rep", "V")}, path, issues=issues)
+        assert len(rows) == len(issues) == 1
+        assert set(issues[0]["reasons"]) == {reason, "missing_tag", "no_direct_diameter", "two_way_port_review"}
+
+
+def test_duplicate_end_slot_is_refused_but_two_connectors_may_share_end_number():
+    d = review_valve()
+    for name, kind in (("C1", "PIDPipingConnector"), ("C2", "PIDPipingConnector"),
+                       ("P1", "PIDPipingPort"), ("P2", "PIDPipingPort")):
+        candidate.ET.SubElement(candidate.ET.SubElement(d, kind), "IObject", UID=name)
+    for n in ("1", "2"):
+        for rel, peer in [("PipingPortComposition", "V"), ("PipingEnd1Conn", "C" + n)]:
+            edge = candidate.ET.SubElement(candidate.ET.SubElement(d, "Rel"), "IRel",
+                                           UID1="P" + n, UID2=peer, DefUID=rel)
+    assert candidate.valve_review(d, {9: ("r", "V")})[0]["end1"] == 2
+    edge.set("UID2", "C1")
+    with pytest.raises(candidate.Invalid, match="duplicate_end"):
+        candidate.valve_review(d, {9: ("r", "V")})
+
+
+@pytest.mark.parametrize("member, value", [(37, 2.0), (45, .5), (85, -.5)])
+def test_placement_basis_cannot_hide_scale_or_shear(member, value):
+    streams = symbol_fixture(BODY)
+    data = bytearray(streams["Sheet6"])
+    struct.pack_into("<d", data, 14 + member, value)
+    streams["Sheet6"] = bytes(data)
+    with pytest.raises(candidate.Invalid, match="symbol_transform"):
+        candidate.check_symbols(streams, {101})
+
+
+@pytest.mark.parametrize("fault", ["coverage", "pdf", "empty_page", "duplicate_uid",
+                                   "repeated_key", "stale_counts", "status", "blank_uid"])
+def test_receipt_with_matching_hashes_still_checks_coverage_and_plot(tmp_path, fault):
+    import hashlib
+    import json
+
+    fitz = pytest.importorskip("pymupdf")
+    pid = tmp_path / "S.pid"
+    row = {"drawing_name": "S", "doc_uid": "X", "plant": "P01"}
+    with fitz.open() as doc:
+        page = doc.new_page()
+        if fault != "empty_page":
+            page.draw_line((20, 20), (120, 100))
+        pdf = doc.tobytes() if fault != "pdf" else b"%PDF-1.7\n%%EOF"
+    row["pid_verification"] = {"b_level_pdf_bytes": len(pdf) + int(fault == "stale_counts")}
+    coverage = dict(row)
+    if fault == "coverage":
+        coverage["doc_uid"] = "Y"
+    if fault == "blank_uid":
+        row["doc_uid"] = " "
+    hashes = {}
+    for ext, data in ((".pid", b"pid"), ("_Data.xml", b"data"), ("_Meta.xml", b"meta"),
+                      ("_Coverage.json", json.dumps(coverage).encode()), (".pidplot.pdf", pdf)):
+        file = tmp_path / ("S" + ext)
+        file.write_bytes(data)
+        hashes[file.name] = hashlib.sha256(data).hexdigest()
+    sheets = [row]
+    if fault == "duplicate_uid":
+        sheets.append(dict(row, drawing_name="T"))
+        hashes.update({"T" + k[1:]: v for k, v in hashes.items()})
+    report = {"files_failed": 0, "files_converted": len(sheets), "errors": [],
+              "files_sha256": hashes, "sheets": sheets, "plots_checked": len(sheets),
+              "strict_pairs_checked": len(sheets), "pdf_files_plotted": len(sheets),
+              "pid_files_written": len(sheets),
+              "checks_by_sheet": {"S": {"plot": "failed" if fault == "status" else "passed",
+                                        "strict_vendor": "passed"}}}
+    if fault == "duplicate_uid":
+        report["checks_by_sheet"]["T"] = report["checks_by_sheet"]["S"]
+    raw = json.dumps(report)
+    if fault == "repeated_key":
+        raw = '{"files_failed": 1,' + raw[1:]
+    receipt = tmp_path / "summary.json"
+    receipt.write_text(raw, encoding="utf-8")
+    digest = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    with pytest.raises(candidate.Invalid):
+        candidate.check_receipt(pid, receipt, digest, "P01", row["doc_uid"])
+
+
+@pytest.mark.parametrize("fault", ["no_composition", "bad_peer", "reversed", "port_as_owner"])
+def test_piping_roles_require_a_real_port_owner_and_connector(fault):
+    d = review_valve()
+    for name, kind in (("C", "PIDPipingConnector"), ("P", "PIDPipingPort")):
+        candidate.ET.SubElement(candidate.ET.SubElement(d, kind), "IObject", UID=name)
+    def relation(left, kind, right):
+        candidate.ET.SubElement(candidate.ET.SubElement(d, "Rel"), "IRel",
+                                UID1=left, UID2=right, DefUID=kind)
+
+    if fault != "no_composition":
+        relation("P", "PipingPortComposition", "P" if fault == "port_as_owner" else "V")
+    if fault == "reversed":
+        relation("C", "PipingEnd1Conn", "P")
+    else:
+        relation("P", "PipingEnd1Conn", "V" if fault == "bad_peer" else "C")
+    with pytest.raises(candidate.Invalid):
+        candidate.valve_review(d, {9: ("r", "V")})

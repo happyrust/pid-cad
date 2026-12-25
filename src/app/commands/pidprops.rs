@@ -7406,6 +7406,23 @@ mod tests {
         )
     }
 
+    // The shared review fixture intentionally leaves the second valve untagged.
+    // Successful native exports require an explicit label for that instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn label_second_valve(app: &mut OpenCADStudio) {
+        let mut label = document::entities::Text::with_value(
+            "BV0201502B",
+            document::types::Vector3::new(167.0, 106.0, 0.0),
+        )
+        .with_height(2.5);
+        label.common.layer = "11".into();
+        app.tabs[app.active_tab]
+            .scene
+            .document
+            .add_entity(document::EntityType::Text(label))
+            .unwrap();
+    }
+
     fn section_rows(app: &mut OpenCADStudio, section_title: &str) -> Option<Vec<Value>> {
         let read = request(app, json!({"op":"properties"}));
         let sections = read["sections"]
@@ -7711,6 +7728,7 @@ mod tests {
         fs::create_dir(&meta).unwrap();
         let mut app = app();
         let _ = seed_dxf_sheet_in_app(&mut app);
+        label_second_valve(&mut app);
         let _ = app.run_command_line("PIDPROMOTE");
         let tab = app.active_tab;
         app.tabs[tab].current_path = Some(source.clone());
@@ -7774,6 +7792,30 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn native_save_rejects_an_untagged_valve_without_overwriting_the_source() {
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
+        let root = std::env::temp_dir().join(format!("pid284-missing-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("SOURCE.pid");
+        let seed = make_synthetic_seed_pid_bytes();
+        std::fs::write(&path, &seed).unwrap();
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let _ = app.run_command_line("PIDPROMOTE");
+        let tab = app.active_tab;
+        app.tabs[tab].current_path = Some(path.clone());
+        app.tabs[tab].dirty = true;
+        let _ = app.run_command_line("PIDSAVEPID");
+        assert!(app.tabs[tab].dirty);
+        assert!(format!("{:?}", app.command_line.history).contains("缺少阀门位号"));
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn pidsavepid_to_a_named_file_leaves_the_pid_the_drawing_came_from_alone() {
         let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let dir =
@@ -7789,6 +7831,7 @@ mod tests {
 
         let mut app = app();
         let _ = seed_dxf_sheet_in_app(&mut app);
+        label_second_valve(&mut app);
         let _ = app.run_command_line("PIDPROMOTE");
         let tab = app.active_tab;
         app.tabs[tab].current_path = Some(source_pid.clone());
@@ -8473,6 +8516,7 @@ mod tests {
 
         let mut app = app();
         let (valve_h, _, _, _, _, _) = seed_dxf_sheet_in_app(&mut app);
+        label_second_valve(&mut app);
         app.tabs[app.active_tab].current_path = Some(root.join("S141-A.dxf"));
         app.tabs[app.active_tab].dirty = false;
 
@@ -8592,6 +8636,7 @@ mod tests {
 
         let mut tmp_app = app();
         let _ = seed_dxf_sheet_in_app(&mut tmp_app);
+        label_second_valve(&mut tmp_app);
         let dxf_a = in_dir.join("BATCH-01.dxf");
         crate::io::save_as_version(
             &tmp_app.tabs[tmp_app.active_tab].scene.document,

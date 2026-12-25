@@ -10,8 +10,9 @@ python -I -B scripts/sppid/pid_candidate.py "$File" --plant "$TargetPlant"
 
 ## 读数
 
-- 退出 0 仅表示本工具检查范围内的离线一致性。输出含图模绑定、符号放置和引用定义计数。检查不会登记图纸、修改文件或发起发布。
+- 退出 0 仅表示所选离线检查通过。未指定独立清单与冻结回执时，这两项仍为未核。输出含图模绑定、符号放置和引用定义计数。检查不会登记图纸、修改文件或发起发布。
 - 退出 2 表示阻塞。`target_plant` 表示核准目标与 XML 的工程名称不同。`pid_identity` 表示 PID 的工程名或文档标识缺失、重复或不同。`pid_binding` 表示图形属性与 XML 关系不一致。`placeholder` 表示图内命中已知的两笔交叉线占位。`olefile_required` 表示本机缺少读取复合文档的依赖。
+- 退出 3 表示已检查的文件内部一致，但缺阀门位号或类型证据相互冲突。此时 `consistent=true`，`engineering_acceptance=BLOCKED`。图元编号见 `blocking_graphics`。
 - 其他非零退出、没有 JSON、字段不完整或不支持的布局都保留待核。遇到旧件的目标或资源配置不符，先保留原件，再从授权原图、正确工程参数和匹配的项目符号库重导。不要就地改文档标识、改工程登记、替换活动图纸或覆盖原文件。
 
 输出中的 `unlabeled_equipment` 统计 XML 中无名称的设备，`equipment_without_business_relations` 统计没有直接业务关系的设备。两个计数可重叠。任一非零都需要回查原图和工程，不应据此自动补号或补连。即使 `consistent` 为真，两端也可能同时漏掉位号。
@@ -39,7 +40,21 @@ Data 和 Meta 按现有严格格式检查。核对两个头部、文档和文件
 python -I -B scripts/sppid/pid_candidate.py "$File" --plant "$TargetPlant" --body-catalogue "$BodyCatalogue" --body-sha256 "$ExpectedDigest"
 ~~~
 
-该清单按符号相对路径索引选定视图的有序子图元。预检沿定义的子对象表逐笔比对，排除重编的对象号、样式号和矩形边引用。`catalogue_revision` 表示清单摘要不符，`source_definition` 表示引用缺失或本体不同。`source_geometry=CHECKED` 只覆盖给定清单。只读输出中的 `unnamed_symbols` 列出空名称图元，`valves` 逐个列出型号字段含 valve 的管件位号与口径是否存在、端口数、End1、End2、Tap 和无关联端口数。无法据此查出全部漏识别，也不能用端口数推断真实连通。无位号的应映射阀门、缺端口或不明关系均保留待核，`engineering_acceptance=NOT_VERIFIED`。交 #254 按原图、图例、方向、相邻管段逐侧复核。
+该清单按符号相对路径索引选定视图的有序子图元。预检沿定义的子对象表逐笔比对，排除重编的对象号、样式号和矩形边引用。`catalogue_revision` 表示清单摘要不符，`source_definition` 表示引用缺失或本体不同。`source_geometry=CHECKED` 只覆盖给定清单。只读输出中的 `unnamed_symbols` 列出空名称图元。原生标签须同时指向本图符号和该符号的唯一属性行，子文字必须反向指回标签。旋转、镜像与正比例分开核验。重复使用同一站点仍需逐个核放置。
+
+`valves` 同时检查真实引用路径、现有项目类型映射中的完整三级枚举和型号文字。位号前缀不单独用作阀型依据。`valve_issues` 按图元区分缺号、未提供直接口径、型号字段缺失或空串、类型冲突、证据不足及端口待核。一个图元可能有多项疑点。两通阀的业务端口记录数偏离二时列入 `two_way_port_review`，不拿图形声明点数代替业务端口数。分别统计 End1、End2、Tap 和未关联端口。端点槽位重复、端口无宿主、关系方向错误或连接对象不符时阻断。分支点可直接连接。连通性和合法开口仍需 #242、#251、#254 逐侧复查。
+
+正式直出和升格时，符号需要模型与表示绑定，禁止空身份和重复属性。当前写出端按管道元件业务类和两通闸阀、截止阀、球阀的标准定义检查缺号。误识别和候选归属交 #285、#278，禁止自动填号或降成散线。底层编辑可分两次添加图形与属性，最终整图须单独回读。
+
+## 五件与冻结回执
+
+在上述参数后追加以下两项。回执用生成该批次时保存的原始批次汇总，摘要由独立保管的版本记录提供。需安装 PyMuPDF，使用支持 `import pymupdf` 的版本。
+
+~~~powershell
+python -I -B scripts/sppid/pid_candidate.py "$File" --plant "$TargetPlant" --body-catalogue "$BodyCatalogue" --body-sha256 "$ExpectedDigest" --receipt "$BatchSummary" --receipt-sha256 "$BatchDigest"
+~~~
+
+`receipt=CHECKED` 表示核过整批清单结构、成功计数、图名和文档身份唯一性，并对当前图核过 PID、Data、Meta、Coverage 和 PDF 的原始摘要。Coverage 必须和该图回执行一致，PDF 须与页字节数相符、可读取并能渲染出非空单页。`receipt_revision`、`receipt_file`、`receipt_coverage` 和 `receipt_plot` 分别定位版本、文件、单图报告和绘图失败。要确认整批实物，须对清单中每张图分别执行。缺参数时 `receipt=NOT_CHECKED`。文件未变更不证明输入批次、选型、排版和实际关系已获批准。
 
 图形可能在单独的图页流，也可能由根 `PSMcluster0` 直接保存。独立核对时先从源符号选页和可见图层，再按原始顺序逐项检查定义页的子图元。不能从资源存在、变体精确匹配、PDF 可见或仅一次索引检查推断本体完整。
 

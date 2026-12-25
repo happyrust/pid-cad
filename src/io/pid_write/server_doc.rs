@@ -612,6 +612,24 @@ fn extract_symbol_body_records(
     records
 }
 
+// Both first placement and reuse must compare rectangle edges using
+// the target child IDs. Some rectangle records have no reference table.
+fn remap_rectangle(raw: &mut [u8], remap: &BTreeMap<u32, u32>) -> bool {
+    let Some(count) = u32_at(raw, 58) else {
+        return true;
+    };
+    if raw.len() as u64 != 62 + 4 * u64::from(count) {
+        return true;
+    }
+    for edge in raw[62..].as_chunks_mut::<4>().0 {
+        let Some(new) = u32_at(edge, 0).and_then(|id| remap.get(&id)) else {
+            return false;
+        };
+        edge.copy_from_slice(&new.to_le_bytes());
+    }
+    true
+}
+
 fn split_live_records(raw_records: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -911,9 +929,45 @@ pub(super) struct SymbolSource {
 
 impl SymbolSource {
     pub(super) fn read(pkg: &PidPackage) -> Result<Self, String> {
-        let (_, records) = select_symbol_sheet_and_body(pkg)
+        let (sheet, records) = select_symbol_sheet_and_body(pkg)
             .ok_or_else(|| "项目符号没有可写出的可见图形。".to_string())?;
+        for name in ["/PSMcluster0".to_owned(), format!("/Sheet{sheet}")] {
+            if let Some(stream) = pkg.get_stream(&name).filter(|s| !s.data.is_empty()) {
+                let walk = SheetChain::walk(&stream.data);
+                if walk.wrong_magic().is_some()
+                    || walk.stop.is_some()
+                    || walk.stated_records != Some(walk.live_records as u32)
+                {
+                    return Err("项目符号的记录链不完整。".into());
+                }
+            }
+        }
         let parts = split_live_records(&records);
+        let mut ids = BTreeSet::new();
+        for (kind, part) in &parts {
+            let id = u32_at(part, 0).unwrap_or(0);
+            if id == 0 || !ids.insert(id) || u32_at(part, 4) != Some(sheet) {
+                return Err("项目符号子图元编号或所属图页不符。".into());
+            }
+            if *kind == PSM_TYPE_CODE_IGLINE2D
+                && (part.len() != 50
+                    || part[18..]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .any(|b| !f64::from_le_bytes(*b).is_finite()))
+            {
+                return Err("项目符号直线无效。".into());
+            }
+        }
+        for (kind, raw) in &parts {
+            if *kind == PSM_TYPE_CODE_IGRECTANGLE2D {
+                let remap = ids.iter().map(|id| (*id, *id)).collect();
+                if !remap_rectangle(&mut raw.clone(), &remap) {
+                    return Err("项目符号矩形引用了定义外的边。".into());
+                }
+            }
+        }
         if parts.is_empty()
             || parts.iter().all(|(kind, part)| {
                 *kind == PSM_TYPE_CODE_IGLINE2D
@@ -1310,19 +1364,35 @@ impl ServerDocumentState {
             return false;
         }
         let mut ids = BTreeSet::new();
-        expected.iter().enumerate().all(|(i, (kind, raw))| {
+        let mut remap = BTreeMap::new();
+        for (i, (_, raw)) in expected.iter().enumerate() {
             let Some(id) = u32_at(page.payload, 28 + i * 14) else {
                 return false;
             };
-            let Some(child) = by_id.get(&id) else {
+            if !ids.insert(id) {
+                return false;
+            }
+            remap.insert(u32_at(raw, 0).unwrap_or(0), id);
+        }
+        for (kind, mut raw) in expected {
+            let Some(child) = remap
+                .get(&u32_at(&raw, 0).unwrap_or(0))
+                .and_then(|id| by_id.get(id))
+            else {
                 return false;
             };
-            ids.insert(id)
-                && child.type_code == *kind
-                && u32_at(child.payload, 4) == Some(sheet)
-                && child.payload.get(12..14) == raw.get(12..14)
-                && child.payload.get(18..) == raw.get(18..)
-        })
+            if kind == PSM_TYPE_CODE_IGRECTANGLE2D && !remap_rectangle(&mut raw, &remap) {
+                return false;
+            }
+            if child.type_code != kind
+                || u32_at(child.payload, 4) != Some(sheet)
+                || child.payload.get(12..14) != raw.get(12..14)
+                || child.payload.get(18..) != raw.get(18..)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// The caller must supply a checked native body, including for incremental writes.
@@ -1363,23 +1433,11 @@ impl ServerDocumentState {
                 payload[4..8].copy_from_slice(&sheet_oid.to_le_bytes());
                 payload[8..12].copy_from_slice(&default_layer_oid.to_le_bytes());
                 let src_style = u32_at(&payload, 14).unwrap_or(1);
-                let dst_style =
-                    self.map_style_for_record(tc, src_style, src_style_table.as_ref());
+                let dst_style = self.map_style_for_record(tc, src_style, src_style_table.as_ref());
                 payload[14..18].copy_from_slice(&dst_style.to_le_bytes());
             }
-            // 若 `0x0020 igRectangle2d` 携带 4 条 `igLine2d` 边 OID，顺带重映射过去。
-            if tc == PSM_TYPE_CODE_IGRECTANGLE2D && payload.len() >= 62 {
-                let edge_count = u32_at(&payload, 58).unwrap_or(0) as usize;
-                if 62 + edge_count * 4 == payload.len() {
-                    for i in 0..edge_count {
-                        let off = 62 + i * 4;
-                        if let Some(old_edge) = u32_at(&payload, off) {
-                            if let Some(&new_edge) = oid_remap.get(&old_edge) {
-                                payload[off..off + 4].copy_from_slice(&new_edge.to_le_bytes());
-                            }
-                        }
-                    }
-                }
+            if tc == PSM_TYPE_CODE_IGRECTANGLE2D && !remap_rectangle(&mut payload, &oid_remap) {
+                return Err("项目符号矩形引用了定义外的边。".into());
             }
 
             let wrapped = wrap_psm_record(tc, &payload);
@@ -1670,6 +1728,43 @@ mod symbol_body_tests {
         assert!(SymbolSource::read(&package(&[], &[a.clone(), b.clone()])).is_err());
         assert!(SymbolSource::read(&package(&[b], &[a])).is_err());
         assert!(SymbolSource::read(&package(&[line(15, 11, 8)], &[])).is_ok());
+    }
+
+    #[test]
+    fn selected_page_does_not_admit_foreign_strokes_or_duplicate_identities() {
+        let mixed = package(&[], &[line(20, 11, 8), line(21, 19, 8), line(22, 11, 8)]);
+        assert!(SymbolSource::read(&mixed).is_err(), "foreign owner escaped");
+        let duplicate = package(&[line(20, 11, 8)], &[line(20, 11, 8)]);
+        assert!(
+            SymbolSource::read(&duplicate).is_err(),
+            "duplicate graphic escaped"
+        );
+    }
+
+    #[test]
+    fn a_valid_prefix_must_not_mask_a_broken_definition_chain() {
+        let mut sym = package(&[], &[line(20, 11, 8), line(21, 11, 8)]);
+        let mut body = sym.get_stream("/Sheet11").unwrap().data.clone();
+        body.pop();
+        sym.replace_stream("/Sheet11", body);
+        assert!(SymbolSource::read(&sym).is_err());
+    }
+
+    #[test]
+    fn rectangle_edge_references_follow_the_new_identity_or_fail() {
+        let mut raw = vec![0; 58];
+        for value in [2u32, 100, 101] {
+            raw.extend(value.to_le_bytes());
+        }
+        assert!(!remap_rectangle(
+            &mut raw.clone(),
+            &BTreeMap::from([(100, 44)])
+        ));
+        assert!(remap_rectangle(
+            &mut raw,
+            &BTreeMap::from([(100, 44), (101, 45)])
+        ));
+        assert_eq!((u32_at(&raw, 62), u32_at(&raw, 66)), (Some(44), Some(45)));
     }
 
     #[test]

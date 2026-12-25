@@ -301,6 +301,43 @@ fn matching_symbol_site(seed: &PidPackage, server_oid: u32, key: &str) -> Option
     })
 }
 
+// Only a class-bound two-way valve is subject to the tag requirement.
+// Instrument graphics and plain strokes can use similar outlines.
+fn check_mapped_valve_tags(increments: &PidWriteIncrements) -> Result<(), String> {
+    let attrs: BTreeMap<_, _> = increments
+        .attributes
+        .iter()
+        .map(|a| (a.described_graphic_oid, a))
+        .collect();
+    for sym in &increments.symbols {
+        let Some(attr) = sym.preferred_oid.and_then(|id| attrs.get(&id)) else {
+            continue;
+        };
+        if attr.sppid_class != "PIDPipingComponent"
+            || attr
+                .item_tag
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let path = symbol_key(&sym.symbol_rel_path);
+        let Some(name) = path.strip_prefix(r"PIPING\VALVES\2 WAY COMMON\") else {
+            continue;
+        };
+        if ["GATE VALVE TYPE ", "GLOBE VALVE TYPE ", "BALL VALVE TYPE "]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return Err(format!(
+                "符号图元 {} 缺少阀门位号。",
+                attr.described_graphic_oid
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn load_symbol_sources(
     seed: &PidPackage,
     server: &ServerDocumentState,
@@ -338,11 +375,11 @@ fn load_symbol_sources(
             continue;
         }
         let rel = sym.symbol_rel_path.trim().trim_start_matches(['\\', '/']);
+        if !super::symbol_lock::valid_path(rel) {
+            return Err(fail("项目符号路径无效。"));
+        }
         let mut path = dir.clone();
         for part in rel.split(['\\', '/']) {
-            if matches!(part, "" | "." | "..") || part.contains(':') || part.ends_with([' ', '.']) {
-                return Err(fail("项目符号路径无效。"));
-            }
             path.push(part);
         }
         let path = path
@@ -643,10 +680,48 @@ pub fn apply_increments_to_seed(
     increments: &PidWriteIncrements,
     sym_library_dir: Option<&Path>,
 ) -> Result<PidWriteStats, String> {
-    apply_with_labels(seed, increments, sym_library_dir, &[])
+    apply_records(seed, increments, sym_library_dir, &[])
 }
 
+/// Direct and promoted exports must contain all symbol bindings in this batch.
+/// The lower-level incremental API also supports adding attributes in a later call.
 pub(crate) fn apply_with_labels(
+    seed: &mut PidPackage,
+    increments: &PidWriteIncrements,
+    sym_library_dir: Option<&Path>,
+    owners: &[Option<u32>],
+) -> Result<PidWriteStats, String> {
+    let mut bound = BTreeSet::new();
+    let mut representations = BTreeSet::new();
+    let models: BTreeSet<_> = increments
+        .attributes
+        .iter()
+        .map(|a| a.model_uid.as_str())
+        .collect();
+    for attr in &increments.attributes {
+        let oid = attr.described_graphic_oid;
+        if !bound.insert(oid)
+            || !representations.insert(&attr.representation_uid)
+            || attr.model_uid.trim().is_empty()
+            || attr.representation_uid.trim().is_empty()
+            || attr.sppid_class.trim().is_empty()
+            || models.contains(attr.representation_uid.as_str())
+        {
+            return Err(format!("图元 {oid} 的模型或表示绑定无效或重复。"));
+        }
+    }
+    for (index, symbol) in increments.symbols.iter().enumerate() {
+        let oid = symbol
+            .preferred_oid
+            .ok_or_else(|| format!("第 {} 个符号缺少图元编号。", index + 1))?;
+        if !bound.contains(&oid) {
+            return Err(format!("符号图元 {oid} 缺少模型和属性绑定。"));
+        }
+    }
+    apply_records(seed, increments, sym_library_dir, owners)
+}
+
+fn apply_records(
     seed: &mut PidPackage,
     increments: &PidWriteIncrements,
     sym_library_dir: Option<&Path>,
@@ -663,6 +738,7 @@ pub(crate) fn apply_with_labels(
     if owners.iter().flatten().any(|oid| !symbols.contains(oid)) {
         return Err("label owner is not a symbol on this sheet".into());
     }
+    check_mapped_valve_tags(increments)?;
     let mut pool = SeedOidPool::from_seed(seed);
     let seed_oids: BTreeSet<u32> = pool.used_oids().clone();
     let preferred = increments
@@ -2436,6 +2512,108 @@ mod tests {
             before_geom.entities.len(),
             after_geom.entities.len()
         );
+    }
+
+    #[test]
+    fn mapped_valve_without_tag_cannot_become_a_successful_native_export() {
+        let _library = test_symbols();
+        let mut seed = seed_with_styles();
+        let before = PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap();
+        let mut inc = PidWriteIncrements {
+            doc_uid: Some("11223344556677889900AABBCCDDEEFF".into()),
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".into(),
+                insertion_mm: (30., 40.),
+                rotation_rad: 0.,
+                mirrored: false,
+                scale: 1.,
+                style_ref: 1,
+            }],
+            attributes: vec![AddedAttributeSpec {
+                described_graphic_oid: 150,
+                model_uid: "AABBCCDDEEFF00112233445566778899".into(),
+                representation_uid: "99887766554433221100FFEEDDCCBBAA".into(),
+                sppid_class: "PIDPipingComponent".into(),
+                drawing_no: "SYNTH".into(),
+                item_tag: None,
+            }],
+            ..Default::default()
+        };
+        for tag in [None, Some("  ".into())] {
+            inc.attributes[0].item_tag = tag;
+            let why = apply_increments_to_seed(&mut seed, &inc, None).unwrap_err();
+            assert!(why.contains("150") && why.contains("位号"), "{why}");
+            assert_eq!(
+                PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+                before
+            );
+        }
+        inc.attributes[0].item_tag = Some("V-100A".into());
+        apply_increments_to_seed(&mut seed, &inc, None).unwrap();
+    }
+
+    #[test]
+    fn a_full_export_requires_unambiguous_bindings_before_touching_the_seed() {
+        let _library = test_symbols();
+        let mut seed = seed_with_styles();
+        let before = PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap();
+        let mut inc = PidWriteIncrements {
+            doc_uid: Some("11223344556677889900AABBCCDDEEFF".into()),
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".into(),
+                insertion_mm: (30., 40.),
+                rotation_rad: 0.,
+                mirrored: false,
+                scale: 1.,
+                style_ref: 1,
+            }],
+            ..Default::default()
+        };
+        let valid = AddedAttributeSpec {
+            described_graphic_oid: 150,
+            model_uid: "AABBCCDDEEFF00112233445566778899".into(),
+            representation_uid: "99887766554433221100FFEEDDCCBBAA".into(),
+            sppid_class: "PIDPipingComponent".into(),
+            drawing_no: "SYNTH".into(),
+            item_tag: Some("V-100A".into()),
+        };
+        for attrs in [
+            vec![],
+            vec![valid.clone(), valid.clone()],
+            vec![AddedAttributeSpec {
+                model_uid: " ".into(),
+                ..valid.clone()
+            }],
+            vec![AddedAttributeSpec {
+                representation_uid: String::new(),
+                ..valid.clone()
+            }],
+            vec![AddedAttributeSpec {
+                sppid_class: String::new(),
+                ..valid.clone()
+            }],
+            vec![AddedAttributeSpec {
+                representation_uid: valid.model_uid.clone(),
+                ..valid.clone()
+            }],
+        ] {
+            inc.attributes = attrs;
+            let error = apply_with_labels(&mut seed, &inc, None, &[]).unwrap_err();
+            assert!(error.contains("150"), "{error}");
+            assert_eq!(
+                PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+                before
+            );
+        }
+        // The editor may legitimately use the same visual for a different business class.
+        inc.attributes = vec![AddedAttributeSpec {
+            sppid_class: "PIDInlineInstrument".into(),
+            item_tag: None,
+            ..valid
+        }];
+        apply_with_labels(&mut seed, &inc, None, &[]).unwrap();
     }
 
     #[test]

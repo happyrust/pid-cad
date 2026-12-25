@@ -8,10 +8,12 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import io
 import json
 import math
+import re
 from pathlib import Path
 import stat
 import struct
@@ -259,7 +261,27 @@ def check_sheet_geometry(kind, raw):
                 and raw[-1] in (0x05, 0x15, 0x25), "sheet_text")
 
 
-def check_symbols(streams, bound, kinds=None, inventory=None):
+def check_labels(graphics, attribute_ids):
+    """Native label -> symbol, its P&ID attribute row and the child text -> label."""
+    children = set()
+    for oid, (kind, raw) in graphics.items():
+        if kind != 0xFA:
+            continue
+        require(len(raw) == 98 and raw[12:16] == b"\0\0\x02\0"
+                and raw[28:34] == b"\x01\0\xfb\xff\x01\0", "label_header")
+        symbol, row, text = (u32(raw, pos) for pos in (16, 22, 34))
+        require(symbol in graphics and graphics[symbol][0] == 0xCE
+                and attribute_ids.get(symbol) == row, "label_owner")
+        require(text in graphics and graphics[text][0] == 0x4D and text not in children,
+                "label_text")
+        child = graphics[text][1]
+        require(u32(child, 4) == oid and child[12:14] == b"\x10\0", "label_parent")
+        children.add(text)
+    require(all(oid in children or (u32(raw, 4) in (0, 6) and raw[12:14] == b"\0\0")
+                for oid, (k, raw) in graphics.items() if k == 0x4D), "label_orphan")
+
+
+def check_symbols(streams, bound, kinds=None, inventory=None, *, paths=None, attribute_ids=None):
     graphics = objects(live(streams, "Sheet6"))
     for kind, raw in graphics.values():
         check_sheet_geometry(kind, raw)
@@ -267,6 +289,8 @@ def check_symbols(streams, bound, kinds=None, inventory=None):
     for oid, role in (kinds or {}).items():
         expected = {b"Symbol": (0xCE,), b"Connector": (0x18, 0x84)}
         require(graphics[oid][0] in expected.get(role, ()), "graphic_type")
+    if attribute_ids is not None:
+        check_labels(graphics, attribute_ids)
     symbols = [(oid, raw) for oid, (kind, raw) in graphics.items() if kind == 0xCE]
     if not symbols:
         return 0, 0
@@ -279,9 +303,14 @@ def check_symbols(streams, bound, kinds=None, inventory=None):
         a, b, c, d, x, y, scale = struct.unpack_from("<7d", raw, 37)
         determinant = a * d - b * c
         require(all(map(math.isfinite, (a, b, c, d, x, y, scale, determinant)))
-                and scale > 0 and determinant != 0, "symbol_transform")
+                and scale > 0 and math.isclose(abs(determinant), 1.0, abs_tol=1e-8)
+                and math.isclose(math.hypot(a, b), 1.0, abs_tol=1e-8)
+                and math.isclose(math.hypot(c, d), 1.0, abs_tol=1e-8)
+                and abs(a * c + b * d) < 1e-8, "symbol_transform")
         site, sheet, server = u32(raw, 29), u32(raw, 105), u32(raw, 109)
         name = check_site(streams.get(f"JSite{site}/JProperties", b""))
+        if paths is not None:
+            paths[oid] = name
         if site in checked:
             require(checked[site] == (server, sheet), "symbol_reuse")
             continue
@@ -331,7 +360,7 @@ MODEL_TYPES = {
 }
 
 
-def check_binary(streams, properties, pair, inventory=None):
+def check_binary(streams, properties, pair, inventory=None, *, paths=None):
     for field, expected in (("_SPID", pair.document), ("_PlantName", pair.plant)):
         values = [p["value"] for p in properties if p.get("property_name") == field]
         require(len(values) == 1, "pid_identity")
@@ -339,7 +368,7 @@ def check_binary(streams, properties, pair, inventory=None):
         if isinstance(value, bytes):
             value = value.rstrip(b"\0").decode("ascii")
         require(value == expected, "pid_identity")
-    found, kinds = {}, {}
+    found, kinds, attribute_ids = {}, {}, {}
     for kind, row in live(streams, "Unclustered Dynamic Attributes"):
         if kind != 0x89:
             continue
@@ -357,12 +386,15 @@ def check_binary(streams, properties, pair, inventory=None):
         role = b"Connector" if cls in ("PIDPipingConnector", "PIDSignalConnector") else b"Symbol"
         require(fields.get(b"ModelItemType") == expected_type
                 and fields.get(b"DrawingItemType") == role, "model_type")
+        attribute_ids[oid] = u32(row)
         kinds[oid] = role
         found[oid] = fields.get(b"DrawingID"), fields.get(b"ModelID")
     expected = {key: (rep.encode("ascii"), model.encode("ascii"))
                 for key, (rep, model) in pair.links.items()}
     require(found == expected, "pid_binding")
-    return check_symbols(streams, pair.links, kinds, inventory)
+    require(len(set(attribute_ids.values())) == len(attribute_ids) and 0 not in attribute_ids.values(),
+            "attribute_identity")
+    return check_symbols(streams, pair.links, kinds, inventory, paths=paths, attribute_ids=attribute_ids)
 
 
 LIMIT = 64 * 1024 * 1024
@@ -418,26 +450,71 @@ def read_compound(raw):
         raise Invalid("compound_file") from exc
 
 
-def valve_review(drawing, links):
+# Reviewed three-way classification uses the complete type tuple from the
+# existing project class map. A valve tag prefix alone has no type authority.
+@lru_cache(maxsize=1)
+def valve_types():
+    spec = json.loads((Path(__file__).resolve().parents[2] / "assets" /
+                       "pid-class-map.json").read_text(encoding="utf-8"))
+    types = {}
+    for v in spec["variants"]:
+        if v["class"] != "PIDPipingComponent":
+            continue
+        families = {valve_family(p) for p in v["symbol_paths"]} - {None}
+        if len(families) != 1:
+            continue
+        key = tuple(v["codelist_values"].get(f"IPipingComponent.PipingComponentType{i}")
+                    for i in range(1, 4))
+        if all(key):
+            types.setdefault(key, set()).update(families)
+    return {k: next(iter(v)) for k, v in types.items() if len(v) == 1}
+
+
+def valve_family(path):
+    name = path.replace("\\", "/").casefold()
+    match = re.fullmatch(r"piping/valves/2 way common/(gate|globe|ball) valve type [0-9]+(?: - clamp)?\.sym", name)
+    return match[1] if match else None
+
+
+def valve_review(drawing, links, paths=None, *, issues=None):
     """Count declared port roles per graphic without inferring physical continuity."""
     models = {obj.find("IObject").get("UID"): obj for obj in drawing
               if obj.tag not in ("Rel", "PIDDrawing", "PIDRepresentation")}
     ports, roles = {}, {}
+    types = valve_types()
+    paths = paths or {}
+    occupied = set()
     for rel in drawing.findall("Rel/IRel"):
         left, right, kind = (rel.get(k) for k in ("UID1", "UID2", "DefUID"))
         if kind == "PipingPortComposition":
             require(left in models and models[left].tag == "PIDPipingPort"
-                    and left not in ports, "port_owner")
+                    and left not in ports and right in models
+                    and models[right].tag not in ("PIDPipingPort", "PIDPipingConnector"),
+                    "port_owner")
             ports[left] = right
         elif kind in ("PipingEnd1Conn", "PipingEnd2Conn", "PipingTapOrFitting"):
-            for uid in (left, right):
-                if uid in models and models[uid].tag == "PIDPipingPort":
-                    roles.setdefault(uid, []).append(kind)
+            require(left in models and right in models
+                    and models[right].tag == "PIDPipingConnector", "port_peer")
+            # A branch point can connect directly. Only a piping port needs an owner.
+            if models[left].tag == "PIDPipingPort":
+                roles.setdefault(left, []).append(kind)
+            if kind != "PipingTapOrFitting":
+                require((kind, right) not in occupied, "duplicate_end")
+                occupied.add((kind, right))
+    require(all(uid in ports for uid, obj in models.items() if obj.tag == "PIDPipingPort"),
+            "port_owner")
     result = []
     for oid, (_, model) in sorted(links.items()):
         obj = models[model]
         component = obj.find("IPipingComponent")
-        if component is None or "valve" not in component.get("PipModelCode", "").casefold():
+        if obj.tag != "PIDPipingComponent":
+            continue
+        fields = {} if component is None else component.attrib
+        code = fields.get("PipModelCode", "").strip().casefold()
+        key = tuple(fields.get(f"PipingComponentType{i}") for i in range(1, 4))
+        profile = types.get(key)
+        symbol = valve_family(paths.get(oid, ""))
+        if not (symbol or profile or "valve" in code):
             continue
         attached = [uid for uid, owner in ports.items() if owner == model]
         counts = Counter(k for uid in attached for k in roles.get(uid, ()))
@@ -447,35 +524,148 @@ def valve_review(drawing, links):
                            ports=len(attached), end1=counts["PipingEnd1Conn"],
                            end2=counts["PipingEnd2Conn"], tap=counts["PipingTapOrFitting"],
                            unlinked_ports=sum(uid not in roles for uid in attached)))
+        if issues is not None:
+            model_type = next((family for family in ("gate", "globe", "ball")
+                               if code == family + " valve"), None)
+            reasons = []
+            if not result[-1]["has_tag"]:
+                reasons.append("missing_tag")
+            if not result[-1]["has_diameter"]:
+                reasons.append("no_direct_diameter")
+            if not code:
+                reasons.append("model_empty" if "PipModelCode" in fields else "model_missing")
+            if len({f for f in (symbol, profile, model_type) if f}) > 1:
+                reasons.append("type_conflict")
+            if (symbol or profile) and (not profile or not symbol):
+                reasons.append("type_unconfirmed")
+            if (symbol or profile) and len(attached) != 2:
+                reasons.append("two_way_port_review")
+            if result[-1]["unlinked_ports"]:
+                reasons.append("unlinked_port")
+            if any(len(roles.get(uid, ())) > 1 for uid in attached):
+                reasons.append("multiple_roles")
+            if reasons:
+                issues.append({"graphic": oid, "reasons": reasons})
     return result
 
 
 def compare_bodies(inventory, catalogue, digest):
     raw = read_file(catalogue)
     require(hashlib.sha256(raw).hexdigest() == digest, "catalogue_revision")
-    source = json.loads(raw.decode("utf-8-sig"))
+    source = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
     require(isinstance(source, dict), "source_definition")
     for name, parts in inventory.items():
         require(name in source and parts == [part["signature"] for part in source[name]["parts"]],
                 "source_definition")
 
 
-def inspect(pid: Path, target: str, *, catalogue=None, digest=None):
+def unique_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        require(key not in obj, "duplicate_json_field")
+        obj[key] = value
+    return obj
+
+
+def check_plot(raw):
+    """Read and render the one drawing page. This cannot check its visual meaning."""
+    try:
+        import pymupdf as fitz
+    except ImportError as exc:
+        raise Invalid("pymupdf_required") from exc
+    require(raw.startswith(b"%PDF-") and raw.rstrip().endswith(b"%%EOF"), "receipt_plot")
+    try:
+        with fitz.open(stream=raw, filetype="pdf") as pdf:
+            require(pdf.is_pdf and not pdf.is_repaired and not pdf.needs_pass
+                    and len(pdf) == 1, "receipt_plot")
+            page = pdf[0]
+            box = page.rect
+            require(not box.is_empty and not box.is_infinite
+                    and page.get_contents(), "receipt_plot")
+            scale = min(1.0, 1024 / max(box.width, box.height))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY,
+                                  alpha=False, annots=False)
+            pixels = pix.samples
+            require(pixels and min(pixels) < max(pixels), "receipt_plot")
+    except Invalid:
+        raise
+    except Exception as exc:
+        raise Invalid("receipt_plot") from exc
+
+
+def check_receipt(pid, receipt, digest, target, document):
+    """Verify the batch inventory and the five files for this particular sheet."""
+    raw = read_file(receipt)
+    require(hashlib.sha256(raw).hexdigest() == digest, "receipt_revision")
+    summary = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    require(isinstance(summary, dict) and type(summary.get("files_failed")) is int
+            and summary["files_failed"] == 0 and summary.get("errors") == [], "receipt_status")
+    sheets, hashes = summary.get("sheets"), summary.get("files_sha256")
+    checks = summary.get("checks_by_sheet")
+    require(isinstance(sheets, list) and sheets and isinstance(hashes, dict)
+            and isinstance(checks, dict) and len(checks) == len(sheets)
+            and all(type(summary.get(k)) is int and summary[k] == len(sheets)
+                    for k in ("files_converted", "pid_files_written", "pdf_files_plotted",
+                              "strict_pairs_checked", "plots_checked")), "receipt_count")
+    suffixes = (".pid", "_Data.xml", "_Meta.xml", "_Coverage.json", ".pidplot.pdf")
+    names, documents = set(), set()
+    selected = None
+    for row in sheets:
+        require(isinstance(row, dict), "receipt_sheet")
+        stem, uid = row.get("drawing_name"), row.get("doc_uid")
+        require(isinstance(stem, str) and stem.strip() and not any(c in stem for c in "/\\:")
+                and stem.casefold() not in names and isinstance(uid, str) and uid.strip()
+                and uid.casefold() not in documents and row.get("plant") == target, "receipt_sheet")
+        names.add(stem.casefold())
+        documents.add(uid.casefold())
+        status = checks.get(stem)
+        require(isinstance(status, dict) and status.get("plot") == "passed"
+                and status.get("strict_vendor") == "passed", "receipt_status")
+        require(all(isinstance(hashes.get(stem + suffix), str)
+                    and re.fullmatch("[0-9a-f]{64}", hashes[stem + suffix])
+                    for suffix in suffixes), "receipt_files")
+        if stem == pid.stem and uid == document:
+            selected = row
+    require(len(hashes) == len(sheets) * len(suffixes) and selected is not None, "receipt_identity")
+    for suffix in suffixes:
+        p = pid.with_name(pid.stem + suffix)
+        data = read_file(p)
+        require(hashlib.sha256(data).hexdigest() == hashes[p.name], "receipt_file")
+        if suffix == "_Coverage.json":
+            coverage = json.loads(data.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+            require(coverage == selected, "receipt_coverage")
+        if suffix == ".pidplot.pdf":
+            verification = selected.get("pid_verification")
+            require(isinstance(verification, dict)
+                    and verification.get("b_level_pdf_bytes") == len(data), "receipt_plot_size")
+            check_plot(data)
+    require(read_file(receipt) == raw, "receipt_changed")
+
+
+def inspect(pid: Path, target: str, *, catalogue=None, digest=None,
+            receipt=None, receipt_digest=None):
     require(pid.suffix == ".pid" and pid.stem.strip(), "file_name")
     paths = [pid.with_name(pid.stem + s) for s in (".pid", "_Data.xml", "_Meta.xml")]
     raw, data, meta = files = [read_file(p) for p in paths]
     pair = check_pair(data, meta, pid.stem, target)
     streams, properties = read_compound(raw)
-    inventory = {}
-    placed, definitions = check_binary(streams, properties, pair, inventory)
+    inventory, symbol_paths = {}, {}
+    placed, definitions = check_binary(streams, properties, pair, inventory, paths=symbol_paths)
     require((catalogue is None) == (digest is None), "catalogue_revision")
     if catalogue is not None:
         compare_bodies(inventory, catalogue, digest)
-    valves = valve_review(owner_baseline.xml_bytes(data), pair.links)
+    require((receipt is None) == (receipt_digest is None), "receipt_revision")
+    if receipt is not None:
+        check_receipt(pid, receipt, receipt_digest, target, pair.document)
+    issues = []
+    valves = valve_review(owner_baseline.xml_bytes(data), pair.links, symbol_paths, issues=issues)
+    blockers = [r for r in issues if {"type_conflict", "missing_tag"}.intersection(r["reasons"])]
     require(all(read_file(p) == value for p, value in zip(paths, files)), "file_changed")
     return {"bindings": len(pair.links), "symbols": placed, "definitions": definitions,
             "source_geometry": "CHECKED" if catalogue is not None else "NOT_CHECKED",
-            "valves": valves, "engineering_acceptance": "NOT_VERIFIED",
+            "receipt": "CHECKED" if receipt is not None else "NOT_CHECKED",
+            "valves": valves, "valve_issues": issues, "blocking_graphics": [r["graphic"] for r in blockers],
+            "engineering_acceptance": "BLOCKED" if blockers else "NOT_VERIFIED",
             "unnamed_symbols": sorted(oid for oid, (_, model) in pair.links.items()
                                       if pair.classes[model] not in ("PIDPipingConnector",
                                                                     "PIDSignalConnector")
@@ -489,11 +679,15 @@ def main(argv=None):
     parser.add_argument("--plant", required=True, help="Independently verified target Plant")
     parser.add_argument("--body-catalogue", type=Path, help="Independent source geometry census")
     parser.add_argument("--body-sha256", help="Expected SHA-256 of the source geometry census")
+    parser.add_argument("--receipt", type=Path, help="Frozen batch summary for this five-file set")
+    parser.add_argument("--receipt-sha256", help="Independent SHA-256 of the batch summary")
     args = parser.parse_args(argv)
     result = {"mode": "offline_candidate", "consistent": False, "native_acceptance": "NOT_RUN",
               "delivery_approved": False}
     try:
-        result.update(inspect(args.pid, args.plant, catalogue=args.body_catalogue, digest=args.body_sha256))
+        result.update(inspect(args.pid, args.plant, catalogue=args.body_catalogue,
+                              digest=args.body_sha256, receipt=args.receipt,
+                              receipt_digest=args.receipt_sha256))
     except Invalid as exc:
         result["reason"] = str(exc)
     except (OSError, ValueError, TypeError, ET.ParseError, IndexError, KeyError, struct.error,
@@ -502,7 +696,9 @@ def main(argv=None):
     else:
         result["consistent"] = True
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["consistent"] else 2
+    if not result["consistent"]:
+        return 2
+    return 3 if result.get("blocking_graphics") else 0
 
 
 if __name__ == "__main__":
