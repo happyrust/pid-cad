@@ -834,6 +834,7 @@ fn accepted_review_is_frozen_and_closing_the_tab_invalidates_preflight() {
 
 #[test]
 fn partial_export_delivers_exactly_one_verified_five_file_set() {
+    let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
     let _one = crate::headless_ui_lock();
     let dir = Scratch::new();
     let mut app = launched_default();
@@ -1132,6 +1133,7 @@ fn mapping_single_batch_real_document_choice_and_preflight() {
 
 #[test]
 fn bind_roundtrip_library_revision_and_source_guard() {
+    let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
     use super::super::mapping::Message as M;
     use crate::io::pid_convert::mapping as domain;
     let _one = crate::headless_ui_lock();

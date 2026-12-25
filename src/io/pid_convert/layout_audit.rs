@@ -264,6 +264,15 @@ pub struct TextStray {
     pub offset_mm: Option<f64>,
 }
 
+/// A source row and its actual native text style, in paper millimetres.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HeightDifference {
+    pub source_handles: Vec<u64>,
+    pub page_index: usize,
+    pub expected_mm: f64,
+    pub actual_mm: Option<f64>,
+}
+
 /// 位号和线号文字和原图比的结果。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TextAudit {
@@ -283,6 +292,8 @@ pub struct TextAudit {
     /// 原图记了字高的，和读回来字高跟原图一样的（差在百分之五以内）。
     pub sized: usize,
     pub sized_kept: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub height_differences: Vec<HeightDifference>,
     /// 没照原图放的文字，最多列 [`TEXT_STRAYS_LISTED`] 处。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub strays: Vec<TextStray>,
@@ -1654,6 +1665,13 @@ fn audit_texts(
                 .is_some_and(|height| (height / wanted_height - 1.0).abs() <= 0.05)
             {
                 audit.sized_kept += 1;
+            } else {
+                audit.height_differences.push(HeightDifference {
+                    source_handles: handles.clone(),
+                    page_index: index,
+                    expected_mm: wanted_height,
+                    actual_mm: got.height_mm,
+                });
             }
         }
         if !in_place {
@@ -2433,6 +2451,9 @@ mod tests {
         assert!(close(moved.texts.centre_offset_mm.max, 40.0), "{moved:?}");
         // 读回来的字没有文字样式可查字高：不算和原图一样
         assert_eq!((moved.texts.sized, moved.texts.sized_kept), (1, 0));
+        let measurement = serde_json::to_value(&moved.texts).unwrap();
+        assert_eq!(measurement["height_differences"][0]["expected_mm"], 3.0);
+        assert!(measurement["height_differences"][0]["actual_mm"].is_null());
 
         page.texts[0] = PageText {
             text: "250-FW-31003-A2".to_string(),
@@ -2837,6 +2858,105 @@ mod tests {
             ));
         }
         out
+    }
+
+    /// Emit only local, per-source diagnostics. No private source names or text in public receipts.
+    #[test]
+    #[ignore = "requires approved source drawing, locked native library and fresh private output"]
+    fn source_and_native_placement_review() {
+        use crate::io::pid_convert::sheet_layout::Lettering;
+        use crate::io::pid_convert::{default_legend_class_map, recognise_sppid_sheet};
+        use crate::io::pid_legend::{recognise, Rules};
+        use serde_json::json;
+
+        let input = std::env::var("OCS_PID_LAYOUT_AUDIT_SHEETS").unwrap();
+        let output = PathBuf::from(std::env::var("OCS_PID_LAYOUT_AUDIT_OUT").unwrap());
+        std::fs::create_dir(&output).unwrap();
+        let doc = crate::io::load_file(Path::new(&input)).unwrap();
+        let opts = ConvertOptions {
+            sym_library_dir: Some(std::env::var("OCS_PID_SYM_DIR").unwrap()),
+            seed_pid_path: Some(std::env::var("OCS_PID_SEED_ZIP").unwrap()),
+            ..Default::default()
+        };
+        let legacy = recognise(&doc, &Rules::load());
+        let sources = recognise_sppid_sheet(&doc, default_legend_class_map(), opts.thresholds);
+        let mut unknown = Vec::new();
+        for (kind, locations) in [
+            ("block", &legacy.exceptions.unknown_blocks),
+            ("shape", &legacy.exceptions.unknown_shapes),
+        ] {
+            for items in locations.values() {
+                for item in items {
+                    let members: Vec<_> = item.handles.iter().map(|h| h.value()).collect();
+                    unknown.push(json!({"kind":kind,"members":members,"bbox":item.bbox,"at":item.at,"value":item.value}));
+                }
+            }
+        }
+        let mut routes = Vec::new();
+        for promote in [false, true] {
+            let mut current = doc.clone();
+            let bundle = if promote {
+                promote_sheet_to_author(&mut current, &ConvertOptions::default()).unwrap();
+                sync_author_after_edit(&mut current);
+                save_author_document_to_dual(&current, "E01", &opts).unwrap()
+            } else {
+                convert_document_to_dual(&current, "E01", &opts).unwrap()
+            };
+            let bytes = bundle.pid_bytes.as_ref().unwrap();
+            let audit = audit_sheet_layout(&current, &bundle.sources, bytes, None).unwrap();
+            assert_eq!(audit.symbols.written, audit.symbols.own_body);
+            assert_eq!(
+                audit.texts.sized,
+                audit.texts.sized_kept + audit.texts.height_differences.len()
+            );
+            let letters = Lettering::of(&current);
+            let mut placements = Vec::new();
+            let mut text = Vec::new();
+            let mut runs = Vec::new();
+            for src in &bundle.sources {
+                match src {
+                    SourceGraphic::Symbol {
+                        oid,
+                        entity,
+                        members,
+                        bbox,
+                        at,
+                    } => {
+                        placements.push(json!({"oid":oid,"entity":entity,"members":members,"bbox":bbox,"at":at}));
+                    }
+                    SourceGraphic::Text {
+                        text: value,
+                        handles,
+                        near,
+                    } => {
+                        let written = handles.first().and_then(|h| letters.by_handle(*h));
+                        text.push(json!({"value":value,"handles":handles,"near":near,
+                            "height":written.map(|l|l.height),"font":written.map(|l|l.font.as_str()),
+                            "shown":written.map(|l|l.shown),"width":written.map(|l|l.width)}));
+                    }
+                    SourceGraphic::Run { oid, points } => {
+                        runs.push(json!({"oid":oid,"points":points}))
+                    }
+                }
+            }
+            let dir = output.join(if promote { "promoted" } else { "direct" });
+            std::fs::create_dir(&dir).unwrap();
+            for (file, raw) in [
+                ("E01.pid", bytes.as_slice()),
+                ("E01_Data.xml", bundle.publish.data_xml.as_slice()),
+                ("E01_Meta.xml", bundle.publish.meta_xml.as_slice()),
+                ("E01_Coverage.json", bundle.publish.coverage_json.as_bytes()),
+            ] {
+                std::fs::write(dir.join(file), raw).unwrap();
+            }
+            routes.push(json!({"promoted":promote,"audit":audit,"placements":placements,"text":text,"runs":runs}));
+        }
+        let report = json!({"unknown":unknown,"recognized":sources.symbols,"routes":routes});
+        std::fs::write(
+            output.join("trace.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
     }
 
     /// 在真实图纸上量导出的图面，直接导出和升格后导出各量一遍。环境变量：

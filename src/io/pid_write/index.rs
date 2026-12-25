@@ -29,7 +29,7 @@ use super::seed::stamp_seed_drawing_identity;
 use super::server_doc::{
     encode_flavor_manager_record, encode_ldc_site_record, encode_site_ldc_relation_record,
     ensure_psm_roots_named, scan_flavor_managers, update_site_ldc_relation_count,
-    ServerDocumentState, SERVER_DOCUMENT_ROOT_NAME,
+    ServerDocumentState, SymbolSource, SERVER_DOCUMENT_ROOT_NAME,
 };
 use super::sheet_table::{EntryPen, Extent, SheetTable, SYMBOL_ENTRY_WORD};
 use super::styles::{LineLook, TextLook, TextStyles};
@@ -283,37 +283,127 @@ fn ensure_jsites_list_contains(existing: Option<&[u8]>, new_sites: &[u32]) -> Ve
     buf
 }
 
-fn symbol_key(path: &str) -> String {
+pub(super) fn symbol_key(path: &str) -> String {
     path.trim()
         .trim_start_matches(['\\', '/'])
         .replace('/', "\\")
         .to_ascii_uppercase()
 }
 
-fn matching_symbol_site(
-    seed: &PidPackage,
-    server_oid: u32,
-    key: &str,
-) -> Option<(u32, Option<u32>)> {
+fn matching_symbol_site(seed: &PidPackage, server_oid: u32, key: &str) -> Option<u32> {
     seed.parsed.jsites.iter().find_map(|js| {
         let id = js.name.strip_prefix("JSite")?.parse::<u32>().ok()?;
-        if id == server_oid
-            || !js
-                .symbol_path
-                .as_ref()?
-                .replace('/', "\\")
-                .to_ascii_uppercase()
-                .ends_with(key)
-        {
-            return None;
-        }
-        Some((
-            id,
-            js.nested_geometry
-                .as_ref()
-                .and_then(|ng| ng.sheets.first().copied()),
-        ))
+        let path = symbol_key(js.symbol_path.as_ref()?);
+        let relative = path
+            .rsplit_once("\\REF\\SYMBOLS\\")
+            .map_or(path.as_str(), |(_, rel)| rel);
+        (id != server_oid && relative == key).then_some(id)
     })
+}
+
+// Only a class-bound two-way valve is subject to the tag requirement.
+// Instrument graphics and plain strokes can use similar outlines.
+fn check_mapped_valve_tags(increments: &PidWriteIncrements) -> Result<(), String> {
+    let attrs: BTreeMap<_, _> = increments
+        .attributes
+        .iter()
+        .map(|a| (a.described_graphic_oid, a))
+        .collect();
+    for sym in &increments.symbols {
+        let Some(attr) = sym.preferred_oid.and_then(|id| attrs.get(&id)) else {
+            continue;
+        };
+        if attr.sppid_class != "PIDPipingComponent"
+            || attr
+                .item_tag
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let path = symbol_key(&sym.symbol_rel_path);
+        let Some(name) = path.strip_prefix(r"PIPING\VALVES\2 WAY COMMON\") else {
+            continue;
+        };
+        if ["GATE VALVE TYPE ", "GLOBE VALVE TYPE ", "BALL VALVE TYPE "]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return Err(format!(
+                "符号图元 {} 缺少阀门位号。",
+                attr.described_graphic_oid
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_symbol_sources(
+    seed: &PidPackage,
+    server: &ServerDocumentState,
+    symbols: &[AddedSymbolSpec],
+    dir: Option<&Path>,
+    existing: &BTreeMap<u32, (u32, u32)>,
+) -> Result<BTreeMap<String, SymbolSource>, String> {
+    let mut sources = BTreeMap::new();
+    let locate = |index: usize, reason: &str| match symbols[index].preferred_oid {
+        Some(oid) => format!("符号图元 {oid}：{reason}"),
+        None => format!("第 {} 个符号：{reason}", index + 1),
+    };
+    #[cfg(test)]
+    let fixture = super::fixtures::selected();
+    #[cfg(test)]
+    let dir = dir.or_else(|| fixture.as_ref().map(|item| item.0.as_path()));
+    let dir = dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| locate(0, "未指定项目符号库。"))?
+        .canonicalize()
+        .map_err(|_| locate(0, "项目符号库不可用。"))?;
+    let lock = super::symbol_lock::SymbolLock::selected(&dir).map_err(|e| locate(0, &e))?;
+    for (index, sym) in symbols.iter().enumerate() {
+        let fail = |why: &str| locate(index, why);
+        if !sym.scale.is_finite()
+            || sym.scale <= 0.0
+            || !sym.rotation_rad.is_finite()
+            || !sym.insertion_mm.0.is_finite()
+            || !sym.insertion_mm.1.is_finite()
+        {
+            return Err(fail("放置参数无效。"));
+        }
+        let key = symbol_key(&sym.symbol_rel_path);
+        if sources.contains_key(&key) {
+            continue;
+        }
+        let rel = sym.symbol_rel_path.trim().trim_start_matches(['\\', '/']);
+        if !super::symbol_lock::valid_path(rel) {
+            return Err(fail("项目符号路径无效。"));
+        }
+        let mut path = dir.clone();
+        for part in rel.split(['\\', '/']) {
+            path.push(part);
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|_| fail("项目符号缺失或不可读。"))?;
+        if !key.ends_with(".SYM") || !path.starts_with(&dir) {
+            return Err(fail("项目符号路径无效。"));
+        }
+        let bytes = std::fs::read(path).map_err(|_| fail("项目符号不可读。"))?;
+        lock.verify(&key, &bytes).map_err(|e| fail(&e))?;
+        let pkg = PidPackage::from_bytes(&bytes).map_err(|_| fail("项目符号损坏。"))?;
+        let source = SymbolSource::read(&pkg).map_err(|e| fail(&e))?;
+        if let Some(site) = matching_symbol_site(seed, server.server_doc_oid, &key) {
+            let sheet = existing
+                .get(&site)
+                .and_then(|&(holder, _)| server.find_def_sheet_by_holder(holder))
+                .ok_or_else(|| fail("已有站点缺少定义。"))?;
+            if !server.matches_source(sheet, &source) {
+                return Err(fail("已有站点的定义与锁定符号不符。"));
+            }
+        }
+        sources.insert(key, source);
+    }
+    Ok(sources)
 }
 
 fn resolve_or_add_symbol_flavor(
@@ -322,7 +412,7 @@ fn resolve_or_add_symbol_flavor(
     server_doc: &mut ServerDocumentState,
     existing_fm: &BTreeMap<u32, (u32, u32)>,
     sym_rel_path: &str,
-    sym_library_dir: Option<&Path>,
+    sources: &mut BTreeMap<String, SymbolSource>,
     cache: &mut BTreeMap<String, (u32, u32, Option<Extent>)>,
     new_flavor_records: &mut Vec<u8>,
     cloned_ids: &mut Vec<u32>,
@@ -332,14 +422,11 @@ fn resolve_or_add_symbol_flavor(
         return Ok(hit);
     }
 
-    if let Some((site_id, nested_sheet)) =
-        matching_symbol_site(seed, server_doc.server_doc_oid, &norm_key)
-    {
+    if let Some(site_id) = matching_symbol_site(seed, server_doc.server_doc_oid, &norm_key) {
         let def_sheet = existing_fm
             .get(&site_id)
             .and_then(|&(holder_oid, _)| server_doc.find_def_sheet_by_holder(holder_oid))
-            .or(nested_sheet)
-            .unwrap_or(6);
+            .ok_or("已有符号站点缺少定义。")?;
         let extent = server_doc.symbol_extent_by_sheet(def_sheet);
         let hit = (site_id, def_sheet, extent);
         cache.insert(norm_key, hit);
@@ -348,24 +435,10 @@ fn resolve_or_add_symbol_flavor(
 
     // 分配顶层符号 JSite（与 `0x00EC` OID 相同），并在 `Server Document` 中写入定义子图
     let jsite_ref = pool.alloc_oid(None)?;
-    let mut loaded_pkg: Option<PidPackage> = None;
-    if let Some(lib_dir) = sym_library_dir {
-        let mut candidate = lib_dir.to_path_buf();
-        for part in sym_rel_path
-            .trim()
-            .trim_start_matches(['\\', '/'])
-            .split(['\\', '/'])
-        {
-            if !part.is_empty() {
-                candidate.push(part);
-            }
-        }
-        if candidate.is_file() {
-            loaded_pkg = PidPackage::from_path(&candidate).ok();
-        }
-    }
-
-    let added = server_doc.add_symbol_definition(loaded_pkg.as_ref())?;
+    let source = sources
+        .remove(&norm_key)
+        .ok_or("项目符号尚未通过读取检查。")?;
+    let added = server_doc.add_symbol_definition(source)?;
     seed.replace_stream(
         format!("/JSite{jsite_ref}/JProperties"),
         encode_jproperties_for_sym_path(sym_rel_path),
@@ -607,10 +680,48 @@ pub fn apply_increments_to_seed(
     increments: &PidWriteIncrements,
     sym_library_dir: Option<&Path>,
 ) -> Result<PidWriteStats, String> {
-    apply_with_labels(seed, increments, sym_library_dir, &[])
+    apply_records(seed, increments, sym_library_dir, &[])
 }
 
+/// Direct and promoted exports must contain all symbol bindings in this batch.
+/// The lower-level incremental API also supports adding attributes in a later call.
 pub(crate) fn apply_with_labels(
+    seed: &mut PidPackage,
+    increments: &PidWriteIncrements,
+    sym_library_dir: Option<&Path>,
+    owners: &[Option<u32>],
+) -> Result<PidWriteStats, String> {
+    let mut bound = BTreeSet::new();
+    let mut representations = BTreeSet::new();
+    let models: BTreeSet<_> = increments
+        .attributes
+        .iter()
+        .map(|a| a.model_uid.as_str())
+        .collect();
+    for attr in &increments.attributes {
+        let oid = attr.described_graphic_oid;
+        if !bound.insert(oid)
+            || !representations.insert(&attr.representation_uid)
+            || attr.model_uid.trim().is_empty()
+            || attr.representation_uid.trim().is_empty()
+            || attr.sppid_class.trim().is_empty()
+            || models.contains(attr.representation_uid.as_str())
+        {
+            return Err(format!("图元 {oid} 的模型或表示绑定无效或重复。"));
+        }
+    }
+    for (index, symbol) in increments.symbols.iter().enumerate() {
+        let oid = symbol
+            .preferred_oid
+            .ok_or_else(|| format!("第 {} 个符号缺少图元编号。", index + 1))?;
+        if !bound.contains(&oid) {
+            return Err(format!("符号图元 {oid} 缺少模型和属性绑定。"));
+        }
+    }
+    apply_records(seed, increments, sym_library_dir, owners)
+}
+
+fn apply_records(
     seed: &mut PidPackage,
     increments: &PidWriteIncrements,
     sym_library_dir: Option<&Path>,
@@ -627,6 +738,7 @@ pub(crate) fn apply_with_labels(
     if owners.iter().flatten().any(|oid| !symbols.contains(oid)) {
         return Err("label owner is not a symbol on this sheet".into());
     }
+    check_mapped_valve_tags(increments)?;
     let mut pool = SeedOidPool::from_seed(seed);
     let seed_oids: BTreeSet<u32> = pool.used_oids().clone();
     let preferred = increments
@@ -665,6 +777,16 @@ pub(crate) fn apply_with_labels(
         )),
         increments.attributes.len(),
     )?;
+    let existing_fm = seed
+        .get_stream("/PSMcluster0")
+        .map(|s| scan_flavor_managers(&s.data))
+        .unwrap_or_default();
+    let mut sources = match &server_doc {
+        Some(sd) => {
+            load_symbol_sources(seed, sd, &increments.symbols, sym_library_dir, &existing_fm)?
+        }
+        None => BTreeMap::new(),
+    };
     if let Some(ref duid) = increments.doc_uid {
         let plant = increments.plant_name.as_deref().unwrap_or("P01");
         stamp_seed_drawing_identity(seed, duid, plant, increments.template_name.as_deref())?;
@@ -718,10 +840,6 @@ pub(crate) fn apply_with_labels(
     let mut incoming_edges: BTreeMap<u32, Vec<(u32, u16)>> = BTreeMap::new();
     let mut incoming_forms: BTreeMap<u32, u16> = BTreeMap::new();
     let mut sym_site_cache: BTreeMap<String, (u32, u32, Option<Extent>)> = BTreeMap::new();
-    let existing_fm = seed
-        .get_stream("/PSMcluster0")
-        .map(|s| scan_flavor_managers(&s.data))
-        .unwrap_or_default();
     let mut new_flavor_records = Vec::new();
 
     for ln in &increments.lines {
@@ -848,7 +966,7 @@ pub(crate) fn apply_with_labels(
                 sd,
                 &existing_fm,
                 &sym.symbol_rel_path,
-                sym_library_dir,
+                &mut sources,
                 &mut sym_site_cache,
                 &mut new_flavor_records,
                 &mut stats.cloned_jsite_ids,
@@ -894,11 +1012,7 @@ pub(crate) fn apply_with_labels(
             })?;
             let rec = owned_by(rec, owner);
             if let Some(table) = sheet_table.as_mut() {
-                let scale = if sym.scale.is_finite() && sym.scale > 0.0 {
-                    sym.scale
-                } else {
-                    1.0
-                };
+                let scale = sym.scale;
                 let extent = body_extent.map_or(
                     (
                         insertion_m.0 - SYMBOL_REACH_M,
@@ -1402,8 +1516,18 @@ mod tests {
         PidPackage::from_bytes(&bytes).unwrap()
     }
 
+    fn test_symbols() -> super::super::fixtures::SymbolFixtures {
+        super::super::fixtures::SymbolFixtures::new(&[
+            r"Piping\Valve.sym",
+            r"Piping\Valves\Ball Valve.sym",
+            r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym",
+            r"Equipment\Vessels\Vertical Drum.sym",
+        ])
+    }
+
     #[test]
     fn capacity_failure_preserves_identity_and_symbol_sites_for_retry() {
+        let _library = test_symbols();
         let mut pkg = minimal_seed();
         pkg.replace_stream(
             "/PSMclustertable",
@@ -1473,6 +1597,7 @@ mod tests {
 
     #[test]
     fn encodes_all_five_record_families_roundtrips_and_passes_index_self_check() {
+        let _library = test_symbols();
         let mut pkg = minimal_seed();
         let inc = PidWriteIncrements {
             doc_uid: Some("11223344556677889900AABBCCDDEEFF".to_string()),
@@ -1609,6 +1734,7 @@ mod tests {
     /// 矩阵第一行是本体 x 轴落到页面上的方向，第二行是 y 轴的。
     #[test]
     fn a_symbol_is_written_turned_and_flipped_the_way_a_reader_takes_it() {
+        let _library = test_symbols();
         use pid_parse::PidGraphicKind;
         use std::f64::consts::FRAC_PI_2;
 
@@ -1881,6 +2007,7 @@ mod tests {
     /// 范围盒；读图的一方拿这张表给每条记录都排得出显示次序。
     #[test]
     fn what_is_written_on_the_sheet_is_owned_by_it_and_listed_in_its_table() {
+        let _library = test_symbols();
         use pid_parse::parsers::sheet_display_order::find_sheet_child_table;
 
         let mut pkg = seed_with_styles();
@@ -1959,6 +2086,7 @@ mod tests {
     /// 和 SPPID 自己存的图一样；两段的编号索引都对得上。
     #[test]
     fn what_is_written_is_numbered_in_the_segment_of_the_table_it_belongs_to() {
+        let _library = test_symbols();
         let mut pkg = seed_with_styles();
         pkg.replace_stream(
             "/PSMclustertable",
@@ -2387,7 +2515,236 @@ mod tests {
     }
 
     #[test]
+    fn mapped_valve_without_tag_cannot_become_a_successful_native_export() {
+        let _library = test_symbols();
+        let mut seed = seed_with_styles();
+        let before = PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap();
+        let mut inc = PidWriteIncrements {
+            doc_uid: Some("11223344556677889900AABBCCDDEEFF".into()),
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".into(),
+                insertion_mm: (30., 40.),
+                rotation_rad: 0.,
+                mirrored: false,
+                scale: 1.,
+                style_ref: 1,
+            }],
+            attributes: vec![AddedAttributeSpec {
+                described_graphic_oid: 150,
+                model_uid: "AABBCCDDEEFF00112233445566778899".into(),
+                representation_uid: "99887766554433221100FFEEDDCCBBAA".into(),
+                sppid_class: "PIDPipingComponent".into(),
+                drawing_no: "SYNTH".into(),
+                item_tag: None,
+            }],
+            ..Default::default()
+        };
+        for tag in [None, Some("  ".into())] {
+            inc.attributes[0].item_tag = tag;
+            let why = apply_increments_to_seed(&mut seed, &inc, None).unwrap_err();
+            assert!(why.contains("150") && why.contains("位号"), "{why}");
+            assert_eq!(
+                PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+                before
+            );
+        }
+        inc.attributes[0].item_tag = Some("V-100A".into());
+        apply_increments_to_seed(&mut seed, &inc, None).unwrap();
+    }
+
+    #[test]
+    fn a_full_export_requires_unambiguous_bindings_before_touching_the_seed() {
+        let _library = test_symbols();
+        let mut seed = seed_with_styles();
+        let before = PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap();
+        let mut inc = PidWriteIncrements {
+            doc_uid: Some("11223344556677889900AABBCCDDEEFF".into()),
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym".into(),
+                insertion_mm: (30., 40.),
+                rotation_rad: 0.,
+                mirrored: false,
+                scale: 1.,
+                style_ref: 1,
+            }],
+            ..Default::default()
+        };
+        let valid = AddedAttributeSpec {
+            described_graphic_oid: 150,
+            model_uid: "AABBCCDDEEFF00112233445566778899".into(),
+            representation_uid: "99887766554433221100FFEEDDCCBBAA".into(),
+            sppid_class: "PIDPipingComponent".into(),
+            drawing_no: "SYNTH".into(),
+            item_tag: Some("V-100A".into()),
+        };
+        for attrs in [
+            vec![],
+            vec![valid.clone(), valid.clone()],
+            vec![AddedAttributeSpec {
+                model_uid: " ".into(),
+                ..valid.clone()
+            }],
+            vec![AddedAttributeSpec {
+                representation_uid: String::new(),
+                ..valid.clone()
+            }],
+            vec![AddedAttributeSpec {
+                sppid_class: String::new(),
+                ..valid.clone()
+            }],
+            vec![AddedAttributeSpec {
+                representation_uid: valid.model_uid.clone(),
+                ..valid.clone()
+            }],
+        ] {
+            inc.attributes = attrs;
+            let error = apply_with_labels(&mut seed, &inc, None, &[]).unwrap_err();
+            assert!(error.contains("150"), "{error}");
+            assert_eq!(
+                PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+                before
+            );
+        }
+        // The editor may legitimately use the same visual for a different business class.
+        inc.attributes = vec![AddedAttributeSpec {
+            sppid_class: "PIDInlineInstrument".into(),
+            item_tag: None,
+            ..valid
+        }];
+        apply_with_labels(&mut seed, &inc, None, &[]).unwrap();
+    }
+
+    #[test]
+    fn ordinary_geometry_needs_no_library_or_symbol_site() {
+        let mut seed = seed_with_styles();
+        let inc = PidWriteIncrements {
+            lines: vec![AddedLineSpec {
+                preferred_oid: Some(150),
+                start_mm: (10., 20.),
+                end_mm: (30., 20.),
+                style_index: 1,
+                look: None,
+            }],
+            polylines: vec![AddedPolylineSpec {
+                preferred_oid: Some(151),
+                vertices_mm: vec![(30., 20.), (30., 35.), (40., 35.)],
+                style_index: 1,
+                look: None,
+            }],
+            texts: vec![AddedTextSpec {
+                preferred_oid: Some(152),
+                text: "XF00".to_owned(),
+                insertion_mm: (15., 22.),
+                rotation_rad: 0.,
+                anchor: TextAnchor::Left,
+                style_index: 4,
+                look: None,
+            }],
+            ..Default::default()
+        };
+        let stats = apply_increments_to_seed(&mut seed, &inc, None).unwrap();
+        assert_eq!(stats.server_document_oid, None);
+        assert!(stats.cloned_jsite_ids.is_empty() && stats.attribute_row_oids.is_empty());
+        let check = verify_package_index_consistency(&seed).unwrap();
+        assert!(check.is_consistent(), "{check:?}");
+        assert_eq!(
+            (
+                check.decoded_lines,
+                check.decoded_polylines,
+                check.decoded_texts
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(check.decoded_symbols, 0);
+        let page = &seed.get_stream("/Sheet6").unwrap().data;
+        assert!(page.windows(8).any(|bytes| bytes == b"X\0F\0\x30\0\x30\0"));
+    }
+
+    #[test]
+    fn cached_site_cannot_hide_a_missing_or_replaced_source() {
+        let name = "Piping/Valve.sym";
+        let library = super::super::fixtures::SymbolFixtures::new(&[name]);
+        let mut seed = seed_with_styles();
+        let mut inc = PidWriteIncrements {
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: name.into(),
+                insertion_mm: (30., 40.),
+                scale: 1.,
+                rotation_rad: 0.,
+                mirrored: false,
+                style_ref: 1,
+            }],
+            ..Default::default()
+        };
+        let stats = apply_increments_to_seed(&mut seed, &inc, Some(&library.0)).unwrap();
+        assert_eq!(stats.cloned_jsite_ids.len(), 1);
+        inc.symbols[0].preferred_oid = Some(175);
+        let before = PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap();
+        let original = std::fs::read(library.0.join(name)).unwrap();
+        std::fs::remove_file(library.0.join(name)).unwrap();
+        for step in 0..2 {
+            if step == 1 {
+                std::fs::write(library.0.join(name), b"changed").unwrap();
+            }
+            let why = apply_increments_to_seed(&mut seed, &inc, Some(&library.0)).unwrap_err();
+            assert!(why.contains("175"), "{why}");
+            assert_eq!(
+                PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+                before
+            );
+        }
+        std::fs::write(library.0.join(name), original).unwrap();
+        let stats = apply_increments_to_seed(&mut seed, &inc, Some(&library.0)).unwrap();
+        assert!(stats.cloned_jsite_ids.is_empty());
+    }
+
+    #[test]
+    fn requested_library_must_not_silently_replace_an_unreadable_symbol() {
+        let mut seed = seed_with_styles();
+        let before = PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap();
+        let inc = PidWriteIncrements {
+            doc_uid: Some("11223344556677889900AABBCCDDEEFF".into()),
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(150),
+                symbol_rel_path: r"Piping\missing.sym".into(),
+                insertion_mm: (120.0, 80.0),
+                rotation_rad: 0.0,
+                mirrored: false,
+                scale: 1.0,
+                style_ref: 1,
+            }],
+            ..Default::default()
+        };
+        let error = apply_increments_to_seed(&mut seed, &inc, None).unwrap_err();
+        assert!(error.contains("150") && error.contains("符号"), "{error}");
+        assert_eq!(
+            PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+            before
+        );
+        let library = super::super::fixtures::SymbolFixtures::new(&["Piping/missing.sym"]);
+        let file = library.0.join("Piping/missing.sym");
+        std::fs::remove_file(&file).unwrap();
+        for step in 0..3 {
+            if step == 1 {
+                std::fs::write(&file, b"invalid").unwrap();
+            } else if step == 2 {
+                std::fs::write(&file, &before).unwrap();
+            }
+            let error = apply_increments_to_seed(&mut seed, &inc, Some(&library.0)).unwrap_err();
+            assert!(error.contains("150") && error.contains("符号"), "{error}");
+            assert_eq!(
+                PidWriter::write_to_bytes(&seed, &WritePlan::default()).unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
     fn symbol_placement_writes_native_server_document_and_relations() {
+        let _library = test_symbols();
         use super::super::server_doc::{
             find_server_document_oid, SERVER_DOCUMENT_CLSID, TYPE_FLAVOR_MANAGER, TYPE_LDC_SITE,
             TYPE_SITE_LDC_RELATION,
