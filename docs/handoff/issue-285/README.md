@@ -1,5 +1,7 @@
 # #285 阀门映射与位号归属
 
+**当前版本**　[第二批原图复核、逐幅计数与复跑](batch-b.md)。以下为首批历史记录。
+
 2026-12-25 · 绘画 · 离线候选 M285-15（本机 wM）。[领取](https://github.com/happyrust/pid-cad/issues/285#issuecomment-8023362289) · [原图封存](https://github.com/happyrust/pid-cad/issues/285#issuecomment-8023984683) · [同位反例](https://github.com/happyrust/pid-cad/issues/285#issuecomment-8033123662) · [阶段账本](../../plans/2026-11-20-phase1-dwg-to-smart-pid/readings.md)。
 
 ## 接手前先确定版本

@@ -77,6 +77,7 @@ mod xdata;
 
 pub use blocks::{guess_units_per_mm, symbol_units_per_mm};
 pub use exploded::hash_color;
+pub(crate) use exploded::valve_faces::{loose_valve_hold, recovered_arms, straight_stroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::write as write_export;
 pub use export::{

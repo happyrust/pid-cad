@@ -179,8 +179,12 @@ pub fn materialize(
     let ts = targets(lib);
     for (s, d) in &affected {
         validate(s, d, lib, &ts)?;
-        if matches!(d.choice, Choice::Bound(_)) && unsupported_ball(doc, &s.family, &s.members) {
-            return Err("两条直线缺少球阀本体证据，请核对重叠位号和相邻符号".into());
+        if matches!(d.choice, Choice::Bound(_)) {
+            if let Some(reason) =
+                crate::io::pid_legend::loose_valve_hold(doc, &s.family, &s.name, &s.members)
+            {
+                return Err(reason.into());
+            }
         }
         if s.members
             .iter()

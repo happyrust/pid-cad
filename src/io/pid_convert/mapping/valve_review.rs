@@ -180,6 +180,7 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
     }
     for &(_, s, kind) in &bodies {
         let mut conflict = false;
+        let mut competing = false;
         let mut alternatives = Vec::new();
         let raw = s
             .tag_handles
@@ -192,6 +193,7 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
             }
             if let Some((other, _)) = valve_tags::token(text) {
                 conflict |= other != kind;
+                competing |= other == kind;
                 alternatives.push(h);
             }
         }
@@ -205,7 +207,8 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
         alternatives.extend(overlapping_text.iter().copied());
         alternatives.sort_unstable();
         alternatives.dedup();
-        let weak = super::unsupported_ball(doc, kind, &s.member_handles);
+        let weak =
+            crate::io::pid_legend::loose_valve_hold(doc, kind, &s.source_block, &s.member_handles);
         let views = profile_views(kind, s.variant_id.as_deref());
         let selected = s.symbol_path.as_deref().map(|v| v.replace('\\', "/"));
         let supported = views
@@ -213,15 +216,17 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
             .any(|v| v.variant_supported && Some(v.path.as_str()) == selected.as_deref());
         let (state, reason) = if s.source_block == "shape labelled pipe gap" {
             (ValveState::Provisional, "断口和尺寸推断，缺少独立阀体")
-        } else if weak {
-            (
-                ValveState::Disputed,
-                "两条直线不能证明球阀，保留原始重号证据",
-            )
+        } else if let Some(reason) = weak {
+            (ValveState::Disputed, reason)
         } else if !overlapping_text.is_empty() {
             (
                 ValveState::Disputed,
                 "同位文字存在多个句柄，保留阀体并核对文字归属",
+            )
+        } else if competing && s.tag.is_some() {
+            (
+                ValveState::Disputed,
+                "另有未归属的同类位号，请逐件核对文字归属",
             )
         } else if !supported {
             (ValveState::Conflict, "当前变体或视图与项目类型不符")
@@ -244,15 +249,23 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
         let mut sides = [0usize; 2];
         if length > 0. && width > 0. {
             for entity in doc.model_space_entities() {
-                let EntityType::Line(l) = entity else {
+                let Some((p, q)) = crate::io::pid_legend::straight_stroke(entity) else {
                     continue;
                 };
-                let h = l.common.handle.value();
-                if s.member_handles.contains(&h) {
+                let common = entity.common();
+                let h = common.handle.value();
+                if s.member_handles.contains(&h)
+                    || common.invisible
+                    || valve_tags::annotation_layer(&common.layer)
+                    || doc
+                        .layers
+                        .get(&common.layer)
+                        .is_some_and(|l| !l.is_visible() || !l.is_plottable)
+                {
                     continue;
                 }
-                let (a, b) = project((l.start.x, l.start.y));
-                let (c, d) = project((l.end.x, l.end.y));
+                let (a, b) = project(p);
+                let (c, d) = project(q);
                 let gap = (a - cx).abs() - length * 0.5;
                 if (a - c).abs() < length * 0.02
                     && (0.025..=0.22).contains(&(gap / length))

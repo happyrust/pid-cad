@@ -17,6 +17,12 @@ fn raw(doc: &document::Document) -> serde_json::Value {
             EntityType::Line(l) => {
                 json!({"0":"LINE","10":l.start.x,"20":l.start.y,"11":l.end.x,"21":l.end.y})
             }
+            EntityType::Arc(a) => {
+                json!({"0":"ARC","10":a.center.x,"20":a.center.y,"40":a.radius,"50":a.start_angle.to_degrees(),"51":a.end_angle.to_degrees()})
+            }
+            EntityType::Ellipse(e) => {
+                json!({"0":"ELLIPSE","10":e.center.x,"20":e.center.y,"11":e.major_axis.x,"21":e.major_axis.y,"40":e.minor_axis_ratio})
+            }
             EntityType::Circle(c) => {
                 json!({"0":"CIRCLE","10":c.center.x,"20":c.center.y,"40":c.radius})
             }

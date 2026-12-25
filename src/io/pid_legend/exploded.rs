@@ -12,6 +12,8 @@ use super::blocks::{grow, sane};
 use super::pairing::match_pairs;
 #[path = "valve_body.rs"]
 mod valve_body;
+#[path = "valve_faces.rs"]
+pub(super) mod valve_faces;
 use super::valve_tags;
 use super::*;
 use valve_body::Body;
@@ -1739,6 +1741,7 @@ pub(super) fn exploded_symbols(
             .flat_map(|(index, _)| prims[index].handles.iter().copied()),
     );
     symbol_handles.extend(recovered_symbol_handles);
+    valve_faces::complete(doc, &loose, &mut symbols, &mut symbol_handles);
     let handles_of = |run: &SheetRun| -> Vec<Handle> {
         match (run.prim, run.pipe) {
             (Some(prim), _) => loose.prims[prim].handles.clone(),

@@ -5,18 +5,6 @@ mod valve_review;
 pub use apply::*;
 pub use valve_review::*;
 
-/// Keep both original inscriptions for the duplicate audit. A tee of two
-/// loose strokes must not become a confirmed catalogue binding.
-fn unsupported_ball(doc: &document::Document, family: &str, members: &[u64]) -> bool {
-    family == "ball-valve"
-        && members.len() == 2
-        && members.iter().all(|h| {
-            matches!(
-                doc.get_entity(document::Handle::new(*h)),
-                Some(document::EntityType::Line(_))
-            )
-        })
-}
 mod storage;
 use crate::pid::symbols::SymbolLibrary;
 use serde::{Deserialize, Serialize};

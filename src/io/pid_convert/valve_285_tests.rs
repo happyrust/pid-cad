@@ -810,3 +810,362 @@ fn valve_285_two_aligned_labels_keep_their_independent_suffixes() {
     assert_eq!(r.symbols[0].tag.as_deref(), Some("GV12345A"));
     assert_eq!(r.symbols[1].tag.as_deref(), Some("GV12345B"));
 }
+
+fn valve_285_cross_with_faces(mode: &str, turn: bool) -> Document {
+    let mut d = Document::new();
+    let pt = |x: f64, y: f64| {
+        let (x, y) = if turn { (y, -x) } else { (x, y) };
+        Vector3::new(50. + x, 50. + y, 0.)
+    };
+    let mut draw = |p, q, layer: &str, hidden| {
+        let mut l = Line::from_points(p, q);
+        l.common.layer = layer.to_owned();
+        l.common.invisible = hidden;
+        d.add_entity(EntityType::Line(l)).unwrap();
+    };
+    for side in [-1., 1.] {
+        draw(pt(-2.8, side * 1.4), pt(2.8, -side * 1.4), "0", false);
+    }
+    for side in [-1., 1.] {
+        let x = side * 2.8;
+        let a = pt(x, -1.4);
+        let b = pt(x, 1.4);
+        if side < 0. || mode != "open" {
+            let layer = if side > 0. && mode == "other" {
+                "11"
+            } else {
+                "0"
+            };
+            draw(b, a, layer, side > 0. && mode == "hidden");
+        }
+        if side > 0. && mode == "double" {
+            draw(a, b, "0", false);
+        }
+        draw(pt(side * 3.45, 1.4), pt(side * 3.45, -1.4), "0", false);
+        draw(pt(side * 3.45, 0.), pt(side * 21., 0.), "0", false);
+    }
+    add_txt(&mut d, "GLV12345A", 45., 54., "0");
+    d
+}
+
+#[test]
+fn valve_285_globe_owns_only_the_two_faces_closing_its_diagonals() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    for turn in [false, true] {
+        let doc = valve_285_cross_with_faces("closed", turn);
+        let r = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let rows = valve_review(&doc, &r);
+        let v = rows.iter().find(|v| v.raw == ["GLV12345A"]).unwrap();
+        assert_eq!(v.body.len(), 4, "{v:?}");
+        assert_eq!(v.state, ValveState::Paired);
+        assert!(v.opposed_faces && v.adjacent_faces.len() == 2);
+        assert!(v.adjacent_faces.iter().all(|h| !v.body.contains(h)));
+        let core: std::collections::BTreeSet<_> = doc
+            .model_space_entities()
+            .filter_map(|e| {
+                let EntityType::Line(l) = e else { return None };
+                let along = |p: Vector3| if turn { p.y } else { p.x };
+                ((along(l.start) - 50.).abs() <= 2.81 && (along(l.end) - 50.).abs() <= 2.81)
+                    .then_some(l.common.handle.value())
+            })
+            .collect();
+        assert_eq!(
+            core,
+            v.body
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+    }
+}
+
+#[test]
+fn valve_285_unproven_faces_hold_the_original_source_and_label() {
+    use crate::io::pid_convert::mapping::{
+        inventory, valve_review, Book, Choice, Scope, Target, ValveState,
+    };
+    for mode in ["open", "double", "other", "hidden"] {
+        let doc = valve_285_cross_with_faces(mode, false);
+        let r = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let rows = valve_review(&doc, &r);
+        let v = rows.iter().find(|v| v.raw == ["GLV12345A"]).unwrap();
+        assert_eq!(v.state, ValveState::Disputed, "{mode} {v:?}");
+        assert_eq!(v.text.len(), 1);
+        assert_eq!(v.body.len(), 2);
+        let ss = inventory(&doc, std::path::Path::new("a.dwg"), "v1", &r);
+        let i = ss.iter().position(|s| s.handle == v.body[0]).unwrap();
+        assert_eq!(ss[i].labels, v.text);
+        assert!(ss[i].valve_hold.is_some());
+        assert!(Book::default()
+            .preview(
+                &ss,
+                i,
+                Scope::One,
+                Some(Choice::Bound(Target::default())),
+                String::new()
+            )
+            .is_err());
+    }
+}
+
+fn valve_285_separated_wings(mode: &str) -> Document {
+    use document::entities::Circle;
+    let mut doc = Document::new();
+    let p = |x, y| Vector3::new(80. + x, 80. + y, 0.);
+    let mut c = Circle::new();
+    c.center = p(0., 0.);
+    c.radius = 1.12;
+    doc.add_entity(EntityType::Circle(c)).unwrap();
+    for side in [-1., 1.] {
+        for y in [-1., 1.] {
+            if mode == "bare" || (mode == "partial" && side > 0.) {
+                continue;
+            }
+            let mut l = Line::from_points(p(2.9 * side, y * 1.45), p(0.90 * side, 0.45 * y));
+            l.common.invisible = mode == "hidden" && side > 0.;
+            doc.add_entity(EntityType::Line(l)).unwrap();
+        }
+        if mode != "bare" {
+            let face =
+                || EntityType::Line(Line::from_points(p(2.9 * side, 1.45), p(2.9 * side, -1.45)));
+            doc.add_entity(face()).unwrap();
+            if mode == "double" && side > 0. {
+                doc.add_entity(face()).unwrap();
+            }
+        }
+    }
+    add_txt(&mut doc, "BV12345B", 77., 84., "0");
+    doc
+}
+
+#[test]
+fn valve_285_both_wings_and_four_spokes_belong_to_the_round_body() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    let doc = valve_285_separated_wings("complete");
+    let r = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    let rows = valve_review(&doc, &r);
+    let v = rows.iter().find(|v| v.raw == ["BV12345B"]).unwrap();
+    assert_eq!(v.body.len(), 7, "{v:?}");
+    assert_eq!(v.state, ValveState::Paired);
+    assert_eq!(v.axis_deg, Some(0));
+    let s = r
+        .symbols
+        .iter()
+        .find(|s| s.tag.as_deref() == Some("BV12345B"))
+        .unwrap();
+    assert_eq!(s.bbox, (77.1, 78.55, 82.9, 81.45));
+    assert_eq!(v.text, s.tag_handles);
+}
+
+#[test]
+fn valve_285_bare_circle_or_one_wing_is_not_a_confirmable_ball() {
+    use crate::io::pid_convert::mapping::{inventory, valve_review, ValveState};
+    for mode in ["bare", "partial", "hidden", "double"] {
+        let doc = valve_285_separated_wings(mode);
+        let r = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let rows = valve_review(&doc, &r);
+        let v = rows.iter().find(|v| v.raw == ["BV12345B"]).unwrap();
+        assert_eq!(v.state, ValveState::Disputed, "{mode} {v:?}");
+        assert_eq!(v.body.len(), 1);
+        let inventory = inventory(&doc, std::path::Path::new("one.dwg"), "rev", &r);
+        let source = inventory.iter().find(|s| s.handle == v.body[0]).unwrap();
+        assert!(source.valve_hold.is_some());
+        assert_eq!(source.labels, v.text);
+    }
+}
+
+#[test]
+fn valve_285_face_layer_follows_all_four_arms_even_if_the_centre_has_a_different_layer() {
+    use document::entities::Circle;
+    let mut doc = Document::new();
+    let pt = |x, y| Vector3::new(90. + x, 90. + y, 0.);
+    let mut c = Circle::new();
+    c.center = pt(0., 0.);
+    c.common.layer = "CUSTOM".into();
+    c.radius = 1.1;
+    doc.add_entity(EntityType::Circle(c)).unwrap();
+    for x in [-1., 1.] {
+        doc.add_entity(EntityType::Line(Line::from_points(
+            pt(x * 2.8, -1.4),
+            pt(x * 2.8, 1.4),
+        )))
+        .unwrap();
+        for y in [-1., 1.] {
+            doc.add_entity(EntityType::Line(Line::from_points(
+                pt(x * 2.8, y * 1.4),
+                pt(x * 0.98, y * 0.49),
+            )))
+            .unwrap();
+        }
+    }
+    add_txt(&mut doc, "BV12345A", 87., 94., "0");
+    let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    let v = rec
+        .symbols
+        .iter()
+        .find(|s| s.tag.as_deref() == Some("BV12345A"))
+        .unwrap();
+    assert_eq!(v.member_handles.len(), 7);
+}
+
+#[test]
+fn valve_285_unclaimed_second_inscription_blocks_a_globe_choice() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    let mut doc = valve_285_cross_with_faces("closed", false);
+    add_txt(&mut doc, "GLV12345B", 57., 55., "0");
+    let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    let rows = valve_review(&doc, &rec);
+    let labels: Vec<_> = rows.iter().filter(|v| !v.raw.is_empty()).collect();
+    assert_eq!(labels.len(), 2);
+    assert!(
+        labels.iter().all(|v| v.state != ValveState::Paired),
+        "{rows:?}"
+    );
+    assert_ne!(labels[0].text, labels[1].text);
+}
+
+#[test]
+fn valve_285_mixed_sheet_recovery_requires_four_visible_diagonals() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    use document::entities::Circle;
+    for blocked in [false, true] {
+        let mut doc = Document::new();
+        // A recognised block and a loose symbol on the same sheet use
+        // the recovery path for the latter.
+        define_block(&mut doc, "GATE VALVE TYPE 2", box_lines(6., 4.));
+        add_ins(&mut doc, "GATE VALVE TYPE 2", 300., 200., "11");
+        add_txt(&mut doc, "GV12345A", 300., 205., "11");
+        let p = |x, y| Vector3::new(80. + x, 80. + y, 0.);
+        let mut c = Circle::new();
+        c.center = p(0., 0.);
+        c.radius = 1.12;
+        doc.add_entity(EntityType::Circle(c)).unwrap();
+        for sign in [-1., 1.] {
+            doc.add_entity(EntityType::Line(Line::from_points(
+                p(20. * sign, 0.),
+                p(2.9 * sign, 0.),
+            )))
+            .unwrap();
+            doc.add_entity(EntityType::Line(Line::from_points(
+                p(2.9 * sign, -1.45),
+                p(2.9 * sign, 1.45),
+            )))
+            .unwrap();
+            for y in [-1., 1.] {
+                let mut l = Line::from_points(p(2.9 * sign, 1.45 * y), p(sign, 0.5 * y));
+                l.common.invisible = blocked && y > 0. && sign > 0.;
+                doc.add_entity(EntityType::Line(l)).unwrap();
+            }
+        }
+        add_txt(&mut doc, "BV12345A", 80., 85., "0");
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let rows = valve_review(&doc, &rec);
+        let v = rows.iter().find(|v| v.raw == ["BV12345A"]).unwrap();
+        if blocked {
+            assert_eq!(v.state, ValveState::Disputed, "{v:?}");
+        } else {
+            assert_eq!(v.body.len(), 7, "{v:?}");
+            assert_eq!(v.state, ValveState::Paired);
+        }
+    }
+}
+
+#[test]
+fn valve_285_completing_a_ring_does_not_import_a_separate_size_callout() {
+    use crate::io::pid_convert::mapping::valve_review;
+    let mut doc = valve_285_separated_wings("complete");
+    add_txt(&mut doc, "1\"", 78.4, 76.3, "0");
+    let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    let v = rec
+        .symbols
+        .iter()
+        .find(|s| s.tag.as_deref() == Some("BV12345B"))
+        .unwrap();
+    assert_eq!(v.member_handles.len(), 7);
+    assert!(v.nominal_diameter.is_none(), "{:?}", v.nominal_diameter);
+    assert_eq!(valve_review(&doc, &rec)[0].raw, ["BV12345B"]);
+}
+
+#[test]
+fn valve_285_four_free_spokes_without_end_faces_are_not_a_complete_ball() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    use document::entities::Circle;
+    let mut d = Document::new();
+    let p = |x, y| Vector3::new(50. + x, 50. + y, 0.);
+    let mut c = Circle::new();
+    c.center = p(0., 0.);
+    c.radius = 1.12;
+    d.add_entity(EntityType::Circle(c)).unwrap();
+    for x in [-1., 1.] {
+        for y in [-1., 1.] {
+            d.add_entity(EntityType::Line(Line::from_points(
+                p(2.8 * x, 1.4 * y),
+                p(x, 0.5 * y),
+            )))
+            .unwrap();
+        }
+    }
+    add_txt(&mut d, "BV12345A", 47., 54., "0");
+    let rec = recognise_sppid_sheet(&d, default_legend_class_map(), Default::default());
+    let rows = valve_review(&d, &rec);
+    let v = rows.iter().find(|v| v.raw == ["BV12345A"]).unwrap();
+    assert_eq!(v.state, ValveState::Disputed, "{v:?}");
+}
+
+fn valve_285_poly_ball(curved: bool) -> Document {
+    use document::entities::{Circle, LwPolyline, LwVertex};
+    let mut doc = Document::new();
+    let mut c = Circle::new();
+    c.center = Vector3::new(80., 80., 0.);
+    c.radius = 1.12;
+    doc.add_entity(EntityType::Circle(c)).unwrap();
+    let mut stroke = |x, y, u, v, arc| {
+        let mut l = LwPolyline::new();
+        let mut p = LwVertex::from_coords(80. + x, 80. + y);
+        if arc {
+            p.bulge = 0.45;
+        }
+        l.vertices.push(p);
+        l.vertices.push(LwVertex::from_coords(80. + u, 80. + v));
+        doc.add_entity(EntityType::LwPolyline(l)).unwrap();
+    };
+    for side in [-1., 1.] {
+        for y in [-1., 1.] {
+            stroke(side * 2.8, y * 1.4, side, y * 0.5, false);
+        }
+        stroke(side * 2.8, 1.4, side * 2.8, -1.4, curved && side > 0.);
+        stroke(side * 3.45, 1.4, side * 3.45, -1.4, false);
+    }
+    add_txt(&mut doc, "BV12345C", 77., 84., "0");
+    doc
+}
+
+#[test]
+fn valve_285_two_vertex_polylines_close_the_body_only_when_straight() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    for curved in [false, true] {
+        let doc = valve_285_poly_ball(curved);
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        let rows = valve_review(&doc, &rec);
+        let v = rows.iter().find(|v| v.raw == ["BV12345C"]).unwrap();
+        if curved {
+            assert_eq!(v.state, ValveState::Disputed, "{v:?}");
+            assert_eq!(v.body.len(), 5);
+        } else {
+            assert_eq!(v.body.len(), 7, "{v:?}");
+            assert_eq!(v.state, ValveState::Paired);
+        }
+    }
+}
+
+#[test]
+fn valve_285_outer_polylines_are_view_evidence_only() {
+    use crate::io::pid_convert::mapping::valve_review;
+    let doc = valve_285_poly_ball(false);
+    let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    let rows = valve_review(&doc, &rec);
+    let v = rows.iter().find(|v| v.raw == ["BV12345C"]).unwrap();
+    assert!(v.opposed_faces, "{v:?}");
+    assert_eq!(v.adjacent_faces.len(), 2);
+    assert!(v.adjacent_faces.iter().all(|h| !v.body.contains(h)));
+}

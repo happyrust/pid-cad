@@ -1931,6 +1931,9 @@ fn fuse_legacy_autocad_recognition(
     }
     let before = fused_syms.len();
     legacy_headers::refine_valves(doc, &mut fused_syms);
+    for sym in &mut fused_syms {
+        super::valve_recovery::expand_ring_bounds(doc, sym);
+    }
     if before > fused_syms.len() {
         fused_sum.high = fused_syms
             .iter()

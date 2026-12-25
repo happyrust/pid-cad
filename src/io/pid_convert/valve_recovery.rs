@@ -397,6 +397,13 @@ pub(super) fn recover(
         };
         if raw_text {
             s.ports.clear();
+        } else if kind == "ball-valve" && p.source.len() >= 3 {
+            if let Some(arms) =
+                crate::io::pid_legend::recovered_arms(doc, &s.member_handles, &claimed)
+            {
+                claimed.extend(arms.iter().copied());
+                s.member_handles.extend(arms);
+            }
         }
         valve_notes::apply(&mut s, &mark.raw);
         claimed.extend(p.source.iter().copied());
@@ -480,4 +487,42 @@ fn pair_bodies(
         valve_notes::apply(sym, &mark.raw);
         claimed.insert(mark.h);
     }
+}
+
+/// Extending the geometric envelope must not make an unrelated size
+/// inscription eligible. A ring completed after the loose-stroke pass
+/// still has the circle's original box here. Do not move its anchor.
+pub(super) fn expand_ring_bounds(doc: &Document, sym: &mut ConvertedSymbol) {
+    if sym.layer != "ball-valve"
+        || sym.member_handles.len() != 7
+        || !sym.source_block.starts_with("shape ")
+    {
+        return;
+    }
+    let Some(EntityType::Circle(c)) = sym
+        .entity_handle
+        .and_then(|h| doc.get_entity(document::Handle::new(h)))
+    else {
+        return;
+    };
+    let (x, y) = sym.at;
+    let (a, b, u, v) = sym.bbox;
+    if (u - a).max(v - b) > 2.01 * c.radius {
+        return;
+    }
+    for &id in &sym.member_handles {
+        if let Some((a, b)) = doc
+            .get_entity(document::Handle::new(id))
+            .and_then(crate::io::pid_legend::straight_stroke)
+        {
+            for (x, y) in [a, b] {
+                sym.bbox.0 = sym.bbox.0.min(x);
+                sym.bbox.1 = sym.bbox.1.min(y);
+                sym.bbox.2 = sym.bbox.2.max(x);
+                sym.bbox.3 = sym.bbox.3.max(y);
+            }
+        }
+    }
+    let (a, b, u, v) = sym.bbox;
+    sym.ports = vec![(a, y), (u, y), (x, b), (x, v), sym.at];
 }
