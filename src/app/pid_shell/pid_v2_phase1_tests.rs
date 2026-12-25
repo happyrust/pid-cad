@@ -76,6 +76,7 @@ fn issue223_xml_only_never_counts_old_pid_pdf_or_claims_plot_success() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn issue223_single_and_batch_deliver_only_requested_files_and_real_checks() {
+    let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
     use crate::io::pid_convert::export::tests::{
         build_synthetic_seed_pid_bytes, build_synthetic_sheet,
     };

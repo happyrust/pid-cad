@@ -1,6 +1,8 @@
 //! SmartPlant `.pid` seed-plus-increment CFB writer (`L5` / `#128`..`#130`).
 
 mod border;
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub mod index;
 pub mod oid;
 pub mod records;
@@ -9,6 +11,7 @@ mod server_doc;
 mod sheet_table;
 pub mod styles;
 pub mod surface;
+mod symbol_lock;
 pub mod verify;
 
 pub use border::drop_template_frame;
