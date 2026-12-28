@@ -852,3 +852,250 @@ fn a_working_edit_cannot_collide_with_the_second_member_of_a_slash_label() {
     let opts = ConvertOptions::default();
     assert!(super::super::working::prepare(&doc, &opts, "BV9809501A", "BV9809701B").is_err());
 }
+
+#[test]
+fn issue283_paired_valve_rename_never_falls_through_on_a_second_suffix() {
+    for (tag, valid) in [
+        ("BV9809501AA", false),
+        ("BV9809501AZ", false),
+        ("BV9809599AB", false),
+        ("BV9809599a", false),
+        ("GLV9809599A", false),
+        ("BV9809599A/B", false),
+        ("BV9809599 1\"", false),
+        ("BV9809501A-2", false),
+        ("BV12", false),
+        ("BV123456789", false),
+        ("BV123", true),
+        ("BV12345678Z", true),
+        ("BV9809599", true),
+        ("BV9809501B", true),
+        ("BV9809599A", true),
+    ] {
+        let (original, valve, _) = two_lines(false);
+        let opts = ConvertOptions::default();
+        let direct = super::super::export::convert_document_to_publish(&original, "PAIR", &opts)
+            .unwrap()
+            .1;
+        let mut doc = original.clone();
+        promote_sheet_to_author(&mut doc, &opts).unwrap();
+        let mut author = PidAuthor::load(&doc, valve).unwrap();
+        let old = author.tag.clone();
+        author.tag = tag.into();
+        author.tag_source = "manual".into();
+        author.store(&mut doc, valve);
+        assert_eq!(sync_paired_canvas_tag_texts(&mut doc).len(), 1);
+        sync_author_after_edit(&mut doc);
+        crate::pid::propagate::gate_save(&doc).unwrap();
+        let before = TopologyTable::load(&doc);
+        let before_author = PidAuthor::load(&doc, valve).unwrap();
+        let strict = save_author_document_to_dual(&doc, "PAIR", &opts);
+        let work = super::super::working::prepare(&original, &opts, &old, tag)
+            .and_then(|copy| copy.export(&copy.drawing, "PAIR", &opts));
+        assert_eq!(work.is_ok(), valid, "working: {tag}");
+        assert_eq!(strict.is_ok(), valid, "author: {tag}");
+        assert_eq!(TopologyTable::load(&doc), before);
+        assert_eq!(PidAuthor::load(&doc, valve).unwrap(), before_author);
+        if valid {
+            for out in [strict.unwrap(), work.unwrap()] {
+                assert_eq!(out.report.doc_uid, direct.doc_uid);
+                assert_eq!(
+                    out.report.piping_synthesis.endpoint_connections,
+                    direct.piping_synthesis.endpoint_connections
+                );
+                assert_eq!(
+                    out.report.piping_synthesis.piping_connectors,
+                    direct.piping_synthesis.piping_connectors
+                );
+                assert!(String::from_utf8_lossy(&out.publish.data_xml).contains(tag));
+            }
+        }
+    }
+}
+
+#[test]
+fn issue283_invalid_suffix_fails_before_delivery_even_with_reviewed_rows() {
+    use super::super::delivery::{export_selected_document, Stage};
+    use super::super::export::{CheckOutcome, SheetChecks};
+    let (mut doc, valve, other) = two_lines(false);
+    let opts = ConvertOptions::default();
+    promote_sheet_to_author(&mut doc, &opts).unwrap();
+    let mut author = PidAuthor::load(&doc, valve).unwrap();
+    author.tag.push('B');
+    author.tag_source = "manual".into();
+    author.store(&mut doc, valve);
+    assert_eq!(sync_paired_canvas_tag_texts(&mut doc).len(), 1);
+    sync_author_after_edit(&mut doc);
+    accept_author_handles(&mut doc, &[other]);
+    mark_reviewed(&mut doc);
+    let root = Stage::new(&std::env::temp_dir()).unwrap();
+    let sentinel = root.0.join("previous.pid");
+    std::fs::write(&sentinel, b"old").unwrap();
+    let mut checks = SheetChecks::default();
+    let result = export_selected_document(
+        &doc,
+        "SHEET",
+        &root.0,
+        &opts,
+        true,
+        true,
+        false,
+        &mut checks,
+    );
+    let error = result.expect_err("invalid valve edit reached publication");
+    assert!(error.contains("阀门位号"), "{error}");
+    assert_eq!(checks.strict_vendor, CheckOutcome::NotRun);
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+}
+
+#[test]
+fn issue283_author_export_stages_cad_with_the_verified_five_files() {
+    use super::super::delivery::Stage;
+    use super::super::export::tests::build_synthetic_seed_pid_bytes;
+    use super::super::{export_author_copy, export_working_copy};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
+    let root = Stage::new(&std::env::temp_dir()).unwrap();
+    let opts = ConvertOptions {
+        seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+        verify_plot_pdf: true,
+        ..Default::default()
+    };
+    for ext in ["dwg", "dxf"] {
+        let (original, valve, _) = two_lines(false);
+        let source = root.0.join(format!("PAIR.{ext}"));
+        crate::io::save_as_version(&original, &source, document::DxfVersion::AC1032).unwrap();
+        let bytes = fs::read(&source).unwrap();
+        let inventory = || {
+            fs::read_dir(&root.0)
+                .unwrap()
+                .map(|p| p.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        for working in [false, true] {
+            let dest = root.0.join(format!("copy-{ext}-{working}"));
+            let run = |new_tag: &str, options: &ConvertOptions| {
+                let export = if working {
+                    export_working_copy
+                } else {
+                    export_author_copy
+                };
+                export(&source, &dest, options, "BV9809501A", new_tag)
+            };
+            let before = inventory();
+            let error = run("BV9809501AB", &opts).unwrap_err();
+            assert!(error.contains("阀门位号"), "{error}");
+            assert_eq!(inventory(), before);
+            let bad = ConvertOptions {
+                seed_pid_bytes: Some(vec![0; 20]),
+                ..opts.clone()
+            };
+            assert!(run("BV9809501B", &bad).is_err());
+            assert_eq!(inventory(), before);
+            let receipt = run("BV9809501B", &opts).unwrap();
+            assert!(receipt.strict_checked && receipt.plot_checked);
+            assert_eq!(receipt.files.len(), 5);
+            assert_eq!(receipt.sha256.len(), 5);
+            assert_eq!(receipt.report.working_copy.is_some(), working);
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+            assert_eq!(fs::read_dir(dest.join("out")).unwrap().count(), 5);
+            let saved = dest.join(format!("saved.{ext}"));
+            let cold = crate::io::load_file(&saved).unwrap();
+            let record = PidAuthor::load(&cold, valve);
+            if working {
+                assert!(record.is_none());
+            } else {
+                assert_eq!(record.unwrap().tag, "BV9809501B");
+            }
+            let old_copy = fs::read(&saved).unwrap();
+            assert!(run("BV9809501C", &opts).is_err());
+            assert_eq!(fs::read(&saved).unwrap(), old_copy);
+            for (path, hash) in receipt.files.iter().zip(receipt.sha256) {
+                assert_eq!(path.parent(), Some(dest.join("out").as_path()));
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(fs::read(path).unwrap())),
+                    hash
+                );
+            }
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn issue283_unsynced_invalid_rename_does_not_mutate_the_open_drawing() {
+    let (mut doc, valve, _) = two_lines(false);
+    let opts = ConvertOptions::default();
+    promote_sheet_to_author(&mut doc, &opts).unwrap();
+    let mut author = PidAuthor::load(&doc, valve).unwrap();
+    let props = parse_props_map(&author.props);
+    let h = parse_handle(props["_tag_handles"].as_str().unwrap()).unwrap();
+    let original = author.tag.clone();
+    author.tag.push('Z');
+    author.tag_source = "manual".into();
+    author.store(&mut doc, valve);
+    let error = save_author_document_to_dual(&doc, "PAIR", &opts)
+        .err()
+        .unwrap();
+    assert!(error.contains("阀门位号"), "{error}");
+    assert_eq!(PidAuthor::load(&doc, valve).unwrap(), author);
+    assert!(matches!(doc.get_entity(h), Some(EntityType::Text(t)) if t.value == original));
+}
+
+#[test]
+fn issue283_duplicate_refusal_keeps_only_the_empty_audit_directory() {
+    use super::super::delivery::Stage;
+    use super::super::export::tests::build_synthetic_seed_pid_bytes;
+    let (mut doc, _, _) = two_lines(false);
+    for y in [180., 236.] {
+        insert(&mut doc, "BALL VALVE TYPE 2", 100., y);
+        text(&mut doc, "BV9809502A", 96., y + 6.);
+    }
+    let root = Stage::new(&std::env::temp_dir()).unwrap();
+    let source = root.0.join("PAIR.dxf");
+    let dest = root.0.join("new");
+    crate::io::save_as_version(&doc, &source, document::DxfVersion::AC1032).unwrap();
+    let opts = ConvertOptions {
+        seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+        verify_plot_pdf: true,
+        ..Default::default()
+    };
+    let err = super::super::export_author_copy(&source, &dest, &opts, "BV9809501A", "BV9809501B")
+        .unwrap_err();
+    assert!(err.contains("TAG_DUPLICATED_BLOCKS_SAVE"), "{err}");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 2);
+}
+
+#[test]
+fn issue283_preexisting_duplicate_numbering_remains_an_author_edit() {
+    let (mut doc, _, _) = two_lines(false);
+    let other = insert(&mut doc, "BALL VALVE TYPE 2", 100., 180.);
+    text(&mut doc, "BV9809501A", 96., 186.);
+    let opts = ConvertOptions::default();
+    promote_sheet_to_author(&mut doc, &opts).unwrap();
+    assert!(save_author_document_to_dual(&doc, "PAIR", &opts).is_err());
+    let changed = deduplicate_tag_owners(&mut doc);
+    assert_eq!(changed, [other]);
+    assert_eq!(sync_edited_canvas_tags(&mut doc, &changed).len(), 1);
+    sync_author_after_edit(&mut doc);
+    let saved = save_author_document_to_dual(&doc, "PAIR", &opts).unwrap();
+    let xml = String::from_utf8_lossy(&saved.publish.data_xml);
+    assert!(xml.contains("Name=\"BV9809501A-2\""));
+    assert!(xml.contains("Name=\"BV9809501A\""));
+    for tag in [
+        "BV9809501AB",
+        "BV9809501A-1",
+        "BV9809501A-02",
+        "BV9809501A-2A",
+    ] {
+        let mut edited = doc.clone();
+        let mut author = PidAuthor::load(&edited, other).unwrap();
+        author.tag = tag.into();
+        author.store(&mut edited, other);
+        assert_eq!(sync_paired_canvas_tag_texts(&mut edited).len(), 1);
+        assert!(save_author_document_to_dual(&edited, "PAIR", &opts).is_err());
+    }
+}

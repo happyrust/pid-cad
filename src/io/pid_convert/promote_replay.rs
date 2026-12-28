@@ -48,13 +48,9 @@ pub(super) fn replay(
         return None;
     }
     let old_valve = super::super::valve_notes::parse(&original)?;
-    let new_valve = super::super::valve_notes::parse(&new)?;
-    let prefix = |tag: &str| {
-        tag.bytes()
-            .take_while(u8::is_ascii_alphabetic)
-            .collect::<Vec<_>>()
-    };
-    if old_valve.token != original || new_valve.token != new || prefix(&original) != prefix(&new) {
+    if old_valve.token != original
+        || super::super::valve_notes::check_rename(&original, &new).is_err()
+    {
         return None;
     }
     let mut opts = opts.clone();

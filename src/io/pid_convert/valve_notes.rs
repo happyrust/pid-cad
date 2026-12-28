@@ -5,6 +5,25 @@ use std::collections::BTreeMap;
 
 pub(super) use crate::io::pid_legend::valve_tags::parse;
 
+/// A replacement identifier contains only the valve token. Size and reuse
+/// annotations remain on the original text during the edit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn check_rename(old: &str, new: &str) -> Result<(), String> {
+    let Some(label) = parse(old) else {
+        return Ok(());
+    };
+    if parse(new).is_none_or(|v| v.token != new) {
+        return Err(
+            "阀门位号无效。请保留原前缀，使用 3 至 8 位数字，末尾最多加一个大写字母。".into(),
+        );
+    }
+    let prefix = |s: &str| s.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if label.token[..prefix(label.token)] != new[..prefix(new)] {
+        return Err("更改阀门类型请使用编辑器。".into());
+    }
+    Ok(())
+}
+
 pub(super) fn apply(symbol: &mut ConvertedSymbol, text: &str) {
     if symbol.sppid_class != "PIDPipingComponent" || symbol.tag_handles.len() != 1 {
         return;

@@ -1950,10 +1950,40 @@ fn entity_world_anchor(ent: &EntityType) -> Option<(f64, f64)> {
     }
 }
 
+/// PIDREVIEW DEDUP numbers an existing duplicate with "-2", "-3", …
+/// A standalone rename cannot claim this form without the original peer.
+#[cfg(not(target_arch = "wasm32"))]
+fn numbered_duplicate(doc: &Document, author: &PidAuthor, old: &str) -> bool {
+    let Some(suffix) = author
+        .tag
+        .strip_prefix(old)
+        .and_then(|s| s.strip_prefix('-'))
+    else {
+        return false;
+    };
+    if !suffix
+        .parse::<usize>()
+        .is_ok_and(|n| n >= 2 && n.to_string() == suffix)
+    {
+        return false;
+    }
+    doc.model_space_entities().any(|e| {
+        PidAuthor::load(doc, e.common().handle).is_some_and(|peer| {
+            peer.type_code == author.type_code
+                && peer.tag == old
+                && parse_props_map(&peer.props)
+                    .get("_source_tag")
+                    .and_then(|v| v.as_str())
+                    == Some(old)
+        })
+    })
+}
+
+/// Validate paired edits before selecting either replay or a fresh export.
 /// Re-establish the author decision against the current drawing. A copied
 /// marker or a changed outline must never confer a nozzle on another object.
 #[cfg(not(target_arch = "wasm32"))]
-fn reviewed_draws(
+fn check_author_edits(
     doc: &Document,
     opts: &ConvertOptions,
 ) -> Result<BTreeMap<Handle, super::recognize::ConvertedSymbol>, String> {
@@ -1965,7 +1995,23 @@ fn reviewed_draws(
             continue;
         };
         let props = parse_props_map(&a.props);
-        let Some(tag) = props.get("_reviewed_receiver").and_then(|v| v.as_str()) else {
+        let field = |key: &str| props.get(key).and_then(|v| v.as_str());
+        // An invalid replacement is a save error even if the drawing has
+        // other edits and cannot use the single-label replay path.
+        if a.tag_source == "manual"
+            && a.topology == ROLE_FITTING
+            && field("_source") == Some("convert:dxf")
+            && field("_sppid_class") == Some("PIDPipingComponent")
+            && field("_tag_handles").and_then(parse_handle).is_some()
+        {
+            if let Some(old) = field("_source_tag")
+                .filter(|old| *old != a.tag && !numbered_duplicate(doc, &a, old))
+            {
+                super::valve_notes::check_rename(old, &a.tag)
+                    .map_err(|reason| format!("对象 {:X} · {reason}", h.value()))?;
+            }
+        }
+        let Some(tag) = field("_reviewed_receiver") else {
             continue;
         };
         decisions.insert(tag.to_owned());
@@ -2313,7 +2359,7 @@ pub fn save_author_document_to_dual(
         Err(e) => return Err(e.to_string()),
     };
     let upm = guess_units_per_mm(doc).max(1e-6);
-    let reviewed = reviewed_draws(doc, opts)?;
+    let reviewed = check_author_edits(doc, opts)?;
     if let Some((rec, options)) = replay::replay(doc, opts, &reviewed) {
         return super::export::convert_recognized(doc, doc_name, &options, Some(rec));
     }
