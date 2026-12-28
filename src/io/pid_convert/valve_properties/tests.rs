@@ -645,3 +645,111 @@ fn a_manual_model_after_promotion_is_never_new_geometry() {
     existing["_valve_model"] = json!("");
     assert!(legacy_faces(existing.as_object().unwrap()));
 }
+
+#[test]
+fn missing_or_cleared_model_stays_unverified_for_every_reviewed_family() {
+    for family in &valve::profile().valves {
+        let variant = default_class_map()
+            .variants
+            .iter()
+            .find(|v| v.variant_id == family.default_variant)
+            .unwrap();
+        let view = family
+            .views
+            .iter()
+            .find(|v| variant.symbol_paths.contains(&v.path.replace('/', "\\")))
+            .unwrap();
+        for value in [None, Some(""), Some("  ")] {
+            let mut item = gate();
+            item.variant_id = Some(family.default_variant.clone());
+            item.symbol_path = Some(view.path.clone());
+            let mut props = json!({
+                "_sppid_class": item.class, "_symbol_path": item.symbol_path,
+                "_variant_id": item.variant_id, "_valve_kind": family.kind,
+                "ModelCode": family.description, "ConnectionType": view.connection_type,
+                "ItemTag": item.name, "PipingCompType": family.component_type
+            });
+            if let Some(raw) = value {
+                props["_valve_model"] = json!(raw);
+                props["__overrides"] = json!(["_valve_model"]);
+                item.attributes.insert(
+                    ("IPipingComponent".into(), "PipModelCode".into()),
+                    raw.to_owned(),
+                );
+            }
+            let original = item.clone();
+            let mut inputs = Inputs::default();
+            inputs.authored(&item, "FITTING", props.as_object().unwrap());
+            let rows = inputs.reviews(std::slice::from_ref(&item), default_class_map());
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.candidate.as_deref(), Some(family.description.as_str()));
+            assert_eq!(row.model_value.as_deref(), value);
+            let (state, source) = match value {
+                None => (FieldState::Missing, Origin::Missing),
+                Some(_) => (FieldState::Empty, Origin::Override),
+            };
+            assert_eq!((row.model, row.model_source), (state, source));
+            assert_eq!(row.diameter, FieldState::Missing);
+            assert!(row.issues.iter().any(|s| s == "model_unconfirmed"));
+            assert!(row.issues.iter().any(|s| s == "diameter_missing"));
+            assert!(row.blocks_handover());
+            assert!(row
+                .unverified_required
+                .iter()
+                .any(|s| s == "NominalDiameter"));
+            assert!(!row.unverified_required.iter().any(|s| s == "ModelCode"));
+            assert_eq!(item, original);
+            let (interfaces, _) =
+                materialize_export_item_with_map(&item, default_class_map()).unwrap();
+            let attr = |iface: &str, key: &str| {
+                interfaces
+                    .iter()
+                    .find(|(name, _)| name == iface)?
+                    .1
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(
+                attr("IPipingComponent", "PipModelCode"),
+                Some(value.unwrap_or_default())
+            );
+            assert_eq!(attr("IPipeCrossSectionItem", "NominalDiameter"), None);
+
+            // Isolate the model as the only unconfirmed field. A generic
+            // ModelCode or a complete source-field checklist cannot supply it.
+            for key in &valve::profile().required {
+                if props.get(key.as_str()).is_none() {
+                    props[key.as_str()] = json!("supplied");
+                }
+            }
+            props["NominalDiameter"] = json!("25 mm");
+            item.attributes.insert(
+                ("IPipeCrossSectionItem".into(), "NominalDiameter".into()),
+                "25 mm".into(),
+            );
+            inputs.authored(&item, "FITTING", props.as_object().unwrap());
+            let isolated = inputs.reviews(std::slice::from_ref(&item), default_class_map());
+            assert_eq!(isolated.len(), 1);
+            assert!(isolated[0].unverified_required.is_empty());
+            assert_eq!(isolated[0].issues, ["model_unconfirmed"]);
+            assert_eq!(
+                project_blockers(&isolated, |_, _| Ok(()))["model_unconfirmed"],
+                1
+            );
+
+            props["_valve_model"] = json!(family.description);
+            props["__overrides"] = json!(["_valve_model"]);
+            item.attributes.insert(
+                ("IPipingComponent".into(), "PipModelCode".into()),
+                family.description.clone(),
+            );
+            inputs.authored(&item, "FITTING", props.as_object().unwrap());
+            let explicit = inputs.reviews(std::slice::from_ref(&item), default_class_map());
+            assert_eq!(explicit.len(), 1);
+            assert_eq!(explicit[0].model_source, Origin::Override);
+            assert!(!explicit[0].blocks_handover());
+        }
+    }
+}
