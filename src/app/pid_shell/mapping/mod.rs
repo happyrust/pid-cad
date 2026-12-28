@@ -19,6 +19,9 @@ pub enum Message {
     FromBatch,
     Select(usize),
     Filter(String),
+    FindSource(String),
+    ExcludeText,
+    RestoreText,
     Query(String),
     Pick(usize),
     Range(Scope),
@@ -82,6 +85,7 @@ pub struct State {
     ts: Vec<Target>,
     project_choices: BTreeMap<String, Target>,
     filter: String,
+    find_source: String,
     query: String,
     pos: usize,
     pick: Option<usize>,
@@ -105,6 +109,7 @@ struct Undo {
     book: Book,
     documents: BTreeMap<PathBuf, Arc<Document>>,
     originals: Vec<(usize, Document, bool)>,
+    drafts: BTreeMap<String, Draft>,
     stamp: Stamp,
 }
 impl State {
@@ -119,7 +124,7 @@ impl State {
         let paths: BTreeSet<_> = self
             .rows
             .iter()
-            .filter(|s| self.book.get(s).is_some())
+            .filter(|s| !s.is_text() && self.book.get(s).is_some())
             .map(|s| s.path.clone())
             .collect();
         for path in paths {
@@ -163,17 +168,34 @@ impl State {
         self.scope = Some(Scope::Sheet);
         self.zoom = 1.;
         let Some(s) = self.rows.get(i) else { return };
-        let key = s.id();
+        let key = draft_id(s);
         let decision = self.book.get(s);
         // Drafts carry the editor fields, but the saved exception still
         // determines which instance can be restored without changing peers.
-        if decision.is_some_and(|d| d.exception || matches!(d.choice, Choice::Ignore(_))) {
+        if s.review.is_some()
+            || self.book.stale_reason(s).is_some()
+            || decision.is_some_and(|d| d.exception || matches!(d.choice, Choice::Ignore(_)))
+        {
             self.scope = Some(Scope::One);
+        }
+        if self.book.stale_reason(s).is_some() {
+            self.intent = s.name.clone();
+            return;
         }
         if let Some(d) = self.store.data.drafts.get(&key) {
             self.intent = d.intent.clone();
             self.reason = d.reason.clone();
             self.pick = self.ts.iter().position(|t| Some(t) == d.choice.as_ref());
+            return;
+        }
+        if s.is_text() {
+            if let Some(Decision {
+                choice: Choice::Ignore(r),
+                ..
+            }) = decision
+            {
+                self.reason = r.clone();
+            }
             return;
         }
         if let Some(d) = decision {
@@ -193,13 +215,17 @@ impl State {
             } else {
                 label(&s.family).into()
             };
-            if let Some(t) = self.project_choices.get(&s.group()) {
+            if let Some(t) = self
+                .project_choices
+                .get(&s.group())
+                .filter(|_| s.review.is_none())
+            {
                 self.pick = self.ts.iter().position(|candidate| candidate == t);
                 if self.pick.is_some() {
                     return;
                 }
             }
-            if status(s, None, lib, &self.ts) == "待确认" {
+            if self.book.review_status(s, lib, &self.ts) == "待确认" {
                 if let Some(top) = recommend(s, lib, &self.ts, "").first() {
                     self.pick = self.ts.iter().position(|t| t == &top.target);
                 }
@@ -236,20 +262,43 @@ impl State {
         Ok(())
     }
     pub(super) fn error(&self, app: &OpenCADStudio, path: &Path) -> Option<String> {
-        if let Err(error) = check_library(app, path) {
-            return Some(error);
-        }
         if !self.versions.contains_key(path)
             || self.generation != app.pid_shell.batch_convert.generation
         {
-            return None;
+            return check_library(app, path).err();
         }
         if let Some(error) = &self.restore_error {
             return Some(error.clone());
         }
+        if let Err(problem) = self.check(app, path) {
+            return Some(problem);
+        }
         let catalogue = targets(&app.pid_symbols);
         let mut active = false;
         for s in self.rows.iter().filter(|s| s.path == path) {
+            if let Some(reason) = self.book.stale_reason(s) {
+                return Some(format!("图例映射冲突 · {} · {reason}，请逐例核对", s.name));
+            }
+            if s.is_text() {
+                if self.book.get(s).is_some()
+                    && export_modal::matching_tab(app, path)
+                        .is_some_and(|i| !s.text_matches(&app.tabs[i].scene.document))
+                {
+                    return Some("图例映射冲突 · 原文已变化，请重新核对".into());
+                }
+                continue;
+            }
+            if s.needs_view_review()
+                && !self
+                    .book
+                    .get(s)
+                    .is_some_and(|d| matches!(d.choice, Choice::Bound(_)))
+            {
+                return Some("图例映射冲突 · 型式差异须逐例核对".into());
+            }
+            if let Some(reason) = &s.valve_hold {
+                return Some(format!("图例映射冲突 · {} · {reason}", s.name));
+            }
             if self.book.get(s).is_none()
                 && !s.ignored
                 && status(s, None, &app.pid_symbols, &catalogue) == "冲突"
@@ -264,7 +313,7 @@ impl State {
                 if let Choice::Bound(t) = &d.choice {
                     if let Some(i) = export_modal::matching_tab(app, path) {
                         let doc = &app.tabs[i].scene.document;
-                        if bound(doc, s.handle).as_ref() != Some(d)
+                        if !binding_matches(doc, s, d)
                             || crate::pid::persist::PidAuthor::load(doc, Handle::new(s.handle))
                                 .is_none_or(|a| a.type_code != t.kind)
                         {
@@ -273,7 +322,10 @@ impl State {
                                 s.name
                             ));
                         }
-                    } else if self.snapshot(path).is_none() {
+                    } else if self
+                        .snapshot(path)
+                        .is_none_or(|doc| !binding_matches(&doc, s, d))
+                    {
                         return Some("映射尚未应用到当前图纸，请重新核对".into());
                     }
                 }
@@ -315,8 +367,26 @@ impl State {
     }
     fn preview(&mut self, app: &OpenCADStudio, choice: Option<Choice>) -> Result<(), String> {
         Self::writable(app)?;
+        self.pending = None;
         if self.library_error.is_some() && matches!(choice, Some(Choice::Bound(_))) {
             return Err("元件库读取失败，请重试或登记待补库".into());
+        }
+        let selected = self.selected().ok_or("请先选择来源")?;
+        if selected.is_text() {
+            if export_modal::matching_tab(app, &selected.path)
+                .is_some_and(|i| !selected.text_matches(&app.tabs[i].scene.document))
+            {
+                return Err("原文已变化，请重新识别".into());
+            }
+            let excluded = matches!(
+                self.book.get(selected).map(|d| &d.choice),
+                Some(Choice::Ignore(_))
+            );
+            if (excluded && choice.is_some())
+                || (!excluded && choice.is_none() && self.book.stale_reason(selected).is_none())
+            {
+                return Err("原文状态已变化，请重新核对".into());
+            }
         }
         let preview = self.book.preview(
             &self.rows,
@@ -358,9 +428,21 @@ impl State {
         let mut staged = Vec::new();
         for path in affected {
             self.check(app, &path)?;
+            let local: Vec<_> = p
+                .affected
+                .iter()
+                .map(|&i| &self.rows[i])
+                .filter(|s| s.path == path && !s.is_text())
+                .cloned()
+                .collect();
+            if local.is_empty() {
+                continue;
+            }
             let ti = export_modal::matching_tab(app, &path);
             let mut doc = if let Some(i) = ti {
                 app.tabs[i].scene.document.clone()
+            } else if let Some(prior) = self.snapshot(&path) {
+                (*prior).clone()
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -382,7 +464,8 @@ impl State {
                     continue;
                 }
                 let old = self.book.get(s);
-                if old.is_some_and(|d| matches!(d.choice, Choice::Ignore(_) | Choice::Bound(_)))
+                if (old.is_some_and(|d| matches!(d.choice, Choice::Ignore(_) | Choice::Bound(_)))
+                    || (self.book.stale_reason(s).is_some() && bound(&doc, s.handle).is_some()))
                     && !next
                         .get(s)
                         .is_some_and(|d| matches!(d.choice, Choice::Bound(_) | Choice::Ignore(_)))
@@ -428,7 +511,7 @@ impl State {
                     }
                 }
             }
-            let mut changes = materialize(&mut doc, &path, &self.rows, &next, &app.pid_symbols)?;
+            let mut changes = materialize(&mut doc, &path, &local, &next, &app.pid_symbols)?;
             changes.extend(restored);
             staged.push((path, ti, doc, changes));
         }
@@ -439,6 +522,7 @@ impl State {
             book: self.book.clone(),
             documents: self.documents.clone(),
             originals: Vec::new(),
+            drafts: self.store.data.drafts.clone(),
             stamp: before,
         };
         for (path, ti, doc, changes) in staged {
@@ -452,9 +536,7 @@ impl State {
                     self.documents
                         .insert(path, Arc::new(app.tabs[i].scene.document.clone()));
                 }
-            } else if changes.is_empty() {
-                self.documents.remove(&path);
-            } else {
+            } else if !changes.is_empty() {
                 self.documents.insert(path, Arc::new(doc));
             }
         }
@@ -463,15 +545,18 @@ impl State {
         undo.stamp = stamp(app);
         self.undo = Some(undo);
         for &i in &p.affected {
-            self.store.data.drafts.remove(&self.rows[i].id());
+            self.store.data.drafts.remove(&draft_id(&self.rows[i]));
         }
         app.refresh_properties();
         self.note = format!(
-            "已处理 {} 处，保留 {} 处例外。可撤销或保存映射。",
+            "已处理 {} 处，保护 {} 处。可撤销或保存映射。",
             p.affected.len(),
             p.protected
         );
         self.filter.clear();
+        if self.selected().is_some_and(Source::is_text) {
+            self.choose(self.pos, &app.pid_symbols);
+        }
         Ok(())
     }
     fn undo(&mut self, app: &mut OpenCADStudio) -> Result<(), String> {
@@ -488,10 +573,38 @@ impl State {
         }
         self.documents = old.documents;
         self.book = old.book;
+        self.store.data.drafts = old.drafts;
         self.serial += 1;
         self.choose(self.pos, &app.pid_symbols);
         app.refresh_properties();
         self.note = "已撤销整次映射".into();
+        Ok(())
+    }
+    fn switch_book(
+        &mut self,
+        app: &OpenCADStudio,
+        mut next: Store,
+        save: bool,
+    ) -> Result<(), String> {
+        self.pending = None;
+        let original = std::mem::replace(&mut self.book, next.data.book.clone());
+        let serial = self.serial;
+        let prior = self.documents.clone();
+        if let Err(e) = self.rehydrate(app).and_then(|()| {
+            if save {
+                next.save(next.data.clone())
+            } else {
+                Ok(())
+            }
+        }) {
+            self.book = original;
+            self.serial = serial;
+            self.documents = prior;
+            return Err(e);
+        }
+        self.store = next;
+        self.restore_error = None;
+        self.undo = None;
         Ok(())
     }
     fn open_file(&mut self) -> Result<(), String> {
@@ -517,7 +630,7 @@ impl State {
             return Err(error.clone());
         }
         let s = self.selected().ok_or("请先选择图纸")?;
-        let key = s.id();
+        let key = draft_id(s);
         if self.store.path.as_os_str().is_empty() {
             return Err("请重新加载映射文件".into());
         }
@@ -574,7 +687,7 @@ pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
                 #[cfg(not(target_arch = "wasm32"))]
                 match crate::io::recovery::sha256_file(&path) {
                     Ok(hash) => {
-                        state.rows = scan(&tab.scene.document, &path, &hash);
+                        state.rows = review_scan(&tab.scene.document, &path, &hash);
                         state.versions.insert(path, hash);
                     }
                     Err(e) => state.note = e,
@@ -597,9 +710,7 @@ pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
         }
         if !batch {
             for s in &state.rows {
-                if let Some(d) = bound(&tab.scene.document, s.handle) {
-                    state.book.items.insert(s.id(), d);
-                }
+                state.book.import_binding(&tab.scene.document, s);
             }
         }
         if state.rows.iter().any(|s| state.book.get(s).is_some()) {
@@ -623,10 +734,13 @@ pub(super) fn from_current(app: &mut OpenCADStudio, batch: bool) {
     if !batch {
         if let Some(i) = state.rows.iter().position(|s| {
             Some(&s.path) == current.as_ref()
-                && handle.is_some_and(|h| s.members.contains(&h.value()))
+                && handle.is_some_and(|h| {
+                    s.members.contains(&h.value()) || s.labels.contains(&h.value())
+                })
         }) {
             if state.pos != i {
                 state.filter.clear();
+                state.find_source.clear();
                 state.choose(i, &app.pid_symbols);
             }
         }
@@ -666,7 +780,12 @@ pub(super) fn prepare_export(app: &mut OpenCADStudio, scope: &export_modal::Expo
             }
             let Some(name) = path.file_name() else { return };
             let file = path.with_file_name(format!("{}.mapping.json", name.to_string_lossy()));
-            if file.try_exists().unwrap_or(true) {
+            let doc = &app.tabs[*i].scene.document;
+            if file.try_exists().unwrap_or(true)
+                || doc
+                    .model_space_entities()
+                    .any(|entity| bound(doc, entity.common().handle.value()).is_some())
+            {
                 from_current(app, false);
                 on_review(app);
             }
@@ -713,9 +832,62 @@ pub(super) fn on_review(app: &mut OpenCADStudio) {
     }
     if let Some((p, h)) = app.pid_shell.mapping.locate.take() {
         if p == path {
-            review::select_and_focus_handle(app, Handle::new(h));
+            let focus = app
+                .pid_shell
+                .mapping
+                .selected()
+                .filter(|s| s.path == p && s.handle == h && s.review.is_some())
+                .map(Source::focus_handles);
+            if let Some(focus) = focus {
+                let handles: Vec<_> = focus.into_iter().map(Handle::new).collect();
+                app.pid_shell.review.selected_queue_handle = Some(Handle::new(h));
+                let scene = &mut app.tabs[i].scene;
+                scene.deselect_all();
+                scene.select_entities(&handles);
+                let _ = scene.zoom_to_entities(&handles);
+                app.refresh_properties();
+            } else {
+                review::select_and_focus_handle(app, Handle::new(h));
+            }
         }
     }
+}
+fn draft_id(s: &Source) -> String {
+    if s.is_text() || s.is_review_valve() {
+        s.review_key()
+    } else {
+        s.id()
+    }
+}
+fn matches_filter(s: &Source, status: &str, filter: &str, query: &str) -> bool {
+    let visible = filter.is_empty()
+        || filter == status
+        || (filter == s.review_state()
+            && !matches!(status, "已排除" | "已确认" | "已忽略" | "已失效"))
+        || (filter == "纯文字" && s.is_text())
+        || (filter == "阀门" && s.is_review_valve());
+    if !visible || query.trim().is_empty() {
+        return visible;
+    }
+    let file = s.path.file_name().unwrap_or_default().to_string_lossy();
+    let content = format!(
+        "{file} {} {} {} {} {} {} {} {}",
+        s.name,
+        s.family,
+        s.tag,
+        s.layer,
+        s.review_state(),
+        s.valve_label(),
+        s.drawing_style(),
+        s.review
+            .as_ref()
+            .map(|r| r.row.raw.join(" "))
+            .unwrap_or_default()
+    )
+    .to_lowercase();
+    query
+        .split_whitespace()
+        .all(|q| content.contains(&q.to_lowercase()))
 }
 fn check_library(app: &OpenCADStudio, path: &Path) -> Result<(), String> {
     let Some(dir) = path.parent() else {
@@ -732,6 +904,8 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
         Message::Preview
             | Message::Commit
             | Message::Ignore
+            | Message::ExcludeText
+            | Message::RestoreText
             | Message::Missing
             | Message::Restore
             | Message::Undo
@@ -745,18 +919,49 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
     }
     let lib = &app.pid_symbols;
     match m {
-        Message::Select(i) => state.choose(i, lib),
-        Message::Filter(f) => {
-            state.filter = f;
+        Message::Select(i) => {
+            let s = state.rows.get(i).ok_or("来源已变化，请重新选择")?;
+            if !matches_filter(
+                s,
+                state.book.review_status(s, lib, &state.ts),
+                &state.filter,
+                &state.find_source,
+            ) {
+                state.filter.clear();
+                state.find_source.clear();
+            }
+            state.choose(i, lib)
+        }
+        msg @ (Message::Filter(_) | Message::FindSource(_)) => {
+            match msg {
+                Message::Filter(f) => state.filter = f,
+                Message::FindSource(q) => state.find_source = q,
+                _ => unreachable!(),
+            }
             if let Some(i) = state.rows.iter().position(|s| {
-                state.filter.is_empty()
-                    || status(s, state.book.get(s), lib, &state.ts) == state.filter
+                matches_filter(
+                    s,
+                    state.book.review_status(s, lib, &state.ts),
+                    &state.filter,
+                    &state.find_source,
+                )
             }) {
                 state.choose(i, lib)
             } else {
                 state.pos = state.rows.len();
                 state.pending = None;
             }
+        }
+        msg @ (Message::ExcludeText | Message::RestoreText) => {
+            if !state.selected().is_some_and(Source::is_text) {
+                return Err("请先选择未归属原文".into());
+            }
+            state.scope = Some(Scope::One);
+            state.preview(
+                app,
+                matches!(msg, Message::ExcludeText)
+                    .then(|| Choice::Ignore(state.reason.trim().to_owned())),
+            )?
         }
         Message::Query(v) => {
             state.query = v;
@@ -800,9 +1005,24 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
         Message::Undo => state.undo(app)?,
         Message::Save => {
             State::writable(app)?;
+            for path in state
+                .rows
+                .iter()
+                .filter(|s| {
+                    state.book.get(s).is_some()
+                        || state
+                            .selected()
+                            .is_some_and(|selected| selected.path == s.path)
+                })
+                .map(|s| &s.path)
+                .collect::<BTreeSet<_>>()
+            {
+                state.check(app, path)?;
+            }
             state.save()?;
         }
         Message::Refresh => {
+            state.pending = None;
             let resolved = state
                 .rows
                 .first()
@@ -851,6 +1071,13 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
             let root = project_root(&state.rows).ok_or("请先将图纸关联至同一个工程目录")?;
             let mut project = Store::open(root.join("pid-legend-rules.json"))?;
             let s = state.selected().ok_or("请选择符号")?;
+            if s.is_text()
+                || s.needs_view_review()
+                || s.valve_hold.is_some()
+                || state.book.stale_reason(s).is_some()
+            {
+                return Err("该项须逐例核对，不能复用项目规则".into());
+            }
             let k = s.group();
             match m {
                 Message::Preset => {
@@ -886,17 +1113,18 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
         }
         Message::Reload => {
             state.pending = None;
-            state.open_file()?;
-            state.rehydrate(app)?;
+            let next = Store::open(state.store.path.clone())?;
+            state.switch_book(app, next, false)?;
             state.choose(state.pos, lib);
         }
         Message::Revert => {
             State::writable(app)?;
             let mut file = state.store.data.clone();
             file.book = file.history.pop().ok_or("没有旧版映射记录")?;
-            state.store.save(file)?;
-            state.book = state.store.data.book.clone();
-            state.rehydrate(app)?;
+            let mut next = state.store.clone();
+            next.data = file;
+            state.switch_book(app, next, true)?;
+            state.choose(state.pos, lib);
             state.note = "已恢复旧版记录，请复核后应用".into();
         }
         _ => {}

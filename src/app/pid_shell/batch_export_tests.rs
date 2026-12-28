@@ -1551,3 +1551,213 @@ fn cancelled_finished_preview_rolls_back_without_touching_newer_results() {
     assert!(!root.0.join("abandoned/sheets.json").exists());
     assert!(source.exists());
 }
+
+#[test]
+fn issue_278_review_text_is_reversible_across_both_entries() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::Store;
+    use document::{entities::Text, types::Vector3, EntityType};
+    let _one = crate::headless_ui_lock();
+    for batch in [true, false] {
+        let dir = Scratch::new();
+        let path = dir.drawing("text-review");
+        let mut doc = crate::io::load_file(&path).unwrap();
+        let mut note = Text::with_value("XF00", Vector3::new(50., 104., 0.)).with_height(2.);
+        note.common.layer = "11".into();
+        doc.add_entity(EntityType::Text(note)).unwrap();
+        save_dxf(&doc, &path);
+        let original = fs::read(&path).unwrap();
+        let enter = |app: &mut OpenCADStudio| {
+            if batch {
+                recognize(app, std::slice::from_ref(&path));
+            } else {
+                review_first(app, &path);
+            }
+            let job = app.update(AppMessage::PidShell(Message::Mapping(if batch {
+                Map::FromBatch
+            } else {
+                Map::FromReview
+            })));
+            app.drive_headless_task(job).unwrap();
+        };
+        let send = |app: &mut OpenCADStudio, m: Map| {
+            let job = app.update(AppMessage::PidShell(Message::Mapping(m)));
+            app.drive_headless_task(job).unwrap();
+        };
+        let mut app = launched_default();
+        enter(&mut app);
+        let row = app
+            .pid_shell
+            .batch_convert
+            .mapping_sources
+            .iter()
+            .find(|r| r.is_text() && r.name == "XF00")
+            .unwrap()
+            .clone();
+        let file = dir.0.join(if batch {
+            ".autopid-batch-mapping.json"
+        } else {
+            "text-review.dxf.mapping.json"
+        });
+        send(&mut app, Map::FindSource("XF00".into()));
+        assert!(says(&app, "排除为非位号"));
+        render_once(&app);
+        send(&mut app, Map::ExcludeText);
+        assert!(!says(&app, "确认应用"));
+        send(&mut app, Map::Reason("普通标注".into()));
+        send(&mut app, Map::ExcludeText);
+        assert!(says(&app, "确认应用"));
+        send(&mut app, Map::Cancel);
+        assert!(!says(&app, "确认应用"));
+        send(&mut app, Map::ExcludeText);
+        send(&mut app, Map::Commit);
+        assert!(says(&app, "已排除"));
+        assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+        send(&mut app, Map::Save);
+        let stored = Store::open(file.clone()).unwrap().data.book;
+        assert_eq!(stored.items.len(), 1);
+        assert!(stored.get(&row).is_some());
+        send(&mut app, Map::Undo);
+        assert!(says(&app, "排除为非位号"));
+        drop(app);
+        let mut reopened = launched_default();
+        enter(&mut reopened);
+        send(&mut reopened, Map::Filter("已排除".into()));
+        assert!(says(&reopened, "恢复核对"));
+        send(&mut reopened, Map::RestoreText);
+        send(&mut reopened, Map::Commit);
+        assert!(says(&reopened, "排除为非位号"));
+        send(&mut reopened, Map::Save);
+        let after = Store::open(file).unwrap().data;
+        assert!(after.book.items.is_empty());
+        assert!(after.history.last().unwrap().get(&row).is_some());
+        assert!(reopened.pid_shell.mapping.snapshot(&path).is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn issue_278_changed_member_blocks_reopened_batch_and_keeps_neighbours() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Book, Choice, Scope, Store};
+    let _guard = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let paths = [dir.drawing("member-a"), dir.drawing("member-b")];
+    let original = paths.each_ref().map(|p| fs::read(p).unwrap());
+    let mut app = launched_default();
+    recognize(&mut app, &paths);
+    let current = app.pid_shell.batch_convert.mapping_sources.clone();
+    let mut old = current.clone();
+    let idx = old
+        .iter()
+        .position(|s| s.path == paths[0] && s.review.is_some())
+        .unwrap();
+    let neighbour = old
+        .iter()
+        .position(|s| s.path == paths[1] && s.review.is_some())
+        .unwrap();
+    old[idx].members.push(u64::MAX);
+    assert!(old[idx].needs_view_review());
+    assert!(Book::default()
+        .preview(
+            &old,
+            idx,
+            Scope::One,
+            Some(Choice::Ignore("示意图".into())),
+            String::new()
+        )
+        .is_err());
+    let mut book = Book::default();
+    for index in [idx, neighbour] {
+        let p = book
+            .preview(
+                &old,
+                index,
+                Scope::One,
+                Some(if index == idx {
+                    Choice::Missing {
+                        intent: "待审阀门".into(),
+                        reason: "原版选型待核".into(),
+                    }
+                } else {
+                    Choice::Ignore("示意图".into())
+                }),
+                String::new(),
+            )
+            .unwrap();
+        book.apply(&old, &p).unwrap();
+    }
+    let mut file = Store::open(dir.0.join(".autopid-batch-mapping.json")).unwrap();
+    let mut data = file.data.clone();
+    data.book = book;
+    file.save(data).unwrap();
+    let out = dir.0.join("no-export");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    assert!(app
+        .pid_shell
+        .mapping
+        .error(&app, &paths[0])
+        .is_some_and(|e| e.contains("成员")));
+    assert!(app.pid_shell.mapping.snapshot(&paths[0]).is_none());
+    assert!(app.pid_shell.mapping.snapshot(&paths[1]).is_some());
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    assert!(!out.exists());
+    let _ = export_modal::update(&mut app, Export::Close);
+    for m in [Map::FromBatch, Map::Filter("已失效".into())] {
+        let job = app.update(AppMessage::PidShell(Message::Mapping(m)));
+        app.drive_headless_task(job).unwrap();
+    }
+    assert!(says(&app, "图形成员已变化"));
+    assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), original);
+}
+
+#[test]
+#[ignore = "Requires the approved SQ1 pair. No output drawings."]
+fn issue_278_read_only_frozen_pilot_review_ui() {
+    use super::super::mapping::Message as Map;
+    let _guard = crate::headless_ui_lock();
+    for (format, key) in [("dwg", "PID_278_SQ1_DWG"), ("dxf", "PID_278_SQ1_DXF")] {
+        let input = PathBuf::from(std::env::var_os(key).expect("frozen pilot"));
+        let hash = crate::io::recovery::sha256_file(&input).unwrap();
+        let doc = crate::io::load_file(&input).unwrap();
+        let dir = Scratch::new();
+        let path = dir.0.join(format!("pilot.{format}"));
+        let rows = crate::io::pid_convert::mapping::review_scan(&doc, &path, &hash);
+        let mut app = launched_default();
+        let send = |app: &mut OpenCADStudio, m: Map| {
+            let job = app.update(AppMessage::PidShell(Message::Mapping(m)));
+            app.drive_headless_task(job).unwrap();
+        };
+        app.pid_shell
+            .batch_convert
+            .source_versions
+            .insert(path.clone(), hash.clone());
+        app.pid_shell.batch_convert.mapping_sources = rows.clone();
+        send(&mut app, Map::FromBatch);
+        send(&mut app, Map::Filter("型式待核".into()));
+        assert!(says(&app, "型式待核 4"));
+        send(&mut app, Map::FindSource("截止阀".into()));
+        assert!(says(&app, "型式待核 3"));
+        send(&mut app, Map::FindSource("球阀".into()));
+        assert!(says(&app, "型式待核 1"));
+        send(&mut app, Map::FindSource(String::new()));
+        let mut count = 0;
+        for (idx, s) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.needs_view_review())
+        {
+            send(&mut app, Map::Select(idx));
+            assert!(says(&app, &s.tag));
+            assert!(says(&app, "1 型焊接") && says(&app, "2 型法兰") && says(&app, "仅此实例"));
+            assert!(says(&app, "逐例填写选型依据"));
+            render_once(&app);
+            count += 1;
+        }
+        assert_eq!(count, 4);
+        assert!(!path.exists());
+        assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+        assert_eq!(hash, crate::io::recovery::sha256_file(&input).unwrap());
+        println!("SQ1 {format} review page: {count} view comparisons, no author edits");
+    }
+}

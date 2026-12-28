@@ -20,6 +20,9 @@ pub struct Source {
     /// Old saved inventories deserialize with no invented decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valve_hold: Option<String>,
+    /// Transient drawing evidence. Never round-trip recognition from a saved decision.
+    #[serde(skip)]
+    pub review: Option<Box<super::ReviewDetail>>,
     pub name: String,
     pub layer: String,
     pub family: String,
@@ -48,12 +51,21 @@ pub fn digest(bytes: impl AsRef<[u8]>) -> String {
 }
 impl Source {
     pub fn id(&self) -> String {
+        if self.is_text() {
+            return digest(format!(
+                "text|{:?}|{}|{:?}",
+                self.path, self.hash, self.labels
+            ));
+        }
         digest(format!(
             "{:?}|{}|{:X}|{:?}",
             self.path, self.hash, self.handle, self.members
         ))
     }
     pub fn group(&self) -> String {
+        if self.is_text() {
+            return self.id();
+        }
         let prefix = self
             .tag
             .trim()
@@ -185,6 +197,35 @@ pub fn inventory(
     hash: &str,
     rec: &super::super::recognize::SheetRecognition,
 ) -> Vec<Source> {
+    inventory_rows(doc, path, hash, rec, false)
+}
+
+/// The review page also needs unattached inscriptions. Keep them outside
+/// the recognition/author inventory and give them no geometry ownership.
+pub fn review_inventory(
+    doc: &Document,
+    path: &Path,
+    hash: &str,
+    rec: &super::super::recognize::SheetRecognition,
+) -> Vec<Source> {
+    inventory_rows(doc, path, hash, rec, true)
+}
+pub fn review_scan(doc: &Document, path: &Path, hash: &str) -> Vec<Source> {
+    let rec = recognise_sppid_sheet(
+        doc,
+        default_legend_class_map(),
+        ConfidenceThresholds::default(),
+    );
+    review_inventory(doc, path, hash, &rec)
+}
+
+fn inventory_rows(
+    doc: &Document,
+    path: &Path,
+    hash: &str,
+    rec: &super::super::recognize::SheetRecognition,
+    include_text: bool,
+) -> Vec<Source> {
     let map = default_legend_class_map();
     let mut by_handle = BTreeMap::<u64, Source>::new();
     let mut owned = BTreeSet::<u64>::new();
@@ -306,13 +347,57 @@ pub fn inventory(
     }
     // Review by exact source members. Group signatures deliberately do
     // not carry this decision across a drawing revision or another valve.
+    let mut notes = Vec::new();
+    let mut leaders = BTreeMap::<u64, Vec<u64>>::new();
+    if include_text {
+        for e in doc.model_space_entities() {
+            if let EntityType::Leader(l) = e {
+                if !l.annotation_handle.is_null() {
+                    leaders
+                        .entry(l.annotation_handle.value())
+                        .or_default()
+                        .push(l.common.handle.value());
+                }
+            }
+        }
+    }
     for row in super::valve_review(doc, rec) {
-        let Some(&h) = row.body.first() else { continue };
+        let Some(&h) = row.body.first() else {
+            if include_text && !row.text.is_empty() {
+                let handle = row.text[0];
+                let layer = doc
+                    .get_entity(Handle::new(handle))
+                    .map(|e| e.common().layer.clone())
+                    .unwrap_or_default();
+                notes.push(Source {
+                    path: path.to_owned(),
+                    hash: hash.into(),
+                    handle,
+                    layer,
+                    labels: row.text.clone(),
+                    name: row.raw.join(" / "),
+                    at: row.at,
+                    review: Some(Box::new(super::ReviewDetail::from_row(doc, row, &leaders))),
+                    ..Default::default()
+                });
+            }
+            continue;
+        };
         let Some(source) = by_handle.get_mut(&h) else {
             continue;
         };
         if !matches!(row.state, super::ValveState::Paired) && !source.name.starts_with("group ") {
             source.valve_hold = Some(row.reason.to_owned());
+        }
+        if include_text {
+            if !row.body.contains(&source.handle)
+                || row.text != source.labels
+                || row.body.iter().copied().collect::<BTreeSet<_>>()
+                    != source.members.iter().copied().collect::<BTreeSet<_>>()
+            {
+                source.valve_hold = Some("候选与当前成员或文字来源不一致".into());
+            }
+            source.review = Some(Box::new(super::ReviewDetail::from_row(doc, row, &leaders)));
         }
     }
     let mut out: Vec<_> = by_handle.into_values().collect();
@@ -375,5 +460,6 @@ pub fn inventory(
             .map(|p| (p.start, p.end))
             .collect();
     }
+    out.extend(notes);
     out
 }

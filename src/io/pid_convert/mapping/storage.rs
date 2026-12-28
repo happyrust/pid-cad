@@ -114,7 +114,12 @@ pub fn missing_csv(rows: &[Source], book: &Book, lib: &SymbolLibrary, ts: &[Targ
         String::from("\u{feff}图纸,源符号,位号,位置X,位置Y,源编号,意向元件,原因,图纸数,实例数\r\n");
     let missing: Vec<_> = rows
         .iter()
-        .filter(|s| matches!(status(s, book.get(s), lib, ts), "待补库" | "待复核"))
+        .filter(|s| {
+            !s.is_text()
+                && s.valve_hold.is_none()
+                && book.stale_reason(s).is_none()
+                && matches!(status(s, book.get(s), lib, ts), "待补库" | "待复核")
+        })
         .collect();
     let mut groups = BTreeMap::<_, (std::collections::BTreeSet<&Path>, usize)>::new();
     for s in &missing {
@@ -156,7 +161,7 @@ pub fn reusable_rules(
     let mut hits = BTreeMap::new();
     for source in rows {
         let group = source.group();
-        if source.ignored || source.mirrored || hits.contains_key(&group) {
+        if source.is_text() || source.ignored || source.mirrored || hits.contains_key(&group) {
             continue;
         }
         if let Some(t) = file.rules.get(&group) {

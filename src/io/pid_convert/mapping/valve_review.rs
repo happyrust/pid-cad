@@ -6,7 +6,7 @@ use document::{Document, EntityType};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ValveState {
     Paired,
@@ -18,7 +18,7 @@ pub enum ValveState {
     Provisional,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ValveEvidence {
     /// The proposed catalogue entry, never evidence of installed availability.
     pub variant: Option<String>,
@@ -43,7 +43,7 @@ pub struct ValveEvidence {
     pub reason: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ValveView {
     pub path: String,
     pub connection_type: u32,

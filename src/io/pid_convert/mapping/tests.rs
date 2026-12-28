@@ -581,3 +581,520 @@ fn project_library_transmitter_selection_is_scoped_to_instrument_bubbles() {
     s.family = "valve".into();
     assert_eq!(reference_path(&s), s.symbol);
 }
+
+#[cfg(test)]
+mod issue_278_regression {
+    #[test]
+    fn xf00_exclude_restore_is_text_only() {
+        use document::{
+            entities::{Insert, Leader, Text},
+            types::Vector3,
+            Document, EntityType,
+        };
+        let mut doc = Document::new();
+        let mut valve = Insert::new("GATE VALVE TYPE 2", Vector3::new(100., 100., 0.));
+        valve.common.layer = "11".into();
+        doc.add_entity(EntityType::Insert(valve)).unwrap();
+        let mut text = Text::with_value("XF00", Vector3::new(100., 104., 0.)).with_height(2.);
+        text.common.layer = "11".into();
+        let h = doc.add_entity(EntityType::Text(text)).unwrap();
+        let mut l = Leader::default();
+        l.annotation_handle = h;
+        let a = doc.add_entity(EntityType::Leader(l)).unwrap();
+        let path = Path::new("fixture.dxf");
+        let rows = review_scan(&doc, path, "V1");
+        let idx = rows
+            .iter()
+            .position(|s| s.is_text() && s.name == "XF00")
+            .expect("text-only");
+        let note = &rows[idx];
+        assert!(note.focus_handles().contains(&a.value()));
+        let body = rows
+            .iter()
+            .find(|s| s.is_review_valve())
+            .expect("missing gate");
+        assert!(body.tag.is_empty() && body.valve_hold.is_some());
+        let mut b = Book::default();
+        let action = Some(Choice::Ignore("非位号".into()));
+        assert!(b
+            .preview(&rows, idx, Scope::Batch, action.clone(), String::new())
+            .is_err());
+        assert!(b
+            .preview(
+                &rows,
+                idx,
+                Scope::One,
+                Some(Choice::Bound(Target::default())),
+                String::new()
+            )
+            .is_err());
+        let p = b
+            .preview(&rows, idx, Scope::One, action, String::new())
+            .unwrap();
+        b.apply(&rows, &p).unwrap();
+        let mut restored: Book = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+        let lib = SymbolLibrary::builtin();
+        assert_eq!(restored.review_status(note, &lib, &[]), "已排除");
+        assert!(materialize(&mut doc, path, &rows, &restored, &lib)
+            .unwrap()
+            .is_empty());
+        assert!(restored.get(body).is_none());
+        let p = restored
+            .preview(&rows, idx, Scope::One, None, String::new())
+            .unwrap();
+        restored.apply(&rows, &p).unwrap();
+        assert_eq!(restored.review_status(note, &lib, &[]), "待复核");
+        assert!(matches!(doc.get_entity(h),Some(EntityType::Text(t)) if t.value=="XF00"));
+        assert!(crate::pid::persist::PidAuthor::load(&doc, h).is_none());
+        assert!(note.text_matches(&doc));
+        if let Some(EntityType::Text(t)) = doc.get_entity_mut(h) {
+            t.value = "XF01".into();
+        }
+        assert!(!note.text_matches(&doc));
+    }
+
+    #[test]
+    fn embedded_decision_requires_current_members_and_provenance() {
+        use crate::pid::persist::PidAuthor;
+        use document::{entities::Insert, types::Vector3, Document, EntityType};
+        let mut doc = Document::new();
+        let h = doc
+            .add_entity(EntityType::Insert(Insert::new(
+                "BALL VALVE TYPE 2",
+                Vector3::ZERO,
+            )))
+            .unwrap();
+        let mut s = valve(h.value());
+        let mut owner = PidAuthor::new("VALVE_BALL", &s.tag);
+        let d = Decision {
+            choice: Choice::Bound(Target::default()),
+            group: s.group(),
+            reason: "人工".into(),
+            exception: true,
+        };
+        owner.props = serde_json::json!({"_legend_mapping":d}).to_string();
+        owner.store(&mut doc, h);
+        let mut b = Book::default();
+        b.import_binding(&doc, &s);
+        assert!(b.get(&s).is_none() && b.stale_reason(&s).is_some());
+        owner.props =
+            serde_json::json!({"_legend_mapping":d,"_legend_source":ReviewStamp::new(&s)})
+                .to_string();
+        owner.store(&mut doc, h);
+        let mut b = Book::default();
+        b.import_binding(&doc, &s);
+        assert_eq!(b.get(&s), Some(&d));
+        s.members.push(987);
+        let mut b = Book::default();
+        b.import_binding(&doc, &s);
+        assert!(b.get(&s).is_none() && b.stale_reason(&s).is_some());
+        assert!(!binding_matches(&doc, &s, &d));
+    }
+
+    #[test]
+    #[ignore = "Requires authorized, frozen SQ1 DWG and DXF. Read only."]
+    fn read_only_pilot_pair() {
+        let mut totals = Vec::new();
+        for (format, key) in [("dwg", "PID_278_SQ1_DWG"), ("dxf", "PID_278_SQ1_DXF")] {
+            let path = std::path::PathBuf::from(std::env::var_os(key).unwrap());
+            let hash = crate::io::recovery::sha256_file(&path).unwrap();
+            let doc = crate::io::load_file(&path).unwrap();
+            let rows = review_scan(&doc, &path, &hash);
+            assert_eq!(rows.len(), 51);
+            let mut paired = 0;
+            let mut globe = 0;
+            let mut ball = 0;
+            let mut other = 0;
+            let mut view_holds = 0;
+            let mut balls = 0;
+            let mut ids = std::collections::BTreeSet::new();
+            for (i, s) in rows.iter().enumerate() {
+                let Some(v) = &s.review else { continue };
+                assert!(ids.insert(s.id()));
+                assert!(s.valve_hold.is_none() && v.row.state == ValveState::Paired);
+                assert!(
+                    !s.tag.is_empty()
+                        && !s.labels.is_empty()
+                        && v.row.text == s.labels
+                        && v.row.raw.len() == s.labels.len()
+                );
+                assert_eq!(s.members.len(), v.row.body.len());
+                assert!(v.row.views.len() == 2 && v.row.views.iter().all(|v| v.variant_supported));
+                paired += 1;
+                balls += usize::from(s.family == "ball-valve");
+                if s.needs_view_review() {
+                    view_holds += 1;
+                    let bind = Some(Choice::Bound(Target::default()));
+                    assert!(Book::default()
+                        .preview(&rows, i, Scope::Batch, bind.clone(), "整组".into())
+                        .is_err());
+                    assert!(Book::default()
+                        .preview(&rows, i, Scope::One, bind, String::new())
+                        .is_err());
+                }
+                match (s.family.as_str(), v.row.axis_deg, v.row.opposed_faces) {
+                    ("globe-valve", Some(90), true) => globe += 1,
+                    ("ball-valve", Some(0), false) => ball += 1,
+                    _ => other += 1,
+                }
+                let mut b = Book::default();
+                let p = b
+                    .preview(
+                        &rows,
+                        i,
+                        Scope::One,
+                        Some(Choice::Missing {
+                            intent: "选型待核".into(),
+                            reason: "仅审阅验证".into(),
+                        }),
+                        String::new(),
+                    )
+                    .unwrap();
+                b.apply(&rows, &p).unwrap();
+                assert_eq!(b.items.len(), 1);
+                let mut changed = s.clone();
+                changed.members.push(u64::MAX);
+                assert!(b.get(&changed).is_none());
+                assert!(b.stale_reason(&changed).is_some());
+            }
+            let instruments = rows
+                .iter()
+                .filter(|s| {
+                    s.family == "bubble" && (s.tag.starts_with("PT") || s.tag.starts_with("TT"))
+                })
+                .count();
+            println!("SQ1 {format} sources={} paired={paired} vertical_globe={globe} horizontal_ball={ball} controls={other} instruments={instruments}",rows.len());
+            assert_eq!((paired, globe, ball, other, instruments), (12, 3, 1, 8, 4));
+            assert_eq!((balls, view_holds), (8, 4));
+            for (prefix, n) in [("PT", 3), ("TT", 1)] {
+                assert_eq!(
+                    rows.iter()
+                        .filter(|s| s.family == "bubble" && s.tag.starts_with(prefix))
+                        .count(),
+                    n
+                );
+            }
+            assert_eq!(hash, crate::io::recovery::sha256_file(&path).unwrap());
+            totals.push((paired, globe, ball, other, instruments));
+        }
+        assert_eq!(totals[0], totals[1]);
+    }
+
+    use super::*;
+
+    /// Replay only the changed drawings and one text-only counterexample from the
+    /// frozen recognition handoff. No drawings, project data or files are modified.
+    #[test]
+    #[ignore = "Requires the approved #285 batch B control and P1/P2 records"]
+    fn replay_changed_members_and_holds() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let root = std::path::PathBuf::from(std::env::var_os("PID_278_BATCH").unwrap());
+        let csv = include_str!("../../../../docs/handoff/issue-285/batch-b.csv");
+        let mut by_format = Vec::new();
+        for fmt in ["dwg", "dxf"] {
+            let mut counts = [0usize; 7];
+            for line in csv.lines().skip(1) {
+                let cells: Vec<_> = line.split(',').collect();
+                let n = |i: usize| cells[i].parse::<usize>().unwrap();
+                if n(4) == 0 && n(3) == 0 && cells[0] != "F02-S003" {
+                    continue;
+                }
+                let input = |part: &str| {
+                    let file = root.join(part).join(fmt).join(format!("{}.json", cells[0]));
+                    std::fs::read(file).expect("missing handoff record")
+                };
+                let from = |bytes: &[u8]| {
+                    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    let mut rows = BTreeMap::new();
+                    for mut data in value["sources"].as_array().unwrap().iter().cloned() {
+                        // The published probe deliberately omits large runtime geometry.
+                        for key in ["context", "ink"] {
+                            data[key] = serde_json::json!([])
+                        }
+                        data["path"] = serde_json::json!(format!("{}.{fmt}", cells[0]));
+                        if data.get("shape").is_none() {
+                            data["shape"] = serde_json::json!("")
+                        }
+                        let row: Source = serde_json::from_value(data).expect("source schema");
+                        assert!(!row.hash.is_empty());
+                        assert!(rows.insert(row.handle, row).is_none());
+                    }
+                    let mut seen = BTreeSet::new();
+                    let mut result = Vec::new();
+                    for record in value["valve_review"].as_array().unwrap() {
+                        let Some(h) = record["body"].get(0).and_then(|v| v.as_u64()) else {
+                            continue;
+                        };
+                        let row = rows.remove(&h).unwrap();
+                        assert!(seen.insert(h));
+                        assert_eq!(row.valve_hold.is_some(), record["state"] != "paired");
+                        assert_eq!(
+                            row.members.iter().copied().collect::<BTreeSet<_>>(),
+                            serde_json::from_value::<BTreeSet<u64>>(record["body"].clone())
+                                .unwrap()
+                        );
+                        result.push(row)
+                    }
+                    result.sort_by_key(|s| s.handle);
+                    result
+                };
+                let old = from(&input("ctl"));
+                let bytes = input("P1");
+                assert!(bytes == input("P2"));
+                let current = from(&bytes);
+                assert_eq!(old.len(), n(1));
+                assert_eq!(current.len(), old.len());
+                let mut changed = 0;
+                let mut extra = 0;
+                let mut held = 0;
+                let mut keep = 0;
+                for (a, b) in old.iter().zip(&current) {
+                    assert_eq!(a.handle, b.handle);
+                    assert!(a.hash == b.hash && a.labels == b.labels && a.tag == b.tag);
+                    let mut book = Book::default();
+                    let decision = Some(Choice::Missing {
+                        intent: "阀门".into(),
+                        reason: "原审阅决定模拟".into(),
+                    });
+                    let prior = std::slice::from_ref(a);
+                    let now = std::slice::from_ref(b);
+                    let first = book
+                        .preview(prior, 0, Scope::One, decision, String::new())
+                        .unwrap();
+                    book.apply(prior, &first).unwrap();
+                    let saved = serde_json::to_vec(&book).unwrap();
+                    let reopened: Book = serde_json::from_slice(&saved).unwrap();
+                    if a.members != b.members {
+                        changed += 1;
+                        assert!(a.members.iter().all(|h| b.members.contains(h)));
+                        extra += b.members.len() - a.members.len();
+                        assert_ne!(a.id(), b.id());
+                        assert!(reopened.get(b).is_none());
+                        assert_eq!(reopened.stale_reason(b), Some("图形成员已变化"));
+                        let outdated = book
+                            .preview(prior, 0, Scope::One, None, String::new())
+                            .unwrap();
+                        assert!(book.apply(now, &outdated).is_err());
+                        assert_eq!(book, reopened);
+                        assert!(book
+                            .preview(now, 0, Scope::Sheet, None, String::new())
+                            .is_err());
+                    } else if a.valve_hold.is_none() && b.valve_hold.is_some() {
+                        held += 1;
+                        assert!(book
+                            .preview(
+                                now,
+                                0,
+                                Scope::One,
+                                Some(Choice::Bound(Target::default())),
+                                String::new()
+                            )
+                            .is_err());
+                    } else {
+                        assert!(reopened.get(b).is_some());
+                        keep += 1;
+                    }
+                }
+                assert_eq!(changed, n(4));
+                assert_eq!(extra, n(5));
+                assert_eq!(
+                    current.iter().filter(|s| s.valve_hold.is_some()).count(),
+                    n(7)
+                );
+                let all_new = old
+                    .iter()
+                    .zip(&current)
+                    .filter(|(a, b)| a.valve_hold.is_none() && b.valve_hold.is_some())
+                    .count();
+                assert_eq!(all_new, n(3));
+                counts[0] += 1;
+                counts[1] += changed;
+                counts[2] += extra;
+                counts[3] += all_new;
+                counts[4] += keep;
+                counts[5] += held;
+                counts[6] += current.len();
+            }
+            println!("B278 {fmt} checked={} member_changes={} extra={} new_holds={} stable_controls={} hold_only={} bodies={}",counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6]);
+            assert_eq!(&counts[..4], &[49, 177, 384, 100]);
+            assert_eq!(counts[1] + counts[4] + counts[5], counts[6]);
+            by_format.push(counts);
+        }
+        assert_eq!(by_format[0], by_format[1]);
+    }
+
+    #[test]
+    fn stale_selection_cannot_drive_a_group_and_protected_identity_is_rechecked() {
+        let mut rows = vec![valve(1), valve(2), valve(3)];
+        let mut book = Book::default();
+        let act = Some(Choice::Missing {
+            intent: "待审".into(),
+            reason: "未装库".into(),
+        });
+        let one = book
+            .preview(&rows, 1, Scope::One, act.clone(), String::new())
+            .unwrap();
+        book.apply(&rows, &one).unwrap();
+        rows[1].members.push(71);
+        assert!(book
+            .preview(&rows, 1, Scope::Batch, act.clone(), String::new())
+            .is_err());
+        let group = book
+            .preview(&rows, 0, Scope::Batch, act, String::new())
+            .unwrap();
+        assert_eq!(group.affected, vec![0, 2]);
+        assert_eq!(group.protected, 1);
+        rows[1].members.push(72);
+        let before = book.clone();
+        assert!(book.apply(&rows, &group).is_err());
+        assert_eq!(before, book);
+    }
+
+    #[test]
+    fn legacy_valve_choice_without_provenance_requires_explicit_recheck() {
+        let s = valve(1);
+        let mut saved = serde_json::json!({"revision":2,"items":{}});
+        let d = Decision {
+            group: s.group(),
+            choice: Choice::Ignore("旧示意图".into()),
+            exception: true,
+            reason: String::new(),
+        };
+        saved["items"][s.id()] = serde_json::json!(d);
+        let mut old: Book = serde_json::from_value(saved).unwrap();
+        assert!(old.stale_reason(&s).is_some());
+        assert!(old.get(&s).is_none());
+        let r = std::slice::from_ref(&s);
+        let p = old.preview(r, 0, Scope::One, None, String::new()).unwrap();
+        old.apply(r, &p).unwrap();
+        assert!(old.get(&s).is_none() && old.stale_reason(&s).is_none());
+    }
+
+    fn valve(h: u64) -> Source {
+        Source {
+            path: "r3.dwg".into(),
+            hash: "base".into(),
+            handle: h,
+            members: vec![h],
+            labels: vec![h + 50],
+            tag: format!("BV1234{h}A"),
+            family: "ball-valve".into(),
+            class: "PIDPipingComponent".into(),
+            known: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn view_support_change_invalidates_preview_and_saved_choice() {
+        use document::{entities::Insert, types::Vector3, Document, EntityType};
+        let mut doc = Document::new();
+        let mut gate = Insert::new("GATE VALVE TYPE 2", Vector3::new(100., 100., 0.));
+        gate.common.layer = "11".into();
+        doc.add_entity(EntityType::Insert(gate)).unwrap();
+        let mut rows = review_scan(&doc, Path::new("gate.dxf"), "V1");
+        let i = rows.iter().position(Source::is_review_valve).unwrap();
+        let mut book = Book::default();
+        let action = Some(Choice::Missing {
+            intent: "闸阀".into(),
+            reason: "核实项目视图".into(),
+        });
+        let p = book
+            .preview(&rows, i, Scope::One, action, String::new())
+            .unwrap();
+        book.apply(&rows, &p).unwrap();
+        let pending = book
+            .preview(&rows, i, Scope::One, None, String::new())
+            .unwrap();
+        let prior = book.clone();
+        let view = &mut rows[i].review.as_mut().unwrap().row.views[1];
+        view.variant_supported = !view.variant_supported;
+        assert!(book.apply(&rows, &pending).is_err());
+        assert_eq!(book, prior);
+        assert!(book.get(&rows[i]).is_none());
+        assert_eq!(
+            book.stale_reason(&rows[i]),
+            Some("文字归属或选型证据已变化")
+        );
+    }
+
+    #[test]
+    fn preview_rechecks_text_ownership_even_when_body_is_unchanged() {
+        let mut all = vec![valve(1)];
+        let mut book = Book::default();
+        let p = book
+            .preview(
+                &all,
+                0,
+                Scope::One,
+                Some(Choice::Bound(Target::default())),
+                String::new(),
+            )
+            .unwrap();
+        all[0].labels = vec![72];
+        assert!(book.apply(&all, &p).is_err());
+        assert!(book.items.is_empty());
+    }
+
+    #[test]
+    fn restore_does_not_clear_a_held_peer() {
+        let mut all = vec![valve(1), valve(2)];
+        let mut book = Book::default();
+        let p = book
+            .preview(
+                &all,
+                0,
+                Scope::Sheet,
+                Some(Choice::Missing {
+                    intent: "球阀".into(),
+                    reason: "待补".into(),
+                }),
+                String::new(),
+            )
+            .unwrap();
+        book.apply(&all, &p).unwrap();
+        all[1].valve_hold = Some("文字争用".into());
+        let p = book
+            .preview(&all, 0, Scope::Sheet, None, String::new())
+            .unwrap();
+        assert_eq!(p.affected, vec![0]);
+        assert_eq!(p.protected, 1);
+        book.apply(&all, &p).unwrap();
+        assert!(book.get(&all[1]).is_some());
+    }
+
+    #[test]
+    fn new_members_cannot_inherit_same_handle_or_same_position() {
+        let mut all = vec![valve(1), valve(2)];
+        let mut book = Book::default();
+        let p = book
+            .preview(
+                &all,
+                0,
+                Scope::Sheet,
+                Some(Choice::Bound(Target::default())),
+                String::new(),
+            )
+            .unwrap();
+        book.apply(&all, &p).unwrap();
+        let before = book.clone();
+        let p = book
+            .preview(&all, 0, Scope::Sheet, None, String::new())
+            .unwrap();
+        all[1].members.extend([60, 61]);
+        assert!(book.apply(&all, &p).is_err());
+        assert_eq!(book, before);
+        assert!(book.get(&all[1]).is_none());
+        let next = book
+            .preview(
+                &all,
+                0,
+                Scope::Sheet,
+                Some(Choice::Bound(Target::default())),
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(next.affected, vec![0]);
+        assert_eq!(next.protected, 1);
+    }
+}

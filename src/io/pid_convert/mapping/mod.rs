@@ -1,6 +1,8 @@
 //! Decisions about drawing symbols. An exported class is not a catalogue identity.
 mod apply;
+mod review;
 mod source;
+pub use review::*;
 mod valve_review;
 pub use apply::*;
 pub use valve_review::*;
@@ -152,6 +154,9 @@ fn reference_path(s: &Source) -> String {
 }
 
 pub fn recommend(s: &Source, lib: &SymbolLibrary, ts: &[Target], query: &str) -> Vec<Candidate> {
+    if s.is_text() {
+        return Vec::new();
+    }
     let mut choices = Vec::new();
     let evidence = norm(&format!("{} {} {}", s.name, s.family, s.symbol));
     let search = query.trim().to_lowercase();
@@ -188,7 +193,9 @@ pub fn recommend(s: &Source, lib: &SymbolLibrary, ts: &[Target], query: &str) ->
             if !exact && !search.is_empty() {
                 why.push("请独立核对用途与规格".into());
             }
-            if !exact && search.is_empty() {
+            if !exact && compatible_view(s, item) {
+                why.push("同族备选视图，须仅此实例并填写选型依据".into());
+            } else if !exact && search.is_empty() {
                 // Multiple same-class references are not evidence for the specific item.
                 continue;
             }
@@ -281,6 +288,9 @@ pub fn recommend(s: &Source, lib: &SymbolLibrary, ts: &[Target], query: &str) ->
         if s.mirrored {
             why.push("镜像实例，单独核对流向".into());
         }
+        if s.review.is_some() && lib.catalogue().is_some() && lib.reference(&t.block).is_none() {
+            bad = Some("项目阀门需核准目录条目".into());
+        }
         if let Some(reason) = &s.valve_hold {
             bad = Some(reason.clone());
         }
@@ -313,6 +323,8 @@ pub struct Decision {
 pub struct Book {
     pub revision: u64,
     pub items: BTreeMap<String, Decision>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proofs: BTreeMap<String, ReviewStamp>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -336,11 +348,17 @@ pub struct Preview {
     pub affected: Vec<usize>,
     /// Positions alone are not stable across reloads or a change of sheet.
     source_ids: Vec<String>,
+    protected_ids: Vec<String>,
+    selected: usize,
+    pub skipped: Vec<(usize, &'static str)>,
     pub protected: usize,
     pub decision: Option<Box<Decision>>,
 }
 impl Book {
     pub fn get(&self, s: &Source) -> Option<&Decision> {
+        if self.stale_reason(s).is_some() {
+            return None;
+        }
         self.items.get(&s.id())
     }
     pub fn preview(
@@ -357,15 +375,34 @@ impl Book {
         {
             return Err("请填写意向名称或处理原因".into());
         }
+        if (selected.valve_hold.is_some() || selected.needs_view_review())
+            && matches!(choice, Some(Choice::Ignore(_)))
+        {
+            return Err("待核阀门不可整件忽略".into());
+        }
+        if scope != Scope::One && self.stale_reason(selected).is_some() {
+            return Err("失效记录须逐例复核，不能作为同组操作依据".into());
+        }
+        if scope != Scope::One && selected.needs_view_review() {
+            return Err("型式待核项仅可逐例处理".into());
+        }
+        if selected.is_text()
+            && (scope != Scope::One || !matches!(choice, None | Some(Choice::Ignore(_))))
+        {
+            return Err("原文仅可逐条排除或恢复核对".into());
+        }
         let binding = matches!(choice, Some(Choice::Bound(_)));
         if binding {
+            if selected.needs_view_review() && reason.trim().is_empty() {
+                return Err("请仅选此实例并填写型式核对依据".into());
+            }
             if let Some(reason) = &selected.valve_hold {
                 return Err(reason.clone());
             }
         }
         let group = selected.group();
         let mut affected = Vec::new();
-        let mut protected = 0;
+        let mut skipped = Vec::new();
         for (i, s) in all.iter().enumerate() {
             if (scope == Scope::One && pos != i)
                 || (scope == Scope::Sheet && s.path != selected.path)
@@ -373,14 +410,34 @@ impl Book {
             {
                 continue;
             }
-            if scope != Scope::One
-                && ((binding && s.valve_hold.is_some())
-                    || self
-                        .get(s)
-                        .is_some_and(|d| d.exception || matches!(d.choice, Choice::Ignore(_))))
-            {
-                protected += 1;
-                continue;
+            if scope != Scope::One {
+                let reason = if let Some(reason) = self.stale_reason(s) {
+                    Some(reason)
+                } else if s.valve_hold.is_some() {
+                    Some("待核阀门")
+                } else if s.needs_view_review() {
+                    Some("须逐例核对型式")
+                } else if s.is_text() {
+                    Some("原文须逐条核对")
+                } else if self.get(s).is_some_and(|d| {
+                    d.exception || matches!(d.choice, Choice::Ignore(_) | Choice::ReviewAgain)
+                }) {
+                    Some("人工例外")
+                } else if s.view_evidence() != selected.view_evidence() {
+                    Some("选型证据不同")
+                } else if s
+                    .review
+                    .as_ref()
+                    .is_some_and(|v| !v.row.alternatives.is_empty())
+                {
+                    Some("邻近文字待核")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    skipped.push((i, reason));
+                    continue;
+                }
             }
             affected.push(i);
         }
@@ -390,9 +447,12 @@ impl Book {
         Ok(Preview {
             before: self.revision,
             scope,
-            source_ids: affected.iter().map(|&i| all[i].id()).collect(),
+            selected: pos,
+            source_ids: affected.iter().map(|&i| all[i].review_key()).collect(),
             affected,
-            protected,
+            protected: skipped.len(),
+            protected_ids: skipped.iter().map(|&(i, _)| all[i].review_key()).collect(),
+            skipped,
             decision: choice.map(|choice| {
                 Box::new(Decision {
                     group,
@@ -410,11 +470,40 @@ impl Book {
         if preview.source_ids.len() != preview.affected.len() {
             return Err("预览范围已变化，请重新核对".into());
         }
+        let expected = self.preview(
+            all,
+            preview.selected,
+            preview.scope,
+            preview.decision.as_ref().map(|d| d.choice.clone()),
+            preview
+                .decision
+                .as_ref()
+                .map(|d| d.reason.clone())
+                .unwrap_or_default(),
+        )?;
+        if expected.skipped != preview.skipped
+            || expected.protected_ids != preview.protected_ids
+            || expected.affected != preview.affected
+            || expected.decision != preview.decision
+            || expected.source_ids != preview.source_ids
+        {
+            return Err("范围、来源或选型证据已变化，请重新预览".into());
+        }
         let mut changed = self.items.clone();
+        let mut proofs = self.proofs.clone();
         for (&i, id) in preview.affected.iter().zip(&preview.source_ids) {
             let s = all.get(i).ok_or("实例已变化")?;
-            if s.id() != *id {
+            if s.review_key() != *id {
                 return Err("图纸版本或实例已变化，请重新预览".into());
+            }
+            if s.is_review_valve() || s.is_text() {
+                // A legacy reference may belong to an older file revision.
+                // Retain it for inspection. Never delete another entry using
+                // a key supplied by untrusted metadata.
+                proofs.remove(&s.review_origin());
+                if preview.decision.is_some() || s.ignored {
+                    proofs.insert(s.review_origin(), ReviewStamp::new(s));
+                }
             }
             if let Some(decision) = preview.decision.as_deref() {
                 if matches!(decision.choice, Choice::Bound(_)) {
@@ -443,6 +532,7 @@ impl Book {
             }
         }
         self.items = changed;
+        self.proofs = proofs;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
