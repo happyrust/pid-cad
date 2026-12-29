@@ -753,3 +753,143 @@ fn missing_or_cleared_model_stays_unverified_for_every_reviewed_family() {
         }
     }
 }
+
+// The synthetic values here establish field presence only. No project
+// enumeration or release approval is inferred from them.
+#[test]
+fn installed_project_checks_reopened_fields_and_manual_overrides() {
+    use crate::pid::persist::PidAuthor;
+    use crate::pid::propagate::set_prop_manual;
+    use document::entities::Line;
+    use document::types::Vector3;
+    use document::{Document, Dwg, Dxf, EntityType, Format};
+
+    crate::pid::engineering::valve_tests::with_valve_project(|catalogue, root| {
+        let verify = |path: &str, kind: &str| catalogue.verified_valve(path, kind, root);
+        let mut doc = Document::new();
+        doc.version = document::DxfVersion::AC1032;
+        let mut records = Vec::new();
+        for (i, family) in valve::profile().valves.iter().enumerate() {
+            let view = &family.views[usize::from(family.kind != "VALVE_GLOBE")];
+            let h = doc
+                .add_entity(EntityType::Line(Line::from_points(
+                    Vector3::new(i as f64, 1., 0.),
+                    Vector3::new(i as f64, 2., 0.),
+                )))
+                .unwrap();
+            let tag = format!("Example{i:04}B");
+            let mut fields = json!({
+                "_symbol_path":view.path,"_variant_id":family.default_variant,
+                "_sppid_class":"PIDPipingComponent","_valve_kind":family.kind,
+                "_nominal_diameter":"25 mm","ItemTag":tag,
+                "ConnectionType":view.connection_type,"PipingCompClass":6,
+                "PipingCompSubclass":1,"PipingCompType":family.component_type
+            });
+            for key in &valve::profile().required {
+                if fields.get(key.as_str()).is_none() && key != "NominalDiameter" {
+                    fields[key.as_str()] = json!("present");
+                }
+            }
+            let mut author = PidAuthor::new("FITTING", &tag);
+            author.props = fields.to_string();
+            author.store(&mut doc, h);
+            set_prop_manual(&mut doc, h, "公称直径", "40 mm").unwrap();
+            set_prop_manual(&mut doc, h, "_valve_model", &family.description).unwrap();
+            records.push((h, tag, family));
+        }
+        let dwg = Dwg.write(&doc).unwrap().0;
+        let dxf = Dxf.write(&doc).unwrap().0;
+        for mut fresh in [Dwg.read(&dwg).unwrap().0, Dxf.read(&dxf).unwrap().0] {
+            for (h, tag, family) in &records {
+                let author = PidAuthor::load(&fresh, *h).unwrap();
+                let props: Value = serde_json::from_str(&author.props).unwrap();
+                // Use the saved values at the input boundary of the review.
+                let mut item = ExportItem {
+                    uid: format!("synthetic-{}", h.value()),
+                    name: Some(author.tag.clone()),
+                    class: props["_sppid_class"].as_str().unwrap().to_owned(),
+                    variant_id: props["_variant_id"].as_str().map(str::to_owned),
+                    symbol_path: props["_symbol_path"].as_str().map(str::to_owned),
+                    ..Default::default()
+                };
+                let model = ("IPipingComponent".to_string(), "PipModelCode".to_string());
+                let diameter = (
+                    "IPipeCrossSectionItem".to_string(),
+                    "NominalDiameter".to_string(),
+                );
+                item.attributes.insert(
+                    model.clone(),
+                    props["_valve_model"].as_str().unwrap().to_owned(),
+                );
+                item.attributes.insert(
+                    diameter.clone(),
+                    props["公称直径"].as_str().unwrap().to_owned(),
+                );
+                let review = |object: &ExportItem, fields: &Value| {
+                    let mut inputs = Inputs::default();
+                    inputs.authored(object, &author.type_code, fields.as_object().unwrap());
+                    inputs.reviews(std::slice::from_ref(object), default_class_map())
+                };
+                let rows = review(&item, &props);
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(row.tag.as_ref(), Some(tag));
+                assert_eq!(row.kind.as_ref(), Some(&family.kind));
+                assert_eq!(row.model_value.as_ref(), Some(&family.description));
+                assert_eq!(row.diameter_value.as_deref(), Some("40 mm"));
+                assert_eq!(
+                    (row.model_source, row.diameter_source),
+                    (Origin::Override, Origin::Override)
+                );
+                assert!(project_blockers(&rows, verify).is_empty());
+                for key in &valve::profile().required {
+                    let mut missing = props.clone();
+                    let mut object = item.clone();
+                    missing.as_object_mut().unwrap().remove(key);
+                    match key.as_str() {
+                        "NominalDiameter" => {
+                            object.attributes.remove(&diameter);
+                        }
+                        "ItemTag" => object.name = None,
+                        _ => {}
+                    }
+                    let negative = review(&object, &missing);
+                    assert_eq!(negative[0].unverified_required, [key.as_str()]);
+                    assert_eq!(
+                        project_blockers(&negative, verify).values().sum::<usize>(),
+                        1
+                    );
+                }
+                let mut wrong = props.clone();
+                wrong["PipingCompType"] = json!(999);
+                let negative = review(&item, &wrong);
+                assert_eq!(
+                    project_blockers(&negative, verify)["native_type_conflict"],
+                    1
+                );
+                assert!(negative[0].candidate.is_none());
+                let mut overlay = Inputs::default();
+                overlay.authored(&item, &author.type_code, props.as_object().unwrap());
+                let mut altered = item.clone();
+                altered.attributes.insert(diameter, "80 mm".into());
+                assert!(overlay.validate_overlay(&[altered]).is_err());
+                set_prop_manual(&mut fresh, *h, "_valve_model", "").unwrap();
+                let cleared = PidAuthor::load(&fresh, *h).unwrap();
+                let fields: Value = serde_json::from_str(&cleared.props).unwrap();
+                item.attributes
+                    .insert(model, fields["_valve_model"].as_str().unwrap().to_owned());
+                let negative = review(&item, &fields);
+                assert_eq!(
+                    (negative[0].model, negative[0].model_source),
+                    (FieldState::Empty, Origin::Override)
+                );
+                assert_eq!(project_blockers(&negative, verify)["model_unconfirmed"], 1);
+                let original_path = root.join(item.symbol_path.as_ref().unwrap());
+                let source = std::fs::read(&original_path).unwrap();
+                std::fs::write(&original_path, b"changed").unwrap();
+                assert_eq!(project_blockers(&rows, verify).values().sum::<usize>(), 1);
+                std::fs::write(&original_path, source).unwrap();
+            }
+        }
+    });
+}

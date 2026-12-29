@@ -93,8 +93,8 @@ def component_type(path, props, index):
             if path != view["path"]:
                 continue
             expected = ("PipingComp", "6", "1", str(family["component_type"]))
-            require(STANDARD == VALVE_PROFILE["standard"] and index is not None and
-                    norm(index.get("CatalogItem", "")) == path and
+            require(STANDARD == VALVE_PROFILE["standard"] and isinstance(index, dict) and
+                    isinstance(index.get("CatalogItem"), str) and norm(index["CatalogItem"]) == path and
                     tuple(index.get(k) for k in ("ItemType", "Class", "Subclass", "Type")) == expected,
                     f"{path}: missing or inconsistent catalogue identity")
             require(tuple(str(props.get(k)) for k in ("_Item Type", "PipingCompClass",
@@ -124,17 +124,46 @@ def changed_valve_entries(previous, candidate):
                 "incompatible library revision")
     paths = {view["path"] for family in VALVE_PROFILE["valves"] for view in family["views"]}
 
+    # Single-reference comparisons are also used by offline checks. A
+    # manifest or a pair that declares types must carry all dependencies.
+    manifests = any("types" in catalog for catalog in (previous, candidate))
+
     def select(catalog):
         result = {}
+        checked = set()
         for row in catalog["entries"]:
             path = row["path"]
             if path not in paths:
                 continue
             require(path not in result and row.get("id") == identity(STANDARD, path),
                     "ambiguous or changed catalogue identity")
-            result[path] = tuple(row.get(k) for k in (
+            usage = row.get("usage")
+            require(type(usage) is int and 0 <= usage < 2**64, "invalid valve usage")
+            evidence = row.get("valve")
+            if evidence is not None:
+                require(type(row.get("source_ports")) is int and isinstance(evidence, dict) and
+                        all(type(v) is int for v in evidence.values()),
+                        "invalid valve evidence")
+                props = {"_Item Type": row.get("kind"), "_ConnectPoints": row.get("source_ports"),
+                         "PipingCompClass": evidence.get("component_class"),
+                         "PipingCompSubclass": evidence.get("component_subclass"),
+                         "PipingCompType": evidence.get("component_type"),
+                         "ConnectionType": evidence.get("connection_type")}
+                kind, expected = component_type(path, props, row.get("index"))
+                require((kind, expected) == (row.get("type_code"), evidence) and row.get("role") == "element",
+                        "conflicting valve reference")
+                checked.add(path)
+            result[path] = (usage > 0,) + tuple(row.get(k) for k in (
                 "sha256", "view_sha256", "role", "type_code", "valve", "ports", "anchors",
                 "geometry", "port_sheet", "source_ports", "error"))
+        if manifests or result.keys() == paths:
+            declared = catalog.get("types")
+            require(isinstance(declared, list) and all(isinstance(t, str) for t in declared),
+                    "invalid catalogue types")
+            if checked or "VALVE_GATE" in declared:
+                required = {"VALVE"} | {family["kind"] for family in VALVE_PROFILE["valves"]}
+                require(checked == paths and required.issubset(declared),
+                        "missing valve reference or type dependency")
         return result
 
     left, right = select(previous), select(candidate)
