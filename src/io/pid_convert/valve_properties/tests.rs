@@ -893,3 +893,79 @@ fn installed_project_checks_reopened_fields_and_manual_overrides() {
         }
     });
 }
+
+/// Exercise the native publish dependency and the saved catalogue together.
+/// The pipe and valve are synthetic. No project files are read from the host.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn installed_valve_review_preserves_native_pipeline_identity() {
+    use crate::io::pid_publish::{
+        pipeline_uid, synthesize_piping_network, ExportDrawing, PipeRunInput, SymbolEndpointRef,
+        UidAllocator,
+    };
+
+    crate::pid::engineering::valve_tests::with_valve_project(|library, root| {
+        let mut alloc = UidAllocator::new("P01", "VALVE-TEST");
+        let mut drawing =
+            ExportDrawing::new("P01", alloc.alloc_primary_uid(None, "sheet"), "VALVE-TEST");
+        let mut item = gate();
+        item.uid = alloc.alloc_primary_uid(None, "valve");
+        let endpoint = SymbolEndpointRef {
+            symbol_uid: item.uid.clone(),
+            sppid_class: item.class.clone(),
+            bbox: (-1., -1., 1., 1.),
+            ports: vec![(-1., 0.), (1., 0.)],
+        };
+        let mut inputs = Inputs::default();
+        inputs.recognized(&item, Some("VALVE_GATE"));
+        drawing.items.push(item);
+        let initial = inputs.reviews(&drawing.items, default_class_map());
+        let run = PipeRunInput {
+            start: (-10., 0.),
+            end: (-1., 0.),
+            line_label: Some("50 mm-PG-1001-B2".into()),
+            graphic_oid: Some(72),
+        };
+        let stats =
+            synthesize_piping_network(&mut drawing, &mut alloc, &[endpoint], &[run], 0.1).unwrap();
+        assert_eq!(stats.pipelines, 1);
+        assert_eq!(stats.piping_ports, 1);
+        let pipe = drawing
+            .items
+            .iter()
+            .find(|it| it.class == "PIDPipeline")
+            .unwrap();
+        let name = pipe.name.as_deref().unwrap();
+        assert_eq!(name, "50 mm-PG-1001-B2");
+        let expected = pid_parse::publish::pipeline::pipeline_uid("P01", name);
+        assert_eq!(pipe.uid, expected);
+        assert_eq!(pipeline_uid("P01", name), expected);
+        assert_ne!(pipeline_uid("P02", name), expected);
+        let connector = drawing
+            .relations
+            .iter()
+            .find(|r| r.def_uid == "PipingConnectors" && r.uid2 == expected)
+            .unwrap();
+        assert!(drawing
+            .relations
+            .iter()
+            .any(|r| r.def_uid == "PipingEnd2Conn" && r.uid2 == connector.uid1));
+        let before = drawing.clone();
+        let rows = inputs.reviews(&drawing.items, default_class_map());
+        assert_eq!(rows, initial);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        library
+            .verified_valve(
+                row.reference.as_deref().unwrap(),
+                row.kind.as_deref().unwrap(),
+                root,
+            )
+            .unwrap();
+        assert_eq!(row.model, FieldState::Missing);
+        assert_eq!(row.diameter, FieldState::Missing);
+        assert!(row.issues.iter().any(|s| s == "model_unconfirmed"));
+        assert_eq!(drawing.items, before.items);
+        assert_eq!(drawing.relations, before.relations);
+    });
+}
