@@ -513,6 +513,7 @@ pub fn extract_bom_from_receipt(
     out_dir: &Path,
     summary: &super::BatchConvertSummary,
 ) -> Result<BomScheduleReport, String> {
+    super::export::receipt::require_complete_batch(summary)?;
     if summary
         .files_sha256
         .keys()

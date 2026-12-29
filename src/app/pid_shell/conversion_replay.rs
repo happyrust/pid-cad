@@ -330,7 +330,9 @@ fn s01_replay_frame_batch() {
         "review_only":sum.review_only,"excluded":pf.exclusions,"items":sum.items_written,
         "files":sum.files_written,"pdf":sum.pdf_files,"pid":sum.pid_files,
         "artifacts":sum.artifacts,"failure":sum.failure,"strict":sum.strict_vendor_ok,
-        "readback":sum.a_b_verified,"skipped":sum.skipped_items});
+        "readback":sum.a_b_verified,"skipped":sum.skipped_items,
+        "relations":sum.relations_written,"strict_checks":sum.strict_checks,
+        "plot_checks":sum.plot_checks,"checks":sum.checks,"inputs":sum.inputs,"notes":sum.notes});
     std::fs::write(
         dir.join("actual.json"),
         serde_json::to_vec_pretty(&evidence).unwrap(),
@@ -381,5 +383,142 @@ fn s01_replay_frame_batch() {
                 "{stem}{suffix}"
             );
         }
+    }
+}
+
+/// Replay a pinned queue of already split drawings through the desktop controls.
+/// The caller supplies disposable inputs, a new directory, and a one-based
+/// failure position (zero for an entirely successful control).
+#[test]
+#[ignore = "requires an approved ordered drawing set, locked resources and a fresh directory"]
+fn issue283_replay_delivery_queue() {
+    use crate::io::recovery::sha256_file;
+    use std::fs;
+
+    let _one = crate::headless_ui_lock();
+    let var = |key| std::env::var_os(key).expect("missing queue replay setting");
+    let paths: Vec<_> = std::env::split_paths(&var("OCS_REPLAY_QUEUE")).collect();
+    let fail: usize = var("OCS_REPLAY_FAIL_AT").to_str().unwrap().parse().unwrap();
+    let dir = PathBuf::from(var("OCS_REPLAY_DIR"));
+    let seed = PathBuf::from(var("OCS_REPLAY_SEED"));
+    assert!(!paths.is_empty() && fail <= paths.len());
+    fs::create_dir(&dir).unwrap();
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    let old = out.join("previous.pid");
+    fs::write(&old, b"keep previous").unwrap();
+    let mut app = launched_default();
+    for msg in [
+        Batch::PickedFiles(paths.clone()),
+        Batch::PickedSeedPid(Some(seed.clone())),
+        Batch::TogglePreviewOnly(true),
+    ] {
+        send(&mut app, Message::BatchConvert(msg));
+    }
+    let task = click(&mut app, &format!("开始识别与转换 ({})", paths.len()));
+    app.drive_headless_task(task).unwrap();
+    let bc = &app.pid_shell.batch_convert;
+    assert_eq!(bc.inputs, paths);
+    assert!(bc.results.iter().map(|r| &r.path).eq(&paths));
+    let recognized: Vec<_> = bc
+        .results
+        .iter()
+        .map(|r| {
+            serde_json::json!({"name":r.file_name,"duplicates":r.duplicate_count,
+                "strict":r.strict_ok,"error":r.error,"source":bc.source_versions.get(&r.path)})
+        })
+        .collect();
+    let save = |name: &str, value: serde_json::Value| {
+        fs::write(dir.join(name), serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    };
+    save("recognized.json", serde_json::json!(recognized));
+    let history_before = bc.recent_batches.len();
+    send(&mut app, Message::BatchConvert(Batch::OpenBatchExport));
+    for msg in [
+        Export::PickedOutDir(Some(out.clone())),
+        Export::PickedSeedFile(Some(seed)),
+        Export::ToggleWriteXml(true),
+        Export::ToggleWritePid(true),
+        Export::ToggleWritePdf(true),
+        Export::ToggleVerifyAb(true),
+    ] {
+        send(&mut app, Message::ExportModal(msg));
+    }
+    let pf = export_modal::compute_preflight(&app);
+    assert!(pf.can_export && pf.exclusions.is_empty());
+    assert_eq!(pf.valid_batch_count, paths.len());
+    let snapshot = |app: &OpenCADStudio| {
+        let modal = &app.pid_shell.export_modal;
+        assert!(modal.open && !modal.running);
+        let s = modal.result.as_ref().expect("missing batch receipt");
+        serde_json::json!({
+            "selected":paths.len(),"eligible":pf.valid_batch_count,"excluded":pf.exclusions,
+            "review_only":s.review_only,"items":s.items_written,"relations":s.relations_written,
+            "files":s.files_written,"pid":s.pid_files,"pdf":s.pdf_files,"artifacts":s.artifacts,
+            "failure":s.failure,"strict":s.strict_vendor_ok,"readback":s.a_b_verified,
+            "strict_checks":s.strict_checks,"plot_checks":s.plot_checks,"checks":s.checks,
+            "skipped":s.skipped_items,"inputs":s.inputs,"notes":s.notes,"queue":paths,
+            "error":modal.error,"history":app.pid_shell.batch_convert.recent_batches.first().map(|b| &b.files)
+        })
+    };
+    let task = click(&mut app, "开始导出");
+    app.drive_headless_task(task).unwrap();
+    save("actual.json", snapshot(&app));
+    let modal = &app.pid_shell.export_modal;
+    let s = modal.result.as_ref().unwrap();
+    let n = if fail == 0 { paths.len() } else { fail - 1 };
+    assert!(!s.review_only);
+    assert_eq!(s.failure, modal.error);
+    assert_eq!(s.strict_vendor_ok, fail == 0);
+    assert_eq!(s.a_b_verified, fail == 0);
+    assert_eq!((s.strict_checks, s.plot_checks), (n, n));
+    assert_eq!((s.files_written, s.pid_files, s.pdf_files), (5 * n, n, n));
+    assert_eq!(s.artifacts.len(), 5 * n);
+    assert!(s.inputs.iter().map(|(p, _)| p).eq(&paths[..n]));
+    let attempted = if fail == 0 { n } else { fail };
+    assert!(s
+        .checks
+        .iter()
+        .map(|(p, _)| Path::new(p))
+        .eq(&paths[..attempted]));
+    if fail == 0 {
+        assert!(s.failure.is_none());
+    } else {
+        assert!(s
+            .failure
+            .as_ref()
+            .unwrap()
+            .starts_with(&paths[n].display().to_string()));
+    }
+    let pending: Vec<_> = paths[attempted..]
+        .iter()
+        .map(|p| format!("未执行 {}", p.display()))
+        .collect();
+    assert_eq!(s.notes, pending);
+    let recent = &app.pid_shell.batch_convert.recent_batches;
+    if n == 0 {
+        assert_eq!(recent.len(), history_before);
+    } else {
+        assert_eq!(recent[0].files, paths[..n]);
+    }
+    let artifacts = s.artifacts.clone();
+    let verify_disk = || {
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 5 * n + 1);
+        assert_eq!(fs::read(&old).unwrap(), b"keep previous");
+        for (p, h) in &artifacts {
+            assert_eq!(&sha256_file(p).unwrap(), h);
+        }
+    };
+    verify_disk();
+    if n > 0 {
+        let task = click(&mut app, "开始导出");
+        app.drive_headless_task(task).unwrap();
+        save("occupied.json", snapshot(&app));
+        let refused = app.pid_shell.export_modal.result.as_ref().unwrap();
+        assert!(refused.failure.as_ref().unwrap().contains("已存在"));
+        assert!(refused.inputs.is_empty() && refused.artifacts.is_empty());
+        assert!(refused.checks.is_empty() && refused.notes.len() == paths.len());
+        assert!(!refused.strict_vendor_ok && !refused.a_b_verified);
+        verify_disk();
     }
 }

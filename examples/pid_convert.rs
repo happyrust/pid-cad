@@ -1044,7 +1044,8 @@ fn main() {
 
     match convert_path_to_dir(&effective_input, out_dir, &opts) {
         Ok(summary) => {
-            if summary.files_converted > 0 && summary.files_failed == 0 {
+            let complete = summary.files_converted > 0 && summary.files_failed == 0;
+            if complete {
                 if let Err(err) = verify_batch_dir_strict(out_dir, &opts.plant, &summary) {
                     eprintln!("pid_convert: {err}");
                     std::process::exit(1);
@@ -1059,7 +1060,9 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-            if let Some(ref sched_p) = args.export_schedule {
+            // Preserve the failure summary and diagnostics without publishing
+            // whole-batch tables from only the successful sheets.
+            if let Some(sched_p) = args.export_schedule.as_ref().filter(|_| complete) {
                 match extract_bom_from_receipt(out_dir, &summary)
                     .and_then(|bom| write_new_output(sched_p, |p| write_bom_schedule_file(&bom, p)))
                 {
@@ -1070,7 +1073,7 @@ fn main() {
                     }
                 }
             }
-            if let Some(ref loops_p) = args.export_loops {
+            if let Some(loops_p) = args.export_loops.as_ref().filter(|_| complete) {
                 match extract_loops_from_receipt(out_dir, &summary)
                     .and_then(|lp| write_new_output(loops_p, |p| write_pid_loops_file(&lp, p)))
                 {
@@ -1095,7 +1098,7 @@ fn main() {
                 summary.variant_resolution.exact_variant_id + summary.variant_resolution.symbol_path_match,
                 summary.variant_resolution.class_default_fallback + summary.variant_resolution.unmapped_class_variant,
             );
-            if summary.files_converted == 0 || summary.files_failed > 0 {
+            if !complete {
                 std::process::exit(1);
             }
         }
