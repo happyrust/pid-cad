@@ -103,11 +103,11 @@ def check_cohort(cases, counts):
         raise ValueError("wrong reversal cohort")
 
 
-def verify(first, second, reversals, seals):
+def verify(first, second, reversals, seals, inventory=None):
     roots = [audit.checked(p) for p in (first, second, reversals)]
     if any(p.samefile(q) for i, p in enumerate(roots) for q in roots[:i]):
         raise ValueError("independent evidence directories required")
-    a, b = (compare.inspect(p, h) for p, h in zip(roots[:2], seals[:2]))
+    a, b = (compare.inspect(p, h, inventory) for p, h in zip(roots[:2], seals[:2]))
     repeat(a, b)
     result = {}
     raw = {}
@@ -142,10 +142,11 @@ def main(argv=None):
         parser.add_argument("--" + key, type=Path, required=True)
         parser.add_argument("--" + key + "-seal", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    compare.add_inventory_options(parser)
     args = parser.parse_args(argv)
     try:
         result = verify(args.first, args.second, args.reversals,
-                        [args.first_seal, args.second_seal, args.reversals_seal])
+                        [args.first_seal, args.second_seal, args.reversals_seal], compare.read_inventory(args))
         root = audit.fresh(args.out)
         pair.dump(root / "matrix.json", result)
         print("repeatability verified, blocked flows", result["blocked_flows"], "seal", audit.seal(root))

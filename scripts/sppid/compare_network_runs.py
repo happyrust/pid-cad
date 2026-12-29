@@ -3,11 +3,29 @@ from collections import defaultdict
 from pathlib import Path
 import argparse
 import math
+import re
 import sys
 
 import phase1_network_audit as audit
 
 pair = audit.pair
+
+
+def check_current_trial(sample, trial, program):
+    if trial.get("evidence_key") != audit.safe_token(sample["token"]):
+        raise ValueError("wrong object evidence directory")
+    if trial["status"] != "single_edit":
+        if trial["status"] not in ("blocked_duplicate", "blocked_label_drift"):
+            raise ValueError("unknown route status")
+        if any(k in trial for k in ("edit", "edited", "saved", "cold")):
+            raise ValueError("unexpected proof on blocked route")
+        return
+    audit.check_target_edit(sample, trial["edit"])
+    cold = trial.get("cold") or {}
+    if (cold.get("verified") is not True or not re.fullmatch("[0-9a-f]{64}", program or "")
+            or not re.fullmatch("[0-9a-f]{64}", trial.get("saved") or "")
+            or cold.get("saved") != trial["saved"] or cold.get("program") != program):
+        raise ValueError("missing or unrelated cold reopen")
 
 
 def physical_sides(target):
@@ -50,9 +68,9 @@ def physical_sides(target):
     return result
 
 
-def read_case(folder, sample, stem, role):
+def read_case(folder, sample, stem, role, evidence_key=None):
     """Rebuild the connector-to-graphic mapping from this export's Data XML only."""
-    base = folder / ("rep%d" % sample["round"]) / stem / sample["flow"] / sample["format"]
+    base = folder / ("rep%d" % sample["round"]) / (evidence_key or stem) / sample["flow"] / sample["format"]
     bundle = (base / "direct" if role == "direct" else
               base / ("edit-%02d" % sample["edit"]["index"]) / "bundle")
     data = pair.data_xml(bundle / "out" / (stem + "_Data.xml"))
@@ -71,7 +89,7 @@ def read_case(folder, sample, stem, role):
     return physical_sides(target)
 
 
-def summarize_routes(folder, case):
+def summarize_routes(folder, case, current=None):
     stem = audit.safe_token(case["identity"]["stem"])
     flows = case["identity"]["flows"]
     if sorted(flows) != (["ordinary", "reviewed"] if stem == "A00" else ["ordinary"]):
@@ -79,12 +97,42 @@ def summarize_routes(folder, case):
     routes = {}
     for trial in case["samples"]:
         key = trial["round"], trial["format"], trial["flow"]
+        if key[0] not in (1, 2) or key[1] not in ("dwg", "dxf") or key[2] not in flows:
+            raise ValueError("unknown route")
+        evidence_key = None
+        if current is not None:
+            item, program = current
+            check_current_trial(item, trial, program)
+            evidence_key = audit.route_key(item, True)
+            root = folder / ("rep%d" % key[0]) / evidence_key / key[2] / key[1]
+            if trial["source"] != item[key[1]] or pair.fingerprint(root / (stem + "." + key[1])) != trial["source"]:
+                raise ValueError("wrong original")
+            if trial["status"] == "single_edit":
+                edit = trial["edit"]
+                audit.pinned_edit(item, edit)
+                if type(edit["index"]) is not int or edit["index"] != 0 or audit.load_json(root / "edit.json") != edit:
+                    raise ValueError("unexpected edit attempt")
+                bundle = root / "edit-00/bundle"
+                if pair.fingerprint(bundle / ("saved." + key[1])) != trial["saved"]:
+                    raise ValueError("wrong saved drawing")
+                cold = root / "cold"
+                if (audit.load_json(cold / "receipt.json") != trial["cold"]
+                        or trial["cold"]["hashes"] != trial["edited"]["hashes"]):
+                    raise ValueError("wrong independent reopen")
+                suffixes = {".pid", ".pidplot.pdf", "_Data.xml", "_Meta.xml", "_Coverage.json"}
+                for path, measured in ((root / "direct/out", "direct"), (bundle / "out", "edited"),
+                                       (cold / "out", "edited")):
+                    hashes = trial[measured]["hashes"]
+                    if (set(hashes) != suffixes or {p.name for p in path.iterdir()} != {stem + s for s in suffixes}
+                            or any(pair.fingerprint(path / (stem + s)) != h for s, h in hashes.items())):
+                        raise ValueError("different export on object route")
         if key in routes:
             raise ValueError("duplicated trial")
         routes[key] = {"status": trial["status"], "baseline_changes": trial.get("baseline_changes"),
-                       "guard": trial.get("control_error"), "direct": read_case(folder, trial, stem, "direct")}
+                       "guard": trial.get("control_error"),
+                       "direct": read_case(folder, trial, stem, "direct", evidence_key)}
         if "edited" in trial:
-            routes[key]["edited"] = read_case(folder, trial, stem, "edited")
+            routes[key]["edited"] = read_case(folder, trial, stem, "edited", evidence_key)
         elif trial["status"] == "single_edit":
             raise ValueError("missing edit")
     expected = {(n, f, flow) for n in (1, 2) for f in ("dwg", "dxf") for flow in case["identity"]["flows"]}
@@ -127,7 +175,35 @@ def case_identity(item, manifest):
     return item
 
 
-def inspect(folder, trusted):
+def add_inventory_options(parser):
+    parser.add_argument("--inventory", type=Path, help="independent current 92-sheet DWG/DXF manifest")
+    parser.add_argument("--inventory-seal", help="trusted SHA-256 of that manifest")
+
+
+def read_inventory(args):
+    if args.inventory is None and args.inventory_seal is None:
+        return None
+    if (not args.inventory or not args.inventory_seal
+            or pair.fingerprint(audit.checked(args.inventory)) != args.inventory_seal):
+        raise ValueError("current inventory needs its independent receipt")
+    return audit.load_json(args.inventory)
+
+
+def check_inputs(inputs, inventory):
+    """Old full runs used 93 process sheets. The current 92 require an independent inventory."""
+    if inventory is None:
+        if len(inputs) != 93:
+            raise ValueError("changed process sheet selection")
+        return
+    expected = {f"{stem}.{fmt}": row[fmt] for stem, row in inputs.items() for fmt in ("dwg", "dxf")}
+    if (len(inputs) != 92 or "A00" in inputs or inventory != expected
+            or not all(re.fullmatch(r"F[0-9]{2}(?:-S[0-9]{3})?", stem) for stem in inputs)
+            or len(set(expected.values())) != len(expected)
+            or any(not re.fullmatch(r"[0-9a-f]{64}", v) for v in expected.values())):
+        raise ValueError("wrong current sheet inventory")
+
+
+def inspect(folder, trusted, inventory=None):
     audit.verify(folder, trusted)
     cases = audit.private_inputs(folder / "cases.json")
     a = audit.load_json(folder / "sourceA" / "cases.json")
@@ -136,7 +212,8 @@ def inspect(folder, trusted):
     inputs = {}
     for sheet, row in a["sources"].items():
         inputs[sheet] = {k: row[k] for k in ("source", "dwg", "dxf")}
-    if len(inputs) != 93 or inputs.keys() != b["sources"].keys():
+    check_inputs(inputs, inventory)
+    if inputs.keys() != b["sources"].keys():
         raise ValueError("changed process sheet selection")
     for sheet, row in b["sources"].items():
         if any(row[k] != value for k, value in inputs[sheet].items()):
@@ -148,7 +225,19 @@ def inspect(folder, trusted):
         if token in result or obj["identity"] != item:
             raise ValueError("ambiguous case mapping")
         identity = case_identity(item, cases)
-        result[token] = {"identity": identity, "flows": summarize_routes(folder, obj)}
+        current = None
+        if inventory is not None:
+            sample = dict(item)
+            if token == "A00":
+                sample["handle"] = cases["first_source"]["handle"]
+            elif (item["stem"] not in inputs or
+                  any(item[fmt] != inputs[item["stem"]][fmt] for fmt in ("dwg", "dxf"))):
+                raise ValueError("target outside current inventory")
+            current = (sample, cases["programs"]["pid264_reopen"])
+        result[token] = {"identity": identity, "flows": summarize_routes(folder, obj, current)}
+    if inventory is not None and (set(result) != {"A00", *(f"R{i:03}" for i in range(1, 9))}
+                                  or not result["R007"]["identity"].get("priority")):
+        raise ValueError("wrong current cohort")
     if len(result) != 9 or "A00" not in result or sum(bool(x["identity"].get("priority")) for x in result.values()) != 1:
         raise ValueError("expected eight candidates and a separate first drawing")
     return {"cases": result, "inputs": inputs, "loops": loops_in(folder), "programs": cases["programs"],
@@ -186,7 +275,8 @@ def compare(old, new):
             for valve in (direct, edited):
                 if (valve.get("state") or valve.get("issues") or len(valve.get("ports", [])) != 2
                         or len({end.get("port_number") for end in valve["ports"] if end.get("port_number")}) != 2
-                        or any(not end.get("line") or end.get("check") != "equivalent"
+                        or any(not end.get("line") or not (end.get("opposite") or "").strip()
+                               or end.get("check") != "equivalent"
                                for end in valve.get("ports", []))):
                     if key not in incomplete:
                         incomplete.append(key)
@@ -214,8 +304,10 @@ def main():
         p.add_argument("--" + flag, type=Path, required=True)
     for flag in ("old-seal", "new-seal"):
         p.add_argument("--" + flag, required=True)
+    add_inventory_options(p)
     args = p.parse_args()
-    old, new = inspect(args.old, args.old_seal), inspect(args.new, args.new_seal)
+    inventory = read_inventory(args)
+    old, new = inspect(args.old, args.old_seal, inventory), inspect(args.new, args.new_seal, inventory)
     result = compare(old, new)
     out = audit.fresh(args.out)
     pair.dump(out / "comparison.json", {"before": old, "after": new, "result": result})

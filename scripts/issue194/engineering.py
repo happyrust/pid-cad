@@ -399,7 +399,7 @@ def assemble(z, primary, reader, out):
     overview["roles"] = role_counts(entries)
     overview["points"] = sum(len(e["ports"]) for e in entries)
     overview["unresolved"] = sum(bool(e["error"]) for e in entries if e["role"] != "placeholder")
-    overview["top_100"] = sum(n for _, n in live.most_common(100))
+    overview["top_100"] = sum(sorted((e["usage"] for e in entries), reverse=True)[:100])
     for name, payload in [("libraries", inventory), ("rules", rules), ("resources", resources),
                           ("summary", overview)]:
         (out / (name + ".json")).write_bytes(encode(payload))
@@ -435,7 +435,7 @@ def preview_geometry(marks, origin):
 
 def render_atlas(entries, out):
     cards = []
-    for entry in sorted(entries, key=lambda row: -row["usage"]):
+    for entry in sorted(entries, key=lambda row: (-row["usage"], row["path"])):
         applicable = entry["role"] != "placeholder"
         reviewed = entry["path"] in ("Piping/Valves/2 Way Common/Globe Valve Type 1.sym",
                                      "Piping/Valves/2 Way Common/Globe Valve Type 2.sym")
@@ -444,7 +444,8 @@ def render_atlas(entries, out):
         detail.append("原点或连接点待核" if entry["error"] else "连接点记录 " + str(len(entry["ports"])))
         if not entry["index"]:
             detail.append("目录索引缺失")
-        card = dict(path=entry["path"], label=entry["title"], category=CATEGORIES[entry["path"].split("/")[0]],
+        card = dict(path=entry["path"], code=entry.get("code"), type_code=entry.get("type_code"),
+                    label=entry["title"], category=CATEGORIES[entry["path"].split("/")[0]],
                     role=ROLE[entry["role"]], kind=entry["kind"] or "", status=status,
                     reason=" · ".join(detail), occurrences=entry["usage"], sha256=entry["sha256"],
                     view_sha256=entry["view_sha256"], indexed=bool(entry["index"]), displayed=len(entry["marks"]))

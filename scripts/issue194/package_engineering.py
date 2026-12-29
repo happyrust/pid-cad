@@ -69,6 +69,8 @@ def main():
         ledger = json.loads((samples / "ledger.json").read_bytes())
         review = args.delivery / "review"
         write_report(queue(catalog, ledger, samples), review, hashlib.sha256(raw).hexdigest())
+        from terms import generate
+        generate(args.delivery / "catalog.json", args.primary, args.alternate, review / "terms")
         rules = report(args.delivery)
         counts = json.loads((review / "counts.json").read_bytes())
         check_delivery(counts, rules)

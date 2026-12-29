@@ -133,10 +133,9 @@ def validate_record(row, item, key, fmt, route, handle):
     if (row["key"], row["fmt"], row["mode"], row["stem"], row["handle"], row["old"]) != (
             key, fmt, route, item["stem"], handle, item["name"]):
         raise ValueError("source or label changed")
-    if (not audit.TAG.fullmatch(row["new"]) or not audit.TAG.fullmatch(row["old"])
-            or row["old"].startswith("BV") != row["new"].startswith("BV")
-            or row["new"] == row["old"]):
-        raise ValueError("invalid test edit")
+    audit.check_target_edit(dict(item, token=item.get("token", key.rstrip("+")),
+                                 handle=item.get("handle", handle)),
+                            dict(row, token=row["key"].rstrip("+")))
 
 
 def validate_conflicts(groups, before, after):

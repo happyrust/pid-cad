@@ -84,6 +84,15 @@ NAMES = {
 }
 
 
+SEARCH_TERMS = [line.split("\t") for line in
+                Path(__file__).with_name("search_terms.tsv").read_text(encoding="utf8").splitlines()]
+
+
+def aliases(path):
+    name = " ".join(Path(path).stem.lower().split())
+    return " ".join(value for phrase, value in SEARCH_TERMS if phrase.lower() in name)
+
+
 def classify(row, kind):
     if row["index"]:
         require(len(row["index"]) == 1 and row["index"][0]["ItemType"] == kind, "conflicting role")
@@ -248,17 +257,18 @@ def render(entries):
     page = [HEAD]
     for i, (row, svg) in enumerate(entries):
         e = {k: html.escape(str(v), quote=True) for k, v in row.items()}
+        extra = " · ".join(filter(None, [row.get("code"), row.get("type_code"), aliases(row["path"])]))
         search = html.escape(
             " ".join(
                 str(row[k]) for k in ("category", "role", "label", "path", "kind", "status", "reason")
-            ),
+            ) + " " + extra + " " + row["path"].replace("/", "\\"),
             quote=True,
         )
         page.append(
             f'<article data-key="{search}" data-kind="{e["role"]}" data-state="{e["status"]}">'
             f'<div class="top"><small>{i + 1:03d}　{e["role"]}</small><strong>{e["status"]}</strong></div>'
             f'<div class="preview">{svg}</div><h2>{e["label"]}</h2>'
-            f"<p>{e['path']}</p><details><summary>来源与核对结果</summary>"
+            f"<p>{e['path']}</p><p>{html.escape(extra)}</p><details><summary>来源与核对结果</summary>"
             f"<p>{e['reason']}</p><p>默认视图 {e['displayed']} 笔 · 历史引用 {e['occurrences']} 次</p>"
             f"<p>SHA-256　{e['sha256']}</p></details></article>"
         )
@@ -287,7 +297,7 @@ summary{color:#1b678c;font-size:13px;cursor:pointer}details{margin-top:12px}#emp
 </style><header><h1>AutoPID　原生元件目录</h1>
 <p>授权环境 · 只读核对　｜　缩略图用于辨认，统一线宽、示意虚线及填充边界。尺寸和样式以原件为准。</p>
 <p>工程验证仅覆盖两型截止阀的五组规格。其他条目不开放自动接管。</p></header>
-<nav><input type="search" aria-label="检索" placeholder="检索名称、英文路径、类别或核对原因">
+<nav><input type="search" aria-label="检索" placeholder="检索名称、别名、编码、路径、类别或用途">
 <select aria-label="用途"><option value="">全部用途</option>"""
     + "".join(f"<option>{v}</option>" for v in ROLE.values())
     + """</select>

@@ -22,7 +22,7 @@ def side_result(end, decision):
     if end is None:
         return "missing_connection"
     for key in ("line", "port_number", "opposite"):
-        if key not in decision or (key != "opposite" and not decision[key]):
+        if not isinstance(decision.get(key), str) or not decision[key].strip():
             raise ValueError("incomplete connection identity")
         if decision[key] != end.get(key):
             return "wrong_" + key
@@ -124,10 +124,11 @@ def main(argv=None):
     parser.add_argument("--seal", required=True)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--review-seal")
+    comparison.add_inventory_options(parser)
     args = parser.parse_args(argv)
     if bool(args.review) != bool(args.review_seal):
         parser.error("review directory and independent receipt are both required")
-    current = comparison.inspect(args.run, args.seal)
+    current = comparison.inspect(args.run, args.seal, comparison.read_inventory(args))
     decisions = evidence = None
     if args.review:
         audit.verify(args.review, args.review_seal)
