@@ -27,16 +27,52 @@ fn unresolved(s: &Source) -> Option<Finding> {
     None
 }
 
-fn contested(s: &Source, rows: &[Source]) -> bool {
-    rows.iter().any(|other| {
-        other.path == s.path
-            && other.handle != s.handle
-            && (other.tag.trim().eq_ignore_ascii_case(s.tag.trim())
-                || other.labels.iter().any(|h| s.labels.contains(h)))
-    })
+/// Compare claims within one drawing revision. Count both sides, including
+/// a protected or otherwise ineligible peer. Handles are local to a drawing.
+pub(super) fn conflicts(rows: &[Source]) -> BTreeSet<String> {
+    let mut tags = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    let mut handles = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    for (i, s) in rows.iter().enumerate() {
+        let drawing = (&s.path, &s.hash);
+        let mut mark = |other: Option<usize>| {
+            if let Some(j) = other {
+                conflicts.insert(rows[j].id());
+                conflicts.insert(s.id());
+            }
+        };
+        mark(handles.insert((drawing, s.handle), i));
+        let tag = s.tag.trim();
+        if !tag.is_empty() {
+            mark(tags.insert((drawing, tag.to_ascii_uppercase()), i));
+        }
+        for h in &s.labels {
+            mark(labels.insert((drawing, *h), i));
+        }
+    }
+    conflicts
 }
 
 pub fn classify(
+    rows: &[Source],
+    pos: usize,
+    book: &Book,
+    lib: &SymbolLibrary,
+    kind: &str,
+    writable: bool,
+) -> Finding {
+    let Some(s) = rows.get(pos) else {
+        return Finding::Protected;
+    };
+    let finding = classify_source(s, book, lib, kind, writable);
+    if finding == Finding::MissingPart && conflicts(rows).contains(&s.id()) {
+        return Finding::Ambiguous;
+    }
+    finding
+}
+
+fn classify_source(
     s: &Source,
     book: &Book,
     lib: &SymbolLibrary,
@@ -83,13 +119,27 @@ pub fn classify(
             return Finding::WrongType;
         }
     }
+    // A row requiring an individual view decision cannot be signed off
+    // by the workshop. Let Book enforce the same group review conditions.
+    if book
+        .preview(
+            std::slice::from_ref(s),
+            0,
+            Scope::Sheet,
+            None,
+            String::new(),
+        )
+        .is_err()
+    {
+        return Finding::Ambiguous;
+    }
     let candidates = targets(lib);
+    let reference = reference_path(s);
     let mut matches = candidates.iter().filter(|t| {
         t.title.trim().eq_ignore_ascii_case(intent.trim())
+            || t.block.eq_ignore_ascii_case(s.name.trim())
             || t.block.eq_ignore_ascii_case(intent.trim())
-            || lib
-                .reference(&t.block)
-                .is_some_and(|r| r.path == reference_path(s))
+            || lib.reference(&t.block).is_some_and(|r| r.path == reference)
     });
     match (matches.next(), matches.next()) {
         (_, Some(_)) => Finding::Ambiguous,
@@ -242,7 +292,7 @@ impl Request {
         self.history.push(event);
         Ok(())
     }
-    fn eligible(&self, s: &Source, book: &Book, rows: &[Source]) -> bool {
+    fn eligible(&self, s: &Source, book: &Book, conflicts: &BTreeSet<String>) -> bool {
         let Some(Decision {
             group,
             choice: Choice::Missing { intent, reason },
@@ -252,7 +302,7 @@ impl Request {
         else {
             return false;
         };
-        !contested(s, rows)
+        !conflicts.contains(&s.id())
             && s.path.parent() == Some(self.project.as_path())
             && intent.trim() == self.intent
             && group == &self.group
@@ -261,6 +311,15 @@ impl Request {
             && !s.ignored
             && !s.mirrored
             && self.instances.get(&s.id()) == Some(&Occurrence::capture(s, reason))
+            && book
+                .preview(
+                    std::slice::from_ref(s),
+                    0,
+                    Scope::Sheet,
+                    None,
+                    String::new(),
+                )
+                .is_ok()
             && delivery_class(&self.kind) == Some(s.class.as_str())
     }
     fn binding(&self, id: &str, exception: bool) -> Result<Decision, String> {
@@ -293,14 +352,26 @@ pub struct Workshop(BTreeMap<String, Request>);
 #[derive(Debug)]
 pub struct Rebind {
     id: String,
-    generation: usize,
+    approval: String,
     selected: BTreeSet<String>,
+    positions: Vec<usize>,
     preview: Preview,
 }
 impl Rebind {
     pub fn affected(&self) -> &[usize] {
-        &self.preview.affected
+        &self.positions
     }
+    // Book indexes the exact reviewed subset. The public positions are
+    // relative to the caller's inventory. Never widen a subset to a group.
+    fn apply(&self, rows: &[Source], book: &mut Book) -> Result<(), String> {
+        let subset = self
+            .positions
+            .iter()
+            .map(|&i| rows.get(i).cloned().ok_or("来源已变化"))
+            .collect::<Result<Vec<_>, _>>()?;
+        book.apply(&subset, &self.preview)
+    }
+
     pub fn target(&self) -> &Target {
         match &self.preview.decision.as_ref().expect("binding").choice {
             Choice::Bound(t) => t,
@@ -444,7 +515,11 @@ impl Workshop {
         base: Option<Pin>,
     ) -> Result<String, String> {
         let first = rows.get(pos).ok_or("请选择缺件")?;
-        let finding = classify(first, book, lib, kind, true);
+        let conflicts = conflicts(rows);
+        if conflicts.contains(&first.id()) {
+            return Err("位号或位号来源有争用".into());
+        }
+        let finding = classify_source(first, book, lib, kind, true);
         match finding {
             Finding::MissingPart => {}
             Finding::MissingTag => return Err("请先核对原文位号".into()),
@@ -478,14 +553,9 @@ impl Workshop {
                 continue;
             };
             if intent.trim() != req.intent
-                || classify(s, book, lib, kind, true) != Finding::MissingPart
+                || conflicts.contains(&s.id())
+                || classify_source(s, book, lib, kind, true) != Finding::MissingPart
             {
-                continue;
-            }
-            if contested(s, rows) {
-                if s.id() == first.id() {
-                    return Err("位号或位号来源有争用".into());
-                }
                 continue;
             }
             if req
@@ -566,10 +636,13 @@ impl Workshop {
         }
         let ts = targets(lib);
         let decision = req.binding(id, false)?;
+        let conflicts = conflicts(rows);
         Ok(rows
             .iter()
             .enumerate()
-            .filter(|(_, s)| req.eligible(s, book, rows) && issue(s, &decision, lib, &ts).is_none())
+            .filter(|(_, s)| {
+                req.eligible(s, book, &conflicts) && issue(s, &decision, lib, &ts).is_none()
+            })
             .map(|(i, _)| i)
             .collect())
     }
@@ -603,6 +676,7 @@ impl Workshop {
             return Err("当前项目未选用获准版本".into());
         }
         let decision = req.binding(id, selected.len() == 1)?;
+        let conflicts = conflicts(rows);
         let mut ids = BTreeSet::new();
         let mut affected = vec![];
         let ts = targets(lib);
@@ -611,7 +685,7 @@ impl Workshop {
             if !selected.contains(&key) {
                 continue;
             }
-            if !req.eligible(s, book, rows) || !ids.insert(key) {
+            if !req.eligible(s, book, &conflicts) || !ids.insert(key) {
                 return Err("来源或适用范围变化，请重新复核".into());
             }
             if let Some(msg) = issue(s, &decision, lib, &ts) {
@@ -622,22 +696,23 @@ impl Workshop {
         if ids.is_empty() || &ids != selected {
             return Err("请重新选择当前图纸中的受影响实例".into());
         }
-        let preview = Preview {
-            before: book.revision,
-            scope: if affected.len() == 1 {
-                Scope::One
-            } else {
-                Scope::Batch
-            },
-            source_ids: affected.iter().map(|&i| rows[i].id()).collect(),
-            protected: req.instances.len() - affected.len(),
-            affected,
-            decision: Some(Box::new(decision)),
+        // Reuse the mapping review gate. It owns the source proofs, scope
+        // checks and protected rows. Do not synthesize a Preview by hand.
+        let subset: Vec<_> = affected.iter().map(|&i| rows[i].clone()).collect();
+        let scope = if subset.len() == 1 {
+            Scope::One
+        } else {
+            Scope::Batch
         };
+        let preview = book.preview(&subset, 0, scope, Some(decision.choice), decision.reason)?;
+        if preview.affected.len() != subset.len() || preview.protected != 0 {
+            return Err("选中项含待核实例，请逐件复核".into());
+        }
         Ok(Rebind {
             id: id.into(),
-            generation: req.history.len(),
+            approval: digest(serde_json::to_vec(&req.history).map_err(|e| e.to_string())?),
             selected: ids,
+            positions: affected,
             preview,
         })
     }
@@ -666,10 +741,13 @@ impl Workshop {
                 }
             }
         }
-        if now.generation != plan.generation || now.target() != plan.target() {
+        if now.approval != plan.approval
+            || now.positions != plan.positions
+            || now.target() != plan.target()
+        {
             return Err("审核记录已变更".into());
         }
-        book.apply(rows, &plan.preview)
+        plan.apply(rows, book)
     }
 
     pub(super) fn validate(&self, dir: &Path) -> Result<(), String> {

@@ -119,18 +119,22 @@ fn field(value: &str) -> String {
 pub fn missing_csv(rows: &[Source], book: &Book, lib: &SymbolLibrary, ts: &[Target]) -> String {
     let mut csv =
         String::from("\u{feff}图纸,源符号,位号,位置X,位置Y,源编号,意向元件,原因,图纸数,实例数\r\n");
-    let missing: Vec<_> = rows
+    let mut missing: Vec<_> = rows
         .iter()
-        .filter(|s| {
-            !s.ignored
-                && s.valve_hold.is_none()
-                && !s.tag.trim().is_empty()
-                && (s.class != "PIDPipingComponent" || !s.labels.is_empty())
-                && !matches!(book.get(s).map(|d| &d.choice), Some(Choice::ReviewAgain))
-        })
         .filter(|s| matches!(status(s, book.get(s), lib, ts), "待补库" | "待复核"))
         .collect();
     let mut groups = BTreeMap::<_, (std::collections::BTreeSet<&Path>, usize)>::new();
+    // Only count eligible occurrences, including when an unreported peer
+    // is the other claimant to a tag or to a text handle.
+    let conflicts = workshop::conflicts(rows);
+    missing.retain(|s| {
+        !s.ignored
+            && s.valve_hold.is_none()
+            && !s.tag.trim().is_empty()
+            && (s.class != "PIDPipingComponent" || !s.labels.is_empty())
+            && !conflicts.contains(&s.id())
+            && !matches!(book.get(s).map(|d| &d.choice), Some(Choice::ReviewAgain))
+    });
     for s in &missing {
         let g = groups.entry(s.group()).or_default();
         g.0.insert(&s.path);

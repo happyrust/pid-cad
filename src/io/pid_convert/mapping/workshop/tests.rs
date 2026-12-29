@@ -76,31 +76,31 @@ fn classification_keeps_tag_conflict_and_protection_separate() {
     let (mut rows, book, _, _) = fixture();
     let lib = SymbolLibrary::builtin();
     assert_eq!(
-        classify(&rows[0], &book, &lib, "PUMP", false),
+        classify(&rows, 0, &book, &lib, "PUMP", false),
         Finding::ReadOnly
     );
     assert_eq!(
-        classify(&rows[0], &book, &lib, "PUMP", true),
+        classify(&rows, 0, &book, &lib, "PUMP", true),
         Finding::Available
     );
     assert_eq!(
-        classify(&rows[0], &book, &lib, "INSTRUMENT", true),
+        classify(&rows, 0, &book, &lib, "INSTRUMENT", true),
         Finding::WrongType
     );
     assert_eq!(
-        classify(&rows[3], &book, &lib, "PUMP", true),
+        classify(&rows, 3, &book, &lib, "PUMP", true),
         Finding::Protected
     );
     rows[0].valve_hold = Some("争用".into());
     assert_eq!(
-        classify(&rows[0], &book, &lib, "PUMP", true),
+        classify(&rows, 0, &book, &lib, "PUMP", true),
         Finding::Ambiguous
     );
     rows[1].tag.clear();
     let mut updated = book.clone();
     updated.items.get_mut(&rows[1].id()).unwrap().group = rows[1].group();
     assert_eq!(
-        classify(&rows[1], &updated, &lib, "PUMP", true),
+        classify(&rows, 1, &updated, &lib, "PUMP", true),
         Finding::MissingTag
     );
 }
@@ -143,11 +143,11 @@ fn returned_revision_requires_new_review_and_exact_selection() {
     assert_eq!(book, before);
     let partial = BTreeSet::from([rows[1].id(), rows[2].id()]);
     let plan = q.plan(&id, &rows, &book, &partial, &new, &pin).unwrap();
-    book.apply(&rows, &plan.preview).unwrap();
+    plan.apply(&rows, &mut book).unwrap();
     for i in [0, 3, 4] {
         assert_eq!(book.get(&rows[i]), before.get(&rows[i]));
     }
-    assert!(book.apply(&rows, &plan.preview).is_err());
+    assert!(plan.apply(&rows, &mut book).is_err());
     assert!(q.plan(&id, &rows, &book, &ids, &new, &pin).is_err());
     let mut stale = rows.clone();
     stale[0].hash = digest("old drawing");
@@ -340,13 +340,73 @@ fn project_selected_revision_rebinds_only_checked_rows_and_reopens() {
         queue.affected(&id, &rows, &book, &lib).unwrap(),
         vec![0, 1, 2]
     );
+    let all: BTreeSet<_> = rows[..3].iter().map(Source::id).collect();
+    let full = queue.preview(&id, &rows, &book, &all, &lib).unwrap();
+    assert_eq!(full.affected(), [0, 1, 2]);
+    assert_eq!(book, original);
+    let mut applied = book.clone();
+    queue
+        .confirm(&rows, &mut applied, &full, &lib, true)
+        .unwrap();
+    assert_eq!(applied.revision, original.revision + 1);
+    for s in &rows[..3] {
+        assert!(
+            matches!(applied.get(s),Some(Decision{choice:Choice::Bound(t),exception:false,..}) if t==&target)
+        );
+    }
+    for s in &rows[3..] {
+        assert_eq!(applied.get(s), original.get(s));
+    }
+    assert!(queue
+        .affected(&id, &rows, &applied, &lib)
+        .unwrap()
+        .is_empty());
+    assert!(queue
+        .confirm(&rows, &mut applied, &full, &lib, true)
+        .is_err());
+    let mut held = book.clone();
+    held.items.get_mut(&rows[1].id()).unwrap().exception = true;
+    let before = held.clone();
+    assert!(queue.confirm(&rows, &mut held, &full, &lib, true).is_err());
+    assert_eq!(held, before);
+    let mut changed = rows.clone();
+    changed[4].tag = changed[0].tag.clone();
+    assert!(queue
+        .confirm(&changed, &mut book, &full, &lib, true)
+        .is_err());
+    assert_eq!(book, original);
     let plan = queue.preview(&id, &rows, &book, &selected, &lib).unwrap();
+    assert_eq!(plan.affected(), [1, 2]);
     fs::write(&installed, "wrong").unwrap();
     assert!(queue.confirm(&rows, &mut book, &plan, &lib, true).is_err());
     fs::write(&installed, "project synthetic test").unwrap();
     fs::write(&path, "old").unwrap();
     assert!(queue.confirm(&rows, &mut book, &plan, &lib, true).is_err());
     fs::write(&path, "a").unwrap();
+    // A distinct approved catalogue can have the same target and history length.
+    // A preview for the original one must not be transferable to that approval.
+    let (other_lib, other_target, other_pin) = sample("other project revision");
+    assert_eq!(other_target, target);
+    let mut fork = queue.clone();
+    fork.0.get_mut(&id).unwrap().history.clear();
+    fork.submit(&id, &other_lib, &other_target, "synthetic-maker", "异版")
+        .unwrap();
+    fork.review(&id, 1, Action::Approve, "synthetic-review", "仅合成测试")
+        .unwrap();
+    let other_path = folder.join(format!("{}.json", other_pin.revision));
+    fs::write(&other_path, "other project revision").unwrap();
+    project["symbol_library"] = serde_json::json!(other_pin);
+    fs::write(&marker, project.to_string()).unwrap();
+    assert!(fork
+        .preview(&id, &rows, &book, &selected, &other_lib)
+        .is_ok());
+    assert!(fork
+        .confirm(&rows, &mut book, &plan, &other_lib, true)
+        .is_err());
+    assert_eq!(book, original);
+    project["symbol_library"] = serde_json::json!(pin);
+    fs::write(&marker, project.to_string()).unwrap();
+    fs::remove_file(other_path).unwrap();
     let mut revoked = queue.clone();
     revoked
         .review(&id, 2, Action::Withdraw, "synthetic-maker", "撤回")
@@ -389,4 +449,70 @@ fn project_selected_revision_rebinds_only_checked_rows_and_reopens() {
     }
     fs::remove_dir(folder).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn contested_sources_are_not_missing_even_without_a_valve_hold() {
+    let (mut rows, book, mut queue, _) = fixture();
+    let empty = SymbolLibrary::load(r#"{"standard":"empty"}"#).unwrap();
+    rows.truncate(3);
+    assert_eq!(
+        classify(&rows, 0, &book, &empty, "PUMP", true),
+        Finding::MissingPart
+    );
+    let second_tag = rows[1].tag.clone();
+    rows[1].tag = rows[0].tag.clone();
+    assert!(queue
+        .collect(&rows, &book, 0, "PUMP", &empty, None)
+        .is_err());
+    assert_eq!(
+        classify(&rows, 0, &book, &empty, "PUMP", true),
+        Finding::Ambiguous
+    );
+    let csv = missing_csv(&rows, &book, &empty, &[]);
+    assert_eq!(
+        csv.lines().count(),
+        2,
+        "only the third item may be reported"
+    );
+    assert!(csv.contains("P-3"));
+    rows[1].tag = second_tag;
+    rows[0].labels = vec![17];
+    rows[1].labels = vec![17];
+    assert!(queue
+        .collect(&rows, &book, 1, "PUMP", &empty, None)
+        .is_err());
+    assert_eq!(missing_csv(&rows, &book, &empty, &[]).lines().count(), 2);
+    rows[1].path = "project/another.dxf".into();
+    assert!(!conflicts(&rows).contains(&rows[0].id()));
+}
+
+#[test]
+fn workshop_excludes_unresolved_valves_from_handoff() {
+    let (mut rows, book, _, _) = fixture();
+    let lib = SymbolLibrary::load(r#"{"standard":"empty"}"#).unwrap();
+    rows.truncate(1);
+    let s = &mut rows[0];
+    s.valve_hold = Some("图形有歧义".into());
+    assert_eq!(status(s, book.get(s), &lib, &[]), "待复核");
+    assert_eq!(missing_csv(&rows, &book, &lib, &[]).lines().count(), 1);
+    rows[0].valve_hold = None;
+    rows[0].tag.clear();
+    assert_eq!(missing_csv(&rows, &book, &lib, &[]).lines().count(), 1);
+}
+
+#[test]
+fn existing_exact_block_under_another_title_does_not_create_a_part() {
+    let (mut rows, mut book, mut queue, _) = fixture();
+    let lib = SymbolLibrary::builtin();
+    rows[0].name = "PID_SYM_equipment_pump".into();
+    if let Choice::Missing { intent, .. } = &mut book.items.get_mut(&rows[0].id()).unwrap().choice {
+        *intent = "泵的另一个名称".into();
+    }
+    assert_eq!(
+        classify(&rows, 0, &book, &lib, "PUMP", true),
+        Finding::Available
+    );
+    assert!(queue.collect(&rows, &book, 0, "PUMP", &lib, None).is_err());
+    assert_eq!(queue.requests().len(), 1);
 }
