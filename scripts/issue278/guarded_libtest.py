@@ -1,6 +1,7 @@
 """Validate a fixed batch of ignored Rust tests. No process launcher or default policy."""
 
 import re
+import sys
 from typing import Callable, NamedTuple
 
 
@@ -12,6 +13,8 @@ class Capture(NamedTuple):
     returncode: int
     stdout: bytes
     stderr: bytes = b""
+    # The trusted adapter returns the original tuple only after this invocation.
+    invoked_args: tuple[str, ...] | None = None
 
 
 Invoke = Callable[[tuple[str, ...]], Capture]
@@ -41,6 +44,7 @@ def _capture(invoke: Invoke, args: tuple[str, ...], stage: str) -> str:
         raise Rejected(f"{stage}调用失败") from None
     if (
         type(result) is not Capture
+        or result.invoked_args is not args
         or type(result.returncode) is not int
         or result.returncode != 0
         or type(result.stderr) is not bytes
@@ -59,11 +63,13 @@ def guarded_run(
     approved: tuple[str, ...],
     requested: list[str] | tuple[str, ...],
     invoke: Invoke,
+    approved_total: int | None = None,
 ) -> int:
     """Check the whole batch, then invoke one exact name at a time in policy order.
 
-    The trusted caller owns the independent approval, pinned binary, environment,
-    and transport. This module has no shell, subprocess or file access.
+    The trusted caller supplies the independently approved total for the pinned
+    binary, including ordinary and ignored tests, and binds each fresh capture to
+    its input tuple. This module has no shell, subprocess or file access.
     """
     if type(approved) is not tuple:
         raise Rejected("核准名单必须是独立固定的元组")
@@ -72,8 +78,12 @@ def guarded_run(
     if set(request) != set(policy):
         raise Rejected("申请名单与本批核准名单不完全一致")
 
-    # Reuse the same immutable arguments in both phases. A partial match in the
-    # last listing must prevent even the first test from running.
+    if type(approved_total) is not int or not len(policy) <= approved_total <= sys.maxsize:
+        raise Rejected("缺少有效的独立核准总数，已停止列名和执行")
+    expected_filtered = approved_total - 1
+
+    # Build fresh tuples per batch. Even an equal tuple from an earlier call
+    # cannot bind a cached capture to the current listing or execution.
     calls = tuple((*_FLAGS, name) for name in policy)
     for index, args in enumerate(calls, 1):
         stage = f"第 {index} 项列名"
@@ -88,7 +98,7 @@ def guarded_run(
         receipt = (
             rf"\nrunning 1 test\ntest {re.escape(args[-1])} \.\.\. ok\n\n"
             r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
-            r"[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s\n\n"
+            rf"{expected_filtered} filtered out; finished in [0-9]+(?:\.[0-9]+)?s\n\n"
         )
         if not re.fullmatch(receipt, report):
             raise Rejected(f"{stage}回执不符，后续项目已停止")

@@ -3,6 +3,7 @@
 import itertools
 import sys
 import unittest
+from functools import partial
 from pathlib import Path
 
 # Also support an isolated Python interpreter without the working directory.
@@ -17,22 +18,26 @@ A = "fiction::amber::measure"
 B = "fiction::blue::measure"
 EXTRA = "fiction::amber::measure_more"
 POLICY = (A, B)
+# Independent fixture inventory: six tests, only two approved for this batch.
+run_batch = partial(guarded_run, approved_total=6)
 FLAGS = ("--ignored", "--exact", "--test-threads=1", "--format=pretty", "--color=never")
 
 
 def listing(*names):
+    if not names:
+        return Capture(0, b"0 tests, 0 benchmarks\n")
     lines = "".join(f"{name}: test\n" for name in names)
     unit = "test" if len(names) == 1 else "tests"
     return Capture(0, f"{lines}\n{len(names)} {unit}, 0 benchmarks\n".encode())
 
 
-def receipt(name):
+def receipt(name, filtered=5):
     return Capture(
         0,
         (
             f"\nrunning 1 test\ntest {name} ... ok\n\n"
             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
-            "2 filtered out; finished in 0.01s\n\n"
+            f"{filtered} filtered out; finished in 0.01s\n\n"
         ).encode()
     )
 
@@ -49,21 +54,25 @@ class Fake:
     def __call__(self, args):
         self.calls.append(args)
         if args[0] == "--list":
-            return self.lists[args[-1]]
-        self.runs.append(args[-1])
-        return self.results[args[-1]]
+            sample = self.lists[args[-1]]
+        else:
+            self.runs.append(args[-1])
+            sample = self.results[args[-1]]
+        if type(sample) is Capture:
+            return sample._replace(invoked_args=args)
+        return sample
 
 
 class GuardTests(unittest.TestCase):
     def reject_request(self, request, policy=POLICY):
         fake = Fake()
         with self.assertRaises(Rejected):
-            guarded_run(approved=policy, requested=request, invoke=fake)
+            run_batch(approved=policy, requested=request, invoke=fake)
         self.assertEqual(fake.calls, [])
 
     def test_complete_batch_preflights_every_name_before_execution(self):
         fake = Fake()
-        n = guarded_run(approved=POLICY, requested=[B, A], invoke=fake)
+        n = run_batch(approved=POLICY, requested=[B, A], invoke=fake)
         self.assertEqual(n, 2)
         self.assertEqual(
             fake.calls,
@@ -74,8 +83,124 @@ class GuardTests(unittest.TestCase):
         fake = Fake()
         for data in (fake.lists, fake.results):
             data[A] = Capture(0, data[A].stdout.replace(b"\n", b"\r\n"))
-        self.assertEqual(guarded_run(approved=(A,), requested=[A], invoke=fake), 1)
+        self.assertEqual(run_batch(approved=(A,), requested=[A], invoke=fake), 1)
         self.assertEqual(fake.runs, [A])
+
+    def test_missing_or_invalid_inventory_stops_before_listing(self):
+        fake = Fake()
+        with self.assertRaises(Rejected):
+            guarded_run(approved=POLICY, requested=[A, B], invoke=fake)
+        self.assertEqual(fake.calls, [])
+        for total in (None, False, True, 0, -1, 1, 6.0, "6", b"6", sys.maxsize + 1):
+            with self.subTest(total=total):
+                with self.assertRaises(Rejected):
+                    run_batch(approved=POLICY, requested=[A, B], invoke=fake, approved_total=total)
+                self.assertEqual(fake.calls, [])
+        with self.assertRaises(Rejected):
+            run_batch(approved=(A,), requested=[A], invoke=fake, approved_total=True)
+        self.assertEqual(fake.calls, [])
+
+    def test_filtered_count_is_relative_to_the_independent_total(self):
+        for total, filtered in ((1, 0), (6, 5), (1000, 999)):
+            with self.subTest(total=total):
+                fake = Fake()
+                fake.results[A] = receipt(A, filtered)
+                count = run_batch(approved=(A,), requested=[A], invoke=fake, approved_total=total)
+                self.assertEqual((count, fake.runs), (1, [A]))
+        # The ignored subset, the requested batch and the entire binary differ.
+        for wrong_total in (2, 5, 7):
+            with self.subTest(wrong_total=wrong_total):
+                fake = Fake()
+                with self.assertRaises(Rejected):
+                    run_batch(
+                        approved=POLICY, requested=[B, A], invoke=fake, approved_total=wrong_total
+                    )
+                self.assertEqual(fake.runs, [A])
+
+    def test_wrong_filtered_count_on_first_or_last_receipt(self):
+        for name, expected_runs in ((A, [A]), (B, [A, B])):
+            for filtered in (0, 1, 4, 6, 999, "05", "+5", "-1", "5.0", "", "5 "):
+                with self.subTest(name=name, filtered=filtered):
+                    fake = Fake()
+                    fake.results[name] = receipt(name, filtered)
+                    with self.assertRaises(Rejected):
+                        run_batch(approved=POLICY, requested=[A, B], invoke=fake)
+                    self.assertEqual(fake.runs, expected_runs)
+
+    def test_zero_executed_with_exit_zero_is_rejected(self):
+        fake = Fake()
+        fake.results[A] = Capture(
+            0,
+            b"\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; "
+            b"0 measured; 6 filtered out; finished in 0.00s\n\n",
+        )
+        with self.assertRaises(Rejected):
+            run_batch(approved=POLICY, requested=[A, B], invoke=fake)
+        self.assertEqual(fake.runs, [A])
+
+    def test_no_current_execution_cannot_reuse_an_earlier_success(self):
+        old = Fake()
+        previous = {}
+
+        def record(args):
+            previous[args] = old(args)
+            return previous[args]
+
+        self.assertEqual(run_batch(approved=POLICY, requested=[A, B], invoke=record), 2)
+        for skip_at in range(4):
+            with self.subTest(skip_at=skip_at):
+                current = Fake()
+                skipped = []
+
+                def skip(args):
+                    if len(current.calls) == skip_at:
+                        skipped.append(args)
+                        return previous[args]
+                    return current(args)
+
+                with self.assertRaises(Rejected):
+                    run_batch(approved=POLICY, requested=[A, B], invoke=skip)
+                self.assertEqual(skipped, [old.calls[skip_at]])
+                self.assertIsNot(skipped[0], previous[skipped[0]].invoked_args)
+                self.assertEqual(current.calls, old.calls[:skip_at])
+                self.assertEqual(current.runs, [A] if skip_at == 3 else [])
+
+    def test_unbound_or_copied_arguments_cannot_attest_a_call(self):
+        for at in (0, 2):
+            for copy_args in (False, True):
+                with self.subTest(at=at, copy_args=copy_args):
+                    fake = Fake()
+
+                    def unbound(args):
+                        result = fake(args)
+                        if len(fake.calls) == at + 1:
+                            bound = tuple(list(args)) if copy_args else None
+                            return result._replace(invoked_args=bound)
+                        return result
+
+                    with self.assertRaises(Rejected):
+                        run_batch(approved=POLICY, requested=[A, B], invoke=unbound)
+                    self.assertEqual(len(fake.calls), at + 1)
+                    self.assertEqual(fake.runs, [A] if at == 2 else [])
+
+    def test_interruptions_never_continue_to_the_next_call(self):
+        for at in range(4):
+            for error in (TimeoutError, InterruptedError, KeyboardInterrupt):
+                with self.subTest(at=at, error=error):
+                    fake = Fake()
+                    calls = []
+
+                    def stop(args):
+                        calls.append(args)
+                        if len(calls) == at + 1:
+                            raise error()
+                        return fake(args)
+
+                    expected = KeyboardInterrupt if error is KeyboardInterrupt else Rejected
+                    with self.assertRaises(expected):
+                        run_batch(approved=POLICY, requested=[B, A], invoke=stop)
+                    self.assertEqual(len(calls), at + 1)
+                    self.assertEqual(fake.runs, [A] if at == 3 else [])
 
     def test_empty_lists_malformed_containers_and_empty_filters(self):
         for request in (None, "", A, [], (), {A, B}, [None], [A, "", B], [A, B, ""]):
@@ -120,7 +245,7 @@ class GuardTests(unittest.TestCase):
                 fake = Fake()
                 fake.lists[B] = bad
                 with self.assertRaises(Rejected):
-                    guarded_run(approved=POLICY, requested=[A, B], invoke=fake)
+                    run_batch(approved=POLICY, requested=[A, B], invoke=fake)
                 self.assertEqual(fake.calls, [("--list", *FLAGS, A), ("--list", *FLAGS, B)])
                 self.assertEqual(fake.runs, [])
 
@@ -131,7 +256,7 @@ class GuardTests(unittest.TestCase):
             for request in itertools.product(choices, repeat=width):
                 if request in ((A, B), (B, A)):
                     fake = Fake()
-                    count = guarded_run(approved=POLICY, requested=request, invoke=fake)
+                    count = run_batch(approved=POLICY, requested=request, invoke=fake)
                     self.assertEqual(count, 2)
                     self.assertEqual(fake.runs, [A, B])
                     accepted += 1
@@ -152,7 +277,7 @@ class GuardTests(unittest.TestCase):
                         fake = Fake()
                         getattr(fake, field)[name] = Capture(0, raw[:length])
                         with self.assertRaises(Rejected):
-                            guarded_run(approved=POLICY, requested=[A, B], invoke=fake)
+                            run_batch(approved=POLICY, requested=[A, B], invoke=fake)
                         self.assertEqual(fake.runs, expected_runs)
 
     def test_snapshot_survives_request_mutation(self):
@@ -163,7 +288,7 @@ class GuardTests(unittest.TestCase):
             request[:] = ["", EXTRA]
             return fake(args)
 
-        self.assertEqual(guarded_run(approved=POLICY, requested=request, invoke=mutate), 2)
+        self.assertEqual(run_batch(approved=POLICY, requested=request, invoke=mutate), 2)
         self.assertEqual(fake.runs, [A, B])
 
     def test_bad_first_receipt_stops_second_call(self):
@@ -182,7 +307,7 @@ class GuardTests(unittest.TestCase):
                 fake = Fake()
                 fake.results[A] = bad
                 with self.assertRaises(Rejected):
-                    guarded_run(approved=POLICY, requested=[A, B], invoke=fake)
+                    run_batch(approved=POLICY, requested=[A, B], invoke=fake)
                 self.assertEqual(fake.runs, [A])
 
     def test_backend_error_is_closed_and_redacted(self):
@@ -193,7 +318,7 @@ class GuardTests(unittest.TestCase):
             raise OSError("fictional private output")
 
         with self.assertRaises(Rejected) as caught:
-            guarded_run(approved=POLICY, requested=[A, B], invoke=broken)
+            run_batch(approved=POLICY, requested=[A, B], invoke=broken)
         self.assertNotIn("fictional", str(caught.exception))
         self.assertEqual(calls, [("--list", *FLAGS, A)])
 
