@@ -11,7 +11,37 @@ pub struct ReviewDetail {
     pub leader_ink: Vec<Stroke>,
     pub faces: Vec<Stroke>,
     pub alternatives: Vec<(u64, String)>,
+    // Transient evidence from the frozen document, even when its tab has
+    // never been opened. Not part of recognition or of the proof itself.
+    embedded: Option<Box<EmbeddedBinding>>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+struct EmbeddedBinding {
+    decision: Option<Decision>,
+    proof: Option<ReviewStamp>,
+}
+
+impl EmbeddedBinding {
+    fn read(doc: &Document, handle: u64) -> Option<Self> {
+        let author = crate::pid::persist::PidAuthor::load(doc, Handle::new(handle))?;
+        let props: serde_json::Value = serde_json::from_str(&author.props).ok()?;
+        if props.get("_legend_mapping").is_none() && props.get("_legend_source").is_none() {
+            return None;
+        }
+        let decision = props
+            .get("_legend_mapping")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let proof = props
+            .get("_legend_source")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        Some(Self { decision, proof })
+    }
+}
+pub fn has_mapping_evidence(doc: &Document, handle: u64) -> bool {
+    EmbeddedBinding::read(doc, handle).is_some()
+}
+
 impl ReviewDetail {
     pub(super) fn from_row(
         doc: &Document,
@@ -61,6 +91,11 @@ impl ReviewDetail {
             })
             .collect();
         Self {
+            embedded: row
+                .body
+                .first()
+                .and_then(|&h| EmbeddedBinding::read(doc, h))
+                .map(Box::new),
             row,
             anchors,
             leaders,
@@ -72,6 +107,10 @@ impl ReviewDetail {
 }
 
 impl Source {
+    pub fn has_embedded_binding(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| r.embedded.is_some())
+    }
+
     pub fn is_text(&self) -> bool {
         self.review.as_ref().is_some_and(|d| d.row.body.is_empty())
     }
@@ -278,20 +317,24 @@ impl Book {
         }
         status(s, decision, lib, ts)
     }
-    pub fn import_binding(&mut self, doc: &Document, s: &Source) {
-        if s.is_text() {
-            return;
+    pub fn import_frozen_binding(&mut self, s: &Source) {
+        if let Some(binding) = s.review.as_ref().and_then(|r| r.embedded.as_deref()) {
+            self.import_decision(s, binding.clone());
         }
-        let Some(d) = bound(doc, s.handle) else {
-            return;
-        };
+    }
+
+    pub fn import_binding(&mut self, doc: &Document, s: &Source) {
+        if !s.is_text() {
+            if let Some(binding) = EmbeddedBinding::read(doc, s.handle) {
+                self.import_decision(s, binding);
+            }
+        }
+    }
+
+    fn import_decision(&mut self, s: &Source, binding: EmbeddedBinding) {
+        let EmbeddedBinding { decision, proof } = binding;
         if s.is_review_valve() {
-            let old = crate::pid::persist::PidAuthor::load(doc, Handle::new(s.handle))
-                .and_then(|a| serde_json::from_str::<serde_json::Value>(&a.props).ok())
-                .and_then(|v| {
-                    serde_json::from_value::<ReviewStamp>(v.get("_legend_source")?.clone()).ok()
-                });
-            let Some(proof) = old else {
+            let (Some(proof), Some(d)) = (proof, decision.as_ref()) else {
                 self.proofs.insert(
                     s.review_origin(),
                     ReviewStamp {
@@ -306,7 +349,7 @@ impl Book {
                 self.proofs.insert(s.review_origin(), proof);
                 return;
             }
-            if self.stale_reason(s).is_some() || self.get(s).is_some_and(|saved| saved != &d) {
+            if self.stale_reason(s).is_some() || self.get(s).is_some_and(|saved| saved != d) {
                 self.proofs.insert(
                     s.review_origin(),
                     ReviewStamp {
@@ -318,6 +361,8 @@ impl Book {
             }
             self.proofs.insert(s.review_origin(), proof);
         }
-        self.items.insert(s.id(), d);
+        if let Some(d) = decision {
+            self.items.insert(s.id(), d);
+        }
     }
 }

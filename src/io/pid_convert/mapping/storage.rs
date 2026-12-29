@@ -62,6 +62,20 @@ impl Store {
         }
         Ok(st)
     }
+    pub fn check_version(&self) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Err("请重新加载映射文件".into());
+        }
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => Some(digest(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("映射文件无法读取 · {e}")),
+        };
+        if current != self.stamp {
+            return Err("映射已由其他窗口修改，请重新加载".into());
+        }
+        Ok(())
+    }
     pub fn save(&mut self, next: File) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
         let temp = self.path.with_extension("json.writing");
@@ -76,9 +90,7 @@ impl Store {
                 .and_then(|_| output.sync_all())
                 .map_err(|e| e.to_string())?;
             drop(output);
-            if Self::open(self.path.clone())?.stamp != self.stamp {
-                return Err("映射已由其他窗口修改，请重新加载".into());
-            }
+            self.check_version()?;
             fs::rename(&temp, &self.path).map_err(|e| e.to_string())
         })();
         if result.is_err() {
