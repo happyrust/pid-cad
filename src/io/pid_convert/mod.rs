@@ -9,6 +9,7 @@ pub mod cause_effect;
 pub mod class_map;
 #[cfg(not(target_arch = "wasm32"))]
 mod delivery;
+pub mod delivery_identity;
 pub mod diff;
 pub mod drawing_index;
 pub mod drc;
@@ -51,7 +52,7 @@ pub mod valve_mto;
 #[cfg(not(target_arch = "wasm32"))]
 mod working;
 #[cfg(not(target_arch = "wasm32"))]
-pub use working::export_working_copy;
+pub use working::{export_author_copy, export_working_copy};
 mod valve_notes;
 pub mod valve_properties;
 mod valve_recovery;

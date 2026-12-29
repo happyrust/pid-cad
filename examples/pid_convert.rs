@@ -10,7 +10,9 @@
 //!     [--external-props FILE]     Optional external Equipment/Line schedule (.xlsx/.csv/.tsv/.json, #145)
 //!     [--reviewed-new-receiver TAG]   Explicit single-drawing decision for a new pig receiver
 //!     [--verify-plot]             Also run b-level CAD reload + pid-plot PDF export (<stem>.pidplot.pdf)
-//!     [--summary-json FILE]       Optional path to write BatchConvertSummary JSON
+//!     [--summary-json FILE]       Technical receipt only, never a handover approval
+//!     [--export-package DIR]      Requires authenticated cross-revision ownership
+//!     [--strict-gate]             Apply engineering gates to --export-package
 //! ```
 
 use std::path::PathBuf;
@@ -328,6 +330,9 @@ fn parse_args() -> Result<CliArgs, String> {
             "--out <dir> (or --diff-with <baseline> or --export-package <dir>) is required"
                 .to_string(),
         );
+    }
+    if strict_gate && export_package.is_none() {
+        return Err("--strict-gate requires --export-package".into());
     }
     if reviewed_new_receiver.is_some()
         && (!input.is_file()
@@ -1044,7 +1049,9 @@ fn main() {
 
     match convert_path_to_dir(&effective_input, out_dir, &opts) {
         Ok(summary) => {
-            if summary.files_converted > 0 && summary.files_failed == 0 {
+            // A technical verification report is not a project handover.
+            let complete = summary.files_converted > 0 && summary.files_failed == 0;
+            if complete {
                 if let Err(err) = verify_batch_dir_strict(out_dir, &opts.plant, &summary) {
                     eprintln!("pid_convert: {err}");
                     std::process::exit(1);
@@ -1052,14 +1059,26 @@ fn main() {
             }
             if let Some(ref sjson) = args.summary_json {
                 if let Err(err) = write_new_output(sjson, |p| {
-                    let txt = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+                    #[derive(serde::Serialize)]
+                    struct TechnicalReceipt<'a> {
+                        #[serde(flatten)]
+                        summary: &'a OpenCADStudio::io::pid_convert::BatchConvertSummary,
+                        handover_ready: bool,
+                    }
+                    let txt = serde_json::to_string_pretty(&TechnicalReceipt {
+                        summary: &summary,
+                        handover_ready: false,
+                    })
+                    .map_err(|e| e.to_string())?;
                     std::fs::write(p, format!("{txt}\n")).map_err(|e| e.to_string())
                 }) {
                     eprintln!("error: summary-json failed: {err}");
                     std::process::exit(1);
                 }
             }
-            if let Some(ref sched_p) = args.export_schedule {
+            // Preserve the failure summary and diagnostics without publishing
+            // whole-batch tables from only the successful sheets.
+            if let Some(sched_p) = args.export_schedule.as_ref().filter(|_| complete) {
                 match extract_bom_from_receipt(out_dir, &summary)
                     .and_then(|bom| write_new_output(sched_p, |p| write_bom_schedule_file(&bom, p)))
                 {
@@ -1070,7 +1089,7 @@ fn main() {
                     }
                 }
             }
-            if let Some(ref loops_p) = args.export_loops {
+            if let Some(loops_p) = args.export_loops.as_ref().filter(|_| complete) {
                 match extract_loops_from_receipt(out_dir, &summary)
                     .and_then(|lp| write_new_output(loops_p, |p| write_pid_loops_file(&lp, p)))
                 {
@@ -1085,7 +1104,7 @@ fn main() {
                 eprintln!("convert error: {err}");
             }
             println!(
-                "pid_convert: converted={} failed={} pid_written={} pdf_plotted={} items={} relations={} variant_exact={} variant_fallback={}",
+                "pid_convert: converted={} failed={} pid_written={} pdf_plotted={} items={} relations={} variant_exact={} variant_fallback={} handover_ready=false",
                 summary.files_converted,
                 summary.files_failed,
                 summary.pid_files_written,
@@ -1095,7 +1114,7 @@ fn main() {
                 summary.variant_resolution.exact_variant_id + summary.variant_resolution.symbol_path_match,
                 summary.variant_resolution.class_default_fallback + summary.variant_resolution.unmapped_class_variant,
             );
-            if summary.files_converted == 0 || summary.files_failed > 0 {
+            if !complete {
                 std::process::exit(1);
             }
         }

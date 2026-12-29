@@ -381,6 +381,7 @@ fn review_digest(doc: &document::Document) -> Result<String, String> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PreflightState {
     pub scope_desc: String,
+    pub handover_block: Option<String>,
     pub strict_ok: bool,
     pub strict_detail: String,
     pub oid_aligned_count: usize,
@@ -417,6 +418,14 @@ pub(crate) fn compute_preflight(app: &OpenCADStudio) -> PreflightState {
 // Unedited comparison copies do not make duplicates eligible for delivery.
 fn preflight(app: &OpenCADStudio, comparison: bool) -> PreflightState {
     let modal = &app.pid_shell.export_modal;
+    // Selection here only controls technical exports. A handover always
+    // resolves its own full project scope, including on a retry.
+    #[cfg(not(target_arch = "wasm32"))]
+    let handover_block =
+        crate::io::pid_convert::package::check_handover_authority(&ConvertOptions::default().plant)
+            .err();
+    #[cfg(target_arch = "wasm32")]
+    let handover_block = Some("Web 版本不支持本地交付。".into());
     match modal.scope {
         ExportScope::SingleTab(ti) => {
             let Some(tab) = app
@@ -425,6 +434,7 @@ fn preflight(app: &OpenCADStudio, comparison: bool) -> PreflightState {
                 .filter(|t| !t.is_start && Some(t.id) == modal.target_tab)
             else {
                 return PreflightState {
+                    handover_block,
                     scope_desc: "当前没有可导出的打开图纸".to_owned(),
                     strict_ok: false,
                     strict_detail: "请先打开图纸后再导出".to_owned(),
@@ -479,6 +489,7 @@ fn preflight(app: &OpenCADStudio, comparison: bool) -> PreflightState {
             let gate_err = gate_save(doc).err();
             if let Some(message) = super::editor::flow::conflict(app, ti) {
                 return PreflightState {
+                    handover_block,
                     strict_detail: message.clone(),
                     duplicate_detail: message,
                     can_export: false,
@@ -510,6 +521,7 @@ fn preflight(app: &OpenCADStudio, comparison: bool) -> PreflightState {
                 "同类型编码 0 处位号重复，位号唯一性检查通过".to_owned()
             };
             PreflightState {
+                handover_block,
                 scope_desc: format!("当前范围：{name}（单图导出）"),
                 strict_ok: stale.is_none(),
                 strict_detail: stale
@@ -609,6 +621,7 @@ fn preflight(app: &OpenCADStudio, comparison: bool) -> PreflightState {
                 format!("全部 {total} 张图纸 0 重号冲突，位号唯一性检查通过")
             };
             PreflightState {
+                handover_block,
                 scope_desc: format!("当前范围：批量转换 {total} 张图纸（批量导出）"),
                 strict_ok: total > 0 && exclusions.is_empty(),
                 strict_detail: {
@@ -1033,7 +1046,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                                 label: if summary.review_only {
                                     format!("核对副本 · {} 张图纸", files.len())
                                 } else {
-                                    format!("已导出 {} 张图纸", files.len())
+                                    format!("技术导出 {} 张图纸 · 未获交付确认", files.len())
                                 },
                                 file_count: files.len(),
                                 files,
@@ -1043,7 +1056,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                         bc.recent_batches.truncate(6);
                     }
                     app.command_line.push_output(&format!(
-                        "本次写出 {} 个文件（.pid={}，PDF={}，对象={}）-> {}",
+                        "本次写出 {} 个文件（.pid={}，PDF={}，对象={}）· 未获交付确认 -> {}",
                         summary.files_written,
                         summary.pid_files,
                         summary.pdf_files,
@@ -1383,10 +1396,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     };
 
     let mut body = column![
-        text("交付前实时预检")
-            .size(12)
-            .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextSecondary.color(theme)),
+        text(if pf.handover_block.is_some() {
+            "技术导出预检 · 跨版身份未核实，禁止交付"
+        } else {
+            "技术导出预检 · 正式交付须另行核验"
+        })
+        .size(12)
+        .font(ui_font(theme, font::Weight::Semibold))
+        .color(ColorToken::TextSecondary.color(theme)),
         preflight_card(
             theme,
             if pf.strict_ok {
@@ -1562,7 +1579,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         } else if sum.failure.is_some() {
             ("导出中止", ColorToken::Danger, ColorToken::DangerSoft)
         } else {
-            ("导出成功", ColorToken::Success, ColorToken::SuccessSoft)
+            (
+                "技术导出成功 · 未获交付确认",
+                ColorToken::Success,
+                ColorToken::SuccessSoft,
+            )
         };
         let checks = |count| {
             if count > 0 {

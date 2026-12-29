@@ -294,6 +294,11 @@ fn s05b_selection_and_receipt_match_mixed_failed_and_empty_queues() {
     let pf = export_modal::compute_preflight(&app);
     assert!(!pf.can_export && pf.can_export_valid_only, "{pf:?}");
     assert_eq!(pf.valid_batch_count, 1);
+    assert!(pf
+        .handover_block
+        .as_deref()
+        .unwrap()
+        .contains("PID_IDENTITY_MissingEvidence"));
     assert_eq!(pf.exclusions.len(), 1);
     assert!(pf.exclusions[0].contains("missing.dxf"));
     let bc = &mut app.pid_shell.batch_convert;
@@ -409,6 +414,7 @@ fn full_export_counts_receipts_and_ignores_old_completions() {
     open_xml(&mut app, ExportScope::Batch, &out);
     let pf = export_modal::compute_preflight(&app);
     assert!(pf.can_export && !pf.can_export_valid_only);
+    assert!(pf.handover_block.is_some());
     export(&mut app, Export::StartExportValidOnly);
     assert!(!out.exists());
     let task = export_modal::update(&mut app, Export::StartExport);
@@ -426,6 +432,9 @@ fn full_export_counts_receipts_and_ignores_old_completions() {
     assert_eq!(receipt.artifacts.len(), 6);
     assert_eq!(fs::read_dir(&out).unwrap().count(), 6);
     assert_eq!(app.pid_shell.batch_convert.recent_batches[0].files, files);
+    assert!(app.pid_shell.batch_convert.recent_batches[0]
+        .label
+        .contains("未获交付确认"));
     let _ = export_modal::update(&mut app, Export::Finished(1, Err("late".into())));
     assert!(app.pid_shell.export_modal.error.is_none());
     for _ in 0..2 {

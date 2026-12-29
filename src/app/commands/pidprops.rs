@@ -8073,6 +8073,83 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn issue283_pidpackage_refuses_unsigned_tabs_even_on_retry() {
+        let mut app = app();
+        let _ = seed_dxf_sheet_in_app(&mut app);
+        let dir = std::env::temp_dir().join(format!("ocs283-handover-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("receipt.json");
+        let forged = br#"{"decision":"Confirmed","handover_ready":true}"#;
+        std::fs::write(&old, forged).unwrap();
+        for suffix in [
+            "",
+            " VERIFY",
+            " ALLTABS",
+            " ALLTABS VERIFY STRICT",
+            " STRICT",
+        ] {
+            let _ = app.run_command_line(&format!(
+                "PIDPACKAGE \"{}\"{suffix}",
+                dir.join("package").display()
+            ));
+            assert!(app
+                .command_line
+                .history
+                .last()
+                .unwrap()
+                .text
+                .contains("PID_IDENTITY_MissingEvidence"));
+            assert_eq!(std::fs::read(&old).unwrap().as_slice(), forged);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_file(old).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    // Retain the engineering and file inventory assertions on unsigned
+    // fixtures without issuing a real handover or providing a test switch.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn inspect_package_draft(
+        app: &OpenCADStudio,
+        dir: &std::path::Path,
+        expected: bool,
+        dual: Option<(&str, &str)>,
+    ) {
+        use crate::io::pid_convert::{package::inspect_draft, PackageOptions, PackageSheetInput};
+        assert!(app
+            .command_line
+            .history
+            .last()
+            .unwrap()
+            .text
+            .contains("PID_IDENTITY_MissingEvidence"));
+        assert!(!dir.exists());
+        let sheets: Vec<_> = app
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| !tab.is_start)
+            .map(|(tab_index, tab)| PackageSheetInput {
+                tab_index,
+                drawing_name: &tab.tab_title,
+                document: &tab.scene.document,
+            })
+            .collect();
+        let mut opts = PackageOptions {
+            verify_strict: true,
+            strict_gate: true,
+            ..Default::default()
+        };
+        if let Some((seed, library)) = dual {
+            opts.convert.seed_pid_path = Some(seed.to_owned());
+            opts.convert.sym_library_dir = (!library.trim().is_empty()).then(|| library.to_owned());
+            opts.convert.verify_plot_pdf = true;
+        }
+        assert_eq!(inspect_draft(&sheets, dir, &opts).unwrap(), expected);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn issue221_package_does_not_clear_previous_delivery() {
         use std::fs;
         let root = std::env::temp_dir().join(format!("ocs221-pkg-{}", std::process::id()));
@@ -13144,17 +13221,18 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS VERIFY STRICT",
             bad_dir.display()
         ));
+        inspect_package_draft(&app, &bad_dir, false, None);
         let bad_manifest_p = bad_dir.join("handover_manifest.json");
         assert!(
             bad_manifest_p.is_file(),
-            "PIDPACKAGE must write handover_manifest.json"
+            "The unsigned inventory must include its manifest"
         );
         let bad_man: Value =
             serde_json::from_str(&std::fs::read_to_string(&bad_manifest_p).unwrap()).unwrap();
         assert_eq!(bad_man["handover_ready"].as_bool(), Some(false));
         assert!(bad_man["drc_total_errors"].as_u64().unwrap_or(0) >= 1);
 
-        // 2. Fix DuplicateTag via PIDPROMOTE + PIDREVIEW DEDUP, then build clean verified package
+        // 2. Fix DuplicateTag and check engineering readiness on the unsigned draft
         let _ = app.run_command_line("PIDPROMOTE");
         let _ = app.run_command_line("PIDREVIEW DEDUP");
 
@@ -13163,11 +13241,12 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS VERIFY STRICT",
             ok_dir.display()
         ));
+        inspect_package_draft(&app, &ok_dir, true, None);
         let ok_manifest_p = ok_dir.join("handover_manifest.json");
         assert!(ok_manifest_p.is_file());
         let ok_man: Value =
             serde_json::from_str(&std::fs::read_to_string(&ok_manifest_p).unwrap()).unwrap();
-        assert_eq!(ok_man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(ok_man["handover_ready"].as_bool(), Some(false));
         assert_eq!(ok_man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(ok_man["drc_total_errors"].as_u64(), Some(0));
         assert_eq!(ok_man["sheets_exported"].as_u64(), Some(2));
@@ -13277,13 +13356,14 @@ mod tests {
             pkg_dir.display()
         ));
 
+        inspect_package_draft(&app, &pkg_dir, true, Some((&seed_spec, &sym_dir)));
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(
             man_p.is_file(),
-            "PIDPACKAGE must write handover_manifest.json"
+            "The unsigned inventory must include its manifest"
         );
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(man["drc_total_errors"].as_u64(), Some(0));
         assert_eq!(man["sheets_exported"].as_u64(), Some(4));
@@ -14871,6 +14951,7 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS VERIFY",
             pkg_dir.display()
         ));
+        inspect_package_draft(&app, &pkg_dir, true, None);
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
@@ -14992,11 +15073,12 @@ mod tests {
             pkg_dir.display()
         ));
 
+        inspect_package_draft(&app, &pkg_dir, true, Some((&seed_spec, &sym_dir)));
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
         assert!(man["schema_version"].as_u64().unwrap_or(0) >= 2);
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(man["drc_total_errors"].as_u64(), Some(0));
         assert_eq!(man["sheets_exported"].as_u64(), Some(4));
@@ -16462,6 +16544,7 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS VERIFY STRICT",
             pkg_dir.display()
         ));
+        inspect_package_draft(&app, &pkg_dir, true, None);
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
@@ -16585,11 +16668,12 @@ mod tests {
             pkg_dir.display()
         ));
 
+        inspect_package_draft(&app, &pkg_dir, true, Some((&seed_spec, &sym_dir)));
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
         assert!(man["schema_version"].as_u64().unwrap_or(0) >= 3);
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(man["drc_total_errors"].as_u64(), Some(0));
         assert_eq!(man["sheets_exported"].as_u64(), Some(4));
@@ -17677,6 +17761,7 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS PLANT P01 VERIFY STRICT",
             unsafe_dir.display()
         ));
+        inspect_package_draft(&app, &unsafe_dir, false, None);
         let unsafe_man_p = unsafe_dir.join("handover_manifest.json");
         assert!(unsafe_man_p.is_file());
         let unsafe_man: Value =
@@ -17691,7 +17776,7 @@ mod tests {
         );
         assert_eq!(unsafe_man["handover_ready"].as_bool(), Some(false));
 
-        // Phase B: Add CSO annotation to BV1711 on Tab 2 and verify full 30-file green handover
+        // Phase B: Add CSO annotation to BV1711 on Tab 2 and verify the 30-file draft
         {
             let doc2 = &mut app.tabs[tab2].scene.document;
             let mut cso_t =
@@ -17705,11 +17790,12 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS PLANT P01 VERIFY STRICT",
             safe_dir.display()
         ));
+        inspect_package_draft(&app, &safe_dir, true, None);
         let man_p = safe_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
         assert!(man["schema_version"].as_u64().unwrap_or(0) >= 4);
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(man["unsealed_relief_valve_violations"].as_u64(), Some(0));
         assert_eq!(man["master_equipment_count"].as_u64(), Some(2));
@@ -17839,11 +17925,12 @@ mod tests {
             pkg_dir.display()
         ));
 
+        inspect_package_draft(&app, &pkg_dir, true, Some((&seed_spec, &sym_dir)));
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
         assert!(man["schema_version"].as_u64().unwrap_or(0) >= 4);
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(man["drc_total_errors"].as_u64(), Some(0));
         assert_eq!(man["unsealed_relief_valve_violations"].as_u64(), Some(0));
@@ -18882,6 +18969,7 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS PLANT P01 VERIFY STRICT",
             inc_dir.display()
         ));
+        inspect_package_draft(&app, &inc_dir, false, None);
         let inc_man_p = inc_dir.join("handover_manifest.json");
         assert!(inc_man_p.is_file());
         let inc_man: Value =
@@ -18894,7 +18982,7 @@ mod tests {
         assert_eq!(inc_man["incomplete_sis_interlocks"].as_u64(), Some(1));
         assert_eq!(inc_man["handover_ready"].as_bool(), Some(false));
 
-        // Phase B: Add ESDV-1742 on Tab 2 to close the SIS interlock loop and verify full 34-file bundle
+        // Phase B: Add ESDV-1742 on Tab 2 to close the SIS interlock loop and verify the 34-file draft
         {
             let doc2 = &mut app.tabs[tab2].scene.document;
             let mut esdv = Insert::new("BALL VALVE TYPE 2", Vector3::new(180.0, 300.0, 0.0));
@@ -18911,11 +18999,12 @@ mod tests {
             "PIDPACKAGE \"{}\" ALLTABS PLANT P01 VERIFY STRICT",
             ok_dir.display()
         ));
+        inspect_package_draft(&app, &ok_dir, true, None);
         let man_p = ok_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
         assert_eq!(man["schema_version"].as_u64(), Some(5));
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["sis_interlocks_count"].as_u64(), Some(1));
         assert_eq!(man["incomplete_sis_interlocks"].as_u64(), Some(0));
         assert_eq!(man["dcs_total_hw_io"].as_u64(), Some(1));
@@ -19025,11 +19114,12 @@ mod tests {
             pkg_dir.display()
         ));
 
+        inspect_package_draft(&app, &pkg_dir, true, Some((&seed_spec, &sym_dir)));
         let man_p = pkg_dir.join("handover_manifest.json");
         assert!(man_p.is_file());
         let man: Value = serde_json::from_str(&std::fs::read_to_string(&man_p).unwrap()).unwrap();
         assert_eq!(man["schema_version"].as_u64(), Some(5));
-        assert_eq!(man["handover_ready"].as_bool(), Some(true));
+        assert_eq!(man["handover_ready"].as_bool(), Some(false));
         assert_eq!(man["strict_vendor_passed"].as_bool(), Some(true));
         assert_eq!(man["drc_total_errors"].as_u64(), Some(0));
         assert_eq!(man["unsealed_relief_valve_violations"].as_u64(), Some(0));

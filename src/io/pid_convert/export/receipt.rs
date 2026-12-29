@@ -249,11 +249,9 @@ fn check_sheet(
     Ok(())
 }
 
-/// Validate the current batch's outputs. Files are selected from per-sheet
-/// verification records, so an incomplete hash map cannot hide a missing file.
-pub fn verify_batch_dir_strict(
-    out_dir: &Path,
-    expected_plant: &str,
+/// A failed conversion retains good sheets for diagnosis. Check the whole
+/// receipt before using any of them to generate a batch-wide report.
+pub(in crate::io::pid_convert) fn require_complete_batch(
     summary: &BatchConvertSummary,
 ) -> Result<(), String> {
     let n = summary.sheets.len();
@@ -277,6 +275,12 @@ pub fn verify_batch_dir_strict(
         check_stem(name)?;
         if !names.insert(name.to_lowercase()) || !ids.insert(&sheet.doc_uid) {
             return Err(format!("{name} 图纸名称或文档标识重复"));
+        }
+        if !summary
+            .files_sha256
+            .contains_key(&format!("{name}_Data.xml"))
+        {
+            return Err(format!("{name} 缺少本次写出的配套属性文件"));
         }
         let checks = summary
             .checks_by_sheet
@@ -306,7 +310,6 @@ pub fn verify_batch_dir_strict(
         relations = relations
             .checked_add(sheet.total_relations_written)
             .ok_or("关系计数溢出")?;
-        check_sheet(out_dir, summary, sheet, expected_plant)?;
     }
     if summary.pid_files_written != pid_count
         || summary.plots_checked != plot_count
@@ -318,4 +321,70 @@ pub fn verify_batch_dir_strict(
         return Err("批次回执的文件、对象或关系总数与逐图记录不符".into());
     }
     Ok(())
+}
+
+/// Validate the current batch's outputs. Files are selected from per-sheet
+/// verification records, so an incomplete hash map cannot hide a missing file.
+pub fn verify_batch_dir_strict(
+    out_dir: &Path,
+    expected_plant: &str,
+    summary: &BatchConvertSummary,
+) -> Result<(), String> {
+    require_complete_batch(summary)?;
+    for sheet in &summary.sheets {
+        check_sheet(out_dir, summary, sheet, expected_plant)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::pid_convert::{
+        convert_path_to_dir, delivery::Stage, extract_bom_from_receipt, extract_loops_from_receipt,
+        ConvertOptions,
+    };
+
+    #[test]
+    fn issue283_partial_batch_cannot_supply_a_schedule_or_loop_index() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let input = dir.0.join("inputs");
+        fs::create_dir(&input).unwrap();
+        let drawing = input.join("sheet.dxf");
+        fs::copy("tests/fixtures/plot/page-setups-metric.dxf", &drawing).unwrap();
+        let opts = ConvertOptions::default();
+        let complete = dir.0.join("complete");
+        let good = convert_path_to_dir(&drawing, &complete, &opts).unwrap();
+        extract_bom_from_receipt(&complete, &good).unwrap();
+        extract_loops_from_receipt(&complete, &good).unwrap();
+
+        fs::write(input.join("bad.dxf"), b"invalid drawing").unwrap();
+        let mixed = dir.0.join("mixed");
+        let receipt = convert_path_to_dir(&input, &mixed, &opts).unwrap();
+        assert_eq!((receipt.files_converted, receipt.files_failed), (1, 1));
+        assert_eq!(receipt.errors.len(), 1);
+        assert_eq!(receipt.files_sha256, good.files_sha256);
+        let rejected = |summary: &BatchConvertSummary| {
+            assert!(extract_bom_from_receipt(&mixed, summary).is_err());
+            assert!(extract_loops_from_receipt(&mixed, summary).is_err());
+        };
+        rejected(&receipt);
+        let mut truncated = receipt.clone();
+        truncated.files_failed = 0;
+        rejected(&truncated);
+        truncated.errors.clear();
+        rejected(&truncated);
+        let mut unchecked = good.clone();
+        unchecked
+            .checks_by_sheet
+            .get_mut("sheet")
+            .unwrap()
+            .strict_vendor = CheckOutcome::NotRun;
+        rejected(&unchecked);
+        let mut swapped = good.clone();
+        let hash = swapped.files_sha256.remove("sheet_Data.xml").unwrap();
+        fs::copy(mixed.join("sheet_Data.xml"), mixed.join("other_Data.xml")).unwrap();
+        swapped.files_sha256.insert("other_Data.xml".into(), hash);
+        rejected(&swapped);
+    }
 }

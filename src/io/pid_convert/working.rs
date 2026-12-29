@@ -1,6 +1,6 @@
-//! Explicit CAD working copies. Keep original conflicts on disk as drawn.
-//! Author records are used only on a private snapshot for resolving labels.
-//! Do not pass a reviewed document through this raw-drawing entry point.
+//! Export one edited CAD copy with its verified companion files.
+//! Working copies use author records only on a private snapshot. Author
+//! copies persist those records and must pass the normal save gates.
 use super::export::{SourceConflict, WorkingReview};
 use super::*;
 use crate::pid::PidAuthor;
@@ -245,18 +245,7 @@ impl WorkingCopy {
         {
             return Err("原位号未进入本次导出范围。".into());
         }
-        if let Some(label) = super::valve_notes::parse(&self.old) {
-            let prefix = |tag: &str| {
-                tag.bytes()
-                    .take_while(u8::is_ascii_alphabetic)
-                    .collect::<Vec<_>>()
-            };
-            if super::valve_notes::parse(&self.new).is_none()
-                || prefix(label.token) != prefix(&self.new)
-            {
-                return Err("更改阀门类型请使用编辑器。".into());
-            }
-        }
+        super::valve_notes::check_rename(&self.old, &self.new)?;
         symbol.tag = Some(self.new.clone());
         let mut drawable = self.original.clone();
         match drawable.get_entity_mut(self.label_handle) {
@@ -287,9 +276,93 @@ pub fn export_working_copy(
     old: &str,
     new: &str,
 ) -> Result<SheetReceipt, String> {
-    use super::delivery::{parent_dir, require_unused, sheet_stem, Stage};
+    export_copy(input, destination, opts, |doc, saved, stem| {
+        let copy = prepare(&doc, opts, old, new)?;
+        crate::io::save_as_version(&copy.drawing, saved, doc.version)
+            .map_err(|e| format!("无法保存位号副本 {e:?}"))?;
+        let cold = crate::io::load_file(saved)?;
+        copy.export(&cold, stem, opts)
+    })
+}
+
+/// Reproduce a single paired author edit through a real CAD save and cold open.
+/// Keep the persistent author records, including the original drawing's save gates.
+pub fn export_author_copy(
+    input: &std::path::Path,
+    destination: &std::path::Path,
+    opts: &ConvertOptions,
+    old: &str,
+    new: &str,
+) -> Result<SheetReceipt, String> {
+    if old.trim().is_empty() || new.trim().is_empty() || old == new {
+        return Err("请输入不同的有效位号。".into());
+    }
+    export_copy(input, destination, opts, |mut doc, saved, stem| {
+        let first = promote_sheet_to_author(&mut doc, opts)?;
+        let again = promote_sheet_to_author(&mut doc, opts)?;
+        if first.pipe_segments_promoted == 0 || again.newly_promoted != 0 {
+            return Err("non-idempotent or empty promotion".into());
+        }
+        let (owner, mut author) = {
+            let mut candidates = doc.model_space_entities().filter_map(|e| {
+                let h = e.common().handle;
+                let a = PidAuthor::load(&doc, h)?;
+                (a.tag == old || a.tag == new).then_some((h, a))
+            });
+            match (candidates.next(), candidates.next()) {
+                (Some((h, a)), None) if a.tag == old => (h, a),
+                _ => return Err("need one source tag and no target tag".into()),
+            }
+        };
+        let props: serde_json::Value =
+            serde_json::from_str(&author.props).map_err(|e| e.to_string())?;
+        let label = props["_tag_handles"]
+            .as_str()
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .map(Handle::new)
+            .ok_or("missing source tag text")?;
+        author.tag = new.into();
+        author.tag_source = "manual".into();
+        author.store(&mut doc, owner);
+        let changed = sync_paired_canvas_tag_texts(&mut doc);
+        if changed != [label] {
+            return Err(format!("unexpected label changes {changed:?}"));
+        }
+        sync_author_after_edit(&mut doc);
+        // Existing refusal audits distinguish a duplicate from an invocation
+        // failure by checking that the freshly created bundle is empty.
+        if let Err(err) = crate::io::save_as_version(&doc, saved, doc.version) {
+            if matches!(
+                crate::pid::propagate::gate_save(&doc),
+                Err(crate::pid::propagate::PidError::Tag(
+                    crate::pid::tag_engine::TagError::DuplicatedBlocksSave { .. }
+                ))
+            ) {
+                std::fs::create_dir(destination).map_err(|e| e.to_string())?;
+            }
+            return Err(err);
+        }
+        let cold = crate::io::load_file(saved)?;
+        if PidAuthor::load(&cold, owner).is_none_or(|a| a.tag != new)
+            || cold.get_entity(label).and_then(raw) != doc.get_entity(label).and_then(raw)
+        {
+            return Err("edited tag lost on reopen".into());
+        }
+        let mut replay = opts.clone();
+        replay.reviewed_new_receiver = None;
+        save_author_document_to_dual(&cold, stem, &replay)
+    })
+}
+
+fn export_copy(
+    input: &std::path::Path,
+    destination: &std::path::Path,
+    opts: &ConvertOptions,
+    build: impl FnOnce(Document, &std::path::Path, &str) -> Result<DualConvertBundle, String>,
+) -> Result<SheetReceipt, String> {
+    use super::delivery::{load_version_checked, parent_dir, require_unused, sheet_stem, Stage};
     if !opts.wants_dual_pid() || !opts.verify_plot_pdf || opts.external_props_path.is_some() {
-        return Err("位号工作副本需要种子模板和出图校验，并且不能叠加外部属性表。".into());
+        return Err("位号副本需要种子模板和出图校验，并且不能叠加外部属性表。".into());
     }
     let ext = input
         .extension()
@@ -301,15 +374,10 @@ pub fn export_working_copy(
     }
     let stem = sheet_stem(input)?;
     require_unused(destination)?;
-    let checksum = crate::io::recovery::sha256_file(input)?;
-    let doc = crate::io::load_file(input)?;
-    let copy = prepare(&doc, opts, old, new)?;
+    let (doc, checksum) = load_version_checked(input, None, || Ok(()))?;
     let stage = Stage::new(parent_dir(destination))?;
     let saved = stage.0.join(format!("saved.{ext}"));
-    crate::io::save_as_version(&copy.drawing, &saved, doc.version)
-        .map_err(|e| format!("无法保存位号副本 {e:?}"))?;
-    let cold = crate::io::load_file(&saved)?;
-    let result = copy.export(&cold, stem, opts)?;
+    let result = build(doc, &saved, stem)?;
     let output = stage.0.join("out");
     let mut receipt = super::delivery::publish_sheet(
         result,
@@ -333,7 +401,7 @@ pub fn export_working_copy(
         })
         .collect::<Result<Vec<_>, _>>()?;
     // A directory rename must not replace a file created between preflight and publish.
-    std::fs::create_dir(destination).map_err(|e| format!("无法创建工作副本目录 {e}"))?;
+    std::fs::create_dir(destination).map_err(|e| format!("无法创建位号副本目录 {e}"))?;
     let dest_out = destination.join("out");
     if let Err(e) = std::fs::create_dir(&dest_out) {
         let _ = std::fs::remove_dir(destination);

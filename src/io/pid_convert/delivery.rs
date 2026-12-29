@@ -170,6 +170,10 @@ pub fn preflight_conversion_files(
     for path in save_dwg.into_iter().chain(auxiliary.iter().copied()) {
         register(path)?;
     }
+    // A combined CLI request must fail before --save-dwg or any auxiliary output.
+    if package.is_some() {
+        super::package::check_handover_authority(&opts.plant)?;
+    }
     Ok(())
 }
 
@@ -527,7 +531,7 @@ pub(crate) struct SourceGuard<'a> {
 }
 
 impl SourceGuard<'_> {
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         if crate::io::recovery::sha256_file(self.path)? != self.sha256 {
             return Err("发布前源图纸已换版，请重新识别、预检。".into());
         }
@@ -563,10 +567,48 @@ pub(crate) fn export_checked_document(
     checks: &mut SheetChecks,
     source: Option<SourceGuard<'_>>,
 ) -> Result<SheetReceipt, String> {
+    export_scoped_document(
+        doc,
+        stem,
+        out_dir,
+        opts,
+        authored,
+        write_xml,
+        verify_ab,
+        checks,
+        source,
+        Publication::Technical,
+    )
+}
+
+/// A technical export can never grant a handover. The package builder owns
+/// the only constructor of the per-sheet identity gate.
+#[derive(Clone, Copy)]
+pub(super) enum Publication<'a> {
+    Technical,
+    Handover(&'a super::package::Admission<'a>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn export_scoped_document(
+    doc: &Document,
+    stem: &str,
+    out_dir: &Path,
+    opts: &ConvertOptions,
+    authored: bool,
+    write_xml: bool,
+    verify_ab: bool,
+    checks: &mut SheetChecks,
+    source: Option<SourceGuard<'_>>,
+    purpose: Publication<'_>,
+) -> Result<SheetReceipt, String> {
     *checks = SheetChecks::default();
     check_stem(stem)?;
     if !opts.wants_dual_pid() && (opts.verify_plot_pdf || !write_xml) {
         return Err("请勾选 XML 或选择种子模板导出 .pid，出图需要 .pid。".to_string());
+    }
+    if let Publication::Handover(identity) = purpose {
+        identity.preflight(doc, &opts.plant)?;
     }
     let dual = if authored {
         save_author_document_to_dual(doc, stem, opts)?
@@ -574,10 +616,11 @@ pub(crate) fn export_checked_document(
         convert_document_to_dual(doc, stem, opts)?
     };
     publish_checked(
-        dual, stem, out_dir, opts, write_xml, verify_ab, checks, source,
+        dual, stem, out_dir, opts, write_xml, verify_ab, checks, source, purpose,
     )
 }
 
+/// Direct bundles are technical artifacts. Only the document-bound route can issue a package.
 pub(super) fn publish_sheet(
     dual: DualConvertBundle,
     stem: &str,
@@ -588,7 +631,15 @@ pub(super) fn publish_sheet(
     checks: &mut SheetChecks,
 ) -> Result<SheetReceipt, String> {
     publish_checked(
-        dual, stem, out_dir, opts, write_xml, verify_ab, checks, None,
+        dual,
+        stem,
+        out_dir,
+        opts,
+        write_xml,
+        verify_ab,
+        checks,
+        None,
+        Publication::Technical,
     )
 }
 
@@ -602,6 +653,7 @@ fn publish_checked(
     verify_ab: bool,
     checks: &mut SheetChecks,
     source: Option<SourceGuard<'_>>,
+    purpose: Publication<'_>,
 ) -> Result<SheetReceipt, String> {
     *checks = SheetChecks::default();
     check_stem(stem)?;
@@ -690,6 +742,10 @@ fn publish_checked(
     }
     if let Some(source) = source {
         source.check()?;
+    }
+    if let Publication::Handover(identity) = purpose {
+        // check_pair and the byte comparisons above bind this UID to the staged files.
+        identity.before_publish(&dual.report.doc_uid)?;
     }
     stage.publish(&files)?;
     Ok(SheetReceipt {
