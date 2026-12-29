@@ -108,8 +108,21 @@ struct Project(PathBuf);
 
 impl Project {
     fn new(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("pid-271-{label}-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Several parallel tests install a project with the same label. Claim a
+        // new directory atomically, including when an earlier run left one behind.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("pid-271-{label}-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create test directory {}: {e}", path.display()),
+            }
+        };
         Self(root)
     }
 
@@ -131,6 +144,17 @@ impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn same_label_test_projects_have_independent_lifetimes() {
+    let first = Project::new("overlap");
+    let second = Project::new("overlap");
+    assert_ne!(first.0, second.0);
+    let marker = second.0.join("marker");
+    fs::write(&marker, b"second").unwrap();
+    drop(first);
+    assert_eq!(fs::read(marker).unwrap(), b"second");
 }
 
 #[test]
