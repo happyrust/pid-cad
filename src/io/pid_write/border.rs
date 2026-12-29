@@ -450,6 +450,7 @@ pub(super) fn drop_sheet_frame(seed: &mut PidPackage, sheet_path: &str) -> Resul
     seed.storage_timestamps.retain(|path, _| !in_a_site(path));
     seed.state_bits.retain(|path, _| !in_a_site(path));
 
+    super::space_counts::synchronize(seed, None)?;
     super::seed::refresh_seed(seed)?;
     Ok(frames.len())
 }

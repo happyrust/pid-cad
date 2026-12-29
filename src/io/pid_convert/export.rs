@@ -1292,6 +1292,20 @@ fn build_core_conversion(
         })
         .map(|ep| ep.bbox)
         .collect();
+    // A loose valve may share the pipe layer. Its strokes already belong to
+    // the placed component and must not compete with the actual pipe ends.
+    let component_strokes: BTreeSet<_> = placed_symbols
+        .iter()
+        .map(|ps| &rec.symbols[ps.sym_idx])
+        .filter(|sym| sym.sppid_class == "PIDPipingComponent")
+        .flat_map(|sym| sym.member_handles.iter().copied().chain(sym.entity_handle))
+        .collect();
+    let marks = super::inline_marks::paired_face_marks(doc, &rec, &component_strokes);
+    rec.pipe_segments.retain(|segment| {
+        !segment
+            .entity_handle
+            .is_some_and(|id| component_strokes.contains(&id) || marks.contains(&id))
+    });
     let (chained, collinear_bridges, filtered_micro_stubs) = chain_pipe_segments(
         &rec.pipe_segments,
         &opts.pipe_layers,
@@ -2086,7 +2100,7 @@ fn dual_sources(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type XmlRepLink = (String, u32, String);
+type XmlRepLink = (String, u32, String, String);
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn parse_xml_rep_links(data_xml: &[u8]) -> Result<Vec<XmlRepLink>, String> {
@@ -2111,7 +2125,8 @@ fn parse_document_links(
         }
     }
     let mut object_uids = BTreeSet::new();
-    let mut targets = BTreeSet::new();
+    let mut targets = BTreeMap::new();
+    let mut owners = BTreeSet::new();
     let mut representations = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut graphics = BTreeSet::new();
@@ -2129,7 +2144,7 @@ fn parse_document_links(
                 return Err(format!("duplicate {kind} UID: {id}"));
             }
             if !matches!(kind, "Rel" | "PIDRepresentation" | "PIDDrawing") {
-                targets.insert(id);
+                targets.insert(id, obj.attribute("Name").unwrap_or_default());
             }
         }
         match kind {
@@ -2162,11 +2177,20 @@ fn parse_document_links(
                 }
             }
             "Rel" => {
-                for rel in record.children().filter(|n| {
-                    n.is_element()
-                        && n.tag_name().name() == "IRel"
-                        && n.attribute("DefUID") == Some("DrawingItems")
-                }) {
+                for rel in record.children().filter(|n| n.has_tag_name("IRel")) {
+                    match rel.attribute("DefUID") {
+                        Some("DwgRepresentationComposition") if expected_doc.is_some() => {
+                            let rep = rel
+                                .attribute("UID2")
+                                .ok_or("missing representation owner target")?;
+                            if rel.attribute("UID1") != expected_doc || !owners.insert(rep) {
+                                return Err(format!("invalid or duplicate owner for {rep}"));
+                            }
+                            continue;
+                        }
+                        Some("DrawingItems") => {}
+                        _ => continue,
+                    }
                     let rep = rel
                         .attribute("UID1")
                         .filter(|v| !v.trim().is_empty())
@@ -2188,12 +2212,18 @@ fn parse_document_links(
         let model = models
             .remove(uid)
             .ok_or_else(|| format!("missing DrawingItems for {uid}"))?;
-        if !targets.contains(model) {
+        if expected_doc.is_some() && !owners.remove(uid) {
+            return Err(format!("GraphicOID {oid}: missing drawing owner"));
+        }
+        let Some(name) = targets.get(model) else {
             return Err(format!(
                 "GraphicOID {oid}: DrawingItems {uid} references missing model {model}"
             ));
-        }
-        links.push((uid.to_owned(), oid, model.to_owned()));
+        };
+        links.push((uid.to_owned(), oid, model.to_owned(), (*name).to_owned()));
+    }
+    if !owners.is_empty() {
+        return Err("drawing owner references unknown representation".into());
     }
     if let Some(uid) = models.keys().next() {
         return Err(format!("DrawingItems without representation: {uid}"));
@@ -2206,7 +2236,7 @@ fn missing_xml_bindings(
     links: &[XmlRepLink],
     attributes: &BTreeMap<u32, (String, String)>,
 ) -> Vec<String> {
-    let xml_oids: BTreeSet<_> = links.iter().map(|(_, oid, _)| *oid).collect();
+    let xml_oids: BTreeSet<_> = links.iter().map(|(_, oid, _, _)| *oid).collect();
     let mut missing = Vec::new();
     for (oid, (model, drawing)) in attributes {
         if model.trim().is_empty() != drawing.trim().is_empty() {
@@ -2369,6 +2399,7 @@ pub fn verify_dual_bundle(
         }
     }
 
+    let mut tags = BTreeMap::new();
     let mut attr_by_oid: BTreeMap<u32, (String, String)> = BTreeMap::new();
     // Native drawings can cluster attributes in several root record chains.
     // Nested JSite symbol definitions use a different OID space.
@@ -2412,7 +2443,7 @@ pub fn verify_dual_bundle(
                     }
                     continue;
                 }
-                for key in ["ModelID", "DrawingID", "DrawingItemType"] {
+                for key in ["ModelID", "DrawingID", "DrawingItemType", "ItemTag"] {
                     if row.fields.iter().filter(|f| f.name == key).count() > 1 {
                         return Err(format!("GraphicOID {}: duplicate {key}", row.described));
                     }
@@ -2423,6 +2454,10 @@ pub fn verify_dual_bundle(
                         row.described
                     ));
                 }
+                tags.insert(
+                    row.described,
+                    row.text("ItemTag").unwrap_or_default().to_owned(),
+                );
                 if attr_by_oid
                     .insert(row.described, (model_id, drawing_id))
                     .is_some()
@@ -2445,7 +2480,7 @@ pub fn verify_dual_bundle(
 
     mismatched_links.extend(missing_xml_bindings(&rep_links, &attr_by_oid));
 
-    for (rep_uid, goid, model_uid) in &rep_links {
+    for (rep_uid, goid, model_uid, name) in &rep_links {
         let on_sheet = sheet_goids.contains(goid);
         let attr_entry = attr_by_oid.get(goid);
         if on_sheet && attr_entry.is_some() {
@@ -2455,6 +2490,11 @@ pub fn verify_dual_bundle(
         }
 
         if let Some((pid_model_uid, pid_rep_uid)) = attr_entry {
+            if tags.get(goid) != Some(name) {
+                mismatched_links.push(format!(
+                    "GraphicOID {goid}: PID ItemTag differs from XML model Name"
+                ));
+            }
             if pid_model_uid == model_uid {
                 matched_model_uids += 1;
             } else {
@@ -2720,6 +2760,9 @@ pub fn save_cad_file_as_binary_dwg(input: &Path, dwg_out: &Path) -> Result<(), S
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "valve_properties/roundtrip.rs"]
 mod valve_roundtrip;
+
+#[cfg(test)]
+mod inline_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3532,6 +3575,65 @@ pub(crate) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn issue183_delivery_checks_current_tag_and_ownership() {
+        use super::super::delivery::{publish_sheet, Stage};
+        let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
+        let doc = build_synthetic_sheet();
+        let opts = ConvertOptions {
+            seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+            ..Default::default()
+        };
+        for plot in [false, true] {
+            for field in ["Name", "owner", "meta"] {
+                let mut dual = convert_document_to_dual(&doc, "BIND", &opts).unwrap();
+                let raw = if field == "meta" {
+                    &mut dual.publish.meta_xml
+                } else {
+                    &mut dual.publish.data_xml
+                };
+                let xml = std::str::from_utf8(raw).unwrap();
+                let parsed = roxmltree::Document::parse(xml).unwrap();
+                let value = if field == "Name" {
+                    let links = parse_xml_rep_links(raw).unwrap();
+                    parsed
+                        .descendants()
+                        .find(|n| {
+                            n.has_tag_name("IObject")
+                                && n.attribute("UID") == Some(links[0].2.as_str())
+                        })
+                        .unwrap()
+                        .attribute_node("Name")
+                        .unwrap()
+                } else {
+                    let rel = if field == "owner" {
+                        "DwgRepresentationComposition"
+                    } else {
+                        "VersionedDoc"
+                    };
+                    parsed
+                        .descendants()
+                        .find(|n| n.attribute("DefUID") == Some(rel))
+                        .unwrap()
+                        .attribute_node("UID1")
+                        .unwrap()
+                };
+                let mut changed = xml.to_owned();
+                changed.replace_range(value.range_value(), "11111111111111111111111111111111");
+                assert_ne!(changed, xml);
+                *raw = changed.into_bytes();
+                let dir = Stage::new(&std::env::temp_dir()).unwrap();
+                let mut checks = SheetChecks::default();
+                assert!(
+                    publish_sheet(dual, "BIND", &dir.0, &opts, true, plot, &mut checks).is_err(),
+                    "published inconsistent {field}, plot={plot}"
+                );
+                assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn issue283_pid_reconciliation_uses_the_xml_document_and_current_bytes() {
         let _library = crate::io::pid_write::fixtures::SymbolFixtures::mapped();
         let doc = build_synthetic_sheet();
@@ -3553,7 +3655,7 @@ pub(crate) mod tests {
         assert_ne!(other, xml);
         assert!(!check(&other).is_ok_and(|r| r.is_cross_file_and_a_valid()));
         let links = parse_xml_rep_links(xml.as_bytes()).unwrap();
-        let (rep, oid, model) = &links[0];
+        let (rep, oid, model, _) = &links[0];
         let another = &links.iter().find(|l| &l.2 != model).unwrap().2;
         let mismatched = xml.replace(
             &format!("UID1=\"{rep}\" UID2=\"{model}\""),

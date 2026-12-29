@@ -914,9 +914,13 @@ pub fn promote_sheet_to_author(
         let lu = layer.trim().to_ascii_uppercase();
         pipe_layer_set.contains(&lu) || (pipe_layer_set.contains("PIPE") && lu.starts_with("PIPE"))
     };
+    let placed = symbol_member_handles.iter().map(|h| h.value()).collect();
+    let marks = super::inline_marks::paired_face_marks(doc, &rec, &placed);
+    let excluded = |h: Handle| symbol_member_handles.contains(&h) || marks.contains(&h.value());
     let fallback_pipe_h = doc.model_space_entities().find_map(|ent| {
         let eh = ent.common().handle;
-        if symbol_member_handles.contains(&eh) {
+        if excluded(eh) || crate::io::pid_legend::valve_tags::annotation_layer(&ent.common().layer)
+        {
             return None;
         }
         matches!(ent, EntityType::Line(_) | EntityType::LwPolyline(_)).then_some(eh)
@@ -934,7 +938,7 @@ pub fn promote_sheet_to_author(
             continue;
         }
         let own_h = ps.entity_handle.map(Handle::new);
-        if own_h.is_some_and(|h| symbol_member_handles.contains(&h)) {
+        if own_h.is_some_and(excluded) {
             continue;
         }
         let cand_h = own_h
@@ -948,7 +952,7 @@ pub fn promote_sheet_to_author(
     if raw_lines.is_empty() {
         for ent in doc.model_space_entities() {
             let eh = ent.common().handle;
-            if symbol_member_handles.contains(&eh) || !on_pipe_layer(&ent.common().layer) {
+            if excluded(eh) || !on_pipe_layer(&ent.common().layer) {
                 continue;
             }
             if let EntityType::Line(ln) = ent {
@@ -961,15 +965,21 @@ pub fn promote_sheet_to_author(
         }
     }
 
-    if raw_lines.is_empty() && !rec.pipe_segments.is_empty() {
+    // In a custom-layer drawing the nominal pipe layer may contain
+    // nothing but valve strokes. Exclude each owned entity before fallback.
+    if raw_lines.is_empty() {
         for ps in &rec.pipe_segments {
-            if (ps.start.0 - ps.end.0).hypot(ps.start.1 - ps.end.1) < 2.0 * upm {
+            if crate::io::pid_legend::valve_tags::annotation_layer(&ps.layer)
+                || (ps.start.0 - ps.end.0).hypot(ps.start.1 - ps.end.1) < 2.0 * upm
+            {
                 continue;
             }
-            let cand_h = ps
-                .entity_handle
-                .map(Handle::new)
-                .filter(|h| !symbol_member_handles.contains(h) && doc.get_entity(*h).is_some())
+            let owner = ps.entity_handle.map(Handle::new);
+            if owner.is_some_and(excluded) {
+                continue;
+            }
+            let cand_h = owner
+                .filter(|h| doc.get_entity(*h).is_some())
                 .or(fallback_pipe_h);
             if let Some(eh) = cand_h {
                 raw_lines.push((eh, ps.start, ps.end));

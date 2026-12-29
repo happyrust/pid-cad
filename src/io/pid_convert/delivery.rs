@@ -284,6 +284,26 @@ fn save_current(stage: &Stage, targets: &[PathBuf]) -> Result<(), String> {
 }
 
 /// Stage the selected PID plus all three companion files as one unit.
+// A previous report cannot certify bytes changed after conversion.
+fn verify_current_pid(dual: &DualConvertBundle, pid: &[u8], stem: &str) -> Result<(), String> {
+    let actual = verify_dual_bundle(
+        &dual.report.doc_uid,
+        &dual.publish.data_xml,
+        pid,
+        None,
+        stem,
+    )?;
+    if !actual.is_cross_file_and_a_valid() {
+        let reason = actual
+            .mismatched_links
+            .first()
+            .map(String::as_str)
+            .unwrap_or("图纸身份或索引不符");
+        return Err(format!("{stem} 智能图纸重读校验失败：{reason}"));
+    }
+    Ok(())
+}
+
 /// Only a save to the current tab's own PID may update an existing set.
 pub fn save_authored_files(
     dual: &DualConvertBundle,
@@ -311,12 +331,14 @@ pub fn save_authored_files(
             require_unused(path)?;
         }
     }
-    verify_published_xml_pair(
+    super::export::receipt::check_pair(
         stem,
         &dual.report.plant,
         &dual.publish.data_xml,
         &dual.publish.meta_xml,
+        Some(&dual.report),
     )?;
+    verify_current_pid(dual, pid, stem)?;
     if !dual
         .report
         .pid_verification
@@ -622,13 +644,16 @@ fn publish_checked(
             }
             checks.plot = CheckOutcome::Passed;
             dual.report.pid_verification = Some(result);
-        } else if !dual
-            .report
-            .pid_verification
-            .as_ref()
-            .is_some_and(|r| r.is_cross_file_and_a_valid())
-        {
-            return Err(format!("{stem} 的 .pid 重读校验失败。"));
+        } else {
+            verify_current_pid(&dual, raw, stem)?;
+            if !dual
+                .report
+                .pid_verification
+                .as_ref()
+                .is_some_and(|r| r.is_cross_file_and_a_valid())
+            {
+                return Err(format!("{stem} 的 .pid 重读校验失败。"));
+            }
         }
     }
     let mut coverage = serde_json::to_vec_pretty(&dual.report).map_err(|e| e.to_string())?;

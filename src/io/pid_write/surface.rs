@@ -72,10 +72,15 @@ fn classify_disposition(top_name: &str) -> (WriteDisposition, &'static str) {
             WriteDisposition::AppendRecords,
             "0x6C90F544 object & 0x0089 FreeFormAttrSet / 0x00FA DependencyObject chain (Q3/Q9)",
         )
+    } else if top_name == "AppObject" {
+        (
+            WriteDisposition::SyncIndex,
+            "Append the installed SmartLabel class only when a linked label needs a new service index",
+        )
     } else if top_name == "PSMspacemap" {
         (
             WriteDisposition::SyncIndex,
-            "'tseg' persistent-ID allocator (m_iNext) and incoming reference slots 190/181/182 (Q9)",
+            "'tseg' persistent-ID allocator (m_iNext) and incoming reference slots 190/181/182/249 (Q9)",
         )
     } else if top_name.starts_with("JSite") {
         (
@@ -95,7 +100,6 @@ fn classify_disposition(top_name: &str) -> (WriteDisposition, &'static str) {
             | "PSMsegmenttable"
             | "DocVersion2"
             | "DocVersion3"
-            | "AppObject"
             | "JTaggedTxtStgList"
             | "Dynamic Attributes Metadata"
             | "TaggedTxtData"

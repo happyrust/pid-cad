@@ -153,6 +153,7 @@ pub(super) fn encode_label_record(
     symbol: u32,
     row: u32,
     text: u32,
+    service_index: u32,
 ) -> Vec<u8> {
     let mut payload = Vec::new();
     for value in [oid, sheet, 0] {
@@ -169,7 +170,7 @@ pub(super) fn encode_label_record(
     }
     payload.extend_from_slice(&text.to_le_bytes());
     payload.extend_from_slice(&0u16.to_le_bytes());
-    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&service_index.to_le_bytes());
     for word in [7u16, 1, 48, 128, 0, 2, 1] {
         payload.extend_from_slice(&word.to_le_bytes());
     }

@@ -86,6 +86,7 @@ pub(in crate::io::pid_convert) fn check_pair(
     {
         return Err(format!("{stem} 的文档信息引用了错误的图纸文件"));
     }
+    verify_version_links(other, root.attribute("DocUID").ok_or("missing DocUID")?)?;
     if let Some(report) = sheet {
         if name != report.drawing_name
             || root.attribute("DocUID") != Some(report.doc_uid.as_str())
@@ -115,6 +116,53 @@ pub(in crate::io::pid_convert) fn check_pair(
         if report.total_items_written != items || report.total_relations_written != relations {
             return Err(format!("{stem} 的对象或关系数量与数据文件不符"));
         }
+    }
+    Ok(())
+}
+
+fn verify_version_links(root: roxmltree::Node<'_, '_>, doc: &str) -> Result<(), String> {
+    let uid = |kind: &str| {
+        let mut objects = root
+            .children()
+            .filter(|n| n.has_tag_name(kind))
+            .flat_map(|n| n.children().filter(|c| c.has_tag_name("IObject")));
+        let id = objects
+            .next()
+            .and_then(|n| n.attribute("UID"))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("Meta 缺少 {kind} UID"))?;
+        if objects.next().is_some() {
+            return Err(format!("Meta 重复 {kind}"));
+        }
+        Ok(id)
+    };
+    let version = uid("DocumentVersion")?;
+    let revision = uid("DocumentRevision")?;
+    let file = uid("File")?;
+    if BTreeSet::from([doc, version, revision, file]).len() != 4 {
+        return Err("Meta 文档身份重复".into());
+    }
+    let mut expected = BTreeSet::from([
+        ("VersionedDoc", doc, version),
+        ("RevisedDocument", revision, doc),
+        ("FileComposition", file, version),
+    ]);
+    for rel in root
+        .children()
+        .filter(|n| n.has_tag_name("Rel"))
+        .flat_map(|n| n.children().filter(|c| c.has_tag_name("IRel")))
+    {
+        let edge = (
+            rel.attribute("DefUID").unwrap_or_default(),
+            rel.attribute("UID1").unwrap_or_default(),
+            rel.attribute("UID2").unwrap_or_default(),
+        );
+        if !expected.remove(&edge) {
+            return Err("Meta 文档、版本或文件关系错误".into());
+        }
+    }
+    if !expected.is_empty() {
+        return Err("Meta 文档关系缺失".into());
     }
     Ok(())
 }

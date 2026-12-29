@@ -482,13 +482,13 @@ fn update_spacemap_segment(
                 emap.insert(e.index, (e.form, live));
             }
             (
-                sm.simple_slot_capacity.max(4),
+                sm.simple_slot_capacity,
                 sm.next_free_index,
                 sm.free_list,
                 emap,
             )
         } else {
-            (4u16, 1u16, Vec::new(), BTreeMap::new())
+            (0u16, 1u16, Vec::new(), BTreeMap::new())
         };
 
     if required_next > next_free {
@@ -730,6 +730,11 @@ fn apply_records(
     if !owners.is_empty() && owners.len() != increments.texts.len() {
         return Err("label count does not match text count".into());
     }
+    let (label_service, updated_services) = if owners.iter().any(Option::is_some) {
+        super::smart_label::registration(seed)?
+    } else {
+        (0, None)
+    };
     let symbols: BTreeSet<_> = increments
         .symbols
         .iter()
@@ -1106,8 +1111,22 @@ fn apply_records(
         let row = *attr_rows
             .get(&symbol)
             .ok_or("symbol label is missing its attribute row")?;
-        let record = super::records::encode_label_record(label, owner, symbol, row, text);
+        // Each dependency member has an incoming 0xF9 reference.
+        // The graphic already has form 3. A previously simple attribute row
+        // becomes a form 2 entry and leaves its segment's simple count.
+        for target in [symbol, row] {
+            incoming_edges
+                .entry(target)
+                .or_default()
+                .push((label, super::smart_label::REVERSE_TAG));
+            incoming_forms.entry(target).or_insert(2);
+        }
+        let record =
+            super::records::encode_label_record(label, owner, symbol, row, text, label_service);
         sheet_appended.extend_from_slice(&record);
+    }
+    if let Some(table) = updated_services {
+        seed.replace_stream(super::smart_label::PATH, table);
     }
     if !sheet_appended.is_empty() {
         let new_sheet = append_to_chain_stream(
@@ -1253,6 +1272,7 @@ fn apply_records(
         }
     }
 
+    super::space_counts::synchronize(seed, stats.server_document_oid)?;
     // Refresh `seed.parsed` via in-memory CFB round-trip so sequential calls see live state.
     super::seed::refresh_seed(seed)?;
 
@@ -1391,6 +1411,8 @@ pub fn verify_package_index_consistency(pkg: &PidPackage) -> Result<IndexCheckRe
         }
     }
 
+    super::smart_label::verify(&reparsed, &mut report.dangling_spacemap_refs);
+    super::space_counts::verify(&reparsed, &mut report.dangling_spacemap_refs)?;
     // Check top-level `/PSMspacemap/0x...` segment invariants
     let mut seg_bounds: BTreeMap<u32, (u16, BTreeSet<u16>)> = BTreeMap::new();
     for (sm_path, sm) in &reparsed.parsed.psm_space_maps {
@@ -1523,6 +1545,204 @@ mod tests {
             r"Piping\Valves\2 Way Common\Ball Valve Type 2.sym",
             r"Equipment\Vessels\Vertical Drum.sym",
         ])
+    }
+
+    #[test]
+    fn label_records_have_both_reverse_edges_and_count_unowned_unmapped_rows() {
+        let _library = test_symbols();
+        let mut pkg = minimal_seed();
+        pkg.replace_stream(
+            "/PSMclustertable",
+            super::super::oid::template_cluster_table(),
+        );
+        let segment = |slots: u16, next: u16| {
+            let mut bytes = SPACE_MAP_MAGIC.to_le_bytes().to_vec();
+            for word in [0u16, slots, next, 0] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        };
+        let mut attrs = pkg
+            .get_stream("/Unclustered Dynamic Attributes")
+            .unwrap()
+            .data
+            .clone();
+        attrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+        attrs.extend_from_slice(&encode_freeform_attr_row_record(0x600c, 4, "Test", &[]).unwrap());
+        pkg.replace_stream("/Unclustered Dynamic Attributes", attrs);
+        pkg.replace_stream("/PSMspacemap/0x00006000", segment(1, 13));
+        let mut metadata = 0x6c90_f544u32.to_le_bytes().to_vec();
+        metadata.extend_from_slice(&1u32.to_le_bytes());
+        metadata.extend_from_slice(&0x6du16.to_le_bytes());
+        metadata.extend_from_slice(&8u32.to_le_bytes());
+        metadata.extend_from_slice(&0x4000u32.to_le_bytes());
+        metadata.extend_from_slice(&0u32.to_le_bytes());
+        pkg.replace_stream("/Dynamic Attributes Metadata", metadata);
+        pkg.replace_stream("/PSMspacemap/0x00004000", segment(1, 1));
+        super::super::seed::refresh_seed(&mut pkg).unwrap();
+        let inc = PidWriteIncrements {
+            symbols: vec![AddedSymbolSpec {
+                preferred_oid: Some(187),
+                symbol_rel_path: r"Piping\Valves\Ball Valve.sym".into(),
+                insertion_mm: (201.0, 144.0),
+                rotation_rad: 0.0,
+                mirrored: false,
+                scale: 1.0,
+                style_ref: 1,
+            }],
+            texts: vec![AddedTextSpec {
+                preferred_oid: None,
+                text: "BV123".into(),
+                insertion_mm: (202.0, 145.0),
+                rotation_rad: 0.0,
+                anchor: TextAnchor::Left,
+                style_index: 1,
+                look: None,
+            }],
+            attributes: vec![AddedAttributeSpec {
+                described_graphic_oid: 187,
+                model_uid: "AABBCCDDEEFF00112233445566778899".into(),
+                representation_uid: "99887766554433221100FFEEDDCCBBAA".into(),
+                sppid_class: "PIDPipingComponent".into(),
+                drawing_no: "ONE".into(),
+                item_tag: Some("BV123".into()),
+            }],
+            ..Default::default()
+        };
+        let mut plain = pkg.clone();
+        let mut preloaded = pkg.clone();
+        let mut malformed = pkg.clone();
+        let stats = apply_with_labels(&mut pkg, &inc, None, &[Some(187)]).unwrap();
+        let sheet = &pkg.get_stream("/Sheet6").unwrap().data;
+        let label = sheet_record_starts(sheet)
+            .into_iter()
+            .filter_map(|p| parse_live_psm_header(sheet, p))
+            .find(|h| h.type_code == 0xfa)
+            .unwrap()
+            .body_start;
+        let group = u32::from_le_bytes(sheet[label..label + 4].try_into().unwrap());
+        let slot_count = |doc: &PidPackage, path: &str| {
+            parse_psm_space_map(&doc.get_stream(path).unwrap().data)
+                .unwrap()
+                .simple_slot_capacity
+        };
+        let row = stats.attribute_row_oids[0];
+        assert_eq!(row >> 13, 3);
+        for (target, form) in [(187u32, 3), (row, 2)] {
+            let path = format!("/PSMspacemap/0x{:08x}", target & !0x1fff);
+            let map = parse_psm_space_map(&pkg.get_stream(&path).unwrap().data).unwrap();
+            let entry = map
+                .entries
+                .iter()
+                .find(|e| u32::from(e.index) == target & 0x1fff)
+                .unwrap();
+            assert_eq!(entry.form, form);
+            assert_eq!(
+                entry
+                    .members
+                    .iter()
+                    .take(usize::from(entry.live_member_count))
+                    .filter(|m| m.tag == 249 && m.value == group)
+                    .count(),
+                1,
+                "{path} {target}"
+            );
+        }
+        let server = stats.server_document_oid.unwrap();
+        assert_eq!(
+            slot_count(&pkg, &format!("/JSite{server}/PSMspacemap/0x00000000")),
+            8
+        );
+        assert_eq!(slot_count(&pkg, "/PSMspacemap/0x00004000"), 1);
+        assert_eq!(slot_count(&pkg, "/PSMspacemap/0x00006000"), 1);
+        let app = "/AppObject";
+        let table = pkg
+            .get_stream(app)
+            .expect("SmartLabel registration")
+            .data
+            .clone();
+        assert_eq!(&table[..4], &1u32.to_le_bytes());
+        assert_eq!(
+            &table[4..20],
+            &[
+                0xdf, 0x42, 0x9f, 0xd6, 0x17, 0x77, 0xd1, 0x11, 0x97, 0x90, 8, 0, 0x36, 0x55, 0xf3,
+                2
+            ]
+        );
+        assert_eq!(&sheet[label + 40..label + 44], &[0; 4]);
+        let problems = |doc: &PidPackage| {
+            verify_package_index_consistency(doc)
+                .unwrap()
+                .dangling_spacemap_refs
+        };
+        assert!(problems(&pkg).is_empty(), "{:?}", problems(&pkg));
+        let mut broken = pkg.clone();
+        broken.replace_stream(app, vec![0; 4]);
+        assert!(problems(&broken).iter().any(|s| s.contains("AppObject")));
+        assert_eq!(
+            super::super::smart_label::registration(&pkg).unwrap(),
+            (0, None)
+        );
+        let mut wrong_class = table.clone();
+        wrong_class[4] ^= 1;
+        broken.replace_stream(app, wrong_class.clone());
+        assert!(problems(&broken).iter().any(|s| s.contains("AppObject")));
+        let mut bad_sheet = sheet.clone();
+        bad_sheet[label + 40..label + 44].copy_from_slice(&1u32.to_le_bytes());
+        broken = pkg.clone();
+        broken.replace_stream("/Sheet6", bad_sheet);
+        assert!(problems(&broken).iter().any(|s| s.contains("AppObject")));
+        for key in ["/PSMspacemap/0x00006000", "/PSMspacemap/0x00000000"] {
+            let mut raw = pkg.get_stream(key).unwrap().data.clone();
+            let mut edge = group.to_le_bytes().to_vec();
+            edge.extend_from_slice(&249u16.to_le_bytes());
+            let at = raw.windows(edge.len()).position(|w| w == edge).unwrap();
+            raw[at + 4..at + 6].copy_from_slice(&190u16.to_le_bytes());
+            broken = pkg.clone();
+            broken.replace_stream(key, raw);
+            assert!(
+                problems(&broken).iter().any(|s| s.contains("0xF9")),
+                "{key}"
+            );
+        }
+        preloaded.replace_stream(app, wrong_class.clone());
+        apply_with_labels(&mut preloaded, &inc, None, &[Some(187)]).unwrap();
+        let extended = &preloaded.get_stream(app).unwrap().data;
+        assert_eq!(&extended[..4], &2u32.to_le_bytes());
+        assert_eq!(&extended[4..wrong_class.len()], &wrong_class[4..]);
+        assert_eq!(&extended[wrong_class.len()..], &table[4..]);
+        assert_eq!(
+            &preloaded.get_stream("/Sheet6").unwrap().data[label + 40..label + 44],
+            &1u32.to_le_bytes()
+        );
+        assert_eq!(
+            super::super::smart_label::registration(&preloaded).unwrap(),
+            (1, None)
+        );
+        assert!(problems(&preloaded).is_empty());
+        malformed.replace_stream(app, vec![1, 0, 0, 0]);
+        let before = malformed.streams.clone();
+        assert!(apply_with_labels(&mut malformed, &inc, None, &[Some(187)]).is_err());
+        assert!(
+            before.len() == malformed.streams.len()
+                && before
+                    .iter()
+                    .all(|(path, v)| malformed.get_stream(path).is_some_and(|s| s.data == v.data))
+        );
+        let mut no_label = inc.clone();
+        no_label.texts.clear();
+        let original_app = plain.get_stream(app).map(|s| s.data.clone());
+        apply_increments_to_seed(&mut plain, &no_label, None).unwrap();
+        assert_eq!(plain.get_stream(app).map(|s| s.data.clone()), original_app);
+        assert_eq!(slot_count(&plain, "/PSMspacemap/0x00006000"), 2);
+        let mut corrupt = pkg.clone();
+        let key = "/PSMspacemap/0x00006000";
+        let mut bytes = corrupt.get_stream(key).unwrap().data.clone();
+        bytes[6..8].copy_from_slice(&9u16.to_le_bytes());
+        corrupt.replace_stream(key, bytes);
+        assert!(!verify_package_index_consistency(&corrupt)
+            .unwrap()
+            .is_consistent());
     }
 
     #[test]

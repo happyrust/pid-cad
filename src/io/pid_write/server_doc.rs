@@ -1012,7 +1012,6 @@ pub(super) struct ServerDocumentState {
     roots_entries: Vec<(u32, String)>,
     sm0_entries: BTreeMap<u16, (u16, Vec<(u32, u16)>)>,
     sm0_free_list: Vec<u16>,
-    sm0_simple_cap: u16,
     style_cluster: Vec<u8>,
     style_sm: Vec<u8>,
     text_styles: Option<TextStyles>,
@@ -1056,10 +1055,8 @@ impl ServerDocumentState {
 
                 let mut sm0_entries: BTreeMap<u16, (u16, Vec<(u32, u16)>)> = BTreeMap::new();
                 let mut sm0_free_list = Vec::new();
-                let mut sm0_simple_cap = 161u16;
                 if let Some(sm_raw) = seed.get_stream(&format!("{prefix}/PSMspacemap/0x00000000")) {
                     if let Some(sm) = parse_psm_space_map(&sm_raw.data) {
-                        sm0_simple_cap = sm.simple_slot_capacity.max(4);
                         sm0_free_list = sm.free_list;
                         max_oid = max_oid.max(u32::from(sm.next_free_index.saturating_sub(1)));
                         for e in sm.entries {
@@ -1107,7 +1104,6 @@ impl ServerDocumentState {
                     roots_entries,
                     sm0_entries,
                     sm0_free_list,
-                    sm0_simple_cap,
                     style_cluster,
                     style_sm,
                     text_styles,
@@ -1184,7 +1180,6 @@ impl ServerDocumentState {
             roots_entries,
             sm0_entries,
             sm0_free_list: Vec::new(),
-            sm0_simple_cap: 161,
             style_cluster,
             style_sm,
             text_styles,
@@ -1557,7 +1552,7 @@ impl ServerDocumentState {
             .map_err(|_| format!("Server Document OID overflow: {}", self.next_oid))?;
         let sm0_bytes = serialize_tseg(
             &self.sm0_free_list,
-            self.sm0_simple_cap,
+            0, // Filled from live unowned records after all streams are installed.
             next_free_0,
             &self.sm0_entries,
         )?;

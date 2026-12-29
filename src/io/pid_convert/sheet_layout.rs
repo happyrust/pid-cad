@@ -321,11 +321,23 @@ impl SourcePaper {
                 framed: true,
                 upm,
             },
-            None => Self {
-                rect: content,
-                framed: false,
-                upm,
-            },
+            None => {
+                // On a sparse sheet the quartiles can fall entirely inside
+                // one symbol. Keep nearby leaders and notes within the same
+                // 18 mm search radius as line labels, without chaining
+                // outliers or changing the extent of a recognised frame.
+                let mut bounds = Some(content);
+                for &p in &points {
+                    if holds(content, p, 18.0 * upm) {
+                        grow(&mut bounds, p);
+                    }
+                }
+                Self {
+                    rect: bounds.unwrap_or(content),
+                    framed: false,
+                    upm,
+                }
+            }
         }
     }
 

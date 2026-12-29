@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from fractions import Fraction
 from functools import lru_cache
 import hashlib
 import io
@@ -45,6 +46,7 @@ class Pair:
     names: dict[str, str]
     classes: dict[str, str]
     related: frozenset[str] = frozenset()
+    diameters: dict[str, str] = field(default_factory=dict)
 
 
 def single(element, path):
@@ -83,6 +85,7 @@ def check_pair(data: bytes, meta: bytes, stem: str, target: str) -> Pair:
     reps, models, owners, links = {}, {}, Counter(), {}
     edges = set()
     classes = {}
+    diameters = {}
     for record in drawing:
         uid = single(record, "IObject").get("UID")
         if record.tag == "PIDRepresentation":
@@ -102,6 +105,10 @@ def check_pair(data: bytes, meta: bytes, stem: str, target: str) -> Pair:
         elif record.tag != "PIDDrawing":
             classes[uid] = record.tag
             models[uid] = single(record, "IObject").get("Name", "")
+            if record.tag == "PIDPipingComponent" and record.find("IPipeCrossSectionItem") is not None:
+                size = single(record, "IPipeCrossSectionItem").get("NominalDiameter", "").strip()
+                if size:
+                    diameters[uid] = size
     require(all(l in models and r in models for k, l, r in edges
                 if k not in ("DwgRepresentationComposition", "DrawingItems")), "business_edge")
     require(reps and len(set(reps.values())) == len(reps), "graphic_oid")
@@ -111,7 +118,7 @@ def check_pair(data: bytes, meta: bytes, stem: str, target: str) -> Pair:
                         if kind not in ("DwgRepresentationComposition", "DrawingItems")
                         for v in (left, right))
     return Pair(doc, target, {oid: (uid, links[uid]) for uid, oid in reps.items()},
-                models, classes, related)
+                models, classes, related, diameters)
 
 
 def equipment_review(pair):
@@ -261,9 +268,87 @@ def check_sheet_geometry(kind, raw):
                 and raw[-1] in (0x05, 0x15, 0x25), "sheet_text")
 
 
-def check_labels(graphics, attribute_ids):
+def label_services(raw):
+    """Read service identities only. A file's code locations are never followed."""
+    require(len(raw) >= 4, "label_services")
+    offset = 4
+    ids = []
+    for _ in range(u32(raw)):
+        require(offset + 20 <= len(raw), "label_services")
+        ids.append(raw[offset:offset + 16])
+        units = u32(raw, offset + 16)
+        offset += 20 + 2 * units
+        require(units and offset < len(raw) and raw[offset - 2:offset] == b"\0\0",
+                "label_services")
+        offset += 1
+    require(offset == len(raw), "label_services")
+    return ids
+
+
+def label_incoming(raw, base):
+    """Read live incoming dependency references. Allocated spare slots do not count."""
+    require(len(raw) >= 12 and raw[:4] == b"tseg", "label_spacemap")
+    entries, _, limit, free_count = struct.unpack_from("<4H", raw, 4)
+    offset = 12 + 2 * free_count
+    require(offset <= len(raw) and limit <= 8192, "label_spacemap")
+    free = set(struct.unpack_from(f"<{free_count}H", raw, 12))
+    seen = set()
+    edges = set()
+    for _ in range(entries):
+        require(offset + 8 <= len(raw), "label_spacemap")
+        slot, _, count, capacity = struct.unpack_from("<4H", raw, offset)
+        offset += 8
+        require(slot < limit and slot not in seen and slot not in free and
+                count <= capacity and offset + 6 * capacity <= len(raw), "label_spacemap")
+        seen.add(slot)
+        for start in range(offset, offset + 6 * count, 6):
+            ref, kind = struct.unpack_from("<IH", raw, start)
+            if kind == 249:
+                edge = (base + slot, ref)
+                require(edge not in edges, "label_reverse")
+                edges.add(edge)
+        offset += 6 * capacity
+    require(offset == len(raw), "label_spacemap")
+    return edges
+
+
+def check_label_value(cls, tag, lines, diameter):
+    """Check tag lettering only for the supported P&ID symbol classes."""
+    if not tag or lines == [tag]:
+        return
+    if cls == "PIDPipingComponent":
+        # The CAD source may show a valve token split across two lines.
+        # Match the complete serial, including any suffix, before annotations.
+        valve = re.fullmatch(r"(GV|GLV|ATV|BV|FBV)([0-9]{3,8}[A-Z]?)", tag)
+        require(valve is not None, "label_value")
+        prefix, serial = valve.groups()
+        if lines == [prefix, serial]:
+            return
+        # An attached size or reuse mark is not part of the model's ItemTag.
+        token = rf"(?i:{prefix})[ \t]*{serial}"
+        size = r'(?:[ \t]+(?P<size>[1-9][0-9]{0,7}(?:/[1-9][0-9]{0,7})?)["″])?'
+        reuse = r"(?:[ \t]*(?:\(利旧\)|（利旧）))?"
+        match = re.fullmatch(token + size + reuse, lines[0], re.ASCII) if len(lines) == 1 else None
+        require(match, "label_value")
+        # Only an explicit inch annotation on this symbol can be compared.
+        # An absent model diameter remains a separate valve review finding.
+        if match["size"] and diameter:
+            model = re.fullmatch(r"([0-9]{1,8}(?:\.[0-9]{1,8}|/[1-9][0-9]{0,7})?)[ \t]+in",
+                                 diameter, re.ASCII | re.IGNORECASE)
+            require(model and Fraction(model[1]) == Fraction(match["size"]), "label_diameter")
+    elif cls in ("PIDInstrument", "PIDInlineInstrument"):
+        # The prefix may be above the number, or on the same line without a dash.
+        prefix, sep, number = tag.partition("-")
+        require(sep and prefix and number and lines in ([prefix, number], [prefix + number]),
+                "label_value")
+
+
+def check_labels(graphics, attribute_ids, streams, pair):
     """Native label -> symbol, its P&ID attribute row and the child text -> label."""
     children = set()
+    displayed = {}
+    services = None
+    expected_edges = set()
     for oid, (kind, raw) in graphics.items():
         if kind != 0xFA:
             continue
@@ -276,12 +361,35 @@ def check_labels(graphics, attribute_ids):
                 "label_text")
         child = graphics[text][1]
         require(u32(child, 4) == oid and child[12:14] == b"\x10\0", "label_parent")
+        if services is None:
+            services = label_services(streams.get("AppObject", b""))
+        index, service, kind_id, length = struct.unpack_from("<IHHH", raw, 40)
+        require((service, kind_id, length) == (7, 1, 48) and index < len(services)
+                and services[index] == bytes.fromhex("df429fd61777d111979008003655f302"),
+                "label_service")
+        expected_edges.update(((symbol, oid), (row, oid)))
+        displayed.setdefault(symbol, []).append(child[24:-36].decode("utf-16le").strip())
         children.add(text)
+    if expected_edges:
+        # A third object in a different segment can also claim the same label.
+        labels = {label for _, label in expected_edges}
+        actual_edges = set()
+        for name, segment in streams.items():
+            if name.startswith("PSMspacemap/0x"):
+                require(re.fullmatch(r"PSMspacemap/0x[0-9a-f]{8}", name), "label_spacemap")
+                base = int(name.split("/")[1], 16)
+                require(base & 0x1fff == 0, "label_spacemap")
+                actual_edges.update(edge for edge in label_incoming(segment, base) if edge[1] in labels)
+        require(actual_edges == expected_edges, "label_reverse")
+    for symbol, lines in displayed.items():
+        model = pair.links[symbol][1]
+        check_label_value(pair.classes[model], pair.names[model], lines, pair.diameters.get(model))
     require(all(oid in children or (u32(raw, 4) in (0, 6) and raw[12:14] == b"\0\0")
                 for oid, (k, raw) in graphics.items() if k == 0x4D), "label_orphan")
 
 
-def check_symbols(streams, bound, kinds=None, inventory=None, *, paths=None, attribute_ids=None):
+def check_symbols(streams, bound, kinds=None, inventory=None, *, paths=None,
+                  attribute_ids=None, pair=None):
     graphics = objects(live(streams, "Sheet6"))
     for kind, raw in graphics.values():
         check_sheet_geometry(kind, raw)
@@ -290,7 +398,8 @@ def check_symbols(streams, bound, kinds=None, inventory=None, *, paths=None, att
         expected = {b"Symbol": (0xCE,), b"Connector": (0x18, 0x84)}
         require(graphics[oid][0] in expected.get(role, ()), "graphic_type")
     if attribute_ids is not None:
-        check_labels(graphics, attribute_ids)
+        require(pair is not None, "label_owner")
+        check_labels(graphics, attribute_ids, streams, pair)
     symbols = [(oid, raw) for oid, (kind, raw) in graphics.items() if kind == 0xCE]
     if not symbols:
         return 0, 0
@@ -394,7 +503,8 @@ def check_binary(streams, properties, pair, inventory=None, *, paths=None):
     require(found == expected, "pid_binding")
     require(len(set(attribute_ids.values())) == len(attribute_ids) and 0 not in attribute_ids.values(),
             "attribute_identity")
-    return check_symbols(streams, pair.links, kinds, inventory, paths=paths, attribute_ids=attribute_ids)
+    return check_symbols(streams, pair.links, kinds, inventory, paths=paths,
+                         attribute_ids=attribute_ids, pair=pair)
 
 
 LIMIT = 64 * 1024 * 1024
@@ -431,9 +541,11 @@ def read_compound(raw):
                 require(all("/" not in part for part in parts) and name not in streams, "stream_name")
                 if len(parts) == 1 and name.startswith("Sheet"):
                     require(name == "Sheet6", "unsupported_sheet")
-                if name not in ("Sheet6", "PSMcluster0", "Unclustered Dynamic Attributes") and not (
-                    len(parts) == 2 and parts[0].startswith("JSite")
-                    and parts[1] in ("PSMcluster0", "JProperties")
+                if not (
+                    name in ("Sheet6", "PSMcluster0", "Unclustered Dynamic Attributes", "AppObject")
+                    or (len(parts) == 2 and parts[0] == "PSMspacemap" and parts[1].startswith("0x"))
+                    or (len(parts) == 2 and parts[0].startswith("JSite")
+                        and parts[1] in ("PSMcluster0", "JProperties"))
                 ):
                     continue
                 size = doc.get_size(parts)
@@ -642,8 +754,132 @@ def check_receipt(pid, receipt, digest, target, document):
     require(read_file(receipt) == raw, "receipt_changed")
 
 
+def read_inline_expectation(path, digest):
+    raw = read_file(path)
+    require(hashlib.sha256(raw).hexdigest() == digest, "expectation_revision")
+    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+
+
+def straight_lines_mm(streams):
+    """Only standalone two-point pipe strokes have a directed start and end here."""
+    return {u32(row): [(x * 1000, y * 1000) for x, y in struct.iter_unpack("<dd", row[18:])]
+            for kind, row in live(streams, "Sheet6") if kind == 0x18 and len(row) == 50}
+
+
+def check_inline_valve(drawing, links, lines, expected):
+    """Independent source expectation for one valve with 0-2 explicit straight runs.
+
+    Compare the two numbered faces, not just the unordered set of end roles.
+    A match never grants release or proves that a native application opened it.
+    """
+    def valid(ok):
+        require(ok, "inline_expectation")
+
+    def close(a, b):
+        return all(math.dist(x, y) <= 1e-5 for x, y in zip(a, b, strict=True))
+
+    fields = {"drawing", "tag", "model", "diameter"}
+    valid(isinstance(expected, dict)
+          and set(expected) - {"ordinary_mm"} == fields | {"segments_mm", "ports"})
+    valid(all(isinstance(expected[k], str) and expected[k].strip() for k in fields))
+    runs, ports = expected["segments_mm"], expected["ports"]
+    valid(isinstance(runs, list) and len(runs) <= 2)
+    for points in runs + ([expected["ordinary_mm"]] if "ordinary_mm" in expected else []):
+        valid(isinstance(points, list) and len(points) == 2)
+        for point in points:
+            valid(isinstance(point, list) and len(point) == 2
+                  and all(type(x) in (int, float) and abs(x) < 1e9 for x in point))
+        valid(math.dist(*points) > 2e-5)
+    if len(runs) == 2:
+        valid(not close(runs[0], runs[1]) and not close(runs[0], runs[1][::-1]))
+    valid(isinstance(ports, dict) and set(ports) == {"1", "2"})
+    occupied = set()
+    for port in ports.values():
+        if port is not None:
+            valid(isinstance(port, list) and len(port) == 2 and type(port[0]) is int
+                  and 0 <= port[0] < len(runs) and port[0] not in occupied
+                  and port[1] in ("PipingEnd1Conn", "PipingEnd2Conn"))
+            occupied.add(port[0])
+
+    reasons = set()
+    if expected["drawing"] != drawing.get("DocName"):
+        reasons.add("drawing")
+    target = None
+    valves = drawing.findall("PIDPipingComponent")
+    if len(valves) != 1:
+        reasons.add("component_count")
+    else:
+        obj = single(valves[0], "IObject")
+        target = obj.get("UID")
+        if not target or obj.get("Name") != expected["tag"]:
+            reasons.add("identity")
+        for key, path, field in (("model", "IPipingComponent", "PipModelCode"),
+                                 ("diameter", "IPipeCrossSectionItem", "NominalDiameter")):
+            elements = valves[0].findall(path)
+            if len(elements) != 1 or elements[0].get(field) != expected[key]:
+                reasons.add(key)
+
+    connectors = drawing.findall("PIDPipingConnector")
+    if len(connectors) != len(runs):
+        reasons.add("pipe_count")
+    if sum(model == target for _, model in links.values()) != 1:
+        reasons.add("component_binding")
+    if len(links) != 1 + len(connectors):
+        reasons.add("binding_count")
+    if "ordinary_mm" in expected:
+        plain = expected["ordinary_mm"]
+        matches = [oid for oid, line in lines.items() if close(plain, line) or close(plain, line[::-1])]
+        if len(matches) != 1 or matches[0] in links:
+            reasons.add("ordinary_line")
+    mapped = {}
+    for connector in connectors:
+        uid = single(connector, "IObject").get("UID")
+        graphics = [oid for oid, (_, model) in links.items() if model == uid]
+        if len(graphics) != 1 or graphics[0] not in lines:
+            reasons.add("pipe_graphic")
+            continue
+        matches = [i for i, run in enumerate(runs) if close(run, lines[graphics[0]])]
+        if len(matches) != 1 or matches[0] in mapped.values():
+            reasons.add("pipe_geometry")
+            continue
+        mapped[uid] = matches[0]
+    if len(mapped) != len(runs):
+        reasons.add("pipe_geometry")
+
+    actual = {"1": None, "2": None}
+    seen = set()
+    edges = drawing.findall("Rel/IRel")
+    for item in drawing.findall("PIDPipingPort"):
+        obj = single(item, "IObject")
+        number, uid = obj.get("Name"), obj.get("UID")
+        if number not in actual or number in seen or not uid:
+            reasons.add("port_number")
+            continue
+        seen.add(number)
+        own, roles = [], []
+        for edge in edges:
+            if edge.get("UID1") != uid:
+                continue
+            kind, peer = edge.get("DefUID"), edge.get("UID2")
+            if kind == "PipingPortComposition":
+                own.append(peer)
+            if kind in ("PipingEnd1Conn", "PipingEnd2Conn", "PipingTapOrFitting"):
+                roles.append([mapped.get(peer), kind])
+        if own != [target] or not target:
+            reasons.add("port_owner")
+        if len(roles) == 1:
+            actual[number] = roles[0]
+        else:
+            reasons.add("port_relation")
+    if actual != ports:
+        reasons.add("port_target")
+    return {"status": "BLOCKED" if reasons else "MATCH", "reasons": sorted(reasons),
+            "expected_pipes": len(runs), "actual_pipes": len(connectors),
+            "expected_ports": ports, "actual_ports": actual}
+
+
 def inspect(pid: Path, target: str, *, catalogue=None, digest=None,
-            receipt=None, receipt_digest=None):
+            receipt=None, receipt_digest=None, inline_expectation=None, expectation_digest=None):
     require(pid.suffix == ".pid" and pid.stem.strip(), "file_name")
     paths = [pid.with_name(pid.stem + s) for s in (".pid", "_Data.xml", "_Meta.xml")]
     raw, data, meta = files = [read_file(p) for p in paths]
@@ -658,14 +894,22 @@ def inspect(pid: Path, target: str, *, catalogue=None, digest=None,
     if receipt is not None:
         check_receipt(pid, receipt, receipt_digest, target, pair.document)
     issues = []
-    valves = valve_review(owner_baseline.xml_bytes(data), pair.links, symbol_paths, issues=issues)
+    drawing = owner_baseline.xml_bytes(data)
+    valves = valve_review(drawing, pair.links, symbol_paths, issues=issues)
     blockers = [r for r in issues if {"type_conflict", "missing_tag"}.intersection(r["reasons"])]
+    require((inline_expectation is None) == (expectation_digest is None), "expectation_revision")
+    review = {"status": "NOT_CHECKED"}
+    if inline_expectation is not None:
+        spec = read_inline_expectation(inline_expectation, expectation_digest)
+        review = check_inline_valve(drawing, pair.links, straight_lines_mm(streams), spec)
+    blocked = bool(blockers) or review["status"] == "BLOCKED"
     require(all(read_file(p) == value for p, value in zip(paths, files)), "file_changed")
     return {"bindings": len(pair.links), "symbols": placed, "definitions": definitions,
             "source_geometry": "CHECKED" if catalogue is not None else "NOT_CHECKED",
             "receipt": "CHECKED" if receipt is not None else "NOT_CHECKED",
             "valves": valves, "valve_issues": issues, "blocking_graphics": [r["graphic"] for r in blockers],
-            "engineering_acceptance": "BLOCKED" if blockers else "NOT_VERIFIED",
+            "inline_valve": review,
+            "engineering_acceptance": "BLOCKED" if blocked else "NOT_VERIFIED",
             "unnamed_symbols": sorted(oid for oid, (_, model) in pair.links.items()
                                       if pair.classes[model] not in ("PIDPipingConnector",
                                                                     "PIDSignalConnector")
@@ -681,13 +925,16 @@ def main(argv=None):
     parser.add_argument("--body-sha256", help="Expected SHA-256 of the source geometry census")
     parser.add_argument("--receipt", type=Path, help="Frozen batch summary for this five-file set")
     parser.add_argument("--receipt-sha256", help="Independent SHA-256 of the batch summary")
+    parser.add_argument("--inline-expectation", type=Path, help="Independent single-valve drawing specification")
+    parser.add_argument("--expectation-sha256", help="Pinned SHA-256 of the inline expectation file")
     args = parser.parse_args(argv)
     result = {"mode": "offline_candidate", "consistent": False, "native_acceptance": "NOT_RUN",
               "delivery_approved": False}
     try:
         result.update(inspect(args.pid, args.plant, catalogue=args.body_catalogue,
                               digest=args.body_sha256, receipt=args.receipt,
-                              receipt_digest=args.receipt_sha256))
+                              receipt_digest=args.receipt_sha256, inline_expectation=args.inline_expectation,
+                              expectation_digest=args.expectation_sha256))
     except Invalid as exc:
         result["reason"] = str(exc)
     except (OSError, ValueError, TypeError, ET.ParseError, IndexError, KeyError, struct.error,
@@ -698,7 +945,7 @@ def main(argv=None):
     print(json.dumps(result, sort_keys=True))
     if not result["consistent"]:
         return 2
-    return 3 if result.get("blocking_graphics") else 0
+    return 3 if result.get("engineering_acceptance") == "BLOCKED" else 0
 
 
 if __name__ == "__main__":

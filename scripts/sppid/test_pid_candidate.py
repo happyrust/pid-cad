@@ -503,6 +503,140 @@ def test_gate_without_model_text_still_requires_review(code):
     assert rows[0]["graphic"] == 117 and rows[0]["ports"] == 0
 
 
+def test_compound_reader_includes_the_document_service_and_reference_tables(monkeypatch):
+    import io
+    import types
+
+    values = {
+        "AppObject": b"service",
+        "PSMspacemap/0x00000000": b"graphic",
+        "PSMspacemap/0x00006000": b"attribute",
+        "JSite188/AppObject": b"nested",
+        "JSite188/PSMspacemap/0x00000000": b"nested",
+        "PSMspacemap/0x00000000/unknown": b"unrelated",
+    }
+
+    class Reader:
+        root = types.SimpleNamespace(clsid="synthetic")
+        parsing_issues = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def listdir(self):
+            return [key.split("/") for key in values]
+
+        def get_size(self, parts):
+            return len(values["/".join(parts)])
+
+        def openstream(self, parts):
+            return io.BytesIO(values["/".join(parts)])
+
+        def get_userdefined_properties(self, _):
+            return []
+
+    module = types.SimpleNamespace(OleFileIO=lambda *args, **kwargs: Reader(), DEFECT_INCORRECT=30)
+    monkeypatch.setitem(sys.modules, "olefile", module)
+    raw = bytes.fromhex("d0cf11e0a1b11ae1") + bytes(4088)
+    streams, _ = candidate.read_compound(raw)
+    assert streams == {name: values[name] for name in (
+        "AppObject", "PSMspacemap/0x00000000", "PSMspacemap/0x00006000"
+    )}
+
+
+def linked_tag_fixture(cls, kind, tag, lines):
+    streams = symbol_fixture(BODY)
+    streams["Unclustered Dynamic Attributes"] = psm(attributes(tag=tag, kind=kind))
+    streams["AppObject"] = struct.pack(
+        "<I16sIHB", 1, bytes.fromhex("df429fd61777d111979008003655f302"), 1, 0, 1
+    )
+    sheet = [streams["Sheet6"][8:]]
+    references = []
+    for j, value in enumerate(lines):
+        text_oid = 300 + 2 * j
+        label_oid = text_oid + 1
+        text = bytearray(text_record())
+        struct.pack_into("<II", text, 0, text_oid, label_oid)
+        text[12:14] = b"\x10\0"
+        encoded = value.encode("utf-16le")
+        text[22:26] = struct.pack("<H", len(encoded) // 2) + encoded
+        label = bytearray(98)
+        struct.pack_into("<IIIHHIHIH", label, 0, label_oid, 6, 0, 0, 2, 101, 1, 67, 1)
+        struct.pack_into("<HHHI", label, 28, 1, 0xfffb, 1, text_oid)
+        struct.pack_into("<IHHH", label, 40, 0, 7, 1, 48)
+        sheet.extend((pack_record(0x4D, text), pack_record(0xFA, label)))
+        references.append(struct.pack("<IH", label_oid, 249))
+    streams["Sheet6"] = psm(*sheet)
+    n = len(lines)
+    streams["PSMspacemap/0x00000000"] = b"tseg" + struct.pack("<4H", 2, 0, 300 + 2 * n, 0) + b"".join(
+        struct.pack("<4H", slot, form, n, n) + b"".join(references)
+        for slot, form in ((67, 2), (101, 3))
+    )
+    pair = candidate.Pair(DOC_UID, "P01", {101: (REP_UID, NOTE_UID)}, {NOTE_UID: tag}, {NOTE_UID: cls})
+    return streams, pair
+
+
+@pytest.mark.parametrize("cls, kind, tag, lines, stale", [
+    ("PIDPipingComponent", "PipingComp", "BV123A", ["BV123A"], ["BV123B"]),
+    ("PIDPipingComponent", "PipingComp", "GLV123A", ["GlV123A(利旧)"], ["GLV123B(利旧)"]),
+    ("PIDPipingComponent", "PipingComp", "BV123", ["BV123  4″"], ["BV1234  4″"]),
+    ("PIDPipingComponent", "PipingComp", "BV123", ["BV123"], ["BV123A"]),
+    ("PIDPipingComponent", "PipingComp", "GV1234B", ["GV", "1234B"], ["GV", "1234C"]),
+    ("PIDPipingComponent", "PipingComp", "BV1234", ["BV 1234"], ["BV 12345"]),
+    ("PIDPipingComponent", "PipingComp", "FBV1234", ["FBV1234 1/2″ （利旧）"], ["FBV1234 1/0″"]),
+    ("PIDPipingComponent", "PipingComp", "ATV1234", ["ATV1234 (利旧)"], ["ATV1234(利旧）"]),
+    ("PIDPipingComponent", "PipingComp", "GV1234", ["GV1234"], ["GV1234", "GV1234"]),
+    ("PIDInstrument", "Instrument", "PI-900A", ["PI", "900A"], ["PI", "900B"]),
+    ("PIDInstrument", "Instrument", "PT-901A", ["PT", "901A"], ["PT", "901B"]),
+    ("PIDInlineInstrument", "Instrument", "PT-901A", ["PT901A"], ["PG901A"]),
+    ("PIDInstrument", "Instrument", "PT-901A", ["PT-901A"], ["PT-901A", "901B"]),
+])
+def test_linked_tag_text_must_match_its_own_model(cls, kind, tag, lines, stale):
+    streams, pair = linked_tag_fixture(cls, kind, tag, lines)
+    assert candidate.check_binary(streams, summary(), pair) == (1, 1)
+    bad, pair = linked_tag_fixture(cls, kind, tag, stale)
+    with pytest.raises(candidate.Invalid, match="label_value"):
+        candidate.check_binary(bad, summary(), pair)
+
+
+@pytest.mark.parametrize("line, diameter, mismatch", [
+    ("BV123 4″", "4 in", "8 in"),
+    ('BV123 1/2" (利旧)', "1/2 in", "1/4 in"),
+    ("BV123 1/2″", "0.5 in", "5 in"),
+])
+def test_attached_valve_size_must_agree_with_its_own_model(line, diameter, mismatch):
+    streams, pair = linked_tag_fixture("PIDPipingComponent", "PipingComp", "BV123", [line])
+    pair.diameters = {NOTE_UID: diameter, REP_UID: mismatch}
+    assert candidate.check_binary(streams, summary(), pair) == (1, 1)
+    pair.diameters[NOTE_UID] = mismatch
+    with pytest.raises(candidate.Invalid, match="label_diameter"):
+        candidate.check_binary(streams, summary(), pair)
+
+
+def test_no_size_in_label_preserves_a_model_with_a_separate_diameter():
+    streams, pair = linked_tag_fixture("PIDPipingComponent", "PipingComp", "BV123", ["BV123"])
+    pair.diameters = {NOTE_UID: "4 in"}
+    assert candidate.check_binary(streams, summary(), pair) == (1, 1)
+
+
+def test_linked_tag_must_not_refer_back_to_another_object():
+    streams, pair = linked_tag_fixture("PIDPipingComponent", "PipingComp", "BV123", ["BV123"])
+    # The two required incoming edges still exist. A third object must not claim the label.
+    streams["PSMspacemap/0x00006000"] = b"tseg" + struct.pack(
+        "<4H4HIH", 1, 0, 13, 0, 12, 2, 1, 1, 301, 249
+    )
+    with pytest.raises(candidate.Invalid, match="label_reverse"):
+        candidate.check_binary(streams, summary(), pair)
+
+
+def test_off_page_destination_is_not_an_item_tag():
+    streams, pair = linked_tag_fixture("PIDBranchPoint", "OPC", "12", ["TO DRAWING 12"])
+    assert candidate.check_binary(streams, summary(), pair) == (1, 1)
+
+
 def test_binding_and_label_owner_must_agree_even_for_equal_text():
     streams = symbol_fixture(BODY)
     rows = attributes()
@@ -513,13 +647,41 @@ def test_binding_and_label_owner_must_agree_even_for_equal_text():
     label = bytearray(98)
     struct.pack_into("<IIIHHIHIH", label, 0, 301, 6, 0, 0, 2, 101, 1, 67, 1)
     struct.pack_into("<HHHI", label, 28, 1, 0xfffb, 1, 300)
+    struct.pack_into("<IHHH", label, 40, 1, 7, 1, 48)
+    smart = bytes.fromhex("df429fd61777d111979008003655f302")
+    entry = smart + struct.pack("<IHB", 1, 0, 1)
+    table = struct.pack("<I", 2) + bytes(16) + entry[16:] + entry
+    streams["AppObject"] = table
+    segment = "PSMspacemap/0x00000000"
+
+    def edge(oid, tag=249):
+        return struct.pack("<4HIH", oid, 2, 1, 1, 301, tag)
+
+    header = b"tseg" + struct.pack("<4H", 2, 0, 302, 0)
+    valid = header + edge(67) + edge(101)
+    streams[segment] = valid
+
     def check():
         streams["Sheet6"] = psm(symbol_fixture(BODY)["Sheet6"][8:],
                                 pack_record(0x4D, text), pack_record(0xFA, label))
         pair = candidate.check_pair(*xml_pair(), "SYNTH-001", "P01")
         return candidate.check_binary(streams, summary(), pair)
     assert check() == (1, 1)
-    for buf, offset in [(label, 16), (label, 22), (label, 34), (text, 4)]:
+    for bad in (b"", bytes(4), table[:-1], table + b"x", bytes([255]) * 4,
+                table[:27] + bytes(16) + table[43:], table[:20] + bytes(4) + table[24:]):
+        streams["AppObject"] = bad
+        with pytest.raises(candidate.Invalid, match="label_"):
+            check()
+    streams["AppObject"] = table
+    for broken in (valid[:-1], valid + b"x", b"", header + edge(67, 190) + edge(101),
+                   header + edge(67) + edge(101, 181), header + edge(101) + edge(101),
+                   header + edge(67) + struct.pack("<4HIH", 101, 3, 0, 1, 301, 249)):
+        streams[segment] = broken
+        with pytest.raises(candidate.Invalid, match="label_"):
+            check()
+    streams[segment] = valid
+    for buf, offset in [(label, 16), (label, 22), (label, 34), (label, 40), (label, 44),
+                        (text, 4)]:
         prior = bytes(buf)
         struct.pack_into("<I", buf, offset, 777)
         with pytest.raises(candidate.Invalid, match="label"):

@@ -9,6 +9,8 @@ pub mod records;
 pub mod seed;
 mod server_doc;
 mod sheet_table;
+mod smart_label;
+mod space_counts;
 pub mod styles;
 pub mod surface;
 mod symbol_lock;
@@ -94,9 +96,10 @@ mod tests {
 
     #[test]
     fn classifies_cfb_streams_into_expected_write_dispositions() {
-        let pkg = synthetic_seed_package();
+        let mut pkg = synthetic_seed_package();
+        pkg.replace_stream("/AppObject", vec![0; 4]);
         let report = inspect_write_surface(&pkg);
-        assert_eq!(report.total_raw_streams, 7);
+        assert_eq!(report.total_raw_streams, 8);
 
         let by_name: BTreeMap<&str, WriteDisposition> = report
             .entries
@@ -111,6 +114,7 @@ mod tests {
             by_name.get("PSMcluster0"),
             Some(&WriteDisposition::AppendRecords)
         );
+        assert_eq!(by_name.get("AppObject"), Some(&WriteDisposition::SyncIndex));
         assert_eq!(
             by_name.get("PSMspacemap"),
             Some(&WriteDisposition::SyncIndex)
