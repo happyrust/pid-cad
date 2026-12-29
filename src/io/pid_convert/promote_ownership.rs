@@ -180,14 +180,23 @@ fn port_candidates(symbol: &PromotedSym) -> impl Iterator<Item = (Slot, Pt)> + '
         })
 }
 
-pub(super) fn resolve(
-    doc: &mut Document,
+#[path = "promote_short.rs"]
+mod short;
+
+use super::super::recognize::SheetRecognition;
+type Span = (Handle, Pt, Pt);
+
+struct Assignments {
+    labels: Vec<String>,
+    links: Vec<[Option<Slot>; 2]>,
+}
+
+fn assignments(
     symbols: &[PromotedSym],
-    raw: &[(Handle, Pt, Pt)],
-    rec: &super::super::recognize::SheetRecognition,
+    raw: &[Span],
+    rec: &SheetRecognition,
     opts: &ConvertOptions,
-    report: &mut PromoteReport,
-) -> Result<TopologyTable, String> {
+) -> Assignments {
     let upm = rec.units_per_mm.max(1e-6);
     // Recognition can map multiple drafting layers to a common process pipe layer.
     // Use that same classification as direct conversion, with no ambiguous override.
@@ -204,8 +213,6 @@ pub(super) fn resolve(
                 .or_insert(Some(part.layer.as_str()));
         }
     }
-    let old = TopologyTable::load(doc);
-    let mut topo = TopologyTable::default();
     let ports: Vec<_> = symbols.iter().flat_map(port_candidates).collect();
     let faces: BTreeMap<_, _> = symbols
         .iter()
@@ -308,6 +315,22 @@ pub(super) fn resolve(
         }
     }
 
+    Assignments { labels, links }
+}
+
+pub(super) fn resolve(
+    doc: &mut Document,
+    symbols: &[PromotedSym],
+    mut raw: Vec<Span>,
+    rec: &SheetRecognition,
+    opts: &ConvertOptions,
+    report: &mut PromoteReport,
+    on_pipe_layer: impl Fn(&str) -> bool,
+) -> Result<TopologyTable, String> {
+    let (Assignments { labels, links }, unlabelled) =
+        short::plan(doc, symbols, &mut raw, rec, opts, on_pipe_layer);
+    let old = TopologyTable::load(doc);
+    let mut topo = TopologyTable::default();
     let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (index, label) in labels.iter().enumerate() {
         groups.entry(label).or_default().push(index);
@@ -407,7 +430,10 @@ pub(super) fn resolve(
         };
         let mut props = parse_props_map(&auth.props);
         props.remove("_line_label");
-        if let Some(run) = topo.pipe_runs.iter().find(|r| r.handle == auth.owner) {
+        props.remove("_unlabelled_valve_tail");
+        if unlabelled.contains(&h) {
+            props.insert("_unlabelled_valve_tail".into(), serde_json::json!(true));
+        } else if let Some(run) = topo.pipe_runs.iter().find(|r| r.handle == auth.owner) {
             props.insert("_line_label".into(), serde_json::json!(run.line_tag));
         }
         if encoded.len() > 1 || !matches!(doc.get_entity(h), Some(EntityType::Line(_))) {
@@ -709,7 +735,18 @@ pub(super) fn export_bindings(
         }
         let owner = lines.get(seg.run_tag.as_str());
         if let Some(line) = owner.map(|r| &r.line_tag).filter(|s| !s.is_empty()) {
-            run.line_label = Some(line.clone());
+            // The author table records the physical host. A proven short
+            // connection does not supply a label to an unnumbered outer arm.
+            let unlabelled = run.line_label.is_none()
+                && PidAuthor::load(doc, Handle::new(*raw)).is_some_and(|a| {
+                    parse_props_map(&a.props)
+                        .get("_unlabelled_valve_tail")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                });
+            if !unlabelled {
+                run.line_label = Some(line.clone());
+            }
         }
         for (side, end) in [&seg.start, &seg.end].into_iter().enumerate() {
             bindings[i][side] = EndBinding::Open;
