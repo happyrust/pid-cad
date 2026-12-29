@@ -1060,3 +1060,7 @@ fn issue_292_register_click_rejects_same_handle_in_other_project() {
     assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
     assert_eq!(app.tabs[i].scene.selected_handles_in_order().len(), 1);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "workflow292.rs"]
+mod workflow292;
