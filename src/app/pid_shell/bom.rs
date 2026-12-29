@@ -1,6 +1,8 @@
 //! 第二工作区 E05：按所选图纸范围预览、按册或整包交付 11 套清册和 4 项安全底稿。
 
 mod catalog;
+mod locate;
+use locate::RowLink;
 mod export;
 mod ui;
 pub(crate) use ui::view;
@@ -161,6 +163,7 @@ pub struct State {
     coverage: RefCell<Option<Coverage>>,
     result_scope: Option<Scope>,
     page: Option<(Scope, usize)>,
+    locate_error: Option<String>,
 }
 
 impl Default for State {
@@ -175,6 +178,7 @@ impl Default for State {
             coverage: RefCell::new(None),
             result_scope: None,
             page: None,
+            locate_error: None,
         }
     }
 }
@@ -187,6 +191,7 @@ pub enum Message {
     OutputRootPicked(Option<PathBuf>),
     DeliverPackage,
     ExportSelectedVolume,
+    Locate(locate::Request),
     GoToValidation,
     GoToEditor,
 }
@@ -397,7 +402,13 @@ fn publish(app: &mut OpenCADStudio, pick: Selection) {
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    app.pid_shell.bom.locate_error = None;
     match message {
+        Message::Locate(request) => {
+            if let Err(reason) = locate::focus(app, request) {
+                app.pid_shell.bom.locate_error = Some(reason);
+            }
+        }
         Message::SelectCatalog(code) => {
             if CATALOG.iter().any(|c| c.code == code) {
                 app.pid_shell.bom.selected_code = code;

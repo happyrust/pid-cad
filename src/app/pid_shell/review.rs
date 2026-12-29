@@ -378,10 +378,10 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         Message::Redo => app.update(AppMessage::Redo),
         Message::PrevAnomalySheet | Message::NextAnomalySheet => {
             let list = batch_anomaly_indices(app);
-            if list.len() <= 1 {
+            let cur_row = current_batch_row_index(app);
+            if list.is_empty() || (list.len() == 1 && cur_row == list.first().copied()) {
                 return Task::none();
             }
-            let cur_row = current_batch_row_index(app);
             let next_pos = match (
                 cur_row.and_then(|r| list.iter().position(|&x| x == r)),
                 matches!(message, Message::NextAnomalySheet),
@@ -793,7 +793,9 @@ fn batch_anomaly_indices(app: &OpenCADStudio) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, r)| {
-            r.error.is_none() && (r.needs_review() || r.duplicate_count > 0 || r.fallback_count > 0)
+            let counts = super::batch_convert::review_counts(app, r);
+            r.error.is_none()
+                && (counts.pending() > 0 || counts.duplicates > 0 || r.fallback_count > 0)
         })
         .map(|(i, _)| i)
         .collect();
@@ -950,7 +952,7 @@ fn review_toolbar<'a>(
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
-    if let Some(pos) = sheet_pos.filter(|_| anomaly_sheets.len() > 1) {
+    if !anomaly_sheets.is_empty() && (anomaly_sheets.len() > 1 || sheet_pos.is_none()) {
         bar = bar
             .push(sep())
             .push(icon_ctrl(
@@ -959,10 +961,13 @@ fn review_toolbar<'a>(
                 "切换上一张待复核异常图",
             ))
             .push(
-                text(format!("异常图 {}/{}", pos + 1, anomaly_sheets.len()))
-                    .size(11.5)
-                    .font(mono_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                text(match sheet_pos {
+                    Some(pos) => format!("异常图 {}/{}", pos + 1, anomaly_sheets.len()),
+                    None => format!("剩余 {} 张", anomaly_sheets.len()),
+                })
+                .size(11.5)
+                .font(mono_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextSecondary.color(theme)),
             )
             .push(icon_ctrl(
                 include_bytes!("../../../assets/icons/ui/tri_right.svg"),

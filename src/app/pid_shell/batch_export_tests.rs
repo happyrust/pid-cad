@@ -1551,3 +1551,124 @@ fn cancelled_finished_preview_rolls_back_without_touching_newer_results() {
     assert!(!root.0.join("abandoned/sheets.json").exists());
     assert!(source.exists());
 }
+
+#[test]
+fn issue_292_restore_isolates_same_named_drawings_and_configuration() {
+    let _lock = crate::headless_ui_lock();
+    let (a, b) = (Scratch::new(), Scratch::new());
+    let first = a.drawing("same");
+    let second = b.drawing("same");
+    let mut app = OpenCADStudio::new_for_test();
+    recognize(&mut app, std::slice::from_ref(&first));
+    recognize(&mut app, std::slice::from_ref(&second));
+    let bc = &mut app.pid_shell.batch_convert;
+    bc.external_props_path = "B.csv".into();
+    bc.class_map_path = "B.json".into();
+    bc.seed_pid_path = "B.pid".into();
+    bc.preview_only = false;
+    bc.search_query = "hidden".into();
+    bc.facet = batch_convert::BatchFacet::HasDuplicate;
+    let _ = batch_convert::update(&mut app, Batch::RestoreRecent(1));
+    let bc = &app.pid_shell.batch_convert;
+    assert_eq!(bc.inputs, [first]);
+    assert!(
+        bc.preview_only
+            && bc.external_props_path.is_empty()
+            && bc.class_map_path.is_empty()
+            && bc.seed_pid_path.is_empty()
+    );
+    assert!(bc.search_query.is_empty() && bc.facet == batch_convert::BatchFacet::All);
+    assert!(bc.results.is_empty() && bc.source_versions.is_empty());
+}
+
+#[test]
+fn issue_292_missing_recent_input_preserves_current_results() {
+    let _lock = crate::headless_ui_lock();
+    let (a, b) = (Scratch::new(), Scratch::new());
+    let first = a.drawing("same");
+    let second = b.drawing("same");
+    let mut app = OpenCADStudio::new_for_test();
+    recognize(&mut app, std::slice::from_ref(&first));
+    recognize(&mut app, std::slice::from_ref(&second));
+    fs::remove_file(first).unwrap();
+    let _ = batch_convert::update(&mut app, Batch::RestoreRecent(1));
+    let bc = &app.pid_shell.batch_convert;
+    assert_eq!(bc.inputs, std::slice::from_ref(&second));
+    assert_eq!(bc.results[0].path, second);
+    assert!(bc.source_versions.contains_key(&second));
+    assert!(bc.status_error.is_some());
+}
+
+#[test]
+fn issue_292_retry_and_restart_only_restore_inputs() {
+    let _lock = crate::headless_ui_lock();
+    let home = Scratch::new();
+    let source = Scratch::new();
+    let file = source.drawing("retry");
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, b"bad drawing").unwrap();
+    let mut app = launched_default();
+    app.pid_shell.batch_convert.restore_history(Some(&home.0));
+    recognize(&mut app, std::slice::from_ref(&file));
+    assert!(app.pid_shell.batch_convert.results[0].error.is_some());
+    fs::write(&file, original).unwrap();
+    let bc = &mut app.pid_shell.batch_convert;
+    bc.preview_only = false;
+    bc.output_dir = home.0.display().to_string();
+    bc.facet = BatchFacet::Failed;
+    let task = batch_convert::update(&mut app, Batch::RetryPreview);
+    app.drive_headless_task(task).unwrap();
+    let bc = &app.pid_shell.batch_convert;
+    assert!(bc.preview_only && bc.facet == BatchFacet::All);
+    assert!(bc.results[0].error.is_none());
+    assert!(bc.outcomes[0].files.is_empty());
+    drop(app);
+    let mut next = launched_default();
+    next.pid_shell.batch_convert.restore_history(Some(&home.0));
+    let _ = batch_convert::update(&mut next, Batch::RestoreRecent(0));
+    let bc = &next.pid_shell.batch_convert;
+    assert_eq!(bc.inputs, [file]);
+    assert!(bc.preview_only && bc.source_versions.is_empty() && bc.results.is_empty());
+}
+
+#[test]
+fn issue_292_review_counts_follow_confirmed_document_and_reversal() {
+    let _lock = crate::headless_ui_lock();
+    let source = Scratch::new();
+    let file = source.drawing("review");
+    let mut app = launched_default();
+    let i = review_first(&mut app, &file);
+    let mut row = app.pid_shell.batch_convert.results[0].clone();
+    row.low_count = 7;
+    let h = review::collect_queue(&app.tabs[i].scene.document)[0].handle;
+    for (tier, n) in [("low", 1), ("confirmed", 0), ("low", 1)] {
+        let t = &mut app.tabs[i];
+        let mut author = PidAuthor::load(&t.scene.document, h).unwrap();
+        let mut props: serde_json::Value = serde_json::from_str(&author.props).unwrap();
+        props["_confidence_tier"] = serde_json::json!(tier);
+        author.props = props.to_string();
+        author.store(&mut t.scene.document, h);
+        t.scene.bump_geometry();
+        assert_eq!(batch_convert::review_counts(&app, &row).pending(), n);
+    }
+}
+
+#[test]
+fn issue_292_create_project_never_overwrites_and_import_is_explicit() {
+    let _lock = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let create = Batch::CreateProject(Some(dir.0.clone()));
+    let _ = batch_convert::update(&mut app, create.clone());
+    let marker = dir.0.join(crate::pid::master_data::PROJECT_FILE);
+    let before = fs::read(&marker).unwrap();
+    assert!(crate::pid::project_index::list_drawings(&dir.0)
+        .unwrap()
+        .is_empty());
+    let _ = batch_convert::update(&mut app, create);
+    assert!(app.pid_shell.batch_convert.status_error.is_some());
+    assert_eq!(fs::read(marker).unwrap(), before);
+    let input = dir.drawing("new");
+    let _ = batch_convert::update(&mut app, Batch::PickedFolder(Some(dir.0.clone())));
+    assert_eq!(app.pid_shell.batch_convert.inputs, [input]);
+}

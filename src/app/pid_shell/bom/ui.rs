@@ -127,6 +127,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding(24)
     .width(Fill);
 
+    if let Some(reason) = &st.locate_error {
+        right_col = right_col.push(status_card(theme, reason.clone(), true));
+    }
     if st.result_scope == Some(active_scope) {
         if let Some(msg) = st.package_summary.as_ref() {
             right_col = right_col.push(status_card(theme, format!("上次导出：{msg}"), false));
@@ -160,7 +163,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .page
                     .filter(|(scope, _)| *scope == active_scope)
                     .map_or(0, |(_, n)| n);
-                right_col = right_col.push(table_card(theme, book, page));
+                right_col = right_col.push(table_card(theme, book, page, Arc::downgrade(tables)));
             }
         }
     }
@@ -298,6 +301,7 @@ fn table_card<'a>(
     theme: crate::ui::style::pid_tokens::PidTheme,
     book: &Volume,
     requested: usize,
+    source: std::sync::Weak<Registers>,
 ) -> Element<'a, AppMessage> {
     if book.rows.is_empty() {
         return empty_table_card(
@@ -317,6 +321,32 @@ fn table_card<'a>(
     {
         let head = n == 0;
         let mut line = row![].spacing(8);
+        if matches!(book.item.code, "01" | "02" | "03" | "04" | "10") {
+            let mut actions = column![].spacing(3).width(Length::Fixed(140.0));
+            if head {
+                actions = actions.push(text("定位图纸").size(12));
+            } else if let Some(link) = book
+                .links
+                .get(start + n - 1)
+                .filter(|link| link.supported())
+            {
+                for drawing in &link.drawings {
+                    actions = actions.push(action_button(
+                        theme,
+                        drawing.clone(),
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::Locate(locate::Request::new(
+                            source.clone(),
+                            book.item.code,
+                            start + n - 1,
+                            drawing,
+                        )))),
+                    ));
+                }
+            }
+            line = line.push(actions);
+        }
         for (i, value) in cells.iter().enumerate() {
             let width = if book.item.code == "00" && i == 3 || book.item.code == "S4" && i == 4 {
                 260.0

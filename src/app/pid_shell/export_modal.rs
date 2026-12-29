@@ -1026,21 +1026,16 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                             .map(|(path, _)| path.clone())
                             .collect();
                         let bc = &mut app.pid_shell.batch_convert;
-                        bc.recent_batches.retain(|r| r.files != files);
-                        bc.recent_batches.insert(
-                            0,
-                            batch_convert::RecentBatchEntry {
-                                label: if summary.review_only {
-                                    format!("核对副本 · {} 张图纸", files.len())
-                                } else {
-                                    format!("已导出 {} 张图纸", files.len())
-                                },
-                                file_count: files.len(),
-                                files,
-                                output_dir: summary.out_dir.clone(),
+                        bc.remember(batch_convert::RecentBatchEntry {
+                            label: if summary.review_only {
+                                format!("核对副本 · {} 张图纸", files.len())
+                            } else {
+                                format!("已导出 {} 张图纸", files.len())
                             },
-                        );
-                        bc.recent_batches.truncate(6);
+                            file_count: files.len(),
+                            files,
+                            output_dir: summary.out_dir.clone(),
+                        });
                     }
                     app.command_line.push_output(&format!(
                         "本次写出 {} 个文件（.pid={}，PDF={}，对象={}）-> {}",

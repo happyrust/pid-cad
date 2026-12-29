@@ -403,20 +403,13 @@ fn conversion_indicator(app: &OpenCADStudio, screen: PidScreen) -> PreflightIndi
                 target_screen: None,
             };
         }
-        let dup_sheets: usize = app
-            .pid_shell
-            .batch_convert
-            .results
-            .iter()
-            .filter(|r| super::batch_convert::review_duplicates(app, r) > 0)
-            .count();
-        let rev_sheets: usize = app
-            .pid_shell
-            .batch_convert
-            .results
-            .iter()
-            .filter(|r| r.needs_review())
-            .count();
+        let mut dup_sheets = 0;
+        let mut rev_sheets = 0;
+        for row in &app.pid_shell.batch_convert.results {
+            let counts = super::batch_convert::review_counts(app, row);
+            dup_sheets += usize::from(counts.duplicates > 0);
+            rev_sheets += usize::from(counts.pending() > 0);
+        }
         if dup_sheets > 0 {
             return PreflightIndicator {
                 dot: ColorToken::Danger,
