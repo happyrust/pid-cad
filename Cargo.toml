@@ -524,6 +524,10 @@ name = "pid_import"
 path = "tests/pid_import.rs"
 
 [[test]]
+name = "issue269_view_reader"
+path = "tests/issue269_view_reader.rs"
+
+[[test]]
 name = "pid_legend"
 path = "tests/pid_legend.rs"
 
