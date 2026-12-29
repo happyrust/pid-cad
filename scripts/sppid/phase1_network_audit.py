@@ -355,6 +355,14 @@ def native_rows(path, probe, backup, token):
     return values
 
 
+def pinned_edit(sample, edit):
+    """Require the target and both isolated source copies on an object receipt."""
+    for fmt in ("dwg", "dxf"):
+        if not re.fullmatch("[0-9a-f]{64}", sample[fmt]) or edit.get(fmt) != sample[fmt]:
+            raise ValueError("wrong source on edit receipt")
+    return check_target_edit(sample, edit)
+
+
 def safe_token(s):
     if not isinstance(s, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", s):
         raise ValueError("unsafe evidence identifier")
@@ -695,6 +703,21 @@ def control_drift(text, protected):
     if len(matches) != 1 or protected != (matches[0][0] == "0") or (protected and not matches[0][1]):
         raise ValueError("missing or inconsistent unedited control")
     return int(matches[0][0])
+
+
+def route_key(case, per_object):
+    """Separate evidence locations for distinct objects on the same sheet."""
+    return safe_token(case["token"] if per_object else case["stem"])
+
+
+def check_target_edit(item, receipt):
+    """Validate an externally authorized, single-object test edit. Never generate a replacement tag."""
+    old, new = receipt["old"], receipt["new"]
+    if (receipt["token"] != item["token"] or receipt["handle"] != item["handle"]
+            or old != item["name"] or old == new or not TAG.fullmatch(old) or not TAG.fullmatch(new)
+            or old.startswith("BV") != new.startswith("BV")):
+        raise ValueError("wrong single-object edit or source text")
+    return old, new
 
 
 def check_case_routes(case, trials, programs, checker, plant, controls):
