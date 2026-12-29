@@ -3418,6 +3418,27 @@ D282-09 接续 `f0d9ebea3`。[本轮口径和复验方法](../../evidence/2026-1
 - `python -m pytest scripts/sppid` 先后 1,123、1,128 项通过，最终 1,132 过、0 败、0 跳过，退出 0。Ruff 及 108 字符行宽格式检查通过。`python scripts/arch_check.py report` 退出 0，33 对、183 文件，同基线。Rust 及 Cargo 输入未改，增量格式适用 0，沿用同源码库测试 8,361 过、135 默认忽略，相关 9 项分 10 次补跑全过，双 Clippy 707 / 1,107 条既有警告。本轮未重编译。
 - 保持 OPEN。正向功能已跑通。自动端口、必要属性、10 幅自动报告图名及独立留出仍有缺口。操作系统访问隔离本次未重新取证。收到同版候选后另目录两轮独立复验。未推送、未外送工程资料。回退只撤销本次提交。
 
+<a id="d282-r8"></a>
+
+## 2026-12-29 · [#282 D3 端接复核](https://github.com/happyrust/pid-cad/issues/282#issuecomment-8178535374)
+
+P1-1229-R8，共同参照 `f0a141d70`，专树父提交 `116690402`。[范围、独立遍历、反例和回退](../../evidence/2026-12-21-issue-282/p1-1229-r8.md)。OPEN，未签收。
+
+- 原始失败。首次 41 败，含近端与远端重复占用漏报、单侧缺管线漏报各 1 项，另 38 项缺新增接口。首次回归 106 过、1 败，重复归属被额外计为缺失，修正后 226 过。补等量换绑对比后 228 过。再补远端所有者及分支类型变化的 2 项先败，保留各次日志。测试失败退出 1。
+- 在本线离线 Python 环境，按批检查空间，`$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1'`，`$tmp` 指向本批全新独占的临时目录。执行 `python -B -m pytest -p no:cacheprovider -q --tb=short --basetemp $tmp scripts/sppid/test_endpoints282.py scripts/sppid/test_recheck282.py scripts/sppid/test_isolation282.py scripts/sppid/test_rules282.py scripts/sppid/test_witness282.py`。最终 230 过，含新增 54 项，0 败、0 跳过，退出 0。既有 fitz 弃用警告 1 条。Ruff 0.17.8 对两个变更脚本执行 `check --no-cache`、`format --no-cache --check --line-length 108`，另执行 `git diff --check`。
+- D 线本批私有脚本 `python -B endpoints_r8_v3.py $prior $mode`，`$prior` 指向原 D3 封存目录。使用本轮事先核定的原始和修订清单，依次执行 `lock`、`collection-project-{1,2}-{dwg,dxf}` 四个独立批次和 `close`。首次按跨文件句柄相等检查退出 1，保留失败。复核版次和完整位号唯一对应后只比较线索。最终六步均退出 0。四批同一 226 个候选，无端口记录 122、单侧缺管段对端 17、单侧有管段对端 87。每批内存反例 648 次拒绝、87 次标记。合法开放确认 0，工程均未决。
+- 本轮限独立核验器及证据。未改 Rust、生产转换和共享资料。共享门禁由 #195 在重锁后统一复验。D3 所需完整实物、生产凭据和工程裁决待补，D4 无合格留出。只回退本轮本单改动并保留证据。
+
+<a id="d282-r3"></a>
+## 2026-12-28 · [#282 独立复验与接触筛查](https://github.com/happyrust/pid-cad/issues/282#issuecomment-8156450339)
+
+P1-1228-R2，R3 接续，参照 `f0a141d70`。原图封存、历史实物、拒绝反例、隔离及回退见[专项记录](../../evidence/2026-12-21-issue-282/p1-1228-r2.md)。保持 OPEN。
+
+- 先红后绿。收件与清单 16 败、12 过。追加批末漂移、规则及空白图等检查后 9 败、30 过。最后 5 项保留清单与来源绑定反例修复前全败。以上按迭代分列。最终新增 44 项随本线专项全过。
+- 专树 PowerShell 执行 `$cases = (Get-ChildItem -LiteralPath scripts/sppid -Filter 'test_*282.py' -File).FullName`，再执行 `python -B -m pytest -p no:cacheprovider -q --disable-warnings --tb=short @cases`。9 个文件，434 过、0 败、0 跳过，退出 0。1 条为现有 fitz 接口弃用警告。Ruff check、Ruff format --check --line-length 108 和 git diff --check 通过。`python scripts/arch_check.py report` 退出 0，33 对、183 文件，持平。
+- 6 次实际收件筛查均退出 1，旧版 104 幅与新版 96 幅、母图 4 份全部命中已接触。D282-09 旧实物小批每轮 12 幅 60 件，两轮逐项一致。每轮 15 项实物反例均拒绝，1 项正常重序列化对照通过。旧成果仍有 10 幅缺图名、95 个候选端接未齐。未跑参照提交的生产转换及 D4，未验不计通过。
+- 无 Rust 或 Cargo 变更，新增 Rust 格式检查适用 0。共享全量六项及同版交叉验收留 #195 统一复验，不沿用旧候选签收。回退只撤本单提交并保留原始记录。
+
 ## 2026-12-22 · [#282 自动端接和留出独立复查](https://github.com/happyrust/pid-cad/issues/282)
 
 D282-10 接续 `4de386a6f`。只更新独立验收脚本、合成测试、[复验方法](../../evidence/2026-12-21-issue-282/recheck.md)及[92 幅清单](../../evidence/2026-12-21-issue-282/recheck-sheets.csv)。不改生产识别、其他工作树或原件。

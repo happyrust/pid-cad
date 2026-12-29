@@ -19,11 +19,21 @@ import rules282 as rules
 import witness282 as witness
 
 require = qa.require
-ENDS = {"PipingEnd1Conn", "PipingEnd2Conn", "PipingTapOrFitting"}
+OPPOSITE = {"PipingEnd1Conn": "PipingEnd2Conn", "PipingEnd2Conn": "PipingEnd1Conn"}
+ENDS = {*OPPOSITE, "PipingTapOrFitting"}
+BRANCHES = {"PIDBranchPoint", "PIDPipingBranchPoint"}
+END_OBJECTS = {*BRANCHES, "PIDPipingPort"}
+PORT_OWNERS = {"PIDPipingComponent", "PIDInlineInstrument"}
 
 
 def paths(edges):
-    """Build a reverse index from XML edges, retaining multiplicity and unlabeled ends."""
+    """Local valve sides only. Two local legs do not establish complete connections."""
+    return _path_index(edges)[0]
+
+
+def _path_index(edges):
+    """Keep every occupant of each numbered end, even when owned by another object."""
+    slots = defaultdict(list)
     owners, ports, connectors, pipelines = (defaultdict(list) for _ in range(4))
     for relation, first, second in edges:
         require(first and second and relation, "missing identity")
@@ -32,6 +42,8 @@ def paths(edges):
             ports[second].append(first)
         elif relation in ENDS:
             connectors[first].append((relation, second))
+            if relation in OPPOSITE:
+                slots[second, relation].append(first)
         elif relation == "PipingConnectors":
             pipelines[first].append(second)
     result = {}
@@ -43,6 +55,8 @@ def paths(edges):
             for rel, segment in sorted(connectors[port]):
                 lines = pipelines[segment]
                 conflict |= len(lines) > 1
+                if rel in OPPOSITE:
+                    conflict |= any(len(slots[segment, end]) > 1 for end in OPPOSITE)
                 sides.append([port, rel, segment, lines[0] if len(lines) == 1 else None])
         if conflict:
             state = "multiple"
@@ -63,7 +77,80 @@ def paths(edges):
             "sides": sides,
             "ports": sorted(set(items)),
         }
-    return result
+    return result, slots, owners, connectors, pipelines
+
+
+def endpoint_records(classes, edges, candidates):
+    """Trace the opposite numbered slot on each observed leg of a D3 candidate.
+
+    Unknown roles on the inspected path require separate review.
+    An absent opposite edge is unresolved, never evidence of a legal open end.
+    """
+    edges = list(edges)
+    graph, slots, owners, connectors, pipelines = _path_index(edges)
+    records = {}
+    affected = set()
+    for uid in candidates:
+        require(classes.get(uid) == "PIDPipingComponent" and uid not in records, "wrong candidate")
+        route = graph.get(uid, {"state": "none", "line_ids": [], "sides": [], "ports": []})
+        affected.add(uid)
+        for port in route["ports"]:
+            require(owners[port] == [uid] and len(connectors[port]) <= 1, "ambiguous valve port")
+            affected.add(port)
+        peers, peer_objects = [], {}
+        for port, relation, segment, _ in route["sides"]:
+            affected.add(segment)
+            require(len(pipelines[segment]) <= 1, "ambiguous pipeline")
+            if relation not in OPPOSITE:
+                continue
+            far = slots[segment, OPPOSITE[relation]]
+            require(slots[segment, relation] == [port] and len(far) <= 1, "occupied slot reused")
+            if not far:
+                peers.append([port, "missing", None])
+                continue
+            other = far[0]
+            affected.add(other)
+            if classes.get(other) == "PIDPipingPort":
+                require(len(owners[other]) == len(connectors[other]) == 1, "unresolved peer port")
+                owner = owners[other][0]
+                kind = "port"
+            else:
+                require(classes.get(other) in BRANCHES, "unsupported peer")
+                owner = None
+                kind = "branch"
+            peers.append([port, kind, other])
+            peer_objects[other] = {"class": classes[other], "owner": owner}
+        if not route["ports"]:
+            record = "absent"
+        elif not route["sides"]:
+            record = "unattached"
+        elif len(peers) != len(route["sides"]):
+            record = "review"
+        elif route["state"] == "one":
+            record = "single" if len(route["ports"]) == 1 else "partial"
+        elif route["state"] == "distinct":
+            record = "both"
+        else:
+            record = "review"
+        records[uid] = {
+            **route,
+            "port_record": record,
+            "peers": peers,
+            "peer_objects": peer_objects,
+        }
+
+    # Check incoming and outgoing edges. Reversed edges would otherwise look absent.
+    for relation, first, second in edges:
+        if first not in affected and second not in affected:
+            continue
+        a, b = classes.get(first), classes.get(second)
+        if relation == "PipingPortComposition":
+            require(a == "PIDPipingPort" and b in PORT_OWNERS, "invalid piping port owner")
+        elif relation in ENDS:
+            require(a in END_OBJECTS and b == "PIDPipingConnector", "invalid connector end")
+        elif relation == "PipingConnectors":
+            require(a == "PIDPipingConnector" and b == "PIDPipeline", "invalid pipeline")
+    return records
 
 
 def tag_index(positions):
@@ -97,12 +184,20 @@ def title_state(source, reported, labels):
     return "present"
 
 
-def defects(path, hits, model, diameter, graphics):
+def defects(path, hits, model, diameter, graphics, names=None):
     flags = []
     if path["state"] != "distinct":
         flags.append("connection")
-    elif len(path["line_ids"]) != 2 or not all(path["line_ids"]):
+    expected = {"distinct": 2, "one": 1}.get(path["state"])
+    lines = path["line_ids"]
+    if expected and (
+        len(lines) != expected
+        or not all(lines)
+        or (names is not None and not all((names.get(line) or "").strip() for line in lines))
+    ):
         flags.append("line")
+    if any(kind == "missing" for _, kind, _ in path.get("peers", [])):
+        flags.append("peer")
     if not diameter.strip():
         flags.append("diameter")
     if len(graphics) != 1:
@@ -135,7 +230,7 @@ def screen(folder, known):
     overlap = []
     for p in files:
         with qa.regular(p).open("rb") as f:
-            require(re.fullmatch(rb"AC[0-9]{4}", f.read(6)), "invalid drawing header")
+            require(re.fullmatch(rb"AC[0-9]{4}", f.read(6)) and f.read(1), "invalid or empty drawing")
         h = qa.sha(p)
         require(h not in seen, "duplicate input")
         name = p.relative_to(folder).as_posix()
@@ -150,47 +245,82 @@ def screen(folder, known):
     return {"files": seen, "overlap": sorted(overlap), "approved": False, "blind_verified": False}
 
 
+def frame_keys(second):
+    return {"F01"} | {
+        f"{family}-S{n:03}"
+        for family, count in (("F02", second), ("F03", 11), ("F04", 61))
+        for n in range(1, count + 1)
+    }
+
+
+CURRENT = frame_keys(23)
+HISTORICAL = frame_keys(31)
+
+
 def eligible(code):
     """Current frozen revision only. Superseded ordinals must not silently re-enter."""
-    if code == "F01":
-        return True
-    match = re.fullmatch(r"(F0[234])-S([0-9]{3})", code)
-    return bool(match and 1 <= int(match[2]) <= {"F02": 23, "F03": 11, "F04": 61}[match[1]])
+    return code in CURRENT
 
 
-def validate(roster, source, receipts):
-    require(len(roster) == 96 and set(roster) == set(source), "current roster required")
+def check_frames(rows, expected):
+    """The exposure inventory is fixed, even when the incoming batch is new."""
+    require(set(rows) == expected, "incomplete or unexpected frame list")
+    parents = {}
+    for key, row in rows.items():
+        require(parents.setdefault(key[:3], row["parent"]) == row["parent"], "inconsistent source parent")
+        for field in ("parent", "dwg", "dxf"):
+            require(re.fullmatch("[a-f0-9]{64}", row[field]), "invalid source digest")
+    require(len(set(parents.values())) == 4, "parent mismatch")
+    for field in ("dwg", "dxf"):
+        require(len({v[field] for v in rows.values()}) == len(rows), "duplicate split input")
+
+
+def check_roster(roster):
+    check_frames(roster, CURRENT)
     require(
         Counter(v["kind"] for v in roster.values()) == {"legend": 4, "flow": 1, "process": 91},
         "unapproved scope",
     )
-    require(len({v["parent"] for v in roster.values()}) == 4, "parent mismatch")
+
+
+def intake_inventory(lock, roster, extra):
+    check_roster(roster)
+    check_frames(lock["sheets"], HISTORICAL)
+    require(
+        isinstance(lock["reserved"], list) and sorted(lock["reserved"]) == sorted(lock["sheets"]),
+        "incomplete prior reservation",
+    )
+    require(lock["approved"] is False and lock["blind_verified"] is False, "unexpected prior approval")
+    require(set(lock["pilot"]) == {"dwg", "dxf"}, "incomplete pilot inventory")
+    for group in (lock["denied"], extra):
+        require(isinstance(group, list) and group, "missing exposure list")
+    return exposure_set(lock, roster, extra)
+
+
+def validate(roster, source, receipts):
+    check_roster(roster)
+    require(set(roster) == set(source), "current roster required")
     selected = {k for k, v in roster.items() if v["kind"] in {"flow", "process"}}
     require(set(receipts) == selected, "missing or unexpected output")
-    parents = {}
     for k, v in roster.items():
-        require(parents.setdefault(k[:3], v["parent"]) == v["parent"], "inconsistent source parent")
-        require(eligible(k), "invalid sheet key")
         require(
             v["dxf"] == source[k]["input"] and v["kind"] == source[k]["kind"] and v["n"] == source[k]["n"],
             "source changed",
         )
         if k in selected:
-            require(receipts[k]["input"] == v["dwg"] and receipts[k]["rc"] == 0, "wrong trial")
+            status = receipts[k]["rc"]
+            require(receipts[k]["input"] == v["dwg"] and type(status) is int and status == 0, "wrong trial")
+            witness.proof_files(k, receipts[k]["files"])
     return sorted(selected)
 
 
 def inspect(folder, k, src, labels, receipt, prefixes):
     expected = receipt["files"]
-    require({p.name for p in folder.iterdir()} == witness.proof_files(k, expected), "artifact roster")
-
-    def stable():
-        require(
-            all(qa.sha(qa.regular(folder / name)) == digest for name, digest in expected.items()),
-            "artifact changed",
-        )
-
-    stable()
+    qa.bundle(folder, k, expected)
+    try:
+        qa.pdf_evidence(folder / (k + ".pidplot.pdf"))
+    except RuntimeError as error:
+        raise ValueError("unreadable plotted PDF") from error
     path = folder / (k + "_Data.xml")
     other = qa.pair.data_xml(path)
     qa.pair.check_meta(folder / (k + "_Meta.xml"), other, k)
@@ -214,32 +344,30 @@ def inspect(folder, k, src, labels, receipt, prefixes):
     title = title_state(src, coverage["title_block"], [v[0] for v in labels])
     notes = rules.annotations(labels)
     locations = tag_index(notes["tags"])
-    graph = paths(view["edges"])
     objects = {x.find("IObject").get("UID"): x for x in xml if x.tag == "PIDPipingComponent"}
     keys = Counter(rules.tag_key(n) for i, n in view["names"].items() if i in objects)
     by_model = defaultdict(list)
     for oid, mid, _ in view["links"].values():
         by_model[mid].append(oid)
+    candidates = [
+        uid
+        for uid in objects
+        if (parts := rules.parts(view["names"].get(uid, ""))) and parts["prefix"] in prefixes
+    ]
+    graph = endpoint_records(view["classes"], view["edges"], candidates)
     results = {}
-    for uid, obj in objects.items():
+    for uid, route in graph.items():
+        obj = objects[uid]
         name = view["names"].get(uid, "")
-        parts = rules.parts(name)
-        if not parts or parts["prefix"] not in prefixes:
-            continue
         key = rules.tag_key(name)
         handles = locations.get(key, [])
-        route = graph.get(uid, {"state": "none", "line_ids": [], "sides": [], "ports": []})
         props = obj.find("IPipingComponent")
         size = obj.find("IPipeCrossSectionItem")
         model = props.get("PipModelCode", "") if props is not None else ""
         diameter = size.get("NominalDiameter", "") if size is not None else ""
-        flags = defects(route, len(handles) if keys[key] == 1 else None, model, diameter, by_model[uid])
-        if (
-            route["state"] == "distinct"
-            and "line" not in flags
-            and not all(view["names"].get(line) for line in route["line_ids"])
-        ):
-            flags.append("line")
+        flags = defects(
+            route, len(handles) if keys[key] == 1 else None, model, diameter, by_model[uid], view["names"]
+        )
         results[uid] = {
             **route,
             "tag": name,
@@ -249,7 +377,7 @@ def inspect(folder, k, src, labels, receipt, prefixes):
             "flags": sorted(flags),
             "graphics": sorted(by_model[uid]),
         }
-    stable()
+    qa.bundle(folder, k, expected)
     return {
         "title": title,
         "objects": len(view["classes"]),
@@ -268,11 +396,14 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--proof", type=Path)
     modes.add_argument("--intake", type=Path)
-    for arg in ("source", "rules", "receipts", "prior", "extra"):
+    proof_fields = ("source", "rules", "receipts")
+    intake_fields = ("prior", "extra")
+    for arg in proof_fields + intake_fields:
         parser.add_argument("--" + arg, type=Path)
     args = parser.parse_args(argv)
     try:
-        fields = ("prior", "extra") if args.intake else ("source", "rules", "receipts")
+        fields, excluded = (intake_fields, proof_fields) if args.intake else (proof_fields, intake_fields)
+        require(all(getattr(args, key) is None for key in excluded), "input from another mode")
         inputs = {key: getattr(args, key) for key in ("roster", *fields)}
         require(all(inputs.values()), "missing input")
         qa.disjoint([args.pins, args.out, args.intake or args.proof, *inputs.values()])
@@ -282,14 +413,27 @@ def main(argv=None):
         docs = {k: qa.pinned(p, pins[k]) for k, p in inputs.items()}
         roster = docs["roster"]
         if args.intake:
-            known = exposure_set(docs["prior"], roster, docs["extra"])
+            known = intake_inventory(docs["prior"], roster, docs["extra"])
             result = screen(args.intake, known)
         else:
             catalog = docs["rules"]
             require(
-                not catalog["approved"] and set(catalog["sheets"]) == set(roster), "rule inventory mismatch"
+                catalog["approved"] is False and set(catalog["sheets"]) == set(roster),
+                "rule inventory mismatch",
+            )
+            # rules282.extract records the convention, CAD and roster digests in this order.
+            require(
+                isinstance(catalog["inputs"], list)
+                and catalog["inputs"][1:] == [pins["source"], pins["roster"]]
+                and re.fullmatch("[a-f0-9]{64}", catalog["inputs"][0]),
+                "rule inputs do not match sealed sources",
             )
             selected = validate(roster, docs["source"], docs["receipts"])
+            for key, sheet in catalog["sheets"].items():
+                require(
+                    sheet["family"] == key[:3] and sheet["kind"] == roster[key]["kind"],
+                    "wrong rule family or role",
+                )
             require({p.name for p in args.proof.iterdir()} == set(selected), "unexpected proof folders")
             output = {}
             for k in selected:
@@ -301,6 +445,10 @@ def main(argv=None):
                     docs["receipts"][k],
                     rules.valve_codes(catalog, k),
                 )
+            # A previously checked sheet can change while subsequent sheets are being read.
+            require({p.name for p in args.proof.iterdir()} == set(selected), "proof folders changed")
+            for k in selected:
+                qa.bundle(args.proof / k / "out", k, docs["receipts"][k]["files"])
             result = {"sheets": output, "approved": False, "blind_verified": False}
         require(
             all(qa.sha(qa.regular(p)) == pins[k] for k, p in inputs.items())
