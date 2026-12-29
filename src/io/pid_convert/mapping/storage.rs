@@ -23,6 +23,8 @@ pub struct File {
     pub rules: BTreeMap<String, Target>,
     #[serde(default)]
     pub history: Vec<Book>,
+    #[serde(default, skip_serializing_if = "workshop::Workshop::is_empty")]
+    pub workshop: workshop::Workshop,
 }
 impl Default for File {
     fn default() -> Self {
@@ -32,6 +34,7 @@ impl Default for File {
             drafts: BTreeMap::new(),
             rules: BTreeMap::new(),
             history: Vec::new(),
+            workshop: workshop::Workshop::default(),
         }
     }
 }
@@ -54,6 +57,8 @@ impl Store {
                 if data.version != 1 {
                     return Err("映射文件版本不支持，请保留原件".into());
                 }
+                data.workshop
+                    .validate(st.path.parent().ok_or("缺少项目目录")?)?;
                 st.stamp = Some(digest(buf));
                 st.data = data;
             }
@@ -63,6 +68,8 @@ impl Store {
         Ok(st)
     }
     pub fn save(&mut self, next: File) -> Result<(), String> {
+        next.workshop
+            .validate(self.path.parent().ok_or("缺少项目目录")?)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
         let temp = self.path.with_extension("json.writing");
         let mut output = fs::OpenOptions::new()
@@ -114,6 +121,13 @@ pub fn missing_csv(rows: &[Source], book: &Book, lib: &SymbolLibrary, ts: &[Targ
         String::from("\u{feff}图纸,源符号,位号,位置X,位置Y,源编号,意向元件,原因,图纸数,实例数\r\n");
     let missing: Vec<_> = rows
         .iter()
+        .filter(|s| {
+            !s.ignored
+                && s.valve_hold.is_none()
+                && !s.tag.trim().is_empty()
+                && (s.class != "PIDPipingComponent" || !s.labels.is_empty())
+                && !matches!(book.get(s).map(|d| &d.choice), Some(Choice::ReviewAgain))
+        })
         .filter(|s| matches!(status(s, book.get(s), lib, ts), "待补库" | "待复核"))
         .collect();
     let mut groups = BTreeMap::<_, (std::collections::BTreeSet<&Path>, usize)>::new();

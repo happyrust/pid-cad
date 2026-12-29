@@ -2,6 +2,7 @@
 mod apply;
 mod source;
 mod valve_review;
+pub mod workshop;
 pub use apply::*;
 pub use valve_review::*;
 

@@ -581,3 +581,29 @@ fn project_library_transmitter_selection_is_scoped_to_instrument_bubbles() {
     s.family = "valve".into();
     assert_eq!(reference_path(&s), s.symbol);
 }
+
+#[test]
+fn workshop_excludes_unresolved_valves_from_handoff() {
+    let lib = SymbolLibrary::builtin();
+    let mut s = instance("one.dwg", 1);
+    s.valve_hold = Some("图形有歧义".into());
+    let mut book = Book::default();
+    book.items.insert(
+        s.id(),
+        Decision {
+            group: s.group(),
+            choice: Choice::Missing {
+                intent: "专用阀门".into(),
+                reason: "未入库".into(),
+            },
+            reason: "未入库".into(),
+            exception: false,
+        },
+    );
+    assert_eq!(
+        missing_csv(&[s], &book, &lib, &targets(&lib))
+            .lines()
+            .count(),
+        1
+    );
+}
