@@ -269,9 +269,8 @@ impl OpenCADStudio {
                     let _ = set_prop_manual(document, handle, key, value);
                 }
                 Some(key) => {
-                    let (mut values, marks) = split_props(&author.props);
-                    values.insert(key.clone(), value.to_string());
-                    author.props = join_props(&values, &marks);
+                    author.props =
+                        crate::pid::propagate::edit_prop_text(&author.props, key, value, false);
                     author.store(document, handle);
                 }
             }
@@ -7131,6 +7130,306 @@ mod tests {
             row_value(&rows, "pid_props_设计压力").as_deref(),
             Some("2.5MPa")
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn valve_xml_fields(xml: &[u8]) -> (String, String, Option<String>) {
+        let xml = std::str::from_utf8(xml).unwrap();
+        let data =
+            roxmltree::Document::parse(xml.split_once("?>").map_or(xml, |(_, s)| s)).unwrap();
+        let mut valves = data
+            .descendants()
+            .filter(|n| n.has_tag_name("PIDPipingComponent"));
+        let valve = valves.next().unwrap();
+        assert!(valves.next().is_none());
+        let item = valve
+            .children()
+            .find(|n| n.has_tag_name("IPBSItem"))
+            .unwrap();
+        let size = valve
+            .children()
+            .find(|n| n.has_tag_name("IPipeCrossSectionItem"))
+            .and_then(|n| n.attribute("NominalDiameter"));
+        (
+            item.attribute("ConstructionStatus").unwrap().to_owned(),
+            item.attribute("ConstructionStatus2").unwrap().to_owned(),
+            size.map(str::to_owned),
+        )
+    }
+
+    // Same built-in gate and sparse author record as the #272 reproducer.
+    // Save each stage to a new file so that a stale drawing cannot pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn inserted_gate_keeps_reuse_after_disk_reopen() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pid271-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut written = Vec::new();
+        let mut failures = Vec::new();
+        for size in ["manual", "missing", "cleared"] {
+            let mut app = app();
+            draw(&mut app, "PIDINSERT gate_valve", &[[40., 40., 0.]]);
+            let h = {
+                let doc = &app.tabs[app.active_tab].scene.document;
+                let mut placed = doc.entities().filter_map(|e| match e {
+                    document::EntityType::Insert(ins)
+                        if PidAuthor::load(doc, ins.common.handle).is_some() =>
+                    {
+                        Some(ins.common.handle)
+                    }
+                    _ => None,
+                });
+                let handle = placed.next().expect("placed gate");
+                assert!(placed.next().is_none());
+                handle
+            };
+            let mut fields = json!({
+                "_sppid_class":"PIDPipingComponent", "_variant_id":"PIDPipingComponent#11",
+                "_source_reused": true, "管道等级": "A",
+            });
+            if size != "missing" {
+                fields["公称直径"] = json!(if size == "manual" { "50 mm" } else { "" });
+                fields["__overrides"] = json!(["公称直径"]);
+            }
+            if size == "cleared" {
+                fields["_nominal_diameter"] = json!("50 mm");
+            }
+            let done = request(
+                &mut app,
+                json!({
+                    "op":"xdata_set", "handles":[hex(h)], "app":"PID_AUTHOR",
+                    "data":[{"code":1000,"value":format!("props={fields}")}]
+                }),
+            );
+            assert_eq!(done["ok"], true, "{done}");
+            select(&mut app, h);
+            let original = author(&app, h);
+            let mut before = None;
+            for (phase, grade) in [("before", "A"), ("edit", "B"), ("undo", "A"), ("redo", "B")] {
+                match phase {
+                    "before" => (),
+                    "edit" => set(&mut app, "pid_props_管道等级", "B"),
+                    action => {
+                        let r = request(&mut app, json!({"op":action}));
+                        assert_eq!(r["ok"], true, "{r}");
+                    }
+                }
+                fields["管道等级"] = json!(grade);
+                let live: Value = serde_json::from_str(&author(&app, h).props).unwrap();
+                assert_eq!(live["管道等级"], grade);
+                for ext in ["dwg", "dxf"] {
+                    let path = dir.join(format!("{size}-{phase}.{ext}"));
+                    assert!(!path.exists());
+                    crate::io::save_as_version(
+                        &app.tabs[app.active_tab].scene.document,
+                        &path,
+                        document::DxfVersion::AC1032,
+                    )
+                    .unwrap();
+                    let cold = crate::io::load_file(&path).unwrap();
+                    let saved = PidAuthor::load(&cold, h).unwrap();
+                    assert_eq!(saved.tag, original.tag);
+                    let props: Value = serde_json::from_str(&saved.props).unwrap();
+                    assert_eq!(props, live);
+                    let result = crate::io::pid_convert::save_author_document_to_dual(
+                        &cold,
+                        "TEST271",
+                        &Default::default(),
+                    )
+                    .unwrap();
+                    assert!(result.pid_bytes.is_none());
+                    let observed = valve_xml_fields(&result.publish.data_xml);
+                    let expected = before.get_or_insert_with(|| observed.clone());
+                    assert_eq!(expected.0, "@ExistingConstruction");
+                    assert!(!expected.1.is_empty());
+                    match size {
+                        "manual" => assert_eq!(observed.2.as_deref(), Some("50 mm")),
+                        "missing" => assert!(observed.2.is_none()),
+                        _ => assert!(observed.2.as_deref().unwrap_or("").is_empty()),
+                    }
+                    if props != fields || &observed != expected {
+                        failures.push((size, phase, ext));
+                    }
+                    written.push(path);
+                }
+            }
+        }
+        assert_eq!(written.len(), 24);
+        assert!(failures.is_empty(), "{failures:?}");
+        for path in written {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    // #271 / #272: exercise the editor's real undo stack and re-read both
+    // file formats before invoking the author export, with no seed or project.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn valve_grade_edits_survive_undo_redo_and_reexport() {
+        use crate::io::pid_convert::save_author_document_to_dual;
+        use crate::io::pid_publish::default_class_map;
+        use document::types::Vector3;
+
+        let mut checked = 0;
+        let mut mismatches = Vec::new();
+        for family in &crate::pid::valve::profile().valves {
+            let view = &family.views[usize::from(family.kind != "VALVE_GLOBE")];
+            let existing = match family.kind.as_str() {
+                "VALVE_GATE" => "PIDPipingComponent#46",
+                "VALVE_GLOBE" => "PIDPipingComponent#34",
+                "VALVE_BALL" => "PIDPipingComponent#14",
+                _ => unreachable!(),
+            };
+            for (state, flag) in [
+                ("reuse", Some(json!(true))),
+                ("new", Some(json!(false))),
+                ("text", Some(json!("true"))),
+                ("absent", None),
+            ] {
+                let reused = flag == Some(json!(true));
+                let expected_variant = if reused {
+                    existing
+                } else {
+                    family.default_variant.as_str()
+                };
+                let expected_codes = &default_class_map()
+                    .variants
+                    .iter()
+                    .find(|v| v.variant_id == expected_variant)
+                    .unwrap()
+                    .codelist_values;
+                let status = if reused {
+                    "@ExistingConstruction"
+                } else {
+                    "@NewConstruction"
+                };
+                let companion = &expected_codes["IPBSItem.ConstructionStatus2"];
+                assert!(!companion.is_empty());
+                for channel in ["panel", "command"] {
+                    let mut app = app();
+                    let h = app
+                        .commit_entity_handle(document::EntityType::Line(
+                            document::entities::Line::from_points(
+                                Vector3::new(8., 9., 0.),
+                                Vector3::new(12., 11., 0.),
+                            ),
+                        ))
+                        .unwrap();
+                    let tag = "EXAMPLE001B";
+                    let mut record = PidAuthor::new("FITTING", tag);
+                    record.topology = crate::pid::topology::ROLE_FITTING.into();
+                    let mut fields = json!({
+                        "_sppid_class": "PIDPipingComponent", "_variant_id": family.default_variant,
+                        "_symbol_path": view.path, "_valve_kind": family.kind,
+                        "_at":"10,10", "_bbox":"8,9,12,11", "_legacy_valve_faces":false,
+                        "ConnectionType": view.connection_type, "管道等级":"A",
+                        "公称直径":"50 mm", "__overrides":["公称直径"]
+                    });
+                    if let Some(value) = &flag {
+                        fields["_source_reused"] = value.clone();
+                    }
+                    record.props = fields.to_string();
+                    record.store(&mut app.tabs[app.active_tab].scene.document, h);
+                    select(&mut app, h);
+                    for (phase, grade) in
+                        [("before", "A"), ("edit", "B"), ("undo", "A"), ("redo", "B")]
+                    {
+                        match phase {
+                            "before" => (),
+                            "edit" if channel == "panel" => {
+                                set(&mut app, "pid_props_管道等级", "B")
+                            }
+                            "edit" => {
+                                let r = request(
+                                    &mut app,
+                                    json!({"op":"run","cmd":format!("PIDSETPROP {tag} 管道等级 B")}),
+                                );
+                                assert_eq!(r["ok"], true, "{r}");
+                            }
+                            action => {
+                                let r = request(&mut app, json!({"op":action}));
+                                assert_eq!(r["ok"], true, "{r}");
+                            }
+                        }
+                        fields["管道等级"] = json!(grade);
+                        let live: Value = serde_json::from_str(&author(&app, h).props).unwrap();
+                        assert_eq!(live["管道等级"], grade);
+                        for ext in ["dwg", "dxf"] {
+                            let bytes = crate::io::save_to_bytes(
+                                &app.tabs[app.active_tab].scene.document,
+                                ext,
+                                document::DxfVersion::AC1032,
+                            )
+                            .unwrap();
+                            let cold =
+                                crate::io::load_bytes(&format!("cold.{ext}"), bytes).unwrap();
+                            let saved = PidAuthor::load(&cold, h).unwrap();
+                            assert_eq!(saved.tag, tag);
+                            let props: Value = serde_json::from_str(&saved.props).unwrap();
+                            assert_eq!(props, live);
+                            let result =
+                                save_author_document_to_dual(&cold, "TEST271", &Default::default())
+                                    .unwrap();
+                            assert!(result.pid_bytes.is_none());
+                            assert_eq!(result.report.valve_reviews.len(), 1);
+                            let review = &result.report.valve_reviews[0];
+                            assert_eq!(
+                                review.variant.as_deref(),
+                                Some(family.default_variant.as_str())
+                            );
+                            assert_eq!(review.tag.as_deref(), Some(tag));
+                            let xml = std::str::from_utf8(&result.publish.data_xml).unwrap();
+                            let body = xml.split_once("?>").map_or(xml, |(_, body)| body);
+                            let data = roxmltree::Document::parse(body).unwrap();
+                            let mut components = data
+                                .descendants()
+                                .filter(|n| n.has_tag_name("PIDPipingComponent"));
+                            let valve = components.next().unwrap();
+                            assert!(components.next().is_none());
+                            let interface = |name: &str| {
+                                valve.children().find(|n| n.has_tag_name(name)).unwrap()
+                            };
+                            assert_eq!(interface("IObject").attribute("Name"), Some(tag));
+                            assert_eq!(
+                                interface("IPipingComponent").attribute("PipModelCode"),
+                                Some("")
+                            );
+                            assert_eq!(
+                                interface("IPipeCrossSectionItem").attribute("NominalDiameter"),
+                                Some("50 mm")
+                            );
+                            let item = interface("IPBSItem");
+                            let pair_ok = item.attribute("ConstructionStatus") == Some(status)
+                                && item.attribute("ConstructionStatus2")
+                                    == Some(companion.as_str());
+                            let type_ok = props.get("_source_reused") == flag.as_ref();
+                            if props != fields || !pair_ok {
+                                mismatches.push((
+                                    family.kind.as_str(),
+                                    state,
+                                    channel,
+                                    phase,
+                                    ext,
+                                    type_ok,
+                                    pair_ok,
+                                ));
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 192);
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
     /// `VAL-DRAW-027` / `028`: a tag edit makes the tag manual, relabels the

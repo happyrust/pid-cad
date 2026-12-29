@@ -43,6 +43,12 @@ struct Entry {
     sha256: String,
     view_sha256: String,
     role: String,
+    // Optional on legacy catalogues. Only typed valve references bind these
+    // vendor fields to the reviewed identity.
+    #[serde(default)]
+    kind: Value,
+    #[serde(default)]
+    index: Value,
     type_code: Option<String>,
     valve: Option<super::valve::NativeValve>,
     usage: u64,
@@ -52,6 +58,33 @@ struct Entry {
     source_ports: Option<usize>,
     port_sheet: Option<u32>,
     anchors: Vec<Value>,
+}
+
+impl Entry {
+    fn check_valve_index(&self, valve: &super::valve::NativeValve) -> Result<(), &'static str> {
+        if self.kind != "PipingComp" {
+            return Err("kind");
+        }
+        let native = valve.component_type.to_string();
+        for (field, expected) in [
+            ("ItemType", "PipingComp"),
+            ("Class", "6"),
+            ("Subclass", "1"),
+            ("Type", native.as_str()),
+        ] {
+            if self.index[field].as_str() != Some(expected) {
+                return Err(field);
+            }
+        }
+        // Match catalog.norm on the index only. The canonical path is
+        // separately verified against the six reviewed references.
+        if !self.index["CatalogItem"].as_str().is_some_and(|path| {
+            path.trim_start_matches(['/', '\\']).replace('\\', "/") == self.path
+        }) {
+            return Err("CatalogItem");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -223,15 +256,28 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
     // evidence is present, all six reviewed identities must agree.
     let typed_valves =
         file.entries.iter().any(|e| e.valve.is_some()) || file.types.contains("VALVE_GATE");
+    if typed_valves && !file.types.contains("VALVE") {
+        return Err("项目库缺少阀门父类型 VALVE".into());
+    }
     let mut checked_valves = BTreeSet::new();
-    for e in file.entries {
+    for (row, e) in file.entries.into_iter().enumerate() {
         let key = hash(format!("{}\0{}", file.standard_id, e.path));
         let block = format!("PID_REF_{key}");
-        let kind = e.type_code.unwrap_or_default();
         let empty = e.role == "placeholder";
         if let Some(valve) = &e.valve {
+            e.check_valve_index(valve).map_err(|field| {
+                let prefix = if field == "kind" { "" } else { "index." };
+                format!(
+                    "第 {} 项 · 阀门 {prefix}{field} 缺失或与定义不一致",
+                    row + 1
+                )
+            })?;
             if e.role != "element"
-                || !valve.validate(&e.path, &kind, e.source_ports)
+                || !valve.validate(
+                    &e.path,
+                    e.type_code.as_deref().unwrap_or_default(),
+                    e.source_ports,
+                )
                 || (e.error.is_none()
                     && (e.port_sheet != Some(6)
                         || !e
@@ -246,10 +292,12 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
                 ));
             }
             checked_valves.insert(e.path.clone());
-        } else if kind == "VALVE_GATE" || (typed_valves && super::valve::by_path(&e.path).is_some())
+        } else if e.type_code.as_deref() == Some("VALVE_GATE")
+            || (typed_valves && super::valve::by_path(&e.path).is_some())
         {
-            return Err(format!("{} · 缺少阀门类型依据", e.title));
+            return Err(format!("第 {} 项 · 缺少阀门类型依据", row + 1));
         }
+        let kind = e.type_code.unwrap_or_default();
         if key != e.id
             || e.path.contains(['\\', ':', '\0'])
             || !e.path.to_ascii_lowercase().ends_with(".sym")
@@ -478,6 +526,10 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
 }
 
 impl Catalogue {
+    fn has_valve_evidence(&self) -> bool {
+        self.entries.values().any(|entry| entry.valve.is_some())
+    }
+
     /// Check a relative reference against this catalogue, never another project's fallback.
     pub fn verified_valve(&self, path: &str, kind: &str, root: &Path) -> Result<(), String> {
         let path = path.replace('\\', "/");
@@ -514,6 +566,14 @@ impl Catalogue {
     }
 }
 
+impl Reference {
+    fn valve_dependency(&self) -> (&str, bool) {
+        // Crossing zero changes verification eligibility. A different positive
+        // count alone leaves the reference and its revision intact.
+        (&self.revision, self.usage > 0)
+    }
+}
+
 /// Compare the checked valve dependencies before changing the project pin.
 /// Stable reference IDs survive an upgrade. Revisions include geometry, port
 /// declarations and type metadata, so a changed body cannot inherit approval.
@@ -527,9 +587,9 @@ pub fn valve_changes(current: &Catalogue, next: &Catalogue) -> Result<Vec<String
             "PID_REF_{}",
             hash(format!("{}\0{}", current.standard, view.path))
         );
-        let old = current.entries.get(&key);
-        let new = next.entries.get(&key);
-        if old.map(|r| &r.revision) != new.map(|r| &r.revision) {
+        if current.entries.get(&key).map(Reference::valve_dependency)
+            != next.entries.get(&key).map(Reference::valve_dependency)
+        {
             changed.push(view.path.clone());
         }
     }
@@ -609,13 +669,36 @@ pub fn preview(dir: &Path, path: &Path, in_use: bool) -> Result<(Option<Pin>, Pi
     if in_use && old.as_ref().map(|p| &p.standard) != Some(&c.standard) {
         return Err("项目已有符号实例，图例标准已锁定".into());
     }
-    Ok((
-        old,
-        Pin {
-            standard: c.standard.clone(),
-            revision: c.revision.clone(),
-        },
-    ))
+    let next = Pin {
+        standard: c.standard.clone(),
+        revision: c.revision.clone(),
+    };
+    // Old v1 remains readable and may still be installed initially. A typed
+    // project can return to it only via its own saved, intact previous pin.
+    if let Some(current) = &old {
+        let rollback = previous_pin(dir)
+            .ok()
+            .filter(|pin| installed(dir, &pin.revision).is_ok_and(|saved| saved == path));
+        if rollback.as_ref().is_some_and(|pin| pin != &next) {
+            return Err("回退资源已变化".into());
+        }
+        if current != &next && rollback.is_none() {
+            // install() repeats preview: if the active resource was replaced
+            // after review, do not advance the pin and lose its rollback copy.
+            let text = read(&installed(dir, &current.revision)?)?;
+            if hash(&text) != current.revision {
+                return Err("当前项目元件库内容已变化，请恢复原版本".into());
+            }
+            if !c.has_valve_evidence()
+                && load(&text)?
+                    .catalogue()
+                    .is_some_and(Catalogue::has_valve_evidence)
+            {
+                return Err("项目已锁定阀门类型依据，仅可回退到已保存的上一版".into());
+            }
+        }
+    }
+    Ok((old, next))
 }
 
 #[derive(Debug)]
@@ -745,16 +828,20 @@ pub fn export_to(dir: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn previous(dir: &Path) -> Result<PathBuf, String> {
+fn previous_pin(dir: &Path) -> Result<Pin, String> {
     let file = master_data::project_file_on_disk(&dir.join(PROJECT_FILE))
         .map_err(|e| e.to_string())?
         .ok_or("找不到项目")?;
-    let p: Pin = serde_json::from_value(
+    serde_json::from_value(
         file.get("previous_symbol_library")
             .cloned()
             .ok_or("没有可回退版本")?,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+pub fn previous(dir: &Path) -> Result<PathBuf, String> {
+    let p = previous_pin(dir)?;
     let path = installed(dir, &p.revision)?;
     if hash(read(&path)?) != p.revision {
         return Err("回退资源已变化".into());
@@ -1010,3 +1097,7 @@ mod tests {
         assert!(resolve(&root).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "engineering/valve_tests.rs"]
+pub(crate) mod valve_tests;

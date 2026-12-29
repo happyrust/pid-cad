@@ -117,7 +117,8 @@ def test_valve_preview_does_not_edit_or_silently_rebind_legacy_catalogue():
     from copy import deepcopy
     path, props, index = valve("Gate", 2, 18)
     entry = dict(path=path, id=engineering.identity(engineering.STANDARD, path),
-                 type_code="VALVE", role="element", sha256="one", view_sha256="first")
+                 type_code="VALVE", role="element", sha256="one", view_sha256="first",
+                 usage=1, kind="PipingComp", index=index, source_ports=6)
     old = dict(schema="autopid.library.v1", standard_id=engineering.STANDARD,
                archive=engineering.ARCHIVE, entries=[entry])
     before = deepcopy(old)
@@ -132,3 +133,107 @@ def test_valve_preview_does_not_edit_or_silently_rebind_legacy_catalogue():
         engineering.changed_valve_entries(old, updated)
     with pytest.raises(ValueError):
         engineering.changed_valve_entries(old, dict(old, standard_id="wrong"))
+
+
+@pytest.mark.parametrize("before,after,changed", [(0, 1, True), (1, 0, True), (3, 4, False)])
+def test_valve_usage_review_matches_project_loader(before, after, changed):
+    path, props, index = valve("Ball", 2, 23)
+    kind, evidence = engineering.component_type(path, props, index)
+    row = dict(path=path, id=engineering.identity(engineering.STANDARD, path), role="element",
+               type_code=kind, valve=evidence, kind="PipingComp", index=index, usage=before, source_ports=2)
+    old = dict(schema="autopid.library.v1", standard_id=engineering.STANDARD,
+               archive=engineering.ARCHIVE, entries=[row])
+    new = dict(old, entries=[dict(row, usage=after)])
+    assert engineering.changed_valve_entries(old, new) == ([path] if changed else [])
+
+
+@pytest.mark.parametrize("usage", [None, False, -1, "1", 1.0, 2**64])
+def test_bad_usage_cannot_claim_a_verified_valve(usage):
+    path, _, _ = valve("Gate", 2, 18)
+    row = dict(path=path, id=engineering.identity(engineering.STANDARD, path), usage=usage)
+    catalog = dict(schema="autopid.library.v1", standard_id=engineering.STANDARD,
+                   archive=engineering.ARCHIVE, entries=[row])
+    with pytest.raises(ValueError, match="usage"):
+        engineering.changed_valve_entries(catalog, catalog)
+
+
+@pytest.mark.parametrize("field", ["CatalogItem", "ItemType", "Class", "Subclass", "Type"])
+def test_index_only_change_does_not_look_like_an_unchanged_typed_valve(field):
+    path, props, index = valve("Globe", 1, 28)
+    kind, evidence = engineering.component_type(path, props, index)
+    row = dict(path=path, id=engineering.identity(engineering.STANDARD, path), role="element",
+               type_code=kind, valve=evidence, kind="PipingComp", index=index, usage=1, source_ports=2)
+    old = dict(schema="autopid.library.v1", standard_id=engineering.STANDARD,
+               archive=engineering.ARCHIVE, entries=[row])
+    new = dict(old, entries=[dict(row, index=dict(index, **{field: "wrong"}))])
+    with pytest.raises(ValueError, match="identity"):
+        engineering.changed_valve_entries(old, new)
+    new["entries"][0]["index"] = dict(index, CatalogItem="\\" + index["CatalogItem"])
+    assert engineering.changed_valve_entries(old, new) == []
+
+
+def test_preview_rejects_missing_typed_fields_and_inconsistent_business_class():
+    path, props, index = valve("Gate", 2, 18)
+    kind, evidence = engineering.component_type(path, props, index)
+    row = dict(path=path, id=engineering.identity(engineering.STANDARD, path), role="element",
+               type_code=kind, valve=evidence, kind="PipingComp", index=index, usage=1, source_ports=6)
+    old = dict(schema="autopid.library.v1", standard_id=engineering.STANDARD,
+               archive=engineering.ARCHIVE, entries=[row])
+    for key in ["kind", "index", "source_ports", "usage", "type_code"]:
+        broken = row.copy()
+        del broken[key]
+        with pytest.raises(ValueError):
+            engineering.changed_valve_entries(old, dict(old, entries=[broken]))
+    for change in [dict(kind="Nozzle"), dict(index=[]), dict(index=dict(index, CatalogItem=7)),
+                   dict(valve=dict(evidence, connection_type=10001)), dict(type_code="VALVE_GLOBE")]:
+        with pytest.raises(ValueError):
+            engineering.changed_valve_entries(old, dict(old, entries=[dict(row, **change)]))
+
+
+def test_complete_valve_preview_rejects_partial_evidence_and_missing_type_declarations():
+    from copy import deepcopy
+
+    rows = []
+    kinds = {"VALVE"}
+    for family, native in (("Gate", 18), ("Globe", 28), ("Ball", 23)):
+        for number in (1, 2):
+            path, props, index = valve(family, number, native)
+            kind, evidence = engineering.component_type(path, props, index)
+            kinds.add(kind)
+            rows.append(dict(path=path, id=engineering.identity(engineering.STANDARD, path),
+                             kind="PipingComp", role="element", index=index, type_code=kind,
+                             usage=1, source_ports=props["_ConnectPoints"], valve=evidence))
+    original = dict(schema="autopid.library.v1", standard_id=engineering.STANDARD,
+                    archive=engineering.ARCHIVE, types=sorted(kinds), entries=rows)
+    assert engineering.changed_valve_entries(original, original) == []
+    candidate = deepcopy(original)
+    del candidate["types"]
+    with pytest.raises(ValueError, match="types"):
+        engineering.changed_valve_entries(original, candidate)
+    with pytest.raises(ValueError, match="types"):
+        engineering.changed_valve_entries(candidate, candidate)
+    for kind in kinds:
+        candidate = deepcopy(original)
+        candidate["types"].remove(kind)
+        with pytest.raises(ValueError):
+            engineering.changed_valve_entries(original, candidate)
+    for key in ("valve", "source_ports"):
+        candidate = deepcopy(original)
+        del candidate["entries"][1][key]
+        with pytest.raises(ValueError):
+            engineering.changed_valve_entries(original, candidate)
+    candidate = deepcopy(original)
+    candidate["entries"].pop()
+    with pytest.raises(ValueError):
+        engineering.changed_valve_entries(original, candidate)
+    legacy = deepcopy(original)
+    legacy["types"].remove("VALVE_GATE")
+    for row in legacy["entries"]:
+        del row["valve"]
+        if row["type_code"] == "VALVE_GATE":
+            row["type_code"] = "VALVE"
+    # A read-only impact report may also describe a rollback. The project
+    # loader checks the previous pin and the original bytes independently.
+    paths = sorted(row["path"] for row in rows)
+    assert engineering.changed_valve_entries(legacy, original) == paths
+    assert engineering.changed_valve_entries(original, legacy) == paths
