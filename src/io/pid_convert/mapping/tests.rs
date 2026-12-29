@@ -598,8 +598,10 @@ mod issue_278_regression {
         let mut text = Text::with_value("XF00", Vector3::new(100., 104., 0.)).with_height(2.);
         text.common.layer = "11".into();
         let h = doc.add_entity(EntityType::Text(text)).unwrap();
-        let mut l = Leader::default();
-        l.annotation_handle = h;
+        let l = Leader {
+            annotation_handle: h,
+            ..Leader::default()
+        };
         let a = doc.add_entity(EntityType::Leader(l)).unwrap();
         let path = Path::new("fixture.dxf");
         let rows = review_scan(&doc, path, "V1");
