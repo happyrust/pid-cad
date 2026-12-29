@@ -12,6 +12,21 @@ use serde::{Deserialize, Serialize};
 use super::drc::DrcSummary;
 use super::export::ConvertOptions;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod identity;
+#[cfg(not(target_arch = "wasm32"))]
+use super::delivery::{Publication, SourceGuard};
+#[cfg(not(target_arch = "wasm32"))]
+use super::export::BatchConvertSummary;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use identity::Admission;
+
+/// Availability only. A successful check never replaces per-source verification.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_handover_authority(plant: &str) -> Result<(), String> {
+    identity::check_authority(plant)
+}
+
 /// Input descriptor for one open drawing sheet included in `PIDPACKAGE`.
 pub struct PackageSheetInput<'a> {
     pub tab_index: usize,
@@ -152,9 +167,13 @@ fn collect_package_files_recursive(
     paths.sort();
 
     for p in paths {
-        if p.is_dir() {
+        let ty = p.symlink_metadata().map_err(|e| e.to_string())?.file_type();
+        if ty.is_symlink() {
+            return Err("交付暂存目录包含链接。".into());
+        }
+        if ty.is_dir() {
             collect_package_files_recursive(root, &p, out)?;
-        } else if p.is_file() {
+        } else if ty.is_file() {
             let rel = p
                 .strip_prefix(root)
                 .map_err(|e| e.to_string())?
@@ -182,37 +201,73 @@ pub fn export_handover_package_from_sheets(
     out_dir: &Path,
     pkg_opts: &PackageOptions,
 ) -> Result<HandoverManifest, String> {
+    issue(sheets, out_dir, pkg_opts, &[], identity::project())
+}
+
+/// The authority is private. No request field, file next to a drawing, or
+/// conversion receipt can supply a project decision.
+#[cfg(not(target_arch = "wasm32"))]
+fn issue<'a>(
+    sheets: &'a [PackageSheetInput<'a>],
+    out_dir: &Path,
+    pkg_opts: &PackageOptions,
+    sources: &'a [SourceGuard<'a>],
+    authority: Option<&'a dyn identity::Authority>,
+) -> Result<HandoverManifest, String> {
     use super::delivery::{parent_dir, require_unused, Stage};
     require_unused(out_dir)?;
+    let admissions = identity::admit(sheets, &pkg_opts.convert.plant, sources, authority)?;
     let stage = Stage::new(parent_dir(out_dir))?;
-    let manifest = build_package(sheets, &stage.0, pkg_opts)?;
-    // Retain the diagnostic manifest on a business-rule rejection, as required
-    // by PIDPACKAGE STRICT. Never publish a failed conversion or a partial tree.
-    if !manifest.conversion_errors.is_empty() {
-        return Err(manifest.conversion_errors.join("\n"));
+    let (mut manifest, batch) = build_package(sheets, &stage.0, pkg_opts, |index| {
+        Publication::Handover(&admissions[index])
+    })?;
+    if batch.sheets.len() != admissions.len() {
+        return Err("交付清单与实物数量不符。".into());
     }
-    if pkg_opts.strict_gate && manifest.valve_review_blockers > 0 {
-        // Keep the rejection report only. No staged CAD/XML file becomes a delivery.
-        let mut rejected = manifest.clone();
-        rejected.files.clear();
-        rejected.manifest_sha256.clear();
-        rejected.sheets_exported = 0;
-        rejected.pid_files_written = 0;
-        rejected.pdf_files_plotted = 0;
-        let bytes = serde_json::to_vec_pretty(&rejected).map_err(|e| e.to_string())?;
+    // Check the complete set again after all sheets, schedules and audits.
+    // The batch hashes come from verified stage bytes, independently of the manifest.
+    super::export::verify_batch_dir_strict(
+        &stage.0.join("drawings"),
+        &pkg_opts.convert.plant,
+        &batch,
+    )?;
+    for (admission, sheet) in admissions.iter().zip(&batch.sheets) {
+        admission.before_publish(&sheet.doc_uid)?;
+    }
+    manifest.handover_ready = manifest.engineering_ready();
+    if pkg_opts.strict_gate && !manifest.handover_ready {
+        // Preserve the existing STRICT diagnostic contract, never CAD or a
+        // successful receipt. Identity refusals above create no output at all.
+        let error = if manifest.valve_review_blockers > 0 {
+            format!(
+                "项目阀门属性待核 {} 项 · {:?}，请检查单图属性核对记录",
+                manifest.valve_review_blockers, manifest.valve_review_reasons
+            )
+        } else {
+            format!(
+                "STRICT 交付门禁未通过（handover_ready=false：drc_errors={}，unsealed_relief_valves={}，incomplete_sis={}，strict_vendor_passed={}，errors={:?}）。",
+                manifest.drc_total_errors, manifest.unsealed_relief_valve_violations,
+                manifest.incomplete_sis_interlocks, manifest.strict_vendor_passed,
+                manifest.conversion_errors
+            )
+        };
+        manifest.files.clear();
+        manifest.manifest_sha256.clear();
+        manifest.sheets_exported = 0;
+        manifest.pid_files_written = 0;
+        manifest.pdf_files_plotted = 0;
         let diagnostic = Stage::new(parent_dir(out_dir))?;
-        let name = "handover_manifest.json";
-        std::fs::write(diagnostic.0.join(name), bytes).map_err(|e| e.to_string())?;
+        write_manifest(&diagnostic.0, &manifest)?;
         std::fs::create_dir(out_dir).map_err(|e| e.to_string())?;
-        if let Err(e) = diagnostic.publish_relative(&[out_dir.join(name)], Some(out_dir)) {
+        if let Err(e) =
+            diagnostic.publish_relative(&[out_dir.join("handover_manifest.json")], Some(out_dir))
+        {
             let _ = std::fs::remove_dir(out_dir);
             return Err(e);
         }
-        return Err(format!(
-            "项目阀门属性待核 {} 项 · {:?}，请检查单图属性核对记录",
-            manifest.valve_review_blockers, manifest.valve_review_reasons
-        ));
+        return Err(error);
     }
+    write_manifest(&stage.0, &manifest)?;
     let mut targets: Vec<_> = manifest
         .files
         .iter()
@@ -228,6 +283,12 @@ pub fn export_handover_package_from_sheets(
             std::fs::create_dir(&path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
             owned.push(path);
         }
+        // Hold every source through the final commit.
+        let _pins = identity::pin_sources(sources)?;
+        for (admission, sheet) in admissions.iter().zip(&batch.sheets) {
+            admission.before_publish(&sheet.doc_uid)?;
+        }
+        check_inventory(&stage.0, &manifest, &batch)?;
         stage.publish_relative(&targets, Some(out_dir))
     })();
     if let Err(mut err) = publish {
@@ -243,33 +304,24 @@ pub fn export_handover_package_from_sheets(
         }
         return Err(err);
     }
-    if pkg_opts.strict_gate && !manifest.handover_ready {
-        return Err(format!(
-            "STRICT 交付门禁未通过（handover_ready=false：drc_errors={}，unsealed_relief_valves={}，incomplete_sis={}，strict_vendor_passed={}，errors={:?}）。",
-            manifest.drc_total_errors,
-            manifest.unsealed_relief_valve_violations,
-            manifest.incomplete_sis_interlocks,
-            manifest.strict_vendor_passed,
-            manifest.conversion_errors
-        ));
-    }
     Ok(manifest)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_package(
+fn build_package<'a>(
     sheets: &[PackageSheetInput<'_>],
     out_dir: &Path,
     pkg_opts: &PackageOptions,
-) -> Result<HandoverManifest, String> {
+    purpose: impl Fn(usize) -> Publication<'a>,
+) -> Result<(HandoverManifest, BatchConvertSummary), String> {
     use sha2::{Digest, Sha256};
 
-    use super::bom::{extract_bom_from_batch_dir, write_bom_schedule_file};
+    use super::bom::{extract_bom_from_receipt, write_bom_schedule_file};
     use super::cause_effect::{analyze_pid_cause_effect, write_pid_cause_effect_file};
     use super::drawing_index::{analyze_pid_drawing_index, write_pid_drawing_index_file};
     use super::drc::audit_sheet_drc;
     use super::equipment::{analyze_pid_equipment_schedule, write_pid_equipment_file};
-    use super::export::{export_author_document_to_dir, export_document_to_dir};
+    use super::export::SheetChecks;
     use super::hazop::{analyze_pid_hazop_nodes, write_pid_hazop_file};
     use super::io_list::{analyze_pid_io_list, write_pid_io_list_file};
     use super::line_list::{analyze_pid_line_list, write_pid_line_list_file};
@@ -309,7 +361,7 @@ fn build_package(
     let mut sheets_exported = 0usize;
     let mut pid_files_written = 0usize;
     let mut pdf_files_plotted = 0usize;
-    let mut strict_vendor_passed = true;
+    let mut batch = BatchConvertSummary::default();
     let mut valve_review_blockers = 0;
     let mut valve_review_reasons = std::collections::BTreeMap::<String, usize>::new();
     let project = std::env::var_os("OCS_PID_SYM_PROJECT");
@@ -343,42 +395,61 @@ fn build_package(
         }
         Ok(())
     };
-    let mut conversion_errors = Vec::new();
 
-    for (sh, stem) in sheets.iter().zip(stems.iter()) {
+    let mut options = pkg_opts.convert.clone();
+    options.verify_plot_pdf |= pkg_opts.convert.wants_dual_pid();
+    for (index, (sh, stem)) in sheets.iter().zip(stems.iter()).enumerate() {
         let is_authored = summarize_author_review(sh.document).total_authored_symbols > 0;
-        let res = if is_authored {
-            export_author_document_to_dir(sh.document, stem, &drawings_dir, &pkg_opts.convert, true)
-        } else {
-            export_document_to_dir(sh.document, stem, &drawings_dir, &pkg_opts.convert, true)
-        };
-        match res {
-            Ok(rep) => {
-                if project_mode {
-                    for (reason, count) in
-                        super::valve_properties::project_blockers(&rep.valve_reviews, &mut verify)
-                    {
-                        valve_review_blockers += count;
-                        *valve_review_reasons.entry(reason).or_default() += count;
-                    }
-                }
-                sheets_exported += 1;
-                if let Some(ref ver) = rep.pid_verification {
-                    pid_files_written += 1;
-                    if ver.b_level_pdf_bytes.is_some() {
-                        pdf_files_plotted += 1;
-                    }
-                }
-            }
-            Err(err) => {
-                strict_vendor_passed = false;
-                conversion_errors.push(format!("{stem}: {err}"));
+        let mut checks = SheetChecks::default();
+        let receipt = super::delivery::export_scoped_document(
+            sh.document,
+            stem,
+            &drawings_dir,
+            &options,
+            is_authored,
+            true,
+            true,
+            &mut checks,
+            None,
+            purpose(index),
+        )?;
+        for (file, hash) in receipt.files.iter().zip(receipt.sha256) {
+            let name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("无效的交付文件名")?;
+            batch.files_sha256.insert(name.to_owned(), hash);
+        }
+        batch.checks_by_sheet.insert(stem.clone(), checks);
+        batch.strict_pairs_checked += usize::from(receipt.strict_checked);
+        batch.plots_checked += usize::from(receipt.plot_checked);
+        let rep = receipt.report;
+        batch.total_items_written += rep.total_items_written;
+        batch.total_relations_written += rep.total_relations_written;
+        if project_mode {
+            for (reason, count) in
+                super::valve_properties::project_blockers(&rep.valve_reviews, &mut verify)
+            {
+                valve_review_blockers += count;
+                *valve_review_reasons.entry(reason).or_default() += count;
             }
         }
+        sheets_exported += 1;
+        if let Some(ref ver) = rep.pid_verification {
+            pid_files_written += 1;
+            if ver.b_level_pdf_bytes.is_some() {
+                pdf_files_plotted += 1;
+            }
+        }
+        batch.sheets.push(rep);
     }
 
+    batch.files_converted = sheets_exported;
+    batch.pid_files_written = pid_files_written;
+    batch.pdf_files_plotted = pdf_files_plotted;
+
     // 2. Consolidated BOM & Line Schedule
-    let bom_rep = extract_bom_from_batch_dir(&drawings_dir)?;
+    let bom_rep = extract_bom_from_receipt(&drawings_dir, &batch)?;
     write_bom_schedule_file(&bom_rep, &schedules_dir.join("01_bom_schedule.csv"))?;
     write_bom_schedule_file(&bom_rep, &schedules_dir.join("01_bom_schedule.json"))?;
 
@@ -507,20 +578,13 @@ fn build_package(
 
     let incomplete_sis_interlocks =
         sis_rep.summary.missing_actuator_count + sis_rep.summary.orphan_actuator_count;
-    let handover_ready = strict_vendor_passed
-        && valve_review_blockers == 0
-        && drc_total_errors == 0
-        && relief_rep.summary.unsealed_valve_violations == 0
-        && incomplete_sis_interlocks == 0
-        && conversion_errors.is_empty();
-
     let manifest = HandoverManifest {
         schema_version: 5,
         plant: pkg_opts.convert.plant.clone(),
-        handover_ready,
+        handover_ready: false,
         valve_review_blockers,
         valve_review_reasons,
-        strict_vendor_passed,
+        strict_vendor_passed: batch.strict_pairs_checked == sheets.len(),
         sheets_exported,
         pid_files_written,
         pdf_files_plotted,
@@ -553,19 +617,73 @@ fn build_package(
         drc_total_errors,
         drc_total_warnings,
         spec_total_findings: spec_rep.summary.total_findings,
-        conversion_errors,
+        conversion_errors: Vec::new(),
         manifest_sha256,
         files,
     };
 
-    let man_txt = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(
-        out_dir.join("handover_manifest.json"),
-        format!("{man_txt}\n"),
-    )
-    .map_err(|e| e.to_string())?;
+    Ok((manifest, batch))
+}
 
-    Ok(manifest)
+#[cfg(not(target_arch = "wasm32"))]
+impl HandoverManifest {
+    fn engineering_ready(&self) -> bool {
+        self.strict_vendor_passed
+            && self.valve_review_blockers == 0
+            && self.drc_total_errors == 0
+            && self.unsealed_relief_valve_violations == 0
+            && self.incomplete_sis_interlocks == 0
+            && self.conversion_errors.is_empty()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_manifest(dir: &Path, manifest: &HandoverManifest) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("handover_manifest.json"), format!("{text}\n"))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_inventory(
+    dir: &Path,
+    manifest: &HandoverManifest,
+    batch: &BatchConvertSummary,
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_package_files_recursive(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let expected = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+    let receipt = std::fs::read(dir.join("handover_manifest.json")).map_err(|e| e.to_string())?;
+    let mut drawings = files.iter().filter_map(|f| {
+        f.rel_path
+            .strip_prefix("drawings/")
+            .map(|name| (name, &f.sha256))
+    });
+    if files != manifest.files
+        || receipt != format!("{expected}\n").as_bytes()
+        || drawings.clone().count() != batch.files_sha256.len()
+        || !drawings.all(|(name, hash)| batch.files_sha256.get(name) == Some(hash))
+    {
+        return Err("交付暂存文件与已核对的回执不一致。".into());
+    }
+    Ok(())
+}
+
+/// The legacy schedule tests can inspect an unsigned draft only. No test
+/// command, configuration flag or production caller can approve that draft.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn inspect_draft(
+    sheets: &[PackageSheetInput<'_>],
+    dir: &Path,
+    options: &PackageOptions,
+) -> Result<bool, String> {
+    super::delivery::require_unused(dir)?;
+    let (manifest, batch) = build_package(sheets, dir, options, |_| Publication::Technical)?;
+    super::export::verify_batch_dir_strict(&dir.join("drawings"), &options.convert.plant, &batch)?;
+    assert!(!manifest.handover_ready);
+    write_manifest(dir, &manifest)?;
+    Ok(manifest.engineering_ready())
 }
 
 /// Build a Digital Handover Package in `out_dir` from a single CAD/PID file or directory (`#158`).
@@ -575,15 +693,26 @@ pub fn export_handover_package_from_path(
     out_dir: &Path,
     pkg_opts: &PackageOptions,
 ) -> Result<HandoverManifest, String> {
+    export_path(in_path, out_dir, pkg_opts, identity::project())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_path(
+    in_path: &Path,
+    out_dir: &Path,
+    pkg_opts: &PackageOptions,
+    authority: Option<&dyn identity::Authority>,
+) -> Result<HandoverManifest, String> {
+    super::delivery::require_unused(out_dir)?;
     let mut cad_files: Vec<PathBuf> = Vec::new();
     if in_path.is_file() {
         cad_files.push(in_path.to_path_buf());
     } else if in_path.is_dir() {
         let rd = std::fs::read_dir(in_path)
             .map_err(|e| format!("read input dir {}: {e}", in_path.display()))?;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
+        for entry in rd {
+            let p = entry.map_err(|e| e.to_string())?.path();
+            if !p.metadata().map_err(|e| e.to_string())?.is_file() {
                 continue;
             }
             let ext = p
@@ -607,13 +736,16 @@ pub fn export_handover_package_from_path(
         ));
     }
 
+    identity::require_authority(&pkg_opts.convert.plant, authority)?;
     let mut loaded: Vec<(String, Document)> = Vec::with_capacity(cad_files.len());
+    let mut versions = Vec::with_capacity(cad_files.len());
     for fp in &cad_files {
-        let doc = crate::io::load_file(fp).map_err(|e| format!("load {}: {e}", fp.display()))?;
+        let (doc, hash) = super::delivery::load_version_checked(fp, None, || Ok(()))?;
+        versions.push(hash);
         let nm = fp
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("sheet.dxf")
+            .ok_or("无法核实输入图纸名称。")?
             .to_string();
         loaded.push((nm, doc));
     }
@@ -628,5 +760,13 @@ pub fn export_handover_package_from_path(
         })
         .collect();
 
-    export_handover_package_from_sheets(&inputs, out_dir, pkg_opts)
+    let sources: Vec<_> = cad_files
+        .iter()
+        .zip(&versions)
+        .map(|(path, sha256)| SourceGuard { path, sha256 })
+        .collect();
+    issue(&inputs, out_dir, pkg_opts, &sources, authority)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod identity_tests;
