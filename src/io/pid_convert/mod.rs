@@ -9,6 +9,7 @@ pub mod cause_effect;
 pub mod class_map;
 #[cfg(not(target_arch = "wasm32"))]
 mod delivery;
+pub mod delivery_identity;
 pub mod diff;
 pub mod drawing_index;
 pub mod drc;
