@@ -969,3 +969,55 @@ fn installed_valve_review_preserves_native_pipeline_identity() {
         assert_eq!(drawing.relations, before.relations);
     });
 }
+
+/// The read side accepts only a JSON boolean. A text projection cannot
+/// distinguish a true flag from a literal supplied by an older file.
+#[test]
+fn reused_valve_grade_edit_preserves_boolean_and_override_semantics() {
+    use crate::pid::persist::PidAuthor;
+    use crate::pid::propagate::{set_prop_manual, split_props};
+    use document::entities::Line;
+    use document::types::Vector3;
+    use document::{Document, Dwg, Dxf, EntityType, Format};
+
+    for marker in [
+        Some(json!(true)),
+        Some(json!(false)),
+        Some(json!("true")),
+        None,
+    ] {
+        let mut doc = Document::new();
+        doc.version = document::DxfVersion::AC1032;
+        let h = doc
+            .add_entity(EntityType::Line(Line::from_points(
+                Vector3::new(0., 0., 0.),
+                Vector3::new(2., 0., 0.),
+            )))
+            .unwrap();
+        let mut author = PidAuthor::new("FITTING", "EXAMPLE001B");
+        let mut fields = json!({
+            "管道等级":"A", "公称直径":"", "_nominal_diameter":"25 mm",
+            "_valve_kind":"VALVE_GATE", "_legacy_valve_faces":false,
+            "ConnectionType":10000, "__overrides":["公称直径"],
+            "_valve_model":"", "other":[true, null, {"n":7}]
+        });
+        if let Some(value) = marker.clone() {
+            fields["_source_reused"] = value;
+        }
+        author.props = fields.to_string();
+        author.store(&mut doc, h);
+        set_prop_manual(&mut doc, h, "管道等级", "B").unwrap();
+        fields["管道等级"] = json!("B");
+        fields["__overrides"] = json!(["公称直径", "管道等级"]);
+        let dwg = Dwg.write(&doc).unwrap().0;
+        let dxf = Dxf.write(&doc).unwrap().0;
+        for reopened in [Dwg.read(&dwg).unwrap().0, Dxf.read(&dxf).unwrap().0] {
+            let saved = PidAuthor::load(&reopened, h).unwrap();
+            let props: Value = serde_json::from_str(&saved.props).unwrap();
+            assert_eq!(props.get("_source_reused"), marker.as_ref());
+            assert_eq!(props, fields);
+            assert_eq!(saved.tag, "EXAMPLE001B");
+            assert!(split_props(&saved.props).1.contains("公称直径"));
+        }
+    }
+}

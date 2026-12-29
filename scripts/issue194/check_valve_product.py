@@ -21,6 +21,10 @@ CASES = (
     PROPERTIES + "installed_project_checks_reopened_fields_and_manual_overrides",
     PROPERTIES + "missing_or_cleared_model_stays_unverified_for_every_reviewed_family",
     "io::pid_convert::export::valve_roundtrip::gate_profile_is_identical_for_direct_and_reopened_author_xml",
+    "app::commands::pidprops::tests::inserted_gate_keeps_reuse_after_disk_reopen",
+    "app::commands::pidprops::tests::valve_grade_edits_survive_undo_redo_and_reexport",
+    PROPERTIES + "reused_valve_grade_edit_preserves_boolean_and_override_semantics",
+    ENGINEERING + "reloaded_project_preserves_author_suffix_and_explicit_clears",
 )
 PRIVATE = (
     "pid::engineering::tests::library_private_project_roundtrip",

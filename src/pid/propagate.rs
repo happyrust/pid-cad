@@ -173,32 +173,53 @@ impl std::error::Error for PidError {}
 /// `__overrides` 单独取走，**不进**属性表：带覆盖标记时属性键值对计数
 /// 仍是真实字段数（`VAL-SEM-020` 的口径）。解析失败按空表处理。
 pub fn split_props(props_json: &str) -> (BTreeMap<String, String>, BTreeSet<String>) {
-    let mut props = BTreeMap::new();
-    let mut marks = BTreeSet::new();
-    if props_json.trim().is_empty() {
-        return (props, marks);
-    }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(props_json) else {
-        return (props, marks);
-    };
-    for (key, value) in map {
-        if key == OVERRIDES_KEY {
-            if let serde_json::Value::Array(items) = value {
-                for item in items {
-                    if let serde_json::Value::String(field) = item {
-                        marks.insert(field);
-                    }
-                }
-            }
-            continue;
-        }
-        let text = match value {
-            serde_json::Value::String(text) => text,
-            other => other.to_string(),
-        };
-        props.insert(key, text);
-    }
+    let (map, marks) = split_raw_props(props_json);
+    let props = map
+        .into_iter()
+        .map(|(key, value)| {
+            let text = match value {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            (key, text)
+        })
+        .collect();
     (props, marks)
+}
+
+fn split_raw_props(
+    props_json: &str,
+) -> (serde_json::Map<String, serde_json::Value>, BTreeSet<String>) {
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(props_json).unwrap_or_default();
+    let mut marks = BTreeSet::new();
+    if let Some(serde_json::Value::Array(items)) = map.remove(OVERRIDES_KEY) {
+        for item in items {
+            if let serde_json::Value::String(field) = item {
+                marks.insert(field);
+            }
+        }
+    }
+    (map, marks)
+}
+
+/// Edit one textual field without converting other JSON values through the
+/// display projection. Preserve the caller's existing override policy.
+pub(crate) fn edit_prop_text(
+    original: &str,
+    field: &str,
+    value: &str,
+    mark_override: bool,
+) -> String {
+    let (mut map, mut marks) = split_raw_props(original);
+    map.insert(
+        field.to_owned(),
+        serde_json::Value::String(value.to_owned()),
+    );
+    if mark_override {
+        marks.insert(field.to_owned());
+    }
+    encode_props(map, &marks)
 }
 
 /// （属性键值对, 覆盖标记集）→ `props` JSON。字段按字典序，`__overrides`
@@ -208,6 +229,13 @@ pub fn join_props(props: &BTreeMap<String, String>, marks: &BTreeSet<String>) ->
     for (key, value) in props {
         map.insert(key.clone(), serde_json::Value::String(value.clone()));
     }
+    encode_props(map, marks)
+}
+
+fn encode_props(
+    mut map: serde_json::Map<String, serde_json::Value>,
+    marks: &BTreeSet<String>,
+) -> String {
     if !marks.is_empty() {
         let items: Vec<serde_json::Value> = marks
             .iter()
@@ -252,10 +280,7 @@ pub fn set_prop_manual(
     value: &str,
 ) -> Result<(), TagError> {
     let mut author = PidAuthor::load(doc, handle).ok_or(TagError::NotPidInstance { handle })?;
-    let (mut props, mut marks) = split_props(&author.props);
-    props.insert(field.to_string(), value.to_string());
-    marks.insert(field.to_string());
-    author.props = join_props(&props, &marks);
+    author.props = edit_prop_text(&author.props, field, value, true);
     author.store(doc, handle);
     Ok(())
 }

@@ -98,6 +98,7 @@ def test_exit_and_full_windows_log(tmp_path):
 def test_selected_functions_are_real_public_product_tests():
     root = Path(__file__).resolve().parents[2]
     modules = {
+        "app::commands::pidprops::tests": "src/app/commands/pidprops.rs",
         "io::pid_publish::tests": "src/io/pid_publish/mod.rs",
         "pid::engineering::valve_tests": "src/pid/engineering/valve_tests.rs",
         "io::pid_convert::valve_properties::tests": "src/io/pid_convert/valve_properties/tests.rs",
@@ -132,3 +133,17 @@ def test_shared_gate_can_include_an_expected_panic():
 def test_stray_or_malformed_results_rejected(text):
     with pytest.raises(ValueError):
         check.verify(text, 0)
+
+
+def test_receipt_requires_unchanged_types_after_reopen_and_both_edit_paths():
+    required = {
+        "app::commands::pidprops::tests::inserted_gate_keeps_reuse_after_disk_reopen",
+        "app::commands::pidprops::tests::valve_grade_edits_survive_undo_redo_and_reexport",
+        check.PROPERTIES + "reused_valve_grade_edit_preserves_boolean_and_override_semantics",
+        check.ENGINEERING + "reloaded_project_preserves_author_suffix_and_explicit_clears",
+    }
+    assert required <= set(check.CASES)
+    for name in required:
+        incomplete = tuple(case for case in check.CASES if case != name)
+        with pytest.raises(ValueError, match="missing required product test"):
+            check.verify(receipt(incomplete), 0)

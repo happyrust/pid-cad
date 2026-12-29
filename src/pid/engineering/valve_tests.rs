@@ -325,6 +325,10 @@ fn reloaded_project_preserves_author_suffix_and_explicit_clears() {
             let (from_path, view) = valve::by_path(&props["_symbol_path"]).unwrap();
             assert_eq!(family.kind, from_path.kind);
             assert_eq!(props["ConnectionType"], view.connection_type.to_string());
+            // split_props projects both true and "true" to the same display text.
+            let raw: Value = serde_json::from_str(&actual.props).unwrap();
+            assert_eq!(raw["_source_reused"], json!(true));
+            assert_eq!(raw["ConnectionType"], json!(view.connection_type));
             assert_eq!(
                 props["_valve_model"],
                 if actual.tag == "EXAMPLE0001B" {
