@@ -546,6 +546,10 @@ fn refresh_duplicate_tag_statuses(doc: &mut Document) -> usize {
 #[path = "promote_ownership.rs"]
 pub(super) mod ownership;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "promote_short_tests.rs"]
+mod short_tests;
+
 /// Idempotently promote DWG/DXF recognition results on `doc` into `PID_AUTHOR` + `TopologyTable` (`M1..M3`).
 pub fn promote_sheet_to_author(
     doc: &mut Document,
@@ -977,7 +981,15 @@ pub fn promote_sheet_to_author(
         }
     }
 
-    let topo = ownership::resolve(doc, &promoted_syms, &raw_lines, &rec, opts, &mut report)?;
+    let topo = ownership::resolve(
+        doc,
+        &promoted_syms,
+        raw_lines,
+        &rec,
+        opts,
+        &mut report,
+        on_pipe_layer,
+    )?;
 
     topo.store(doc);
     let _ = refresh_duplicate_tag_statuses(doc);
