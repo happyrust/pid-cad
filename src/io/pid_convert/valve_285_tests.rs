@@ -1169,3 +1169,220 @@ fn valve_285_outer_polylines_are_view_evidence_only() {
     assert_eq!(v.adjacent_faces.len(), 2);
     assert!(v.adjacent_faces.iter().all(|h| !v.body.contains(h)));
 }
+
+fn valve_285_cross_document(length: f64, width: f64, marked: bool) -> Document {
+    let mut doc = Document::new();
+    let point = |u: f64, v: f64| Vector3::new(50. + u * width / 2., 50. + v * length / 2., 0.);
+    for side in [-1., 1.] {
+        for end in [side, -side] {
+            doc.add_entity(EntityType::Line(Line::from_points(
+                point(-1., side),
+                point(1., end),
+            )))
+            .unwrap();
+        }
+    }
+    if marked {
+        doc.add_entity(EntityType::Line(Line::from_points(
+            point(-0.7, 0.),
+            point(0.7, 0.),
+        )))
+        .unwrap();
+    }
+    doc
+}
+
+#[test]
+fn valve_285_unclaimed_shared_cross_keeps_body_without_suggesting_a_gate() {
+    use crate::io::pid_convert::mapping::{
+        inventory, valve_review, Book, Choice, Scope, Target, ValveState,
+    };
+    for (length, width, recovered) in [(3.5, 1.75, false), (3.1, 1.875, false), (5.6, 2.8, true)] {
+        let doc = valve_285_cross_document(length, width, false);
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        assert_eq!(rec.symbols.len(), 1, "{length}");
+        let body = &rec.symbols[0];
+        assert_eq!(body.member_handles.len(), 4);
+        assert_eq!(body.source_block.contains("second pass"), recovered);
+        assert!(body.tag.is_none() && body.tag_handles.is_empty());
+        assert_eq!(body.layer, "unresolved-valve", "{length}");
+        let review = valve_review(&doc, &rec);
+        assert_eq!(review.len(), 1);
+        let row = &review[0];
+        assert_eq!(row.body, body.member_handles);
+        assert_eq!(row.state, ValveState::Missing);
+        assert!(row.reason.contains("阀型") && row.reason.contains("位号"));
+        assert!(row.symbol.is_none() && row.variant.is_none() && row.views.is_empty());
+        let sources = inventory(&doc, std::path::Path::new("cross.dxf"), "one", &rec);
+        assert_eq!(sources.len(), 1);
+        let s = &sources[0];
+        assert_eq!(s.family, body.layer);
+        assert!(!s.known && s.variant.is_empty() && s.symbol.is_empty());
+        assert_eq!(s.valve_hold.as_deref(), Some(row.reason));
+        assert!(s.labels.is_empty() && s.ink.len() == 4);
+        for scope in [Scope::One, Scope::Batch] {
+            assert!(Book::default()
+                .preview(
+                    &sources,
+                    0,
+                    scope,
+                    Some(Choice::Bound(Target::default())),
+                    String::new()
+                )
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn valve_285_cross_fallback_does_not_replace_specific_evidence() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    for (length, width, marked, tag, expected) in [
+        (3.5, 1.75, false, Some("GV12345A"), "gate"),
+        (3.5, 1.75, false, Some("GLV12345B"), "globe-valve"),
+        (3.5, 1.75, true, None, "gate"),
+        (2.4, 1.2, false, None, "globe-valve"),
+    ] {
+        let mut doc = valve_285_cross_document(length, width, marked);
+        if let Some(text) = tag {
+            add_txt(&mut doc, text, 54., 50., "0");
+        }
+        let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+        assert_eq!(rec.symbols.len(), 1);
+        let body = &rec.symbols[0];
+        assert_eq!(body.layer, expected, "{length} {tag:?}");
+        assert_eq!(body.tag.as_deref(), tag);
+        assert_eq!(body.tag_handles.len(), usize::from(tag.is_some()));
+        let rows = valve_review(&doc, &rec);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].state,
+            if tag.is_some() {
+                ValveState::Paired
+            } else {
+                ValveState::Missing
+            }
+        );
+        assert!(rows[0].variant.is_some() && rows[0].symbol.is_some());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn valve_285_shared_cross_does_not_certify_a_model_or_bypass_the_missing_tag_check() {
+    use crate::io::pid_convert::export::tests::build_synthetic_seed_pid_bytes;
+    use crate::io::pid_convert::{convert_document_to_dual, promote, ConvertOptions};
+    let mut doc = valve_285_cross_document(3.5, 1.75, false);
+    let opts = ConvertOptions::default();
+    let original = doc.clone();
+    let direct = convert_document_to_dual(&doc, "CROSS", &opts).unwrap();
+    promote::promote_sheet_to_author(&mut doc, &opts).unwrap();
+    let promoted = promote::save_author_document_to_dual(&doc, "CROSS", &opts).unwrap();
+    for result in [direct, promoted] {
+        let [row] = result.report.valve_reviews.as_slice() else {
+            panic!("a missing tag must still reach valve review");
+        };
+        assert!(row.tag.is_none() && row.kind.is_none() && row.candidate.is_none());
+        assert!(row.native_type.is_none() && row.connection_type.is_none());
+        assert!(row.blocks_handover());
+        assert!(row.issues.iter().any(|s| s == "tag_missing"));
+        assert!(row.issues.iter().any(|s| s == "type_unconfirmed"));
+        assert!(row
+            .reference
+            .as_deref()
+            .is_some_and(|p| p.ends_with("Gate Valve Type 2.sym")));
+    }
+    let opts = ConvertOptions {
+        seed_pid_bytes: Some(build_synthetic_seed_pid_bytes()),
+        ..opts
+    };
+    for result in [
+        convert_document_to_dual(&original, "CROSS", &opts),
+        promote::save_author_document_to_dual(&doc, "CROSS", &opts),
+    ] {
+        let error = result.err().expect("unresolved valve must block delivery");
+        assert!(error.contains("缺少阀门位号"), "{error}");
+    }
+}
+
+#[test]
+fn valve_285_shared_cross_preserves_a_conflicting_unclaimed_inscription() {
+    use crate::io::pid_convert::mapping::{valve_review, ValveState};
+    let mut doc = valve_285_cross_document(3.5, 1.75, false);
+    add_txt(&mut doc, "BV12345B", 54., 50., "0");
+    let rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    let review = valve_review(&doc, &rec);
+    let body = review.iter().find(|v| !v.body.is_empty()).unwrap();
+    let text = review.iter().find(|v| v.raw == ["BV12345B"]).unwrap();
+    assert_eq!(body.state, ValveState::Conflict);
+    assert_eq!(text.state, ValveState::Disputed);
+    assert!(body.text.is_empty() && body.views.is_empty());
+    assert_eq!(body.alternatives, text.text);
+    assert_eq!(text.alternatives, [body.body[0]]);
+}
+
+#[test]
+fn valve_285_unclaimed_cross_keeps_its_hold_on_a_mixed_sheet() {
+    use crate::io::pid_convert::mapping::{scan, Book, Choice, Scope, Target};
+    let mut doc = valve_285_cross_document(3.5, 1.75, false);
+    define_block(&mut doc, "GATE VALVE TYPE 2", box_lines(6., 4.));
+    add_ins(&mut doc, "GATE VALVE TYPE 2", 100., 100., "11");
+    add_txt(&mut doc, "GV12345A", 100., 104., "11");
+    // Explicit symbol layers enable loose recognition alongside INSERTs.
+    let mut hint = Line::from_points(Vector3::new(80., 80., 0.), Vector3::new(120., 80., 0.));
+    hint.common.layer = "DEVICE".into();
+    doc.add_entity(EntityType::Line(hint)).unwrap();
+    let rows = scan(&doc, std::path::Path::new("mixed.dxf"), "v1");
+    assert!(rows
+        .iter()
+        .any(|s| s.tag == "GV12345A" && s.valve_hold.is_none()));
+    let index = rows
+        .iter()
+        .position(|s| s.family == "unresolved-valve")
+        .unwrap();
+    let cross = &rows[index];
+    assert_eq!(cross.members.len(), 4);
+    assert!(cross.tag.is_empty() && cross.labels.is_empty());
+    assert!(cross
+        .valve_hold
+        .as_deref()
+        .is_some_and(|reason| reason.contains("阀型")));
+    assert!(Book::default()
+        .preview(
+            &rows,
+            index,
+            Scope::One,
+            Some(Choice::Bound(Target::default())),
+            String::new()
+        )
+        .is_err());
+}
+
+#[test]
+fn valve_285_cross_without_a_fused_symbol_stays_pending_in_inventory() {
+    use crate::io::pid_convert::mapping::{inventory, Book, Choice, Scope, Target};
+    let doc = valve_285_cross_document(3.5, 1.75, false);
+    let mut rec = recognise_sppid_sheet(&doc, default_legend_class_map(), Default::default());
+    // A partial recognition can leave only the legacy source in inventory.
+    rec.symbols.clear();
+    let rows = inventory(&doc, std::path::Path::new("loose.dxf"), "v1", &rec);
+    let [cross] = rows.as_slice() else {
+        panic!("expected the unclaimed legacy cross");
+    };
+    assert_eq!(cross.family, "unresolved-valve");
+    assert_eq!(cross.members.len(), 4);
+    assert!(!cross.known && cross.symbol.is_empty() && cross.variant.is_empty());
+    assert!(cross
+        .valve_hold
+        .as_deref()
+        .is_some_and(|s| s.contains("阀型")));
+    assert!(Book::default()
+        .preview(
+            &rows,
+            0,
+            Scope::One,
+            Some(Choice::Bound(Target::default())),
+            String::new()
+        )
+        .is_err());
+}
