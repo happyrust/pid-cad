@@ -79,6 +79,8 @@ fn profile_views(kind: &str, variant: Option<&str>) -> Vec<ValveView> {
         .collect()
 }
 
+pub(super) const UNRESOLVED_REASON: &str = "交叉阀体缺少完整位号，阀型待核";
+
 pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence> {
     let mut out = Vec::new();
     let mut used = BTreeSet::new();
@@ -123,7 +125,7 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
     for s in &rec.symbols {
         used.extend(s.tag_handles.iter().copied());
         let family = match s.layer.as_str() {
-            "gate" | "ball-valve" | "globe-valve" => s.layer.as_str(),
+            "gate" | "ball-valve" | "globe-valve" | valve_tags::UNRESOLVED => s.layer.as_str(),
             _ => match valve_tags::block_family(&s.source_block) {
                 Some(f) => f,
                 None => continue,
@@ -214,7 +216,17 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
         let supported = views
             .iter()
             .any(|v| v.variant_supported && Some(v.path.as_str()) == selected.as_deref());
-        let (state, reason) = if s.source_block == "shape labelled pipe gap" {
+        let unresolved = kind == valve_tags::UNRESOLVED;
+        let (state, reason) = if unresolved {
+            if conflict {
+                (
+                    ValveState::Conflict,
+                    "交叉阀体的阀型与位号待核，邻近位号有冲突",
+                )
+            } else {
+                (ValveState::Missing, UNRESOLVED_REASON)
+            }
+        } else if s.source_block == "shape labelled pipe gap" {
             (ValveState::Provisional, "断口和尺寸推断，缺少独立阀体")
         } else if let Some(reason) = weak {
             (ValveState::Disputed, reason)
@@ -284,11 +296,11 @@ pub fn valve_review(doc: &Document, rec: &SheetRecognition) -> Vec<ValveEvidence
             reason
         };
         out.push(ValveEvidence {
-            variant: s.variant_id.clone(),
+            variant: s.variant_id.clone().filter(|_| !unresolved),
             opposed_faces,
             views,
             overlapping_text,
-            symbol: s.symbol_path.clone(),
+            symbol: s.symbol_path.clone().filter(|_| !unresolved),
             axis_deg: if let Some(EntityType::Insert(i)) =
                 doc.get_entity(document::Handle::new(s.entity_handle.unwrap_or_default()))
             {

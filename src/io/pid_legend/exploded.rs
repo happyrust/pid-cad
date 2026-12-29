@@ -1118,6 +1118,21 @@ impl Component {
         })
     }
 
+    // With a project gate marker, a shared family alone cannot name
+    // an unclaimed cross. Keep exact definitions and tag claims intact.
+    fn unclaimed_name<'a>(&self, rules: &ShapeRules, rule: &'a BlockRule) -> (&'a str, &'a str) {
+        if self.body == Body::Cross
+            && rule.any_tag
+            && rule.class == "gate"
+            && rules.gate_body.as_ref().is_some_and(|r| r.class == "gate")
+            && !rules.dictionary.contains_key(&self.id)
+        {
+            (valve_tags::UNRESOLVED, "交叉阀体（阀型待核）")
+        } else {
+            (&rule.class, &rule.label)
+        }
+    }
+
     fn strokes(&self) -> usize {
         self.idxs.len()
     }
@@ -1541,10 +1556,11 @@ pub(super) fn exploded_symbols(
             if rule.class == IGNORE_CLASS {
                 continue;
             }
+            let (class, label) = c.unclaimed_name(shape_rules, rule);
             symbols.push((
                 Recognized {
-                    class: rule.class.clone(),
-                    label: rule.label.clone(),
+                    class: class.into(),
+                    label: label.into(),
                     color: rule.color,
                     at,
                     bbox: scale(c.bbox),
@@ -1689,15 +1705,14 @@ pub(super) fn exploded_symbols(
                     TagRule::default(),
                 ));
             } else if let Some(rule) = comp.named(shape_rules) {
-                // Named by the dictionary, as a first-pass component would be;
-                // one of these that no tag took is still the symbol it is.
                 if rule.class == IGNORE_CLASS {
                     continue;
                 }
+                let (class, label) = comp.unclaimed_name(shape_rules, rule);
                 symbols.push((
                     Recognized {
-                        class: rule.class.clone(),
-                        label: rule.label.clone(),
+                        class: class.into(),
+                        label: label.into(),
                         color: rule.color,
                         at,
                         bbox: scale(comp.bbox),

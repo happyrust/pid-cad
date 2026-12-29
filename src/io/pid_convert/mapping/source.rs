@@ -320,6 +320,15 @@ pub fn inventory(
         s.path = path.to_owned();
         s.hash = hash.into();
         s.scale = (1., 1.);
+        // Mixed sheets may list a loose body only in the legacy inventory.
+        // Keep the hold even without a fused review, preserving any conflict.
+        if s.family == crate::io::pid_legend::valve_tags::UNRESOLVED {
+            s.known = false;
+            s.variant.clear();
+            s.symbol.clear();
+            s.valve_hold
+                .get_or_insert_with(|| super::valve_review::UNRESOLVED_REASON.to_owned());
+        }
         let Some(entity) = doc.get_entity(Handle::new(s.handle)) else {
             continue;
         };

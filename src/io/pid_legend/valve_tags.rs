@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+/// Closed, unlabelled body shared by more than one valve family.
+pub(crate) const UNRESOLVED: &str = "unresolved-valve";
+
 pub(crate) fn family(prefix: &str) -> Option<&'static str> {
     match prefix {
         "GV" => Some("gate"),

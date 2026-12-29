@@ -1752,14 +1752,21 @@ fn fuse_legacy_autocad_recognition(
 
     let mut borrowed_bubbles = BTreeMap::new();
     for (legacy_index, ls) in legacy.symbols.iter().enumerate() {
-        if map.is_legacy_ignored(&ls.class) {
+        // Retain the original mapped path for the writer's missing-tag
+        // check. Only the observed family can supply a confirmed valve kind.
+        let mapping = if ls.class == valve_tags::UNRESOLVED {
+            "gate"
+        } else {
+            &ls.class
+        };
+        if map.is_legacy_ignored(mapping) {
             fused_sum.ignored_blocks += 1;
             continue;
         }
         if !ls.known || ls.class.starts_with("shape-") || ls.class == "unknown" {
             continue;
         }
-        let Some(ov) = map.resolve_legacy_class(&ls.class) else {
+        let Some(ov) = map.resolve_legacy_class(mapping) else {
             fused_sum.unmapped_blocks += 1;
             let score = 0.35;
             let tier = thresholds.classify(score);
