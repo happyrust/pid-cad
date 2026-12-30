@@ -1,0 +1,331 @@
+"""Read-only #250 audit of process queues and ordered #283 controls.
+
+Exit 0 for a complete technical queue, 1 for a consistent missing-valve-tag
+failure, 2 for missing, inconsistent or unsupported evidence. No handover.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+
+from first_sheet_inputs import pairs
+from phase1_tag_inventory import checked_groups
+from verify_split_exports import SUFFIXES, digest, files, inventory, read, require, require_counts
+
+
+PASSED = {"strict_vendor": "passed", "plot": "passed"}
+NOT_RUN = {"strict_vendor": "not_run", "plot": "not_run"}
+MISSING = re.compile(r"符号图元 [1-9][0-9]* 缺少阀门位号。")
+
+
+def check_freeze(manifest, freeze, prepared, commit):
+    """Join a previously verified #249 freeze to this #257 selection by bytes, not file order."""
+    if freeze is None and prepared is None and commit is None:
+        return False
+    require(freeze and prepared and commit and re.fullmatch("[a-f0-9]{40}", commit),
+            "need a freeze, full preparation and candidate")
+    frozen = read(freeze)
+    require(frozen["tip"] == commit, "different candidate")
+    require_counts(frozen["counts"], process=91)
+    records = frozen["files"]
+    masters = {records[f"master{i}"][1] for i in range(4)}
+    require(len(masters) == 4, "reused masters")
+    corpus = pairs((k[6:], row[1]) for k, row in records.items() if k.startswith("sheet/"))
+    expected = Counter((pair["dwg"], pair["dxf"]) for pair in corpus.values())
+    observed, kinds = Counter(), Counter()
+
+    def by_master(plan):
+        sources = plan["sources"]
+        index = {s["source_sha256"]: s["sheets"] for s in sources}
+        require(len(sources) == 4 and index.keys() == masters, "wrong masters")
+        return index
+
+    process = by_master(read(manifest))
+    full = by_master(read(prepared))
+    for key in sorted(masters):
+        require(len(full[key]) == len(process[key]) > 0, "missing frame")
+        for frame, selected in zip(full[key], process[key]):
+            kind = frame["sheet"]["kind"]
+            require(frame["included"] is True and frame["sheet"] == selected["sheet"]
+                    and frame["stem"] == selected["stem"]
+                    and selected["included"] is (kind == "process"), "frame identity changed")
+            kinds[kind] += 1
+            if kind == "process":
+                require(frame["sha256"] == selected["sha256"], "different process drawing")
+            if kind in ("process", "flow"):
+                observed[frame["sha256"], frame["dxf_sha256"]] += 1
+    require(kinds == {"process": 91, "flow": 1, "legend": 4} and observed == expected,
+            "different scope or changed drawing pair")
+    return True
+
+
+def output_files(folder, expected):
+    # A refusal before staging can leave the output directory uncreated.
+    if not expected and not folder.exists() and not folder.is_symlink():
+        return {}
+    require(folder.is_dir(), "missing output directory")
+    return files(folder, expected)
+
+
+def frozen_inputs(manifest, ledger, recognized):
+    """#257 works on process-only manifests. Never infer the roster from file counts."""
+    report = read(ledger)
+    require(report["inputs"]["manifest"] == digest(manifest)
+            and report["inputs"]["recognized"] == digest(recognized), "unrelated preflight")
+    frames = [f for source in read(manifest)["sources"] for f in source["sheets"]]
+    require(all(f["included"] is (f["sheet"]["kind"] == "process") for f in frames),
+            "expected process-only selection")
+    names = [f["stem"] + ".dwg" for f in frames if f["included"]]
+    require(names and len(set(n.casefold() for n in names)) == len(names)
+            and all(not re.search(r'[:/\\\x00-\x1f]', n) and Path(n).name == n for n in names),
+            "unsafe or repeated name")
+    checked_groups(report)
+    counts = inventory(manifest, ledger, recognized)
+    require(len(set(report["hashes"].values())) == len(names), "repeated split drawing bytes")
+    require([r["name"] for r in read(recognized)] == names, "changed recognition order")
+    return counts, report["hashes"]
+
+
+def preflight(desktop, counts, hashes, recognized, control):
+    rows = read(desktop / "recognized.json")
+    require(isinstance(rows, list) and rows, "empty recognition")
+    names = [r["name"] for r in rows]
+    require(all(n in counts for n in names), "unknown drawing")
+    if control:
+        require(len(names) == len(set(names)) == 3 and all(counts[n] == 0 for n in names),
+                "control must contain three eligible inputs")
+        for r in rows:
+            require(r["strict"] is True and r["error"] is None and r["source"] == hashes[r["name"]],
+                    "stale control recognition")
+            require_counts(r, duplicates=0)
+    else:
+        require(digest(desktop / "recognized.json") == digest(recognized), "another recognition")
+    excluded = [f"{n} · {counts[n]} 处重号" for n in names if counts[n]]
+    selected = [n for n in names if not counts[n]]
+    require(selected, "no eligible sheets")
+    return names, selected, excluded
+
+
+def check_coverage(sheet, pdf):
+    """Match the converter's A/B claims and PDF size. No native reader is implied."""
+    checks = sheet["pid_verification"]
+    for key in ("xml_rep_count", "a_level_normalized_entities", "b_level_cad_entities",
+                "b_level_pdf_primitives", "b_level_pdf_on_page"):
+        require(type(checks[key]) is int and checks[key] > 0, "invalid A/B count")
+    n = checks["xml_rep_count"]
+    require_counts(checks, matched_graphic_oids=n, matched_model_uids=n,
+                   matched_representation_uids=n, b_level_pdf_bytes=pdf.stat().st_size)
+    require(checks["spid_matches_doc_uid"] is True and checks["a_level_index_consistent"] is True
+            and all(checks[k] == [] for k in ("missing_graphic_oids_in_pid",
+                                               "missing_model_uids_in_pid", "mismatched_links")),
+            "failed cross-file check")
+
+
+def check_log(cli, report):
+    """Compare the captured stdout and stderr with the receipt, not just the exit code."""
+    lines = (cli / "command.log").read_text(encoding="utf-8-sig").splitlines()
+    require([line for line in lines if line.startswith("convert error: ")]
+            == ["convert error: " + e for e in report["errors"]], "CLI errors differ")
+    require(not any("panicked" in line or line.startswith("error:") for line in lines), "CLI abort")
+    summaries = [line for line in lines if line.startswith("pid_convert:")]
+    expected = (f"pid_convert: converted={report['files_converted']} failed={report['files_failed']} "
+                f"pid_written={report['pid_files_written']} pdf_plotted={report['pdf_files_plotted']} "
+                f"items={report['total_items_written']} relations={report['total_relations_written']} ")
+    require(len(summaries) == 1 and re.fullmatch(
+        re.escape(expected) + r"variant_exact=[0-9]+ variant_fallback=[0-9]+ handover_ready=false",
+        summaries[0]), "wrong CLI totals")
+
+
+def audit_cli(cli, selected, hashes):
+    """CLI continues after a per-sheet failure, so account for every input."""
+    source = files(cli / "in", set(selected))
+    require(source == {n: hashes[n] for n in selected}, "CLI input version changed")
+    require({p.name for p in cli.iterdir()} - {"out"} == {"in", "summary.json", "command.log", "rc.json"},
+            "unexpected CLI batch output")
+    report = read(cli / "summary.json")
+    require(report.get("cancelled", False) is False and report.get("review_only", False) is False,
+            "not a completed CLI run")
+    require(report["handover_ready"] is False, "technical receipt claimed handover")
+    errors = report["errors"]
+    require(isinstance(errors, list), "invalid diagnostic list")
+    problems = {}
+    for message in errors:
+        stem, sep, reason = message.partition(": ")
+        require(sep and MISSING.fullmatch(reason) and stem not in problems, "unclassified or repeated failure")
+        problems[stem] = reason
+    rc = read(cli / "rc.json")
+    require(rc.get("cancelled", False) is False, "cancelled command")
+    require_counts(rc, rc=int(bool(errors)))
+    check_log(cli, report)
+    stems = {Path(n).stem for n in selected}
+    require(problems.keys() <= stems, "foreign failure")
+    good = stems - problems.keys()
+    checks = {s: NOT_RUN if s in problems else PASSED for s in stems}
+    require(report["checks_by_sheet"] == checks, "incomplete CLI attempts")
+    size = len(good)
+    require_counts(report, files_converted=size, files_failed=len(errors), pid_files_written=size,
+                   pdf_files_plotted=size, strict_pairs_checked=size, plots_checked=size)
+    require(isinstance(report["sheets"], list) and len(report["sheets"]) == size, "wrong CLI count")
+    sheets = {s["drawing_name"]: s for s in report["sheets"]}
+    require(sheets.keys() == good, "wrong CLI successes")
+    ids = [s["doc_uid"] for s in sheets.values()]
+    require(all(isinstance(i, str) and i.strip() for i in ids) and len(set(ids)) == size,
+            "missing or reused document identity")
+    written = output_files(cli / "out", {s + ext for s in good for ext in SUFFIXES})
+    require(report["files_sha256"] == written, "CLI files disagree with receipt")
+    require(len({s["plant"] for s in sheets.values()}) <= 1
+            and all(isinstance(s["plant"], str) and s["plant"].strip() for s in sheets.values()),
+            "missing or mixed plants")
+    for stem, sheet in sheets.items():
+        actual = read(cli / "out" / (stem + "_Coverage.json"))
+        require(actual == sheet, "stale coverage")
+        for item in (sheet, actual):
+            check_coverage(item, cli / "out" / (stem + ".pidplot.pdf"))
+            for k in ("total_items_written", "total_relations_written"):
+                require(type(item[k]) is int and item[k] >= 0, "bad coverage count")
+            require(item["skipped_items"] == [] and item.get("working_copy") is None
+                    and item.get("receiver_review") is None, "skipped or nonstandard sheet")
+    require_counts(report, total_items_written=sum(s["total_items_written"] for s in sheets.values()),
+                   total_relations_written=sum(s["total_relations_written"] for s in sheets.values()))
+    return problems, sheets, written
+
+
+def check_occupied(desktop, paths, ui):
+    """The existing ordered control retries an occupied output only after some success."""
+    retry_path = desktop / "occupied.json"
+    if not ui["inputs"]:
+        require(not retry_path.exists(), "unexpected retry")
+        return
+    retry = read(retry_path)
+    require_counts(retry, selected=len(paths), eligible=len(paths), files=0, pid=0, pdf=0,
+                   items=0, relations=0, skipped=0, strict_checks=0, plot_checks=0)
+    target = desktop / "out" / (paths[0].stem + "_Data.xml")
+    require(retry.get("cancelled", False) is False and retry.get("handover_ready", False) is False
+            and retry["queue"] == ui["queue"] and retry["history"] == ui["history"]
+            and retry["review_only"] is False and retry["strict"] is False and retry["readback"] is False
+            and retry["error"] == retry["failure"] and isinstance(retry["failure"], str)
+            and retry["failure"] == f"输出目标已存在，拒绝覆盖：{target}"
+            and all(retry[k] == [] for k in ("inputs", "checks", "artifacts", "excluded"))
+            and retry["notes"] == ["未执行 " + str(p) for p in paths], "unsafe occupied retry")
+
+
+def compare_files(desktop, cli, ui, done, written, control):
+    expected = {p.stem + ext for p in done for ext in SUFFIXES}
+    folder = desktop / "out"
+    if control:
+        expected.add("previous.pid")
+    require(folder.resolve() != (cli / "out").resolve(), "shared output directory")
+    delivered = output_files(folder, expected)
+    # Different filenames (even in the other run) must not share an artifact.
+    for root, artifacts in ((folder, delivered), (cli / "out", written)):
+        require(all((root / name).stat().st_nlink == 1 for name in artifacts), "linked output")
+    if control:
+        require((folder / "previous.pid").read_bytes() == b"keep previous", "previous file changed")
+        del delivered["previous.pid"]
+    receipt = {}
+    require(isinstance(ui["artifacts"], list), "missing artifact list")
+    for raw, sha in ui["artifacts"]:
+        p = Path(raw)
+        require(p.parent == folder and p.name not in receipt, "foreign or repeated artifact")
+        receipt[p.name] = sha
+    require(receipt == delivered, "desktop receipt mismatch")
+    for name, sha in delivered.items():
+        require(written[name] == sha, "different output bytes")
+    return len(delivered)
+
+
+def verify(manifest: Path, ledger: Path, recognized: Path, desktop: Path, cli: Path,
+           fail_at: int | None = None, freeze: Path | None = None,
+           prepared: Path | None = None, commit: str | None = None) -> dict:
+    """Report scope and ordinal positions only. Do not expose filenames or failure text."""
+    frozen = check_freeze(manifest, freeze, prepared, commit)
+    counts, hashes = frozen_inputs(manifest, ledger, recognized)
+    control = fail_at is not None
+    names, selected, excluded = preflight(desktop, counts, hashes, recognized, control)
+    errors, sheets, written = audit_cli(cli, selected, hashes)
+    ui = read(desktop / "actual.json")
+    require(ui["review_only"] is False and ui.get("cancelled", False) is False
+            and ui.get("handover_ready", False) is False
+            and ui["excluded"] == excluded, "unexpected selection or cancellation")
+    if control:
+        paths = [Path(p) for p in ui["queue"]]
+        require([p.name for p in paths] == selected and all(
+            p.is_absolute() and not p.is_symlink() and digest(p) == hashes[p.name] for p in paths
+        ), "control source changed")
+    else:
+        require("queue" not in ui and not (desktop / "occupied.json").exists(),
+                "ordered control mixed into full run")
+        require(read(desktop / "exclusions.json") == excluded, "preflight exclusions changed")
+        paths = [manifest.parent / "drawings" / n for n in selected]
+    stop = next((i for i, p in enumerate(paths) if p.stem in errors), len(paths))
+    first = stop + 1 if errors else 0
+    attempted = first or len(paths)
+    done = paths[:stop]
+    pending = paths[attempted:]
+    failure = None
+    if errors:
+        p = paths[stop]
+        failure = f"{p} 导出失败 · {errors[p.stem]}"
+    require(ui["failure"] == failure and ui.get("error", failure) == failure
+            and ui["strict"] is (not errors) and ui["readback"] is (not errors), "wrong first error")
+    require(ui["inputs"] == [[str(p), hashes[p.name]] for p in done], "wrong published prefix")
+    require(ui["checks"] == [[str(p), NOT_RUN if p.stem in errors else PASSED] for p in paths[:attempted]],
+            "wrong desktop attempts")
+    require(ui["notes"] == (["未执行 " + str(p) for p in pending] + ["已排除 " + e for e in excluded]),
+            "exclusions and unattempted sheets differ")
+    require_counts(ui, selected=len(names), eligible=len(selected), files=5 * stop, pid=stop, pdf=stop,
+                   strict_checks=stop, plot_checks=stop,
+                   items=sum(sheets[p.stem]["total_items_written"] for p in done),
+                   relations=sum(sheets[p.stem]["total_relations_written"] for p in done),
+                   skipped=sum(len(sheets[p.stem]["skipped_items"]) for p in done))
+    if control:
+        require(type(fail_at) is int and fail_at == first and len(errors) <= 1, "wrong control case")
+        require(ui["error"] == failure and (not done or ui["history"] == [str(p) for p in done]),
+                "control history mismatch")
+        check_occupied(desktop, paths, ui)
+    matched = compare_files(desktop, cli, ui, done, written, control)
+    unattempted = {p.name for p in pending}
+    rows = []
+    for i, name in enumerate(names, 1):
+        stem = Path(name).stem
+        if counts[name]:
+            ui_state = cli_state = "excluded"
+        else:
+            cli_state = "failed" if stem in errors else "written"
+            ui_state = "unattempted" if name in unattempted else cli_state
+        rows.append(dict(position=i, desktop=ui_state, cli=cli_state))
+    return dict(scope="control" if control else "process", frozen_scope=frozen and not control,
+                desktop_out_present=(desktop / "out").is_dir(), cli_out_present=(cli / "out").is_dir(),
+                selected=len(names), eligible=len(selected),
+                excluded=len(excluded), first_failure=first, unattempted=len(pending),
+                cli_written=len(sheets), desktop_written=len(done), desktop_failed=int(bool(errors)),
+                cli_failed=len(errors), cli_files=len(written), desktop_files=matched,
+                cli_bindings=sum(s["pid_verification"]["xml_rep_count"] for s in sheets.values()),
+                desktop_bindings=sum(sheets[p.stem]["pid_verification"]["xml_rep_count"] for p in done),
+                matched_files=matched, complete=not errors, handover_ready=False, rows=rows)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("manifest", "ledger", "recognized", "desktop", "cli"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--fail-at", type=int, help="ordered three-sheet control only, 0 for success")
+    parser.add_argument("--freeze", type=Path)
+    parser.add_argument("--prepared", type=Path)
+    parser.add_argument("--commit")
+    args = parser.parse_args(argv)
+    try:
+        result = verify(**vars(args))
+    except (ValueError, KeyError, TypeError, OSError, AttributeError, IndexError, OverflowError, RecursionError):
+        print("Missing, inconsistent or unsupported queue evidence.", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return int(not result["complete"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
