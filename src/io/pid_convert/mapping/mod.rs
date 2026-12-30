@@ -2,6 +2,7 @@
 mod apply;
 mod source;
 mod valve_review;
+pub mod workshop;
 pub use apply::*;
 pub use valve_review::*;
 
@@ -454,7 +455,15 @@ pub fn status(
     ts: &[Target],
 ) -> &'static str {
     match d.map(|d| &d.choice) {
-        Some(Choice::Bound(_)) | None if s.valve_hold.is_some() => "待复核",
+        Some(Choice::Bound(_) | Choice::Missing { .. }) | None if s.valve_hold.is_some() => {
+            "待复核"
+        }
+        Some(Choice::Missing { .. })
+            if s.tag.trim().is_empty()
+                || (s.class == "PIDPipingComponent" && s.labels.is_empty()) =>
+        {
+            "待复核"
+        }
         Some(Choice::Bound(t)) => {
             if ts.contains(t) && d.is_some_and(|d| d.group == s.group()) {
                 "已确认"
