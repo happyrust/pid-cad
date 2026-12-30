@@ -3,7 +3,7 @@
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import owner_observations
 import owner_review_batch as batch
@@ -252,24 +252,94 @@ def compare_grade_cycle(document, source, pairs, snapshots, edited_grade):
         or edited_grade == source.properties[field]
     ):
         raise ValueError("grade_source")
-    original = source.properties[field]
-    grades = {
-        "before": original,
-        "edit": edited_grade,
-        "undo": original,
-        "redo": edited_grade,
+    stages = _edit_stages(source.properties, snapshots, field, edited_grade)
+    for dwg, dxf in stages.values():
+        result = compare_formats(dwg, dxf, document, [source], pairs)
+    return {**result, "projections": 2 * len(stages)}
+
+
+def _edit_stages(original, snapshots, field, value):
+    phases = {
+        "before": original[field],
+        "edit": value,
+        "undo": original[field],
+        "redo": value,
     }
     drawings = {}
     for phase, fmt, props, drawing in snapshots:
         key = (phase, fmt)
-        if phase not in grades or fmt not in ("dwg", "dxf") or key in drawings:
+        if phase not in phases or fmt not in ("dwg", "dxf") or key in drawings:
             raise ValueError("cycle_inventory")
-        check_edit(source.properties, props, field, grades[phase])
+        check_edit(original, props, field, phases[phase])
         drawings[key] = drawing
-    if len(drawings) != 2 * len(grades):
+    if len(drawings) != 2 * len(phases):
         raise ValueError("cycle_inventory")
-    for phase in grades:
-        result = compare_formats(
-            drawings[phase, "dwg"], drawings[phase, "dxf"], document, [source], pairs
-        )
-    return {**result, "projections": len(drawings)}
+    return {phase: (drawings[phase, "dwg"], drawings[phase, "dxf"]) for phase in phases}
+
+
+def compare_family_cycle(document, source, kind, snapshots, *, field, value):
+    """Check synthetic author projections for a locked default valve view.
+
+    A grade change or explicit diameter clear is the only edit in one cycle.
+    The caller must verify the drawing inputs and feed the independently
+    reopened properties and validated Data trees for both formats.
+    """
+    pairs, defaults = locked_templates()
+    profiles = batch.locked_json(batch.BASE / "assets/pid-valve-types.json")
+    catalog = batch.locked_json(batch.BASE / "assets/pid-class-map.json")
+    props = source.properties
+    if (
+        kind not in ("VALVE_GLOBE", "VALVE_BALL")
+        or not isinstance(props, dict)
+        or source.variant != defaults[kind]
+        or props.get("_variant_id") != source.variant
+        or props.get("_sppid_class") != "PIDPipingComponent"
+        or props.get("_valve_kind") != kind
+        or type(props.get("ConnectionType")) is not int
+        or props.get("公称直径", props.get("_nominal_diameter")) != source.diameter
+    ):
+        raise ValueError("family_source")
+    (family,) = (v for v in profiles["valves"] if v["kind"] == kind)
+    if not any(
+        view["path"] == props.get("_symbol_path")
+        and view["connection_type"] == props["ConnectionType"]
+        for view in family["views"]
+    ):
+        raise ValueError("family_source")
+
+    # Construction status alone cannot distinguish a ball valve from a globe valve.
+    (variant,) = (v for v in catalog["variants"] if v["variant_id"] == source.variant)
+    codes = variant["codelist_values"]
+    names = (
+        "CommoditySpecialtyType",
+        "PipingComponentType1",
+        "PipingComponentType2",
+        "PipingComponentType3",
+    )
+    expected = {name: codes["IPipingComponent." + name] for name in names}
+
+    clearing = field == "公称直径" and value == ""
+    if (
+        not (clearing or field == "管道等级")
+        or not isinstance(value, str)
+        or not isinstance(props.get(field), str)
+        or value == props[field]
+    ):
+        raise ValueError("family_edit")
+
+    stages = _edit_stages(props, snapshots, field, value)
+    for phase, (dwg, dxf) in stages.items():
+        witness = source
+        if clearing and phase in ("edit", "redo"):
+            witness = replace(source, diameter="")
+        result = compare_formats(dwg, dxf, document, [witness], pairs)
+        for tree in (dwg, dxf):
+            node = pc.single(tree, "PIDPipingComponent/IPipingComponent")
+            if any(node.get(name) != code for name, code in expected.items()):
+                raise ValueError("family_fields")
+    return {
+        **result,
+        "family": kind,
+        "scope": "synthetic_author",
+        "projections": 2 * len(stages),
+    }

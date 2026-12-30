@@ -5,6 +5,7 @@ import json
 from xml.etree import ElementTree as ET
 
 import owner_reuse_audit as audit
+import owner_review_batch as batch
 import pytest
 
 FIELDS = ("ConstructionStatus", "ConstructionStatus2")
@@ -693,3 +694,159 @@ def test_old_recognition_cannot_refill_a_cleared_diameter_on_redo():
             )
     with pytest.raises(ValueError, match="valve_properties"):
         cycle(record, rows)
+
+
+def family_fixture(kind="VALVE_GLOBE", state="reuse", clear=False):
+    """Independent inputs for ordinary grade edits and explicit diameter clearing."""
+    profile = batch.locked_json(batch.BASE / "assets/pid-valve-types.json")
+    (family,) = (f for f in profile["valves"] if f["kind"] == kind)
+    variant = family["default_variant"]
+    view = family["views"][0]
+    attrs = {
+        "_sppid_class": "PIDPipingComponent",
+        "_variant_id": variant,
+        "_valve_kind": kind,
+        "_symbol_path": view["path"],
+        "ConnectionType": view["connection_type"],
+        "管道等级": "A",
+        "公称直径": "50 mm",
+        "__overrides": ["公称直径"],
+    }
+    if state != "absent":
+        attrs["_source_reused"] = {"false": False, "string": "true"}.get(state, True)
+    if clear or state == "cleared":
+        attrs["_nominal_diameter"] = "50 mm"
+    if state == "cleared":
+        attrs["公称直径"] = ""
+    if state == "missing":
+        del attrs["公称直径"], attrs["__overrides"]
+    row = source(variant=variant, diameter=attrs.get("公称直径"), properties=attrs)
+    catalog_rows = batch.locked_json(batch.BASE / "assets/pid-class-map.json")[
+        "variants"
+    ]
+    (model,) = (r for r in catalog_rows if r["variant_id"] == variant)
+    pairs, _ = audit.locked_templates()
+    old = "PIDPipingComponent#" + ("34" if kind == "VALVE_GLOBE" else "14")
+    pair = pairs[old if attrs.get("_source_reused") is True else variant]
+    records = snapshots(row, pair)
+    for phase, _, saved, tree in records:
+        piping = tree.find("PIDPipingComponent/IPipingComponent")
+        for name, value in model["codelist_values"].items():
+            if name.startswith("IPipingComponent."):
+                piping.set(name.split(".")[1], value)
+        if clear:
+            saved["管道等级"] = "A"
+            if phase in ("edit", "redo"):
+                saved["公称直径"] = ""
+                tree.find("PIDPipingComponent/IPipeCrossSectionItem").set(
+                    "NominalDiameter", ""
+                )
+    return row, records
+
+
+def compare_family(row, records, kind="VALVE_GLOBE", clear=False):
+    return audit.compare_family_cycle(
+        "doc",
+        row,
+        kind,
+        records,
+        field="公称直径" if clear else "管道等级",
+        value="" if clear else "B",
+    )
+
+
+@pytest.mark.parametrize("kind", ["VALVE_GLOBE", "VALVE_BALL"])
+@pytest.mark.parametrize(
+    "state", ["reuse", "false", "absent", "string", "missing", "cleared"]
+)
+def test_family_grade_cycle(kind, state):
+    row, records = family_fixture(kind, state)
+    result = compare_family(row, reversed(records), kind)
+    assert result["projections"] == 8
+    assert result["existing"] == int(state in ("reuse", "missing", "cleared"))
+    assert result["review"] == int(state == "string")
+    assert result["family"] == kind and result["scope"] == "synthetic_author"
+    assert not result["delivery_approved"]
+
+
+@pytest.mark.parametrize("kind", ["VALVE_GLOBE", "VALVE_BALL"])
+def test_family_clear_cycle_preserves_the_original_recognition(kind):
+    row, records = family_fixture(kind, clear=True)
+    result = compare_family(row, records, kind, clear=True)
+    assert result["existing"] == 1 and result["projections"] == 8
+    assert row.properties["公称直径"] == row.properties["_nominal_diameter"] == "50 mm"
+
+
+@pytest.mark.parametrize("phase", ["before", "edit", "undo", "redo"])
+@pytest.mark.parametrize(
+    "bad", ["other_family", "missing_type", "wrong_level", "missing_code"]
+)
+def test_both_formats_can_agree_on_the_wrong_family(phase, bad):
+    row, records = family_fixture()
+    _, swapped = family_fixture("VALVE_BALL")
+    alternate = swapped[0][-1].find("PIDPipingComponent/IPipingComponent")
+    for stage, _, _, tree in records:
+        if stage == phase:
+            piping = tree.find("PIDPipingComponent/IPipingComponent")
+            if bad == "other_family":
+                piping.set(
+                    "PipingComponentType3", alternate.get("PipingComponentType3")
+                )
+            elif bad == "missing_type":
+                del piping.attrib["PipingComponentType3"]
+            elif bad == "wrong_level":
+                piping.set("PipingComponentType1", "unmapped")
+            else:
+                del piping.attrib["CommoditySpecialtyType"]
+    with pytest.raises(ValueError, match="family_fields"):
+        compare_family(row, records)
+
+
+@pytest.mark.parametrize(
+    "bad", ["other_kind", "other_view", "type_changed", "no_selector", "wrong_diameter"]
+)
+def test_corrupt_source_is_not_proof_even_with_matching_saved_records(bad):
+    row, records = family_fixture()
+    other, _ = family_fixture("VALVE_BALL")
+    for props in [row.properties, *(r[2] for r in records)]:
+        if bad == "other_kind":
+            props["_valve_kind"] = "VALVE_BALL"
+        elif bad == "other_view":
+            props["_symbol_path"] = other.properties["_symbol_path"]
+        elif bad == "type_changed":
+            props["ConnectionType"] = str(props["ConnectionType"])
+        elif bad == "no_selector":
+            props.pop("_variant_id", None)
+        else:
+            props["公称直径"] = "80 mm"
+    with pytest.raises(ValueError, match="family_source"):
+        compare_family(row, records)
+
+
+@pytest.mark.parametrize("bad", ["restore", "omit", "undo", "marker", "lost_override"])
+def test_clear_undo_and_redo_require_both_author_and_xml(bad):
+    row, records = family_fixture(clear=True)
+    for phase, _, saved, tree in records:
+        if phase == ("undo" if bad == "undo" else "redo"):
+            section = tree.find("PIDPipingComponent/IPipeCrossSectionItem")
+            if bad == "omit":
+                del section.attrib["NominalDiameter"]
+            elif bad == "marker":
+                saved["_source_reused"] = "true"
+            elif bad == "lost_override":
+                del saved["__overrides"]
+            else:
+                section.set("NominalDiameter", "" if bad == "undo" else "50 mm")
+    with pytest.raises(ValueError, match="valve_properties|changed_properties"):
+        compare_family(row, records, clear=True)
+
+
+@pytest.mark.parametrize(
+    "field, value", [("公称直径", "80 mm"), ("管道等级", "A"), ("_source_reused", "")]
+)
+def test_unrelated_edits_cannot_count_as_the_fixture(field, value):
+    row, records = family_fixture()
+    with pytest.raises(ValueError, match="family_edit"):
+        audit.compare_family_cycle(
+            "doc", row, "VALVE_GLOBE", records, field=field, value=value
+        )
