@@ -377,3 +377,159 @@ fn issue_292_project_member_and_replaced_file_require_fresh_selection() {
     assert_eq!(refreshed.books[10].rows.len(), 3);
     assert_eq!(fs::read(&primary).unwrap(), saved);
 }
+
+// Exercise the buttons in the full shell. Capture the messages before
+// applying them so a drawing can also change between click and dispatch.
+mod controls {
+    use super::*;
+    use crate::ui::style::pid_tokens::PidTheme;
+
+    const SIZE: iced::Size = iced::Size::new(1700., 1100.);
+    const SHEET: &str = "DWG292";
+
+    fn dispatch(app: &mut OpenCADStudio, messages: Vec<AppMessage>) {
+        assert!(!messages.is_empty());
+        for message in messages {
+            let task = app.update(message);
+            app.drive_headless_task(task).unwrap();
+        }
+    }
+
+    fn catalog(app: &mut OpenCADStudio, code: &str) {
+        assert!(app.show_pid_screen(PidScreen::Deliverables));
+        let item = CATALOG.iter().find(|c| c.code == code).unwrap();
+        let mut ui = iced_test::Simulator::with_size(Default::default(), SIZE, app.view_main());
+        ui.click(item.title)
+            .unwrap_or_else(|err| panic!("catalog {code}: {err:?}"));
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(messages.iter().any(|message| matches!(message,
+            AppMessage::PidShell(ShellMessage::Bom(Message::SelectCatalog(c))) if *c == code)));
+        dispatch(app, messages);
+        assert_eq!(app.pid_shell.bom.selected_code, code);
+    }
+
+    fn locate_button(app: &OpenCADStudio, tag: &str) -> Vec<AppMessage> {
+        let mut ui = iced_test::Simulator::with_size(Default::default(), SIZE, app.view_main());
+        // The combined register repeats the same drawing label in every row.
+        // Aim down the action column at the visible tag, independent of the
+        // catalog's ordering, row numbers and internal link metadata.
+        let x = ui
+            .find(SHEET)
+            .expect("visible drawing button")
+            .visible_bounds()
+            .unwrap()
+            .center_x();
+        let y = ui
+            .find(tag)
+            .expect("visible row tag")
+            .visible_bounds()
+            .unwrap()
+            .center_y();
+        ui.point_at(iced::Point::new(x, y));
+        let _ = ui.simulate(iced_test::simulator::click());
+        let events: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|m| matches!(
+                    m,
+                    AppMessage::PidShell(ShellMessage::Bom(Message::Locate(_)))
+                ))
+                .count(),
+            1,
+            "expected one locate event for {tag} at {x},{y}"
+        );
+        events
+    }
+
+    fn selected(app: &OpenCADStudio) -> Vec<Handle> {
+        app.tabs[app.active_tab].scene.selected_handles_in_order()
+    }
+
+    #[test]
+    fn issue_292_buttons_select_exact_object_in_each_register_and_combined_table() {
+        let _guard = crate::headless_ui_lock();
+        let scratch = Scratch::new();
+        let path = scratch.0.join(format!("{SHEET}.dwg"));
+        write_fixture(&path, true);
+        let original = fs::read(&path).unwrap();
+        let mut app = open_model(&path);
+        let id = app.tabs[app.active_tab].id;
+        for theme in [PidTheme::Light, PidTheme::Dark] {
+            app.apply_pid_appearance(theme);
+            for combined in [false, true] {
+                for (code, kind, tag) in OBJECTS {
+                    let code = if combined { "10" } else { code };
+                    let expected = object(&app, tag).0;
+                    catalog(&mut app, code);
+                    let events = locate_button(&app, tag);
+                    assert_ne!(selected(&app), vec![expected]);
+                    dispatch(&mut app, events);
+                    assert_eq!(app.pid_shell.bom.locate_error, None);
+                    assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+                    let tab = &app.tabs[app.active_tab];
+                    assert_eq!(tab.id, id);
+                    assert_eq!(tab.current_path.as_deref(), Some(path.as_path()));
+                    assert_eq!(selected(&app), vec![expected], "{code} {tag}");
+                    let author = PidAuthor::load(&tab.scene.document, selected(&app)[0]).unwrap();
+                    assert_eq!(author.tag, tag);
+                    assert_eq!(author.type_code, kind);
+                    assert!(!tab.dirty);
+                }
+            }
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn issue_292_buttons_reject_changed_fingerprint_and_deleted_target() {
+        let _guard = crate::headless_ui_lock();
+        let scratch = Scratch::new();
+        let path = scratch.0.join(format!("{SHEET}.dwg"));
+        // Two real file versions. Do not overwrite an edit-locked file.
+        crate::io::save(&super::super::coverage_document(Some("E-9000")), &path).unwrap();
+        let previous = crate::io::edit_lock::FileFingerprint::capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        write_fixture(&path, true);
+        let original = fs::read(&path).unwrap();
+        let mut app = open_model(&path);
+        let i = app.active_tab;
+        let current = app.tabs[i].disk_fingerprint.clone().unwrap();
+        assert_ne!(current, previous);
+        let preserved = object(&app, "V-1001").0;
+        let target = object(&app, "E-1001").0;
+        app.tabs[i].scene.select_entities(&[preserved]);
+        for (changed, reason) in [(true, "换版"), (false, "失效")] {
+            catalog(&mut app, "01");
+            let events = locate_button(&app, "E-1001");
+            assert_eq!(selected(&app), vec![preserved]);
+            if changed {
+                app.tabs[i].disk_fingerprint = Some(previous.clone());
+            } else {
+                let scene = &mut app.tabs[i].scene;
+                scene.document.remove_entity(target).unwrap();
+                scene.bump_geometry();
+                assert!(scene.document.get_entity(target).is_none());
+            }
+            dispatch(&mut app, events);
+            assert_eq!(app.active_tab, i);
+            assert_eq!(app.pid_shell.current(), Some(PidScreen::Deliverables));
+            assert_eq!(selected(&app), vec![preserved]);
+            let error = app
+                .pid_shell
+                .bom
+                .locate_error
+                .as_deref()
+                .expect("rejection");
+            assert!(error.contains(reason), "{error}");
+            let mut ui = iced_test::Simulator::with_size(Default::default(), SIZE, app.view_main());
+            assert!(
+                ui.find(error).unwrap().visible_bounds().is_some(),
+                "missing visible error {error}"
+            );
+            drop(ui);
+            app.tabs[i].disk_fingerprint = Some(current.clone());
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
