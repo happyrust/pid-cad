@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod search;
+
 const KEY: &str = "symbol_library";
 const SCHEMA: &str = "autopid.library.v1";
 const LIMIT: u64 = 64 * 1024 * 1024;
@@ -105,7 +107,9 @@ pub struct Reference {
     pub kind: String,
     /// Present only for checked references in a typed project catalogue.
     pub valve: Option<super::valve::NativeValve>,
+    /// Five original fields, also used by the mapping filter.
     pub search: String,
+    directory: search::DirectoryTerms,
     pub revision: String,
     source_sha256: String,
     valve_points_verified: bool,
@@ -413,6 +417,7 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
         };
         let search =
             format!("{} {} {} {} {}", e.path, e.title, e.code, e.role, kind).to_lowercase();
+        let directory = search::DirectoryTerms::new(&e.path, &e.role);
         let preview = SymbolDefinition {
             id: key,
             label: e.title,
@@ -436,6 +441,7 @@ pub fn load(text: &str) -> Result<SymbolLibrary, String> {
                 kind,
                 valve: e.valve,
                 search,
+                directory,
                 revision,
                 source_sha256: e.sha256,
                 valve_points_verified: e.error.is_none() && e.port_sheet == Some(6),
@@ -567,6 +573,14 @@ impl Catalogue {
 }
 
 impl Reference {
+    pub(crate) fn matches_directory(&self, lower_query: &str) -> bool {
+        self.directory.matches(&self.search, lower_query)
+    }
+
+    pub(crate) fn directory_aliases(&self) -> &str {
+        &self.directory.aliases
+    }
+
     fn valve_dependency(&self) -> (&str, bool) {
         // Crossing zero changes verification eligibility. A different positive
         // count alone leaves the reference and its revision intact.
@@ -852,6 +866,87 @@ pub fn previous(dir: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_aliases_do_not_grant_mapping_or_placement() {
+        super::valve_tests::with_valve_project(|catalogue, root| {
+            let lib = resolve(root).unwrap().unwrap();
+            let gate = crate::pid::valve::by_kind("VALVE_GATE").unwrap();
+            let path = &gate.views[0].path;
+            let id = hash(format!("{}\0{path}", catalogue.standard));
+            let block = format!("PID_REF_{id}");
+            let reference = lib.reference(&block).unwrap();
+            assert!(reference.matches_directory("闸板阀"));
+            assert!(reference.directory_aliases().contains("闸板阀"));
+            assert_eq!(reference.preview.label, "same title");
+            assert_eq!(reference.preview.id, id);
+            assert_eq!(reference.path, *path);
+            assert!(!reference.mapping);
+            assert!(!lib.matches_alias(&block, "闸板阀"));
+            assert!(lib.matches_alias(&block, "same title"));
+            assert!(!catalogue.aliases.contains_key("闸板阀"));
+            assert!(lib.symbol(&block).is_none());
+            assert!(lib.inline_mm(&block).is_none());
+
+            let globe = crate::pid::valve::by_kind("VALVE_GLOBE").unwrap();
+            let source = &globe.views[0].path;
+            let target = &catalogue.aliases[&source.replace('/', "\\")];
+            let mapped = lib.reference(target).unwrap();
+            assert!(mapped.mapping && mapped.matches_directory("截止阀"));
+            assert_eq!(mapped.path, *source);
+            assert!(!lib.matches_alias(target, "截止阀"));
+            assert!(!catalogue.aliases.contains_key("截止阀"));
+            assert_eq!(lib.block_names().len(), 5);
+            let blank = catalogue
+                .entries
+                .values()
+                .find(|r| r.role == "placeholder")
+                .unwrap();
+            assert!(blank.matches_directory("空占位"));
+            assert!(!blank.mapping);
+            assert!(blank.preview.geometry.is_empty());
+            verify(root, &lib).unwrap();
+        });
+    }
+
+    #[test]
+    fn directory_rebuild_preserves_exact_paths_and_versions() {
+        super::valve_tests::with_valve_project(|catalogue, root| {
+            let bytes = read(&installed(root, &catalogue.revision).unwrap()).unwrap();
+            let mut data: Value = serde_json::from_str(&bytes).unwrap();
+            let paths = ["Piping/Test/ Gate Valve.sym", "Piping/Test/Gate Valve.sym"];
+            let ids = paths.map(|path| hash(format!("{}\0{path}", catalogue.standard)));
+            for (i, path) in paths.iter().enumerate() {
+                let row = &mut data["entries"][6 + i];
+                row["path"] = json!(path);
+                row["id"] = json!(ids[i]);
+                row["code"] = json!("Test-42");
+                row["sha256"] = json!(hash("same source bytes"));
+                row["view_sha256"] = json!(hash("same preview bytes"));
+            }
+            let initial = load(&data.to_string()).unwrap();
+            data["entries"].as_array_mut().unwrap().reverse();
+            let rebuilt = load(&data.to_string()).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                let block = format!("PID_REF_{id}");
+                let r = rebuilt.reference(&block).unwrap();
+                assert_eq!(r.path, paths[i]);
+                assert_eq!(r.preview.id, *id);
+                assert_eq!(r.revision, initial.reference(&block).unwrap().revision);
+                assert!(r.matches_directory("闸板阀"));
+                assert!(r.matches_directory("test-42"));
+                assert!(r.matches_directory(""));
+                assert!(!r.matches_directory(&paths[1 - i].to_lowercase()));
+                assert!(!r.mapping);
+                assert!(rebuilt.symbol(&block).is_none());
+            }
+            assert_ne!(ids[0], ids[1]);
+            assert_eq!(initial.catalogue().unwrap().aliases, catalogue.aliases);
+            assert_eq!(rebuilt.catalogue().unwrap().aliases, catalogue.aliases);
+            assert_eq!(initial.block_names(), rebuilt.block_names());
+        });
+    }
+
     #[test]
     fn library_dependencies_are_resolved_without_changing_the_legacy_tree() {
         let project = project_types().unwrap();
@@ -898,6 +993,7 @@ mod tests {
                 kind: "VALVE_GATE".into(),
                 valve: None,
                 search: String::new(),
+                directory: Default::default(),
                 revision: version.into(),
                 source_sha256: hash(version),
                 valve_points_verified: false,
@@ -960,6 +1056,7 @@ mod tests {
                 connection_type: 10000,
             }),
             search: String::new(),
+            directory: Default::default(),
             revision: "v1".into(),
             source_sha256: hash(b"trusted"),
             valve_points_verified: true,
