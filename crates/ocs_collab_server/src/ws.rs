@@ -792,40 +792,31 @@ fn missed_ops(
     whole.then_some(ops)
 }
 
-/// Opens a session for a `hello`: ensures the drawing row, applies the
-/// takeover rules and answers `welcome` + `peer_joined`. A session that
-/// says where its drawing was (`since`) is sent, right behind the
-/// `welcome`, every op the room applied after that (`VAL-CROSS-008`). One
-/// that also names its repository (`repo_id`) is checked against the room,
-/// and the `welcome` says when it is not taken as consistent. One that
-/// lists the tags the objects of its own copy carry (`existing_tags`) has
-/// them registered, so that no symbol placed by anybody is given one of
-/// them.
-#[allow(clippy::too_many_arguments)]
-/// Names of the built-in libraries whose fingerprints differ from an editing
-/// session already on `drawing_id` (#97). Empty when this client sent none,
-/// or when nobody already on the drawing sent any.
-async fn library_mismatch(
-    state: &AppState,
+/// Only a live editor sets the baseline. Legacy clients may omit fingerprints.
+/// A failed project lookup is never a version, even when both copies failed.
+fn library_mismatch(
+    registry: &ocs_collab::SessionRegistry,
     drawing_id: &str,
     mine: Option<&ocs_collab::protocol::Libraries>,
 ) -> Vec<String> {
     let Some(mine) = mine else {
         return Vec::new();
     };
-    let registry = state.sessions.lock().await;
-    let Some(baseline) = registry.all().iter().find(|session| {
-        session.drawing_id == drawing_id && session.is_active() && session.libraries.is_some()
-    }) else {
-        return Vec::new();
-    };
-    let Some(theirs) = baseline.libraries.as_ref() else {
-        return Vec::new();
-    };
-    mine.mismatch_with(theirs)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+    if mine.symbol_library == "unavailable" {
+        return vec!["符号库".into()];
+    }
+    registry
+        .all()
+        .iter()
+        .filter(|s| s.drawing_id == drawing_id && s.is_active() && s.is_editing())
+        .find_map(|s| s.libraries.as_ref())
+        .map(|theirs| {
+            mine.mismatch_with(theirs)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 struct HelloParams<'a> {
@@ -842,6 +833,15 @@ struct HelloParams<'a> {
     now: i64,
 }
 
+/// Opens a session for a `hello`: ensures the drawing row, applies the
+/// takeover rules and answers `welcome` + `peer_joined`. A session that
+/// says where its drawing was (`since`) is sent, right behind the
+/// `welcome`, every op the room applied after that (`VAL-CROSS-008`). One
+/// that also names its repository (`repo_id`) is checked against the room,
+/// and the `welcome` says when it is not taken as consistent. One that
+/// lists the tags the objects of its own copy carry (`existing_tags`) has
+/// them registered, so that no symbol placed by anybody is given one of
+/// them.
 async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>) -> Vec<Reaction> {
     let HelloParams {
         user_id,
@@ -952,6 +952,17 @@ async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>)
             }
         }
     }
+    // Check and publish the editor fingerprint under one lock. Two simultaneous
+    // first joins must not both miss the other editor (#97, #273).
+    let role_viewer = crate::access::role_edits(state, user_id) == Some(false);
+    let mut registry = state.sessions.lock().await;
+    registry.sweep(now);
+    let library_mismatch = library_mismatch(&registry, drawing_id, libraries);
+    let mode = if !library_mismatch.is_empty() || role_viewer {
+        "只读"
+    } else {
+        mode
+    };
     // Join the room and read its revision as one step, with the drawing
     // locked. An op commits and is announced under that lock, so every op is
     // either inside the revision read here or reaches this subscription.
@@ -1021,7 +1032,7 @@ async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>)
         // A copy that is sent a replay is at `since` until it has applied
         // it: what the replay deletes or retags, it lists and will not keep.
         let seen = missed.as_ref().and(since).unwrap_or(base_revision);
-        let registered = if refused.is_some() {
+        let registered = if refused.is_some() || !library_mismatch.is_empty() {
             0
         } else {
             crate::ops::report_tags(
@@ -1042,20 +1053,7 @@ async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>)
         );
     }
     let session_id = new_session_id();
-    // A user whose role does not edit drawings joins as a viewer, whatever
-    // mode the client asked for. The session then counts as no editor
-    // anywhere: it takes no 单人编辑 slot, and is never the one left
-    // holding the edit right of a drawing that goes 只读.
-    let library_mismatch = library_mismatch(state, drawing_id, libraries).await;
-    let mode = if !library_mismatch.is_empty()
-        || crate::access::role_edits(state, user_id) == Some(false)
-    {
-        "只读"
-    } else {
-        mode
-    };
     if mode != "只读" {
-        let registry = state.sessions.lock().await;
         let on_drawing = registry
             .all()
             .iter()
@@ -1068,7 +1066,6 @@ async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>)
             .iter()
             .filter(|session| session.is_active() && session.is_editing())
             .count();
-        drop(registry);
         if on_drawing >= state.max_editing_sessions_per_drawing
             || on_server >= state.max_editing_sessions
         {
@@ -1087,28 +1084,30 @@ async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>)
     // previous session on this drawing, take it over immediately before
     // `sessions.open` so claims can transfer seamlessly and single-editor mode
     // does not self-reject.
-    let resumed_old = if let Some(old_id) = resume_session_id {
-        state
-            .sessions
-            .lock()
-            .await
-            .resume(old_id, user_id, drawing_id)
-    } else {
-        None
-    };
-    let outcome = {
-        let mut sessions = state.sessions.lock().await;
-        sessions.open(OpenRequest {
-            session_id: &session_id,
-            drawing_id,
-            user_id,
-            display_name: &display_name,
-            mode,
-            workspace,
-            base_revision,
-            now,
-        })
-    };
+    let resumed_old = resume_session_id
+        .filter(|_| library_mismatch.is_empty())
+        .and_then(|old_id| registry.resume(old_id, user_id, drawing_id));
+    let mut outcome = registry.open(OpenRequest {
+        session_id: &session_id,
+        drawing_id,
+        user_id,
+        display_name: &display_name,
+        mode,
+        workspace,
+        base_revision,
+        now,
+    });
+    if let OpenOutcome::Opened { session, .. } = &mut outcome {
+        session.libraries = libraries.cloned();
+        session.library_mismatch = library_mismatch;
+        if let Some(stored) = registry.get_mut(&session.session_id) {
+            stored.libraries.clone_from(&session.libraries);
+            stored
+                .library_mismatch
+                .clone_from(&session.library_mismatch);
+        }
+    }
+    drop(registry);
 
     match outcome {
         OpenOutcome::Rejected { code, holder } => {
@@ -1130,29 +1129,17 @@ async fn hello(state: &AppState, conn: &mut Connection, params: HelloParams<'_>)
             ]
         }
         OpenOutcome::Opened {
-            mut session,
+            session,
             taken_over,
         } => {
-            session.libraries = libraries.cloned();
-            session.library_mismatch = library_mismatch.clone();
-            {
-                let mut registry = state.sessions.lock().await;
-                if let Some(stored) = registry.get_mut(&session.session_id) {
-                    stored.libraries = session.libraries.clone();
-                    stored.library_mismatch = session.library_mismatch.clone();
-                }
-            }
             let mut reactions = Vec::new();
             for old_session_id in &taken_over {
-                let released = state
-                    .occupancy
-                    .lock()
-                    .await
-                    .release_session(old_session_id);
+                let released = state.occupancy.lock().await.release_session(old_session_id);
                 let old_session = state.sessions.lock().await.get(old_session_id).cloned();
                 for occupancy in released {
                     if let Some(store) = &state.store {
-                        if let Err(err) = store.delete_claim(&occupancy.drawing_id, &occupancy.tag) {
+                        if let Err(err) = store.delete_claim(&occupancy.drawing_id, &occupancy.tag)
+                        {
                             eprintln!("[ocs_collab_server] 清理被接管会话的占用失败：{err}");
                         }
                     }

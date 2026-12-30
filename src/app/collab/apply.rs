@@ -429,6 +429,7 @@ impl OpenCADStudio {
                 // back as the `hello`'s claim. Seeded ahead of the tags: a
                 // symbol a step of the file's queue placed is not the
                 // room's yet, and is not listed.
+                crate::app::pid_shell::assets_studio::project::check_session_library(self, i);
                 self.seed_collab_from_file(i);
                 self.collab.tags_wanted = None;
                 // A queue that is not this person's to send: the `hello`
