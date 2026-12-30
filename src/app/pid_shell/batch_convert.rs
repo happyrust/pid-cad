@@ -1547,7 +1547,7 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
 
     Ok(RecognizedSheet {
         sources: if ext == "dwg" || ext == "dxf" {
-            crate::io::pid_convert::mapping::inventory(&doc, &path, &sha256, &rec)
+            crate::io::pid_convert::mapping::review_inventory(&doc, &path, &sha256, &rec)
         } else {
             Vec::new()
         },
@@ -2721,7 +2721,17 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ),
             action_button(
                 theme,
-                format!("图例映射 · {} 处", bc.mapping_sources.len()),
+                {
+                    let notes = bc.mapping_sources.iter().filter(|s| s.is_text()).count();
+                    if notes == 0 {
+                        format!("图例映射 · {} 处", bc.mapping_sources.len())
+                    } else {
+                        format!(
+                            "图例映射 · {} 处 · {notes} 条原文",
+                            bc.mapping_sources.len() - notes
+                        )
+                    }
+                },
                 None,
                 ButtonTone::Secondary,
                 Some(AppMessage::PidShell(super::Message::Mapping(

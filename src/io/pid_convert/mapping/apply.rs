@@ -11,10 +11,47 @@ pub fn bound(doc: &Document, h: u64) -> Option<Decision> {
     let props: Value = serde_json::from_str(&auth.props).ok()?;
     serde_json::from_value(props.get("_legend_mapping")?.clone()).ok()
 }
-fn variant(s: &Source, t: &Target) -> Option<(String, String, String)> {
+pub fn binding_matches(doc: &Document, s: &Source, d: &Decision) -> bool {
+    if !s.text_matches(doc) || bound(doc, s.handle).as_ref() != Some(d) {
+        return false;
+    }
+    if !s.is_review_valve() {
+        return true;
+    }
+    let mut b = Book::default();
+    b.import_binding(doc, s);
+    b.get(s) == Some(d)
+}
+
+/// Alternate valve views require a checked reference in this project, the
+/// same family and the instance's own publication variant.
+pub fn compatible_view(s: &Source, entry: &crate::pid::engineering::Reference) -> bool {
+    let Some(detail) = s.review.as_ref() else {
+        return false;
+    };
+    let Some((family, _)) = crate::pid::valve::by_path(&s.symbol) else {
+        return false;
+    };
+    entry.mapping
+        && entry.kind == family.kind
+        && entry
+            .valve
+            .as_ref()
+            .is_some_and(|v| v.validate(&entry.path, &entry.kind, Some(entry.preview.ports.len())))
+        && detail
+            .row
+            .views
+            .iter()
+            .any(|v| v.path == entry.path && v.variant_supported)
+}
+fn variant(s: &Source, t: &Target, lib: &SymbolLibrary) -> Option<(String, String, String)> {
     let class = delivery_class(&t.kind)?;
     if t.block.starts_with("PID_REF_") {
-        let path = reference_path(s).replace('/', "\\");
+        let entry = lib.reference(&t.block)?;
+        if reference_path(s) != entry.path && !compatible_view(s, entry) {
+            return None;
+        }
+        let path = entry.path.replace('/', "\\");
         let spec = crate::io::pid_publish::default_class_map();
         let mut variants = spec
             .variants
@@ -102,6 +139,15 @@ pub fn validate(
     lib: &SymbolLibrary,
     ts: &[Target],
 ) -> Result<(), String> {
+    if s.is_text() && !matches!(&d.choice,Choice::Ignore(reason) if !reason.trim().is_empty()) {
+        return Err("文字不能绑定为元件".into());
+    }
+    if !s.is_text()
+        && matches!(d.choice, Choice::Ignore(_))
+        && (s.valve_hold.is_some() || s.needs_view_review())
+    {
+        return Err("待核阀门不能整件忽略".into());
+    }
     if d.group != s.group() {
         return Err("原图分组已变化，请重新核对".into());
     }
@@ -117,12 +163,34 @@ pub fn validate(
         {
             return Err("闸阀缺少有原文来源的唯一位号，请逐件核对".into());
         }
+        if s.needs_view_review() && (!d.exception || d.reason.trim().is_empty()) {
+            return Err("型式差异须逐例填写核对依据".into());
+        }
+        if s.review.is_some()
+            && !s.is_text()
+            && (lib.catalogue().is_some()
+                || s.needs_view_review()
+                || crate::pid::valve::by_path(&s.symbol)
+                    .is_some_and(|(v, _)| v.kind == "VALVE_GATE"))
+            && lib.reference(&t.block).is_none()
+        {
+            return Err("请核实当前项目中已准入的阀门定义".into());
+        }
         if let Some(entry) = lib.reference(&t.block) {
+            if s.review.is_some() && (s.needs_view_review() || reference_path(s) != entry.path) {
+                let dir = s.path.parent().ok_or("请先选择本项目的锁定元件库")?;
+                if crate::pid::engineering::pin(dir)?.is_none() {
+                    return Err("请先锁定本项目元件库，再逐例核对备选视图".into());
+                }
+                crate::pid::engineering::verify(dir, lib)?;
+            }
             if !entry.mapping
+                || (s.review.is_some() && !compatible_view(s, entry))
                 || entry.revision != t.revision
                 || entry.kind != t.kind
-                || reference_path(s) != entry.path
-                || variant(s, t).is_none()
+                || (reference_path(s) != entry.path
+                    && (!d.exception || d.reason.trim().is_empty() || !compatible_view(s, entry)))
+                || variant(s, t, lib).is_none()
             {
                 return Err("图例来源、用途或交付变体缺证，请保留待补项".into());
             }
@@ -152,7 +220,7 @@ pub fn issue(s: &Source, d: &Decision, lib: &SymbolLibrary, ts: &[Target]) -> Op
     }
     match &d.choice {
         Choice::ReviewAgain => Some("已恢复的图例仍需核对".into()),
-        Choice::Bound(t) if variant(s, t).is_none() => Some("缺少可核验的交付类变体".into()),
+        Choice::Bound(t) if variant(s, t, lib).is_none() => Some("缺少可核验的交付类变体".into()),
         Choice::Missing { .. }
             if !s.known || s.class.is_empty() || s.variant.is_empty() || s.symbol.is_empty() =>
         {
@@ -170,7 +238,7 @@ pub fn materialize(
 ) -> Result<Vec<Handle>, String> {
     let affected: Vec<_> = rows
         .iter()
-        .filter(|s| s.path == path)
+        .filter(|s| s.path == path && !s.is_text())
         .filter_map(|s| book.get(s).map(|d| (s, d)))
         .collect();
     if affected.is_empty() {
@@ -185,6 +253,14 @@ pub fn materialize(
             {
                 return Err(reason.into());
             }
+        }
+        if !s.text_matches(doc)
+            || (s.is_review_valve()
+                && s.labels
+                    .iter()
+                    .any(|h| doc.get_entity(Handle::new(*h)).is_none()))
+        {
+            return Err("原文对象已变化，请重新识别".into());
         }
         if s.members
             .iter()
@@ -220,6 +296,9 @@ pub fn materialize(
                 }
                 a.type_code = t.kind.clone();
                 props["_legend_mapping"] = json!(d);
+                if s.is_review_valve() {
+                    props["_legend_source"] = json!(ReviewStamp::new(s));
+                }
                 props["_confidence_tier"] = json!("confirmed");
                 props["_at"] = json!(format!("{},{}", s.at.0, s.at.1));
                 props["_bbox"] = json!(format!(
@@ -235,7 +314,7 @@ pub fn materialize(
                             .join(","));
                     }
                 }
-                if let Some((cls, vid, sym)) = variant(s, t) {
+                if let Some((cls, vid, sym)) = variant(s, t, lib) {
                     props["_sppid_class"] = json!(cls);
                     props["_variant_id"] = json!(vid);
                     props["_symbol_path"] = json!(sym);

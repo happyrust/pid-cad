@@ -67,6 +67,20 @@ impl Store {
         }
         Ok(st)
     }
+    pub fn check_version(&self) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Err("请重新加载映射文件".into());
+        }
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => Some(digest(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("映射文件无法读取 · {e}")),
+        };
+        if current != self.stamp {
+            return Err("映射已由其他窗口修改，请重新加载".into());
+        }
+        Ok(())
+    }
     pub fn save(&mut self, next: File) -> Result<(), String> {
         next.workshop
             .validate(self.path.parent().ok_or("缺少项目目录")?)?;
@@ -83,9 +97,7 @@ impl Store {
                 .and_then(|_| output.sync_all())
                 .map_err(|e| e.to_string())?;
             drop(output);
-            if Self::open(self.path.clone())?.stamp != self.stamp {
-                return Err("映射已由其他窗口修改，请重新加载".into());
-            }
+            self.check_version()?;
             fs::rename(&temp, &self.path).map_err(|e| e.to_string())
         })();
         if result.is_err() {
@@ -121,7 +133,12 @@ pub fn missing_csv(rows: &[Source], book: &Book, lib: &SymbolLibrary, ts: &[Targ
         String::from("\u{feff}图纸,源符号,位号,位置X,位置Y,源编号,意向元件,原因,图纸数,实例数\r\n");
     let mut missing: Vec<_> = rows
         .iter()
-        .filter(|s| matches!(status(s, book.get(s), lib, ts), "待补库" | "待复核"))
+        .filter(|s| {
+            !s.is_text()
+                && s.valve_hold.is_none()
+                && book.stale_reason(s).is_none()
+                && matches!(status(s, book.get(s), lib, ts), "待补库" | "待复核")
+        })
         .collect();
     let mut groups = BTreeMap::<_, (std::collections::BTreeSet<&Path>, usize)>::new();
     // Only count eligible occurrences, including when an unreported peer
@@ -174,7 +191,7 @@ pub fn reusable_rules(
     let mut hits = BTreeMap::new();
     for source in rows {
         let group = source.group();
-        if source.ignored || source.mirrored || hits.contains_key(&group) {
+        if source.is_text() || source.ignored || source.mirrored || hits.contains_key(&group) {
             continue;
         }
         if let Some(t) = file.rules.get(&group) {

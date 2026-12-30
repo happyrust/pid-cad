@@ -29,7 +29,9 @@ fn ctrl<'a>(
                 Message::Commit => "仅应用到预览中列出的对象",
                 Message::Preview => "查看变更、图纸和受保护的例外",
                 Message::Undo => "恢复上次映射和对应对象",
-                Message::Locate => "在原图选中来源图元",
+                Message::Locate => "在原图选中来源图元与关联文字",
+                Message::ExcludeText => "仅排除所选原文，保留原字和阀体",
+                Message::RestoreText => "将原文放回待核队列，不自动配号",
                 Message::Refresh => "重新读取元件库并检查失效绑定",
                 Message::Save => "将草稿与已应用的映射分别保存",
                 Message::Missing => "保存意向元件和缺件原因",
@@ -105,11 +107,32 @@ fn drawing<'a>(
     zoom: f32,
     height: f32,
 ) -> Element<'a, AppMessage> {
-    let Some((l, b, r, t)) = bounds(ink) else {
+    plot(theme, ink, context, ports, zoom, height, None)
+}
+fn plot<'a>(
+    theme: PidTheme,
+    ink: &[Stroke],
+    context: &[Stroke],
+    ports: &[Point],
+    zoom: f32,
+    height: f32,
+    evidence: Option<&ReviewDetail>,
+) -> Element<'a, AppMessage> {
+    let mut extent = ink.to_vec();
+    if let Some(d) = evidence {
+        extent.extend_from_slice(&d.leader_ink);
+        extent.extend_from_slice(&d.faces);
+        extent.extend(d.anchors.iter().map(|&p| (p, p)));
+    }
+    let Some((l, b, r, t)) = bounds(&extent) else {
         return caption(theme, "无可用轮廓");
     };
     let span = (r - l).max(t - b).max(0.001);
-    let z = if context.is_empty() { 1.4 } else { 3.5 } / f64::from(zoom);
+    let z = if evidence.is_some() || context.is_empty() {
+        1.4
+    } else {
+        3.5
+    } / f64::from(zoom);
     let width = span * z;
     let center = ((l + r) * 0.5, (b + t) * 0.5);
     let mut out = format!(
@@ -119,7 +142,14 @@ fn drawing<'a>(
         width,
         width
     );
-    for (lines, color) in [(context, C::LineProcess), (ink, C::Accent)] {
+    let mut layers = vec![(context, C::LineProcess), (ink, C::Accent)];
+    if let Some(d) = evidence {
+        layers.extend([
+            (d.faces.as_slice(), C::Danger),
+            (d.leader_ink.as_slice(), C::Success),
+        ]);
+    }
+    for (lines, color) in layers {
         let _ = write!(
             out,
             "<path stroke='{}' stroke-width='{}' fill='none' d='",
@@ -138,6 +168,32 @@ fn drawing<'a>(
         }
         out.push_str("'/>");
     }
+    if let Some(d) = evidence {
+        for (&(x, y), raw) in d.anchors.iter().zip(&d.row.raw) {
+            let pos = (x - center.0).clamp(-width * 0.45, width * 0.45);
+            let side = if pos > width * 0.18 {
+                "end"
+            } else if pos < -width * 0.18 {
+                "start"
+            } else {
+                "middle"
+            };
+            let value = raw
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let _ = write!(
+                out,
+                "<text x='{}' y='{}' text-anchor='{}' font-size='{}' fill='{}'>{}</text>",
+                pos,
+                center.1 - y,
+                side,
+                width / 13.,
+                hex(C::TextPrimary.color(theme)),
+                value
+            );
+        }
+    }
     for &(x, y) in ports {
         let _ = write!(
             out,
@@ -154,9 +210,81 @@ fn drawing<'a>(
         .height(height)
         .into()
 }
+fn source_detail<'a>(theme: PidTheme, s: &Source, zoom: f32) -> Element<'a, AppMessage> {
+    let Some(d) = &s.review else {
+        return drawing(theme, &s.ink, &s.context, &s.ports, zoom, 190.);
+    };
+    let raw = if d.row.raw.is_empty() {
+        "未找到完整原文".into()
+    } else {
+        d.row.raw.join(" / ")
+    };
+    if s.is_text() {
+        return column![
+            caption(theme, format!("原文 · {raw}")),
+            caption(theme, d.row.reason),
+            caption(
+                theme,
+                format!(
+                    "{} 行原文 · 同位 {} 条 · 引线 {} 条",
+                    s.labels.len(),
+                    d.row.overlapping_text.len(),
+                    d.leaders.len()
+                )
+            ),
+            plot(theme, &[], &[], &[], zoom, 122., Some(d))
+        ]
+        .spacing(6)
+        .into();
+    }
+    let mut detail = column![
+        caption(theme, format!("原文 · {raw} · {}", d.row.reason)),
+        caption(
+            theme,
+            format!(
+                "{} 个成员 · {} 条原文 · 同位 {} 条 · 引线 {}",
+                s.members.len(),
+                s.labels.len(),
+                d.row.overlapping_text.len(),
+                if d.leaders.is_empty() {
+                    "未核实".to_owned()
+                } else {
+                    format!("{} 条", d.leaders.len())
+                }
+            )
+        ),
+    ]
+    .spacing(5);
+    {
+        detail = detail.push(caption(
+            theme,
+            format!(
+                "外侧短线 {} 根 · {} · 仅作视图依据",
+                d.row.adjacent_faces.len(),
+                if d.row.opposed_faces {
+                    "两侧各一根"
+                } else {
+                    "未见唯一对侧附线"
+                }
+            ),
+        ));
+    }
+    detail
+        .push(plot(
+            theme,
+            &s.ink,
+            &s.context,
+            &s.ports,
+            zoom,
+            176.,
+            Some(d),
+        ))
+        .into()
+}
+
 fn flag<'a>(theme: PidTheme, s: &str) -> Element<'a, AppMessage> {
     let (c, b) = match s {
-        "冲突" => (C::Danger, C::DangerSoft),
+        "冲突" | "已失效" => (C::Danger, C::DangerSoft),
         "已确认" => (C::Success, C::SuccessSoft),
         "已忽略" => (C::TextSecondary, C::BgRaised),
         _ => (C::Amber, C::AmberSoft),
@@ -179,7 +307,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         title(theme, "图例映射"),
         caption(
             theme,
-            format!("{} 张图纸 · {} 处来源", st.versions.len(), st.rows.len())
+            format!(
+                "{} 张图纸 · {} 处来源 · {} 条纯文字",
+                st.versions.len(),
+                st.rows.iter().filter(|s| !s.is_text()).count(),
+                st.rows.iter().filter(|s| s.is_text()).count()
+            )
         ),
         Space::new().width(Fill),
         ctrl(
@@ -261,23 +394,51 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let statuses: Vec<_> = st
         .rows
         .iter()
-        .map(|s| status(s, st.book.get(s), lib, &st.ts))
+        .map(|s| st.book.review_status(s, lib, &st.ts))
         .collect();
     let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for (i, s) in st.rows.iter().enumerate() {
+        if !matches_filter(s, statuses[i], &st.filter, &st.find_source) {
+            continue;
+        }
         let d = st.book.get(s);
         let extra = d.filter(|d| d.exception).map(|_| i);
         groups
-            .entry((s.group(), statuses[i], extra))
+            .entry((s.group(), statuses[i], extra, s.review_state()))
             .or_default()
             .push(i);
     }
     let mut filters = row![].spacing(4);
-    for f in ["", "待确认", "冲突", "待补库", "待复核", "已确认", "已忽略"] {
-        let n = groups
-            .keys()
-            .filter(|(_, k, _)| f.is_empty() || f == *k)
+    for f in [
+        "",
+        "待确认",
+        "冲突",
+        "待补库",
+        "待复核",
+        "已失效",
+        "已确认",
+        "已忽略",
+        "阀门",
+        "配对建议",
+        "型式待核",
+        "缺号",
+        "孤号",
+        "争用或缺证",
+        "型式冲突",
+        "断口推断",
+        "纯文字",
+        "已排除",
+        "非位号建议",
+    ] {
+        let n = st
+            .rows
+            .iter()
+            .zip(&statuses)
+            .filter(|(s, status)| matches_filter(s, status, f, &st.find_source))
             .count();
+        if n == 0 && !f.is_empty() && st.filter != f {
+            continue;
+        }
         let label = format!("{} {n}", if f.is_empty() { "全部" } else { f });
         let color = if st.filter == f {
             C::Accent
@@ -292,10 +453,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         );
     }
     let mut list = column![].spacing(6);
-    for ((_, status, _), ids) in &groups {
-        if !st.filter.is_empty() && st.filter != *status {
-            continue;
-        }
+    for ((_, status, _, state_name), ids) in &groups {
         let i = ids[0];
         let s = &st.rows[i];
         let active = ids.contains(&st.pos);
@@ -304,11 +462,29 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .map(|&j| &st.rows[j].path)
             .collect::<BTreeSet<_>>()
             .len();
+        let state_name = if matches!(*status, "已确认" | "已排除" | "已忽略" | "已失效")
+        {
+            s.drawing_style()
+        } else {
+            *state_name
+        };
         let inner = row![
-            container(drawing(theme, &s.ink, &[], &[], 1., 36.)).width(46),
+            container(if s.is_text() {
+                caption(theme, "原文")
+            } else {
+                drawing(theme, &s.ink, &[], &[], 1., 36.)
+            })
+            .width(46),
             column![
-                caption(theme, s.name.clone()),
-                caption(theme, format!("{n} 图 · {} 处", ids.len()))
+                caption(
+                    theme,
+                    if s.is_review_valve() {
+                        format!("{} · {} · {}", s.valve_label(), s.drawing_style(), s.name)
+                    } else {
+                        s.name.clone()
+                    }
+                ),
+                caption(theme, format!("{state_name} · {n} 图 · {} 处", ids.len()))
             ]
             .width(Fill),
             flag(theme, status)
@@ -331,7 +507,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
     let left = container(
         column![
-            title(theme, "源符号"),
+            title(theme, format!("源符号 · {} 组", groups.len())),
+            text_input("图幅、阀型、画法、位号或图层", &st.find_source)
+                .on_input(|v| send(Message::FindSource(v)))
+                .style(move |g, s| input_style(theme, g, s))
+                .padding(7),
             filters.wrap(),
             scrollable(list).height(Fill)
         ]
@@ -349,7 +529,12 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ])
             .into();
     };
-    let ids = groups.values().find(|v| v.contains(&st.pos)).unwrap();
+    let fallback = [st.pos];
+    let ids = groups
+        .values()
+        .find(|v| v.contains(&st.pos))
+        .map(Vec::as_slice)
+        .unwrap_or(&fallback);
     let j = ids.iter().position(|&i| i == st.pos).unwrap_or_default();
     let mut middle = column![
         row![
@@ -385,18 +570,24 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             format!(
                 "{} · {} · 图层 {}",
                 s.path.file_name().unwrap_or_default().to_string_lossy(),
-                s.tag,
+                if s.is_text() { "原文" } else { &s.tag },
                 s.layer
             )
         ),
-        drawing(theme, &s.ink, &s.context, &s.ports, st.zoom, 190.),
+        source_detail(theme, s, st.zoom),
         caption(
             theme,
             format!(
-                "位置 {:.2}, {:.2} · {}°{} · {} 个来源连接点",
+                "位置 {:.2}, {:.2} · {}{} · {} 个来源连接点",
                 s.at.0,
                 s.at.1,
-                s.angle,
+                s.review
+                    .as_ref()
+                    .map(|d| d
+                        .row
+                        .axis_deg
+                        .map_or_else(|| "轴向待核".into(), |a| format!("轴向 {a}°")))
+                    .unwrap_or_else(|| format!("{}°", s.angle)),
                 if s.mirrored { " · 镜像" } else { "" },
                 s.ports.len()
             )
@@ -415,6 +606,81 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         )
     ]
     .spacing(10);
+    if s.needs_view_review() {
+        middle = middle.push(caption(
+            theme,
+            "请对照两种视图，逐例填写选型依据。短线和方向无法单独证明连接型式。",
+        ));
+    }
+    if let Some(reason) = st.book.stale_reason(s) {
+        middle = middle.push(flag(theme, reason));
+        if let Some(prior) = st.book.proofs.get(&s.review_origin()) {
+            middle = middle.push(caption(
+                theme,
+                format!(
+                    "原成员 {} 个 → 当前 {} 个 · 旧决定未沿用",
+                    prior.members.len(),
+                    s.members.len()
+                ),
+            ));
+        }
+    }
+    if ids.len() > 1 {
+        let mut instances = column![].spacing(3);
+        for &index in ids {
+            let item = &st.rows[index];
+            let line = format!(
+                "{} · {} · ({:.1}, {:.1})",
+                item.path.file_name().unwrap_or_default().to_string_lossy(),
+                item.tag,
+                item.at.0,
+                item.at.1
+            );
+            instances = instances.push(
+                button(caption(theme, line))
+                    .style(bare_button)
+                    .on_press(send(Message::Select(index))),
+            );
+        }
+        middle = middle.push(scrollable(instances).height(86));
+    }
+    if let Some(d) = &s.review {
+        let mut peers = column![].spacing(3);
+        for &h in &d.row.alternatives {
+            let candidate = st.rows.iter().enumerate().find(|(idx, other)| {
+                *idx != st.pos
+                    && other.path == s.path
+                    && other.hash == s.hash
+                    && if s.is_text() {
+                        !other.is_text() && other.handle == h
+                    } else {
+                        other.labels.contains(&h)
+                    }
+            });
+            let raw = d
+                .alternatives
+                .iter()
+                .find(|(a, _)| *a == h)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if let Some((idx, other)) = candidate {
+                peers = peers.push(
+                    button(caption(
+                        theme,
+                        format!(
+                            "查看备选 · {raw} {} ({:.1}, {:.1})",
+                            other.tag, other.at.0, other.at.1
+                        ),
+                    ))
+                    .style(bare_button)
+                    .on_press(send(Message::Select(idx))),
+                );
+            } else {
+                peers = peers.push(caption(theme, format!("备选原文 · {raw} · 归属待核")));
+            }
+        }
+        middle = middle.push(peers);
+    }
     if s.ignored && st.book.get(s).is_none() {
         middle = middle.push(caption(
             theme,
@@ -488,7 +754,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     t.standard,
                     label(&t.kind),
                     t.spec,
-                    &t.revision[..8]
+                    t.revision.chars().take(8).collect::<String>()
                 ),
             ));
         }
@@ -515,6 +781,60 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .spacing(9);
     if let Some(msg) = &st.library_error {
         right = right.push(caption(theme, msg.clone()));
+    }
+    if let Some(d) = &s.review {
+        if !s.is_text() {
+            right = right.push(title(theme, "选型证据")).push(caption(
+                theme,
+                format!(
+                    "{} · {} · {}",
+                    if statuses[st.pos] == "已确认" {
+                        "已核对"
+                    } else {
+                        s.review_state()
+                    },
+                    d.row
+                        .variant
+                        .as_deref()
+                        .and_then(|v| v.rsplit_once('#'))
+                        .map(|(_, n)| format!("发布变体 {n}"))
+                        .unwrap_or_else(|| "变体待核".to_owned()),
+                    s.valve_hold.as_deref().unwrap_or(d.row.reason)
+                ),
+            ));
+            for v in &d.row.views {
+                let selected = d
+                    .row
+                    .symbol
+                    .as_deref()
+                    .is_some_and(|p| p.replace('\\', "/") == v.path);
+                let entry = lib
+                    .catalogue()
+                    .and_then(|c| c.entries.values().find(|e| e.path == v.path));
+                let availability = if !v.variant_supported {
+                    "变体不支持"
+                } else if entry.is_none() {
+                    "未找到项目条目"
+                } else if !entry.is_some_and(|e| compatible_view(s, e)) {
+                    "用途或点位待核"
+                } else {
+                    "须核对后确认"
+                };
+                right = right.push(caption(
+                    theme,
+                    format!(
+                        "{} · {} · {}",
+                        if selected { "原选" } else { "备选" },
+                        match v.connection_type {
+                            10001 => "1 型焊接",
+                            10000 => "2 型法兰",
+                            _ => "连接型式待核",
+                        },
+                        availability
+                    ),
+                ));
+            }
+        }
     }
     let mut choices = column![].spacing(5);
     let available = recommend(s, lib, &st.ts, &st.query);
@@ -576,7 +896,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .padding(7),
         )
         .push(
-            text_input("缺件、改类或忽略原因", &st.reason)
+            text_input("选型依据、缺件或忽略原因", &st.reason)
                 .on_input(|v| send(Message::Reason(v)))
                 .style(move |g, s| input_style(theme, g, s))
                 .padding(7),
@@ -591,7 +911,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         )
         .push(
             row![
-                ctrl(theme, "忽略", Message::Ignore, false, lock),
+                ctrl(
+                    theme,
+                    "忽略",
+                    Message::Ignore,
+                    false,
+                    lock.or(s.valve_hold.as_deref())
+                ),
                 ctrl(theme, "恢复", Message::Restore, false, lock)
             ]
             .spacing(5),
@@ -607,6 +933,36 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .spacing(5)
             .wrap(),
         );
+    if s.is_text() {
+        let excluded = matches!(statuses[st.pos], "已排除" | "已失效");
+        right = column![
+            title(theme, "原文核对"),
+            caption(theme, "原字和阀体保留。恢复后仍须核对归属，不自动配号。"),
+            text_input("排除理由", &st.reason)
+                .on_input(|v| send(Message::Reason(v)))
+                .style(move |g, s| input_style(theme, g, s))
+                .padding(8),
+            ctrl(
+                theme,
+                if excluded {
+                    "恢复核对"
+                } else {
+                    "排除为非位号"
+                },
+                if excluded {
+                    Message::RestoreText
+                } else {
+                    Message::ExcludeText
+                },
+                false,
+                lock.or((!excluded && st.reason.trim().is_empty())
+                    .then_some("请先填写本条原文的排除理由"))
+            ),
+            ctrl(theme, "重读草稿", Message::Reload, false, None),
+            ctrl(theme, "恢复旧版", Message::Revert, false, lock)
+        ]
+        .spacing(10);
+    }
     let right = container(scrollable(right))
         .padding(12)
         .width(Length::FillPortion(30))
@@ -622,6 +978,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         let target = match p.decision.as_ref().map(|d| &d.choice) {
             Some(Choice::Bound(t)) => format!("{} · {}", t.title, label(&t.kind)),
             Some(Choice::Missing { intent, .. }) => format!("待补库 · {intent}"),
+            Some(Choice::Ignore(_)) if s.is_text() => "排除原文，保留图形".into(),
             Some(Choice::Ignore(_)) => "忽略".into(),
             Some(Choice::ReviewAgain) => "恢复核对".into(),
             None => "恢复核对".into(),
@@ -644,12 +1001,25 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 format!(
                     "{}  {}  ({:.1}, {:.1})  {} → {} · {} 条关联管线待核",
                     s.path.file_name().unwrap_or_default().to_string_lossy(),
-                    s.tag,
+                    if s.is_text() { &s.name } else { &s.tag },
                     s.at.0,
                     s.at.1,
                     old,
                     target,
                     s.lines.len()
+                ),
+            ));
+        }
+        for &(i, reason) in &p.skipped {
+            let item = &st.rows[i];
+            details = details.push(caption(
+                theme,
+                format!(
+                    "已保护 · {} · {} · ({:.1}, {:.1}) · {reason}",
+                    item.path.file_name().unwrap_or_default().to_string_lossy(),
+                    item.tag,
+                    item.at.0,
+                    item.at.1
                 ),
             ));
         }
@@ -673,7 +1043,17 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .spacing(10)
             .align_y(alignment::Vertical::Center),
         );
+    } else if s.is_text() {
+        page = page.push(
+            row![
+                flag(theme, statuses[st.pos]),
+                caption(theme, "仅此原文 · 不变更元件及位号")
+            ]
+            .spacing(8),
+        );
     } else {
+        let single_only = (s.needs_view_review() || st.book.stale_reason(s).is_some())
+            .then_some("该项须逐例核对，请选仅此实例");
         let mut bar = row![flag(theme, statuses[st.pos]), Space::new().width(Fill)]
             .spacing(8)
             .align_y(alignment::Vertical::Center);
@@ -683,15 +1063,37 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             } else {
                 scope.title().into()
             };
-            bar = bar.push(ctrl(theme, label, Message::Range(scope), false, None));
+            bar = bar.push(ctrl(
+                theme,
+                label,
+                Message::Range(scope),
+                false,
+                if scope == Scope::One {
+                    None
+                } else {
+                    single_only
+                },
+            ));
         }
-        page = page.push(bar.push(ctrl(
-            theme,
-            "预览影响",
-            Message::Preview,
-            true,
-            lock.or(st.pick.is_none().then_some("请选择元件及适用类型")),
-        )));
+        page = page.push(
+            bar.push(ctrl(
+                theme,
+                "预览影响",
+                Message::Preview,
+                true,
+                lock.or(s.valve_hold.as_deref())
+                    .or(st.pick.is_none().then_some("请选择元件及适用类型"))
+                    .or((s.needs_view_review() && st.reason.trim().is_empty())
+                        .then_some("请先填写该实例的选型依据"))
+                    .or((s.needs_view_review()
+                        && st
+                            .pick
+                            .and_then(|i| st.ts.get(i))
+                            .and_then(|t| lib.reference(&t.block))
+                            .is_none_or(|e| !compatible_view(s, e)))
+                    .then_some("请先核准并选择本项目的阀门条目")),
+            )),
+        );
     }
     page.into()
 }

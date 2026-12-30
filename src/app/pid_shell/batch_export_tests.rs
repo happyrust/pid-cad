@@ -1681,3 +1681,1193 @@ fn issue_292_create_project_never_overwrites_and_import_is_explicit() {
     let _ = batch_convert::update(&mut app, Batch::PickedFolder(Some(dir.0.clone())));
     assert_eq!(app.pid_shell.batch_convert.inputs, [input]);
 }
+
+#[test]
+fn issue_278_review_text_is_reversible_across_both_entries() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::Store;
+    use document::{entities::Text, types::Vector3, EntityType};
+    let _one = crate::headless_ui_lock();
+    for batch in [true, false] {
+        let dir = Scratch::new();
+        let path = dir.drawing("text-review");
+        let mut doc = crate::io::load_file(&path).unwrap();
+        let mut note = Text::with_value("XF00", Vector3::new(50., 104., 0.)).with_height(2.);
+        note.common.layer = "11".into();
+        doc.add_entity(EntityType::Text(note)).unwrap();
+        save_dxf(&doc, &path);
+        let original = fs::read(&path).unwrap();
+        let enter = |app: &mut OpenCADStudio| {
+            if batch {
+                recognize(app, std::slice::from_ref(&path));
+            } else {
+                review_first(app, &path);
+            }
+            let job = app.update(AppMessage::PidShell(Message::Mapping(if batch {
+                Map::FromBatch
+            } else {
+                Map::FromReview
+            })));
+            app.drive_headless_task(job).unwrap();
+        };
+        let send = |app: &mut OpenCADStudio, m: Map| {
+            let job = app.update(AppMessage::PidShell(Message::Mapping(m)));
+            app.drive_headless_task(job).unwrap();
+        };
+        let mut app = launched_default();
+        enter(&mut app);
+        let row = app
+            .pid_shell
+            .batch_convert
+            .mapping_sources
+            .iter()
+            .find(|r| r.is_text() && r.name == "XF00")
+            .unwrap()
+            .clone();
+        let file = dir.0.join(if batch {
+            ".autopid-batch-mapping.json"
+        } else {
+            "text-review.dxf.mapping.json"
+        });
+        send(&mut app, Map::FindSource("XF00".into()));
+        assert!(says(&app, "排除为非位号"));
+        render_once(&app);
+        send(&mut app, Map::ExcludeText);
+        assert!(!says(&app, "确认应用"));
+        send(&mut app, Map::Reason("普通标注".into()));
+        send(&mut app, Map::ExcludeText);
+        assert!(says(&app, "确认应用"));
+        send(&mut app, Map::Cancel);
+        assert!(!says(&app, "确认应用"));
+        send(&mut app, Map::ExcludeText);
+        send(&mut app, Map::Commit);
+        assert!(says(&app, "已排除"));
+        assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+        send(&mut app, Map::Save);
+        let stored = Store::open(file.clone()).unwrap().data.book;
+        assert_eq!(stored.items.len(), 1);
+        assert!(stored.get(&row).is_some());
+        send(&mut app, Map::Undo);
+        assert!(says(&app, "排除为非位号"));
+        drop(app);
+        let mut reopened = launched_default();
+        enter(&mut reopened);
+        send(&mut reopened, Map::Filter("已排除".into()));
+        assert!(says(&reopened, "恢复核对"));
+        send(&mut reopened, Map::RestoreText);
+        send(&mut reopened, Map::Commit);
+        assert!(says(&reopened, "排除为非位号"));
+        send(&mut reopened, Map::Save);
+        let after = Store::open(file).unwrap().data;
+        assert!(after.book.items.is_empty());
+        assert!(after.history.last().unwrap().get(&row).is_some());
+        assert!(reopened.pid_shell.mapping.snapshot(&path).is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn issue_278_changed_member_blocks_reopened_batch_and_keeps_neighbours() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Book, Choice, Scope, Store};
+    let _guard = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let paths = [dir.drawing("member-a"), dir.drawing("member-b")];
+    let original = paths.each_ref().map(|p| fs::read(p).unwrap());
+    let mut app = launched_default();
+    recognize(&mut app, &paths);
+    let current = app.pid_shell.batch_convert.mapping_sources.clone();
+    let mut old = current.clone();
+    let idx = old
+        .iter()
+        .position(|s| s.path == paths[0] && s.review.is_some())
+        .unwrap();
+    let neighbour = old
+        .iter()
+        .position(|s| s.path == paths[1] && s.review.is_some())
+        .unwrap();
+    old[idx].members.push(u64::MAX);
+    assert!(old[idx].needs_view_review());
+    assert!(Book::default()
+        .preview(
+            &old,
+            idx,
+            Scope::One,
+            Some(Choice::Ignore("示意图".into())),
+            String::new()
+        )
+        .is_err());
+    let mut book = Book::default();
+    for index in [idx, neighbour] {
+        let p = book
+            .preview(
+                &old,
+                index,
+                Scope::One,
+                Some(if index == idx {
+                    Choice::Missing {
+                        intent: "待审阀门".into(),
+                        reason: "原版选型待核".into(),
+                    }
+                } else {
+                    Choice::Ignore("示意图".into())
+                }),
+                String::new(),
+            )
+            .unwrap();
+        book.apply(&old, &p).unwrap();
+    }
+    let mut file = Store::open(dir.0.join(".autopid-batch-mapping.json")).unwrap();
+    let mut data = file.data.clone();
+    data.book = book;
+    file.save(data).unwrap();
+    let out = dir.0.join("no-export");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    assert!(app
+        .pid_shell
+        .mapping
+        .error(&app, &paths[0])
+        .is_some_and(|e| e.contains("成员")));
+    assert!(app.pid_shell.mapping.snapshot(&paths[0]).is_none());
+    assert!(app.pid_shell.mapping.snapshot(&paths[1]).is_some());
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    assert!(!out.exists());
+    let _ = export_modal::update(&mut app, Export::Close);
+    for m in [Map::FromBatch, Map::Filter("已失效".into())] {
+        let job = app.update(AppMessage::PidShell(Message::Mapping(m)));
+        app.drive_headless_task(job).unwrap();
+    }
+    assert!(says(&app, "图形成员已变化"));
+    assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), original);
+}
+
+#[test]
+#[ignore = "Requires the approved SQ1 pair. No output drawings."]
+fn issue_278_read_only_frozen_pilot_review_ui() {
+    use super::super::mapping::Message as Map;
+    let _guard = crate::headless_ui_lock();
+    for (format, key) in [("dwg", "PID_278_SQ1_DWG"), ("dxf", "PID_278_SQ1_DXF")] {
+        let input = PathBuf::from(std::env::var_os(key).expect("frozen pilot"));
+        let hash = crate::io::recovery::sha256_file(&input).unwrap();
+        let doc = crate::io::load_file(&input).unwrap();
+        let dir = Scratch::new();
+        let path = dir.0.join(format!("pilot.{format}"));
+        let rows = crate::io::pid_convert::mapping::review_scan(&doc, &path, &hash);
+        let mut app = launched_default();
+        let send = |app: &mut OpenCADStudio, m: Map| {
+            let job = app.update(AppMessage::PidShell(Message::Mapping(m)));
+            app.drive_headless_task(job).unwrap();
+        };
+        app.pid_shell
+            .batch_convert
+            .source_versions
+            .insert(path.clone(), hash.clone());
+        app.pid_shell.batch_convert.mapping_sources = rows.clone();
+        send(&mut app, Map::FromBatch);
+        send(&mut app, Map::Filter("型式待核".into()));
+        assert!(says(&app, "型式待核 4"));
+        send(&mut app, Map::FindSource("截止阀".into()));
+        assert!(says(&app, "型式待核 3"));
+        send(&mut app, Map::FindSource("球阀".into()));
+        assert!(says(&app, "型式待核 1"));
+        send(&mut app, Map::FindSource(String::new()));
+        let mut count = 0;
+        for (idx, s) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.needs_view_review())
+        {
+            send(&mut app, Map::Select(idx));
+            assert!(says(&app, &s.tag));
+            assert!(says(&app, "1 型焊接") && says(&app, "2 型法兰") && says(&app, "仅此实例"));
+            assert!(says(&app, "逐例填写选型依据"));
+            render_once(&app);
+            count += 1;
+        }
+        assert_eq!(count, 4);
+        assert!(!path.exists());
+        assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+        assert_eq!(hash, crate::io::recovery::sha256_file(&input).unwrap());
+        println!("SQ1 {format} review page: {count} view comparisons, no author edits");
+    }
+}
+
+fn issue_278_click(app: &mut OpenCADStudio, label: &str) {
+    let mut sim = iced_test::Simulator::with_size(
+        Default::default(),
+        iced::Size::new(1700., 1400.),
+        app.view_main(),
+    );
+    sim.click(label)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let events: Vec<_> = sim.into_messages().collect();
+    assert!(!events.is_empty(), "{label}");
+    for event in events {
+        let task = app.update(event);
+        app.drive_headless_task(task).unwrap();
+    }
+}
+
+fn issue_278_action(app: &mut OpenCADStudio, action: super::super::mapping::Message) {
+    let job = app.update(AppMessage::PidShell(Message::Mapping(action)));
+    app.drive_headless_task(job).unwrap();
+}
+
+#[test]
+fn issue_278_history_restores_live_exception_and_rechecks_before_export() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::Store;
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("exception-history");
+    let original = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let rows = app.pid_shell.batch_convert.mapping_sources.clone();
+    let idx = rows.iter().position(|s| s.review.is_some()).unwrap();
+    let h = document::Handle::new(rows[idx].handle);
+    let file = path.with_file_name("exception-history.dxf.mapping.json");
+    let author = |app: &OpenCADStudio| PidAuthor::load(&app.tabs[i].scene.document, h);
+    let initial = author(&app).expect("promoted valve");
+    for m in [
+        Map::FromReview,
+        Map::Select(idx),
+        Map::Reason("仅本例".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(author(&app).is_none());
+    assert!(
+        Store::open(file.clone())
+            .unwrap()
+            .data
+            .book
+            .get(&rows[idx])
+            .unwrap()
+            .exception
+    );
+    let out = dir.0.join("check-only");
+    open_xml(&mut app, ExportScope::SingleTab(i), &out);
+    assert!(export_modal::compute_preflight(&app).can_export);
+    issue_278_action(&mut app, Map::Revert);
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    let _ = export_modal::update(&mut app, Export::Close);
+    open_xml(&mut app, ExportScope::SingleTab(i), &out);
+    assert!(export_modal::compute_preflight(&app).can_export);
+    assert!(!out.exists());
+    assert!(Store::open(file).unwrap().data.book.items.is_empty());
+    let live = author(&app).expect("reverting an ignore must restore the live valve");
+    assert_eq!((live.type_code, live.tag), (initial.type_code, initial.tag));
+    assert_eq!(original, fs::read(&path).unwrap());
+}
+
+#[test]
+fn issue_278_history_restore_cancel_and_undo_preserve_manual_peer() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Choice, Scope, Store};
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let paths = [dir.drawing("except-left"), dir.drawing("except-right")];
+    let original = paths.each_ref().map(|p| fs::read(p).unwrap());
+    let mut app = launched_default();
+    recognize(&mut app, &paths);
+    let rows = app.pid_shell.batch_convert.mapping_sources.clone();
+    let [i, j] = paths.each_ref().map(|p| {
+        rows.iter()
+            .position(|s| s.path == *p && s.review.is_some())
+            .unwrap()
+    });
+    assert_eq!(rows[i].group(), rows[j].group());
+    let file = dir.0.join(".autopid-batch-mapping.json");
+    let saved = || Store::open(file.clone()).unwrap().data.book;
+    for m in [
+        Map::FromBatch,
+        Map::Select(j),
+        Map::Reason("保留我的例外".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+        Map::Select(i),
+        Map::Range(Scope::Batch),
+        Map::Reason("组内示意".into()),
+        Map::Ignore,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(says(&app, "已保护 1 处"));
+    issue_278_action(&mut app, Map::Cancel);
+    assert!(saved().get(&rows[i]).is_none());
+    for m in [Map::Ignore, Map::Commit, Map::Save] {
+        issue_278_action(&mut app, m);
+    }
+    let both = saved();
+    let peer = both.get(&rows[j]).unwrap();
+    assert!(peer.exception);
+    assert!(matches!(&peer.choice, Choice::Ignore(s) if s == "保留我的例外"));
+    assert!(both.get(&rows[i]).is_some());
+    drop(app);
+    let mut app = launched_default();
+    recognize(&mut app, &paths);
+    for m in [
+        Map::FromBatch,
+        Map::Select(i),
+        Map::Restore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(saved().get(&rows[i]).is_none());
+    assert_eq!(saved().get(&rows[j]), Some(peer));
+    for m in [Map::Undo, Map::Save] {
+        issue_278_action(&mut app, m);
+    }
+    assert_eq!(saved(), both);
+    assert_eq!(original, paths.each_ref().map(|p| fs::read(p).unwrap()));
+}
+
+#[test]
+fn issue_278_history_stale_locate_and_restore_require_explicit_review() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Choice, Scope, Store};
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let paths = [dir.drawing("prior-a"), dir.drawing("prior-b")];
+    let original = paths.each_ref().map(|p| fs::read(p).unwrap());
+    let mut app = launched_default();
+    recognize(&mut app, &paths);
+    let mut past = app.pid_shell.batch_convert.mapping_sources.clone();
+    let [i, j] = paths.each_ref().map(|p| {
+        past.iter()
+            .position(|s| s.path == *p && s.review.is_some())
+            .unwrap()
+    });
+    let now = past[i].clone();
+    past[i].members.push(u64::MAX);
+    let path = dir.0.join(".autopid-batch-mapping.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let mut data = store.data.clone();
+    for n in [i, j] {
+        let change = data
+            .book
+            .preview(
+                &past,
+                n,
+                Scope::One,
+                Some(Choice::Missing {
+                    intent: "原版专用阀".into(),
+                    reason: "原版本记录".into(),
+                }),
+                String::new(),
+            )
+            .unwrap();
+        data.book.apply(&past, &change).unwrap();
+    }
+    let before = data.book.clone();
+    store.save(data).unwrap();
+    issue_278_action(&mut app, Map::FromBatch);
+    issue_278_click(&mut app, "已失效 1");
+    issue_278_click(&mut app, "定位原图");
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Review));
+    let tab = &app.tabs[app.active_tab];
+    assert_eq!(tab.current_path.as_ref(), Some(&paths[0]));
+    let selected = tab.scene.selected_handles_in_order();
+    assert!(now
+        .focus_handles()
+        .iter()
+        .all(|&h| selected.contains(&document::Handle::new(h))));
+    issue_278_action(&mut app, Map::FromReview);
+    assert!(says(&app, "图形成员已变化"));
+    issue_278_click(&mut app, "恢复");
+    assert!(says(&app, "确认应用"));
+    issue_278_click(&mut app, "取消");
+    assert!(app.pid_shell.mapping.error(&app, &paths[0]).is_some());
+    for label in ["恢复", "确认应用", "暂存草稿"] {
+        issue_278_click(&mut app, label);
+    }
+    let restored = Store::open(path.clone()).unwrap().data;
+    assert_eq!(restored.book.get(&past[j]), before.get(&past[j]));
+    assert!(restored.book.get(&now).is_none());
+    assert!(restored.book.stale_reason(&now).is_none());
+    assert!(restored.book.get(&past[i]).is_none());
+    assert_eq!(restored.history.last(), Some(&before));
+    for m in [Map::Undo, Map::Save] {
+        issue_278_action(&mut app, m);
+    }
+    assert_eq!(Store::open(path).unwrap().data.book, before);
+    assert!(app.pid_shell.mapping.error(&app, &paths[0]).is_some());
+    assert_eq!(original, paths.each_ref().map(|p| fs::read(p).unwrap()));
+}
+
+#[test]
+fn issue_278_history_external_change_blocks_commit_and_reloads_the_live_exception() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Book, Store};
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("external");
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let source = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.review.is_some())
+        .unwrap()
+        .clone();
+    let h = document::Handle::new(source.handle);
+    let author = |app: &OpenCADStudio| PidAuthor::load(&app.tabs[i].scene.document, h);
+    let initial = author(&app).unwrap();
+    for m in [
+        Map::FromReview,
+        Map::Reason("本图例外".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+        Map::Restore,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(author(&app).is_none());
+    let file = path.with_file_name("external.dxf.mapping.json");
+    let mut other = Store::open(file.clone()).unwrap();
+    let mut next = other.data.clone();
+    next.book = Book::default();
+    other.save(next).unwrap();
+    let bytes = fs::read(&file).unwrap();
+    for m in [Map::Commit, Map::Undo, Map::Revert] {
+        issue_278_action(&mut app, m);
+        assert!(says(&app, "其他窗口"));
+        assert!(author(&app).is_none());
+        assert!(app.pid_shell.mapping.error(&app, &path).is_some());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    issue_278_action(&mut app, Map::Reload);
+    assert_eq!(author(&app).unwrap(), initial);
+    issue_278_action(&mut app, Map::Commit);
+    assert!(says(&app, "重新预览"));
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn issue_278_history_revert_does_not_overwrite_later_edits() {
+    use super::super::mapping::Message as Map;
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("later");
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let handle = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.review.is_some())
+        .unwrap()
+        .handle;
+    let h = document::Handle::new(handle);
+    for m in [
+        Map::FromReview,
+        Map::Reason("示意图".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    let file = path.with_file_name("later.dxf.mapping.json");
+    let bytes = fs::read(&file).unwrap();
+    assert!(PidAuthor::load(&app.tabs[i].scene.document, h).is_none());
+    let mut manual = PidAuthor::new("VALVE_BALL", "BV990011A");
+    manual.tag_source = "manual".into();
+    manual.store(&mut app.tabs[i].scene.document, h);
+    app.tabs[i].scene.bump_geometry();
+    for m in [Map::Undo, Map::Revert, Map::Reload] {
+        issue_278_action(&mut app, m);
+        assert!(says(&app, "后续编辑"));
+        assert_eq!(
+            PidAuthor::load(&app.tabs[i].scene.document, h),
+            Some(manual.clone())
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn issue_278_history_revert_rechecks_unloaded_source_before_removing_last_choice() {
+    use super::super::mapping::Message as Map;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("replaced");
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    for m in [
+        Map::FromBatch,
+        Map::Reason("示意图".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    let file = dir.0.join(".autopid-batch-mapping.json");
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&path, b"changed").unwrap();
+    for m in [Map::Undo, Map::Revert] {
+        issue_278_action(&mut app, m);
+        assert!(says(&app, "换版"));
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert!(app.pid_shell.mapping.snapshot(&path).is_some());
+    }
+}
+
+#[test]
+#[ignore = "Requires an approved manifest of frozen source versions and changed members"]
+fn issue_278_read_only_changed_source_history() {
+    use crate::io::pid_convert::mapping::{review_scan, Book, Source};
+    use crate::pid::persist::{PidAuthor, PID_AUTHOR_APP};
+    use std::collections::BTreeSet;
+
+    #[derive(serde::Deserialize, PartialEq, Eq)]
+    struct Change {
+        handle: u64,
+        old: Vec<u64>,
+        current: Vec<u64>,
+        labels: Vec<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Input {
+        sheet: String,
+        fmt: String,
+        path: PathBuf,
+        hash: String,
+        changes: Vec<Change>,
+    }
+
+    let manifest = std::env::var_os("PID_278_CHANGED_SOURCES").expect("manifest");
+    let inputs: Vec<Input> = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(inputs.len(), 46);
+    let mut sheets = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut total = 0;
+    for pair in inputs.chunks_exact(2) {
+        assert!(pair[0].sheet == pair[1].sheet && sheets.insert(&pair[0].sheet));
+        assert!(pair[0].changes == pair[1].changes && !pair[0].changes.is_empty());
+        total += pair[0].changes.len();
+    }
+    assert_eq!(total, 177);
+    for fmt in ["dwg", "dxf"] {
+        let (mut sources, mut authors, mut choices, mut proofs) = (0, 0, 0, 0);
+        let (mut changed, mut old_hits, mut current_hits, mut conflicts) = (0, 0, 0, 0);
+        let mut checked = BTreeSet::new();
+        for input in inputs.iter().filter(|i| i.fmt == fmt) {
+            assert!(checked.insert(&input.sheet) && paths.insert(&input.path));
+            assert!(input
+                .path
+                .extension()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(fmt));
+            let (doc, hash) = batch_convert::load_version(&input.path, Some(&input.hash))
+                .expect("frozen source changed or unreadable");
+            sources += 1;
+            for entity in doc.model_space_entities() {
+                let common = entity.common();
+                if common.extended_data.get_record(PID_AUTHOR_APP).is_none() {
+                    continue;
+                }
+                let author = PidAuthor::load(&doc, common.handle).expect("invalid author record");
+                authors += 1;
+                if !author.props.trim().is_empty() {
+                    let props: serde_json::Value =
+                        serde_json::from_str(&author.props).expect("unreadable props");
+                    choices += usize::from(props.get("_legend_mapping").is_some());
+                    proofs += usize::from(props.get("_legend_source").is_some());
+                }
+            }
+            let rows = review_scan(&doc, &input.path, &hash);
+            let mut seen = BTreeSet::new();
+            for c in &input.changes {
+                assert!(seen.insert(c.handle));
+                let mut matching = rows
+                    .iter()
+                    .filter(|s| s.is_review_valve() && s.handle == c.handle);
+                let s = matching.next().expect("current valve not found");
+                assert!(
+                    matching.next().is_none() && s.members == c.current && s.labels == c.labels
+                );
+                assert!(
+                    c.old.len() < c.current.len() && c.old.iter().all(|h| c.current.contains(h))
+                );
+                assert!(c
+                    .current
+                    .iter()
+                    .chain(&c.labels)
+                    .all(|&h| doc.get_entity(document::Handle::new(h)).is_some()));
+                let prior = Source {
+                    members: c.old.clone(),
+                    ..s.clone()
+                };
+                assert!(prior.review_origin() == s.review_origin() && prior.id() != s.id());
+                changed += 1;
+                let mut book = Book::default();
+                book.import_binding(&doc, s);
+                old_hits += usize::from(
+                    book.proofs
+                        .get(&s.review_origin())
+                        .is_some_and(|p| p.source == prior.id() && p.members == c.old),
+                );
+                current_hits += usize::from(book.get(s).is_some());
+                conflicts += usize::from(book.stale_reason(s).is_some());
+            }
+            assert!(crate::io::recovery::sha256_file(&input.path).unwrap() == hash);
+        }
+        assert!(checked == sheets && changed == total);
+        println!("history {fmt} sources={sources} changed={changed} author_records={authors} embedded_choices={choices} proofs={proofs}");
+        if choices == 0 && proofs == 0 {
+            println!("history {fmt} embedded replay unavailable (no records)");
+        } else {
+            println!("history {fmt} old_source_matches={old_hits} current_matches={current_hits} conflicts={conflicts}");
+        }
+    }
+}
+
+#[test]
+fn issue_278_history_restore_keeps_unsaved_tag_and_resets_old_preflight() {
+    use super::super::mapping::Message as Map;
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("edited");
+    let bytes = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let s = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.review.is_some())
+        .unwrap();
+    let h = document::Handle::new(s.handle);
+    let author = |app: &OpenCADStudio| PidAuthor::load(&app.tabs[i].scene.document, h);
+    let mut manual = author(&app).unwrap();
+    manual.tag_source = "manual".into();
+    manual.tag = "BV991100A".into();
+    let mut props: serde_json::Value = serde_json::from_str(&manual.props).unwrap();
+    props["spec"] = serde_json::json!("kept");
+    manual.props = props.to_string();
+    manual.store(&mut app.tabs[i].scene.document, h);
+    app.tabs[i].dirty = true;
+    app.tabs[i].scene.bump_geometry();
+    for m in [
+        Map::FromReview,
+        Map::Reason("人工例外".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(author(&app).is_none());
+    let out = dir.0.join("preflight");
+    open_xml(&mut app, ExportScope::SingleTab(i), &out);
+    let before = app.pid_shell.mapping.serial;
+    for m in [Map::Restore, Map::Commit] {
+        issue_278_action(&mut app, m);
+    }
+    assert_eq!(author(&app).as_ref(), Some(&manual));
+    assert!(app.tabs[i].dirty);
+    assert_ne!(app.pid_shell.mapping.serial, before);
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    let _ = export_modal::update(&mut app, Export::Close);
+    issue_278_action(&mut app, Map::Undo);
+    assert!(author(&app).is_none());
+    issue_278_action(&mut app, Map::Revert);
+    assert_eq!(author(&app), Some(manual));
+    assert!(!out.exists());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn issue_278_history_click_restore_after_cold_open_and_undo_revert() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::Store;
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("cold-case");
+    let file = path.with_file_name("cold-case.dxf.mapping.json");
+    let original = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let source = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.review.is_some())
+        .unwrap()
+        .clone();
+    let h = document::Handle::new(source.handle);
+    let author = |app: &OpenCADStudio| PidAuthor::load(&app.tabs[app.active_tab].scene.document, h);
+    let initial = PidAuthor::load(&app.tabs[i].scene.document, h).unwrap();
+    for m in [
+        Map::FromReview,
+        Map::Reason("本例示意".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    drop(app);
+    let mut app = launched_default();
+    review_first(&mut app, &path);
+    issue_278_action(&mut app, Map::FromReview);
+
+    assert!(author(&app).is_none());
+    let saved = || Store::open(file.clone()).unwrap().data.book;
+    let before = saved();
+    assert!(before.get(&source).unwrap().exception);
+    for label in ["已忽略 1", "恢复", "取消"] {
+        issue_278_click(&mut app, label);
+    }
+    assert_eq!(saved(), before);
+    assert!(author(&app).is_none());
+    for label in ["恢复", "确认应用", "暂存草稿"] {
+        issue_278_click(&mut app, label);
+    }
+    assert_eq!(author(&app).as_ref(), Some(&initial));
+    assert!(saved().get(&source).is_none());
+    issue_278_click(&mut app, "恢复旧版");
+    assert!(author(&app).is_none());
+    assert_eq!(saved(), before);
+    issue_278_click(&mut app, "撤销");
+    issue_278_click(&mut app, "暂存草稿");
+    assert_eq!(author(&app).as_ref(), Some(&initial));
+    assert!(saved().get(&source).is_none());
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn issue_278_history_embedded_conflict_survives_reload_until_explicit_restore() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{
+        bound, Choice, Decision, ReviewStamp, Scope, Store, Target,
+    };
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("embedded");
+    let file = path.with_file_name("embedded.dxf.mapping.json");
+    let bytes = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let rows = app.pid_shell.batch_convert.mapping_sources.clone();
+    let pos = rows.iter().position(|s| s.review.is_some()).unwrap();
+    let s = &rows[pos];
+    let h = document::Handle::new(s.handle);
+    let mut author = PidAuthor::load(&app.tabs[i].scene.document, h).unwrap();
+    let mut props: serde_json::Value = serde_json::from_str(&author.props).unwrap();
+    let mut old = s.clone();
+    old.members.push(u64::MAX);
+    let d = Decision {
+        choice: Choice::Bound(Target::default()),
+        group: old.group(),
+        exception: true,
+        reason: "原图旧选型".into(),
+    };
+    props["_legend_mapping"] = serde_json::json!(d);
+    props["_legend_source"] = serde_json::json!(ReviewStamp::new(&old));
+    props["spec"] = serde_json::json!("kept");
+    author.props = props.to_string();
+    author.store(&mut app.tabs[i].scene.document, h);
+    let mut st = Store::open(file.clone()).unwrap();
+    let mut data = st.data.clone();
+    let preview = data
+        .book
+        .preview(
+            &rows,
+            pos,
+            Scope::One,
+            Some(Choice::Ignore("例外".into())),
+            String::new(),
+        )
+        .unwrap();
+    data.book.apply(&rows, &preview).unwrap();
+    st.save(data).unwrap();
+    let saved = fs::read(&file).unwrap();
+    for m in [Map::FromReview, Map::Reload] {
+        issue_278_action(&mut app, m);
+        let error = app.pid_shell.mapping.error(&app, &path);
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains("成员")),
+            "{error:?}"
+        );
+        assert_eq!(
+            bound(&app.tabs[i].scene.document, s.handle),
+            Some(d.clone())
+        );
+        assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+    for m in [
+        Map::Filter("已失效".into()),
+        Map::Restore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(bound(&app.tabs[i].scene.document, s.handle).is_none());
+    let a = PidAuthor::load(&app.tabs[i].scene.document, h).unwrap();
+    let props: serde_json::Value = serde_json::from_str(&a.props).unwrap();
+    assert_eq!(props["spec"], "kept");
+    assert!(props.get("_legend_source").is_none());
+    let reopened = Store::open(file).unwrap();
+    assert!(reopened.data.book.get(s).is_none() && reopened.data.book.stale_reason(s).is_none());
+    issue_278_action(&mut app, Map::Undo);
+    assert_eq!(bound(&app.tabs[i].scene.document, s.handle), Some(d));
+    assert!(app.pid_shell.mapping.error(&app, &path).is_some());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn issue_278_history_text_only_restore_does_not_replace_live_valves() {
+    use super::super::mapping::Message as Map;
+    use crate::pid::persist::PidAuthor;
+    use document::{entities::Text, types::Vector3, EntityType};
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("mixed");
+    let mut doc = crate::io::load_file(&path).unwrap();
+    let mut note = Text::with_value("XF00", Vector3::new(50., 104., 0.)).with_height(2.);
+    note.common.layer = "11".into();
+    doc.add_entity(EntityType::Text(note)).unwrap();
+    save_dxf(&doc, &path);
+    let original = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let s = app
+        .pid_shell
+        .batch_convert
+        .mapping_sources
+        .iter()
+        .find(|s| s.is_review_valve())
+        .unwrap()
+        .clone();
+    for m in [
+        Map::FromReview,
+        Map::Filter("阀门".into()),
+        Map::Reason("仅此实例".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    let h = document::Handle::new(s.handle);
+    assert!(PidAuthor::load(&app.tabs[i].scene.document, h).is_none());
+    let version = app.tabs[i].scene.geometry_epoch;
+    let file = path.with_file_name("mixed.dxf.mapping.json");
+    for m in [
+        Map::FindSource("XF00".into()),
+        Map::Reason("非位号".into()),
+        Map::ExcludeText,
+        Map::Commit,
+        Map::Save,
+        Map::RestoreText,
+        Map::Commit,
+        Map::Save,
+        Map::Revert,
+        Map::Undo,
+    ] {
+        let revert = matches!(m, Map::Revert);
+        let saved = matches!(m, Map::Save);
+        issue_278_action(&mut app, m);
+        assert_eq!(version, app.tabs[i].scene.geometry_epoch);
+        assert!(PidAuthor::load(&app.tabs[i].scene.document, h).is_none());
+        if saved || revert {
+            let data = crate::io::pid_convert::mapping::Store::open(file.clone())
+                .unwrap()
+                .data;
+            assert_eq!(
+                data.book.items.len(),
+                if revert || data.history.len() == 2 {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+    }
+    assert!(says(&app, "已撤销整次映射"));
+    assert_eq!(original, fs::read(path).unwrap());
+}
+
+#[test]
+fn issue_278_history_sheet_neighbour_and_failed_revert_are_atomic() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Scope, Store};
+    use crate::pid::persist::PidAuthor;
+    use document::{
+        entities::{Insert, Text},
+        types::Vector3,
+        EntityType,
+    };
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("same-sheet");
+    let mut doc = crate::io::load_file(&path).unwrap();
+    let mut valve = Insert::new("BALL VALVE TYPE 2", Vector3::new(150., 100., 0.));
+    valve.common.layer = "11".into();
+    doc.add_entity(EntityType::Insert(valve)).unwrap();
+    let mut note = Text::with_value("BV0201502A", Vector3::new(147., 106., 0.)).with_height(2.5);
+    note.common.layer = "11".into();
+    doc.add_entity(EntityType::Text(note)).unwrap();
+    save_dxf(&doc, &path);
+    let original = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    let i = review_first(&mut app, &path);
+    let rows = app.pid_shell.batch_convert.mapping_sources.clone();
+    let [left, right] = ["BV0201501A", "BV0201502A"].map(|tag| {
+        rows.iter()
+            .position(|s| s.is_review_valve() && s.tag == tag)
+            .unwrap()
+    });
+    assert_eq!(rows[left].group(), rows[right].group());
+    let authors = |app: &OpenCADStudio| {
+        [left, right].map(|n| {
+            PidAuthor::load(
+                &app.tabs[i].scene.document,
+                document::Handle::new(rows[n].handle),
+            )
+        })
+    };
+    let initial = authors(&app);
+    assert!(initial.iter().all(Option::is_some));
+    for m in [
+        Map::FromReview,
+        Map::Select(right),
+        Map::Reason("保留右侧".into()),
+        Map::Ignore,
+        Map::Commit,
+        Map::Save,
+        Map::Select(left),
+        Map::Range(Scope::Sheet),
+        Map::Reason("本图同组".into()),
+        Map::Ignore,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(says(&app, "已保护 1 处"));
+    for m in [Map::Commit, Map::Save] {
+        issue_278_action(&mut app, m);
+    }
+    let file = path.with_file_name("same-sheet.dxf.mapping.json");
+    let saved = fs::read(&file).unwrap();
+    let both = Store::open(file.clone()).unwrap().data.book;
+    assert_eq!(authors(&app), [None, None]);
+    let other = file.with_extension("json.writing");
+    fs::write(&other, b"occupied").unwrap();
+    let serial = app.pid_shell.mapping.serial;
+    issue_278_action(&mut app, Map::Revert);
+    assert!(says(&app, "并行保存"));
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    assert_eq!(fs::read(&other).unwrap(), b"occupied");
+    assert_eq!(authors(&app), [None, None]);
+    assert_eq!(app.pid_shell.mapping.serial, serial);
+    fs::remove_file(other).unwrap();
+    issue_278_action(&mut app, Map::Revert);
+    assert_eq!(authors(&app), [initial[0].clone(), None]);
+    let after = Store::open(file.clone()).unwrap().data.book;
+    assert_eq!(after.get(&rows[right]), both.get(&rows[right]));
+    assert!(after.get(&rows[left]).is_none());
+    for m in [Map::Select(right), Map::Restore, Map::Commit, Map::Save] {
+        issue_278_action(&mut app, m);
+    }
+    assert_eq!(authors(&app), initial);
+    assert!(Store::open(file).unwrap().data.book.items.is_empty());
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn issue_278_history_reopening_unloaded_batch_cannot_override_embedded_evidence() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::{Choice, Decision, ReviewStamp, Scope, Store, Target};
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("unloaded");
+    let mut doc = crate::io::load_file(&path).unwrap();
+    let mut row = crate::io::pid_convert::mapping::review_scan(&doc, &path, "prior")
+        .into_iter()
+        .find(|s| s.is_review_valve())
+        .unwrap();
+    row.members.push(u64::MAX);
+    let d = Decision {
+        choice: Choice::Bound(Target::default()),
+        group: row.group(),
+        exception: true,
+        reason: "原图旧决定".into(),
+    };
+    crate::io::pid_convert::promote_sheet_to_author(&mut doc, &Default::default()).unwrap();
+    let h = document::Handle::new(row.handle);
+    let mut owner = PidAuthor::load(&doc, h).unwrap();
+    let mut props: serde_json::Value = serde_json::from_str(&owner.props).unwrap();
+    props["_legend_mapping"] = serde_json::json!(d);
+    props["_legend_source"] = serde_json::json!(ReviewStamp::new(&row));
+    owner.props = props.to_string();
+    owner.store(&mut doc, h);
+    save_dxf(&doc, &path);
+    let bytes = fs::read(&path).unwrap();
+    let mut app = launched_default();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let rows = app.pid_shell.batch_convert.mapping_sources.clone();
+    assert!(
+        app.pid_shell.batch_convert.results[0].error.is_none(),
+        "{:?}",
+        app.pid_shell.batch_convert.results[0].error
+    );
+    let pos = rows
+        .iter()
+        .position(|s| s.is_review_valve())
+        .expect("reopened valve");
+    let reopened = crate::io::load_file(&path).unwrap();
+    assert!(
+        crate::io::pid_convert::mapping::bound(&reopened, rows[pos].handle).is_some(),
+        "embedded decision missing after cold open"
+    );
+    let file = dir.0.join(".autopid-batch-mapping.json");
+    let mut st = Store::open(file.clone()).unwrap();
+    let mut data = st.data.clone();
+    let p = data
+        .book
+        .preview(
+            &rows,
+            pos,
+            Scope::One,
+            Some(Choice::Ignore("本批示意".into())),
+            String::new(),
+        )
+        .unwrap();
+    data.book.apply(&rows, &p).unwrap();
+    st.save(data).unwrap();
+    let saved = fs::read(&file).unwrap();
+    let out = dir.0.join("blocked");
+    open_xml(&mut app, ExportScope::Batch, &out);
+    assert!(app
+        .pid_shell
+        .mapping
+        .error(&app, &path)
+        .is_some_and(|e| e.contains("成员")));
+    assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+    assert!(!export_modal::compute_preflight(&app).can_export);
+    let _ = export_modal::update(&mut app, Export::Close);
+    for m in [
+        Map::FromBatch,
+        Map::Filter("已失效".into()),
+        Map::Locate,
+        Map::FromReview,
+        Map::Reload,
+    ] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(says(&app, "图形成员已变化"));
+    for m in [Map::Restore, Map::Commit] {
+        issue_278_action(&mut app, m);
+    }
+    assert!(says(&app, "缺少未映射版本"));
+    assert!(app.pid_shell.mapping.error(&app, &path).is_some());
+    assert_eq!(fs::read(file).unwrap(), saved);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(!out.exists());
+}
+
+#[test]
+fn issue_278_history_corrupt_store_reloads_only_after_valid_replacement() {
+    use super::super::mapping::Message as Map;
+    use crate::io::pid_convert::mapping::File;
+    let _one = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let path = dir.drawing("corrupt");
+    let file = path.with_file_name("corrupt.dxf.mapping.json");
+    fs::write(&file, b"corrupt").unwrap();
+    let mut app = launched_default();
+    review_first(&mut app, &path);
+    for m in [
+        Map::FromReview,
+        Map::Reason("仅此图".into()),
+        Map::Ignore,
+        Map::Save,
+        Map::Reload,
+    ] {
+        issue_278_action(&mut app, m);
+        assert!(app.pid_shell.mapping.error(&app, &path).is_some());
+        assert_eq!(fs::read(&file).unwrap(), b"corrupt");
+        assert!(app.pid_shell.mapping.snapshot(&path).is_none());
+    }
+    fs::write(&file, serde_json::to_vec(&File::default()).unwrap()).unwrap();
+    issue_278_action(&mut app, Map::Reload);
+    assert!(!says(&app, "映射文件损坏"));
+    issue_278_action(&mut app, Map::Reason("明确恢复".into()));
+    issue_278_action(&mut app, Map::Ignore);
+    assert!(says(&app, "确认应用"));
+}
+
+#[test]
+fn issue_278_history_incomplete_embedded_evidence_is_locatable_and_never_applied() {
+    use super::super::mapping::Message as Map;
+    use crate::pid::persist::PidAuthor;
+    let _one = crate::headless_ui_lock();
+    for damaged in [
+        serde_json::json!({"_legend_mapping":{"unknown":"old"}}),
+        serde_json::json!({"_legend_source":{"members":[1,2]}}),
+    ] {
+        let dir = Scratch::new();
+        let path = dir.drawing("incomplete");
+        let original = fs::read(&path).unwrap();
+        let mut app = launched_default();
+        let i = review_first(&mut app, &path);
+        let row = app
+            .pid_shell
+            .batch_convert
+            .mapping_sources
+            .iter()
+            .find(|s| s.is_review_valve())
+            .unwrap()
+            .clone();
+        let h = document::Handle::new(row.handle);
+        let mut owner = PidAuthor::load(&app.tabs[i].scene.document, h).unwrap();
+        let mut props: serde_json::Value = serde_json::from_str(&owner.props).unwrap();
+        props
+            .as_object_mut()
+            .unwrap()
+            .extend(damaged.as_object().unwrap().clone());
+        owner.props = props.to_string();
+        owner.store(&mut app.tabs[i].scene.document, h);
+        let out = dir.0.join("blocked");
+        open_xml(&mut app, ExportScope::SingleTab(i), &out);
+        assert!(app
+            .pid_shell
+            .mapping
+            .error(&app, &path)
+            .is_some_and(|e| e.contains("凭据")));
+        assert!(!export_modal::compute_preflight(&app).can_export);
+        let _ = export_modal::update(&mut app, Export::Close);
+        for m in [Map::FromReview, Map::Filter("已失效".into()), Map::Reload] {
+            issue_278_action(&mut app, m);
+            assert!(says(&app, "旧决定缺少凭据"));
+        }
+        assert_eq!(PidAuthor::load(&app.tabs[i].scene.document, h), Some(owner));
+        assert!(!out.exists());
+        assert_eq!(original, fs::read(&path).unwrap());
+    }
+}
