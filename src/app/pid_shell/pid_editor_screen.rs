@@ -313,19 +313,25 @@ fn the_parts_of_the_editor_have_the_sizes_the_design_gives_them() {
             .as_f64()
             .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
     };
-    assert_eq!(editor::TOOLBAR_HEIGHT, designed("Editor Top Strip", "height"));
+    assert_eq!(
+        editor::TOOLBAR_HEIGHT,
+        designed("Editor Top Strip", "height")
+    );
     assert_eq!(editor::PALETTE_WIDTH, designed("Left Dock Drawer", "width"));
-    assert_eq!(editor::INSPECTOR_WIDTH, designed("Editor Inspector", "width"));
+    assert_eq!(
+        editor::INSPECTOR_WIDTH,
+        designed("Editor Inspector", "width")
+    );
 
     let _one = crate::headless_ui_lock();
     let app = launched(false);
     let parts = drawn(&app);
-    assert_eq!(at(&parts, "toolbar"), rect(200.0, 44.0, 1400.0, 38.0));
-    assert_eq!(at(&parts, "palette"), rect(200.0, 82.0, 244.0, 892.0));
-    assert_eq!(at(&parts, "drawing"), rect(444.0, 82.0, 864.0, 892.0));
-    assert_eq!(at(&parts, "inspector"), rect(1308.0, 82.0, 292.0, 892.0));
+    assert_eq!(at(&parts, "toolbar"), rect(114., 74., 1486., 38.));
+    assert_eq!(at(&parts, "palette"), rect(114., 112., 244., 862.));
+    assert_eq!(at(&parts, "drawing"), rect(358., 112., 950., 862.));
+    assert_eq!(at(&parts, "inspector"), rect(1308., 112., 292., 862.));
     // What the drawing measures by is its frame.
-    assert_eq!(app.win_size, (864.0, 892.0));
+    assert_eq!(app.win_size, (950., 862.));
     // And the frame is all drawing: nothing of the general interface takes
     // room above it, below it or beside it.
     let area = parts[crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID];
@@ -443,12 +449,12 @@ fn tools(app: &OpenCADStudio) -> Vec<Tool> {
     tools
 }
 
-/// The assembled window (with Nav 200 + both side panels open) leaves 440px for the canvas.
+/// The assembled window (with the labelled navigation and both side panels open) leaves 440px for the canvas.
 #[test]
 fn all_floating_tools_remain_clickable_inside_a_narrow_editor_canvas() {
     let _one = crate::headless_ui_lock();
     let mut app = launched(false);
-    let window = Size::new(1176.0, 800.0);
+    let window = Size::new(1090.0, 800.0);
     let _ = app.update(AppMessage::WindowResized(window.width, window.height));
     let before = drawing(&app);
     let parts = drawn_at(&app, window);

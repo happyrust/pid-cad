@@ -1,20 +1,21 @@
-//! v2.2 外壳（`Nav 200` 与 `Rail 48` 双态组件）：
-//! 44px 顶栏（三段式工作区 + 工作集范围胶囊）、200px/48px 自适应左导航、26px 状态栏。
-
+//! Desktop shell. The navigation occupies the full left edge, independent of the drawing viewport.
+use super::appearance::{self, pair, rgb, InterfaceColor};
+use super::style::pid_tooltip;
+use iced::widget::tooltip::Position;
 use iced::widget::{button, column, container, opaque, row, stack, text, Space};
-use iced::{alignment, font, Background, Border, Color, Element, Fill, Font, Length, Padding};
+use iced::{alignment, font, Background, Border, Color, Element, Fill, Font, Padding};
 
 use super::{command_palette, Message, PidScreen, PidWorkspace};
 use crate::app::{Message as AppMessage, OpenCADStudio};
 use crate::io::pid_convert::summarize_author_review;
 use crate::ui::style::pid_fonts;
-use crate::ui::style::pid_tokens::{ColorToken, NumberToken, PidTheme};
+use crate::ui::style::pid_tokens::{ColorToken, PidTheme};
 use crate::ui::wrap_bar::PosReport;
 
 /// 顶栏高度。
-pub const TITLE_BAR_HEIGHT: f32 = 44.0;
-/// 左侧展开导航栏宽度（`Nav 200`）。
-pub const NAV_WIDTH: f32 = 200.0;
+pub const TITLE_BAR_HEIGHT: f32 = 74.0;
+/// Labelled rail plus outer gutters.
+pub const NAV_WIDTH: f32 = 114.0;
 /// 左侧收窄图标轨宽度（`Rail 48`）。
 pub const NAV_RAIL_WIDTH: f32 = 48.0;
 /// 底部状态栏高度。
@@ -227,7 +228,7 @@ pub(crate) fn status_parts(app: &OpenCADStudio, screen: PidScreen) -> Vec<Status
         switch: None,
     };
     let theme_label = match app.pid_shell.theme {
-        PidTheme::Light => "亮色主题",
+        PidTheme::Light => "渐变主题",
         PidTheme::Dark => "暗色主题",
     };
     let mut parts = if screen.workspace() == PidWorkspace::Edit {
@@ -442,610 +443,533 @@ fn mono_font(theme: PidTheme, weight: font::Weight) -> Font {
     pid_fonts::mono(theme, weight)
 }
 
-fn panel(theme: PidTheme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(ColorToken::BgPanel.color(theme))),
-        border: Border {
-            color: ColorToken::Border.color(theme).scale_alpha(0.5),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..container::Style::default()
-    }
+fn bare(theme: &iced::Theme, status: button::Status) -> button::Style {
+    super::style::bare_button(theme, status)
 }
 
-fn chip(theme: PidTheme, fill: ColorToken, stroke: Option<ColorToken>) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(fill.color(theme))),
-        border: Border {
-            color: stroke.map_or(Color::TRANSPARENT, |stroke| stroke.color(theme)),
-            width: if stroke.is_some() { 1.0 } else { 0.0 },
-            radius: NumberToken::RadiusSm.value(theme).into(),
-        },
-        ..container::Style::default()
-    }
+fn surface(theme: PidTheme, radius: f32) -> container::Style {
+    super::style::surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)
 }
 
-fn bare(_theme: &iced::Theme, _status: button::Status) -> button::Style {
-    button::Style {
-        background: None,
-        border: Border::default(),
-        shadow: iced::Shadow::default(),
-        snap: false,
-        ..button::Style::default()
-    }
+fn tinted<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, AppMessage> {
+    crate::ui::icons::tinted(bytes, size, move |_| color)
 }
 
 fn workspace_switcher<'a>(
     theme: PidTheme,
     active: PidWorkspace,
+    compact: bool,
 ) -> Element<'a, AppMessage> {
-    let pill = |ws: PidWorkspace, key: &'static str, icon_bytes: &'static [u8]| {
+    let pill = |ws: PidWorkspace, key: &'static str, bytes: &'static [u8]| {
         let selected = active == ws;
-        let (fg, bg, weight) = if selected {
-            (
-                ColorToken::TextOnAccent,
-                ColorToken::Accent,
-                font::Weight::Semibold,
-            )
+        let ink = if selected {
+            Color::WHITE
         } else {
-            (
-                ColorToken::TextSecondary,
-                ColorToken::BgRaised,
-                font::Weight::Medium,
-            )
+            ColorToken::TextSecondary.ui(theme)
         };
-        let face = container(
-            row![
-                crate::ui::icons::tinted(icon_bytes, 13.0, move |_| fg.color(theme)),
-                text(ws.title())
-                    .size(12)
-                    .font(ui_font(theme, weight))
-                    .color(fg.color(theme)),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
-        )
-        .padding([4, 12])
-        .style(move |_| chip(theme, bg, None));
-
+        let label = row![
+            tinted(bytes, if compact { 15. } else { 17. }, ink),
+            text(ws.title())
+                .size(if compact { 12 } else { 14 })
+                .font(ui_font(
+                    theme,
+                    if selected {
+                        font::Weight::Bold
+                    } else {
+                        font::Weight::Medium
+                    }
+                ))
+                .color(ink),
+        ]
+        .spacing(if compact { 5 } else { 10 })
+        .align_y(alignment::Vertical::Center);
+        let width = if compact {
+            103
+        } else if ws == PidWorkspace::Assets {
+            163
+        } else {
+            142
+        };
         PosReport::owned(
             part(&format!("ws:{key}")),
-            button(face)
-                .padding(0)
-                .style(bare)
-                .on_press(AppMessage::PidShell(Message::SwitchWorkspace(ws))),
+            button(
+                container(label)
+                    .center_x(width)
+                    .center_y(if compact { 34 } else { 39 }),
+            )
+            .padding(0)
+            .style(move |_, state| {
+                let fill = match (selected, state) {
+                    (_, button::Status::Pressed) => rgb(0x104d90),
+                    (true, _) => rgb(0x125eab),
+                    (false, button::Status::Hovered) => ColorToken::BgHover.ui(theme),
+                    _ => Color::TRANSPARENT,
+                };
+                button::Style {
+                    background: Some(Background::Color(fill)),
+                    border: Border {
+                        radius: 11.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(AppMessage::PidShell(Message::SwitchWorkspace(ws))),
         )
     };
-
     container(
         row![
             pill(
                 PidWorkspace::Convert,
                 "convert",
-                include_bytes!("../../../assets/icons/ui/import.svg"),
+                include_bytes!("../../../assets/icons/ui/pid_layers.svg")
             ),
             pill(
                 PidWorkspace::Edit,
                 "edit",
-                include_bytes!("../../../assets/icons/pid_palette.svg"),
+                include_bytes!("../../../assets/icons/ui/pid_draw.svg")
             ),
             pill(
                 PidWorkspace::Assets,
                 "assets",
-                include_bytes!("../../../assets/icons/ui/grid.svg"),
+                include_bytes!("../../../assets/icons/ui/pid_library.svg")
             ),
         ]
-        .spacing(2)
+        .spacing(4)
         .align_y(alignment::Vertical::Center),
     )
-    .padding(2)
-    .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border)))
+    .padding(4)
+    .style(move |_| surface(theme, 14.0))
     .into()
+}
+
+pub(super) fn short_label(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        value.to_owned()
+    } else {
+        format!(
+            "{}…",
+            value
+                .chars()
+                .take(limit.saturating_sub(1))
+                .collect::<String>()
+        )
+    }
 }
 
 fn title_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppMessage> {
     let theme = app.pid_shell.theme;
-    let colour = |token: ColorToken| token.color(theme);
-
-    let mark = container(Space::new())
-        .width(22)
-        .height(22)
-        .style(move |_| container::Style {
-            background: Some(Background::Gradient(
-                iced::gradient::Linear::new(iced::Degrees(135.0))
-                    .add_stop(0.0, ColorToken::Accent.color(theme))
-                    .add_stop(1.0, ColorToken::LineProcess.color(theme))
-                    .into(),
-            )),
-            border: Border {
-                radius: 5.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        });
-    let brand = row![
-        mark,
-        text("AutoPID")
-            .size(13)
-            .font(ui_font(theme, font::Weight::Semibold))
-            .color(colour(ColorToken::TextPrimary)),
-        text("v0.1")
-            .size(11)
-            .font(mono_font(theme, font::Weight::Semibold))
-            .color(colour(ColorToken::Accent)),
-    ]
-    .spacing(10)
-    .align_y(alignment::Vertical::Center);
-
-    let sep = || {
-        container(Space::new())
-            .width(1)
-            .height(20)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(ColorToken::Border.color(theme))),
-                ..container::Style::default()
-            })
-    };
-
-    let mut bar = row![
+    let width =
+        app.pid_shell.window().map_or(1600., |size| size.0) - app.pid_shell.nav_width_for(screen);
+    let compact = width < 1150.;
+    let tiny = width < 885.;
+    let brand = text("AutoPID")
+        .size(if compact { 20 } else { 27 })
+        .font(ui_font(theme, font::Weight::Bold))
+        .color(ColorToken::TextPrimary.ui(theme));
+    let mut line = row![
         brand,
-        sep(),
-        workspace_switcher(theme, screen.workspace()),
-        sep(),
+        workspace_switcher(theme, screen.workspace(), compact)
     ]
-    .spacing(14)
+    .spacing(if compact { 10 } else { 20 })
     .align_y(alignment::Vertical::Center);
-
-    if let Some(address) = server_address(app) {
-        bar = bar.push(PosReport::owned(
-            part("server"),
-            container(
-                text(address)
+    let crumb = breadcrumb(app, screen);
+    let scope = workspace_scope_label(app, screen);
+    let server = server_address(app);
+    if width >= 1390. {
+        line = line.push(PosReport::owned(
+            part("crumb"),
+            pid_tooltip(
+                theme,
+                text(short_label(&crumb, if server.is_some() { 6 } else { 12 }))
                     .size(12)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(colour(ColorToken::TextPrimary)),
-            )
-            .padding([5, 10])
-            .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(ColorToken::TextSecondary.ui(theme)),
+                crumb,
+                Position::Bottom,
+            ),
         ));
     }
-
-    bar = bar.push(PosReport::owned(
-        part("crumb"),
-        text(breadcrumb(app, screen))
-            .size(12)
-            .font(ui_font(theme, font::Weight::Normal))
-            .color(colour(ColorToken::TextSecondary)),
-    ));
-    bar = bar.push(PosReport::owned(
-        part("scope"),
-        container(
-            row![
-                crate::ui::icons::tinted(
-                    include_bytes!("../../../assets/icons/ui/grid.svg"),
-                    12.0,
-                    move |_| ColorToken::TextSecondary.color(theme),
-                ),
-                text(workspace_scope_label(app, screen))
-                    .size(10.5)
-                    .font(mono_font(theme, font::Weight::Normal))
-                    .color(colour(ColorToken::TextSecondary)),
-            ]
-            .spacing(5)
-            .align_y(alignment::Vertical::Center),
-        )
-        .padding([3, 8])
-        .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-    ));
-    bar = bar.push(Space::new().width(Fill));
-
-    let search_trigger = PosReport::owned(
-        part("search"),
-        button(
-            container(
-                row![
-                    crate::ui::icons::tinted(
-                        include_bytes!("../../../assets/icons/ui/search.svg"),
-                        14.0,
-                        move |_| ColorToken::TextMuted.color(theme),
-                    ),
-                    text("检索位号、管线或 > 命令…")
-                        .size(12)
-                        .font(ui_font(theme, font::Weight::Normal))
-                        .color(colour(ColorToken::TextMuted)),
-                    Space::new().width(Fill),
-                    text("Ctrl K")
-                        .size(10)
-                        .font(mono_font(theme, font::Weight::Normal))
-                        .color(colour(ColorToken::TextMuted)),
-                ]
-                .spacing(8)
-                .align_y(alignment::Vertical::Center),
+    line = line.push(Space::new().width(Fill));
+    let search_ink = ColorToken::TextSecondary.ui(theme);
+    let mut search = row![tinted(
+        include_bytes!("../../../assets/icons/ui/search.svg"),
+        15.,
+        search_ink
+    )]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+    let search_width = if tiny {
+        40
+    } else if compact || server.is_some() {
+        175
+    } else if width >= 1390. {
+        310
+    } else {
+        244
+    };
+    if !tiny {
+        search = search
+            .push(
+                text(if search_width < 200 {
+                    "检索位号"
+                } else {
+                    "检索位号、管线或命令"
+                })
+                .size(12)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(search_ink),
             )
-            .width(Length::Fixed(248.0))
-            .padding([6, 10])
-            .style(move |_| chip(theme, ColorToken::BgInput, Some(ColorToken::Border))),
-        )
-        .padding(0)
-        .style(bare)
-        .on_press(AppMessage::PidShell(Message::CommandPalette(
-            command_palette::Message::Open,
-        ))),
-    );
-    bar = bar.push(search_trigger);
-
-    let theme_btn = PosReport::owned(
-        part("theme"),
-        super::style::pid_tooltip(
-            theme,
-            button(
+            .push(Space::new().width(Fill))
+            .push(
                 container(
-                    text(match theme {
-                        PidTheme::Light => "☾",
-                        PidTheme::Dark => "☀",
-                    })
-                    .size(13)
-                    .font(ui_font(theme, font::Weight::Medium))
-                    .color(colour(ColorToken::TextSecondary)),
+                    text("Ctrl K")
+                        .wrapping(text::Wrapping::None)
+                        .size(11)
+                        .font(mono_font(theme, font::Weight::Medium))
+                        .color(search_ink),
                 )
-                .width(28)
-                .height(28)
-                .center_x(28)
-                .center_y(28)
-                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-            )
-            .padding(0)
-            .style(bare)
-            .on_press(AppMessage::PidShell(Message::ToggleTheme)),
-            match theme {
-                PidTheme::Light => "切换界面明暗主题 · 当前亮色",
-                PidTheme::Dark => "切换界面明暗主题 · 当前暗色",
-            },
-            iced::widget::tooltip::Position::Bottom,
-        ),
-    );
-    bar = bar.push(theme_btn);
-
-    bar = bar.push(PosReport::owned(
-        part("help"),
-        super::style::pid_tooltip(
+                .padding([3, 6])
+                .center_x(54)
+                .style(move |_| surface(theme, 6.)),
+            );
+    }
+    line = line.push(PosReport::owned(
+        part("search"),
+        pid_tooltip(
             theme,
             button(
-                container(crate::ui::icons::tinted(
-                    include_bytes!("../../../assets/icons/ui/help.svg"),
-                    15.0,
-                    move |_| ColorToken::TextSecondary.color(theme),
-                ))
-                .width(28)
-                .height(28)
-                .center_x(28)
-                .center_y(28)
-                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
+                container(search)
+                    .padding([0, 12])
+                    .width(search_width)
+                    .center_y(40)
+                    .style(move |_| surface(theme, 12.)),
             )
             .padding(0)
             .style(bare)
-            .on_press(AppMessage::Command("HELP".to_owned())),
-            "打开帮助与快捷键指南（F1）",
-            iced::widget::tooltip::Position::Bottom,
+            .on_press(AppMessage::PidShell(Message::CommandPalette(
+                command_palette::Message::Open,
+            ))),
+            "检索位号、管线或命令（Ctrl+K）",
+            Position::Bottom,
         ),
     ));
-
+    let hint = format!(
+        "{crumb_text} · {scope}",
+        crumb_text = breadcrumb(app, screen)
+    );
+    let mut context = row![tinted(
+        include_bytes!("../../../assets/icons/ui/pid_folder.svg"),
+        17.,
+        search_ink
+    )]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+    if !tiny {
+        context = context.push(
+            text(short_label(
+                &scope,
+                if compact || server.is_some() { 8 } else { 14 },
+            ))
+            .size(12)
+            .color(ColorToken::TextPrimary.ui(theme))
+            .font(ui_font(theme, font::Weight::Medium)),
+        );
+    }
+    line = line.push(PosReport::owned(
+        part("scope"),
+        pid_tooltip(theme, context, hint, Position::Bottom),
+    ));
+    if let Some(address) = server {
+        let reduced = if tiny {
+            2
+        } else if compact {
+            6
+        } else if width < 1390. {
+            12
+        } else {
+            26
+        };
+        line = line.push(PosReport::owned(
+            part("server"),
+            pid_tooltip(
+                theme,
+                text(short_label(&address, reduced))
+                    .size(11)
+                    .font(mono_font(theme, font::Weight::Normal))
+                    .color(search_ink),
+                address,
+                Position::Bottom,
+            ),
+        ));
+    }
     if let Some(initial) = user_initial(app) {
-        bar = bar.push(PosReport::owned(
+        line = line.push(PosReport::owned(
             part("avatar"),
             container(
                 text(initial)
-                    .size(11)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(colour(ColorToken::TextPrimary)),
+                    .size(12)
+                    .color(ColorToken::Accent.ui(theme))
+                    .font(ui_font(theme, font::Weight::Bold)),
             )
-            .width(26)
-            .height(26)
-            .center_x(26)
-            .center_y(26)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(ColorToken::BgHover.color(theme))),
-                border: Border {
-                    color: ColorToken::BorderStrong.color(theme),
-                    width: 1.0,
-                    radius: 13.0.into(),
-                },
-                ..container::Style::default()
-            }),
+            .center(28)
+            .style(move |_| super::style::surface_style(theme, ColorToken::AccentSoft, None, 14.)),
         ));
     }
-
-    container(bar)
+    container(line)
         .width(Fill)
         .height(TITLE_BAR_HEIGHT)
-        .padding([0, 16])
+        .padding(Padding {
+            top: 8.,
+            right: if compact { 12. } else { 24. },
+            bottom: 0.,
+            left: if compact { 6. } else { 10. },
+        })
         .align_y(alignment::Vertical::Center)
-        .style(move |_| panel(theme))
         .into()
+}
+
+pub(super) fn nav_label(screen: PidScreen) -> &'static str {
+    match screen {
+        PidScreen::BatchConvert => "转换",
+        PidScreen::LegendMapping => "映射",
+        PidScreen::Review => "核对",
+        PidScreen::SppidFiles => "SPPID",
+        PidScreen::Editor => "编辑器",
+        PidScreen::Properties => "属性",
+        PidScreen::Validation => "校审",
+        PidScreen::Deliverables => "移交",
+        PidScreen::AssetSymbols => "元件库",
+        PidScreen::AssetFrames => "图框",
+        PidScreen::AssetRules => "规则",
+    }
 }
 
 fn nav_icon(screen: PidScreen) -> &'static [u8] {
     match screen {
-        PidScreen::BatchConvert => include_bytes!("../../../assets/icons/ui/import.svg"),
-        PidScreen::LegendMapping => include_bytes!("../../../assets/icons/ui/preview.svg"),
-        PidScreen::Review => include_bytes!("../../../assets/icons/ui/verify.svg"),
-        PidScreen::SppidFiles => include_bytes!("../../../assets/icons/ui/folder.svg"),
-        PidScreen::Editor => include_bytes!("../../../assets/icons/pid_palette.svg"),
-        PidScreen::Properties => include_bytes!("../../../assets/icons/ui/list.svg"),
-        PidScreen::Validation => include_bytes!("../../../assets/icons/ui/verify.svg"),
-        PidScreen::Deliverables => include_bytes!("../../../assets/icons/ui/file_export.svg"),
-        PidScreen::AssetSymbols => include_bytes!("../../../assets/icons/ui/grid.svg"),
-        PidScreen::AssetFrames => include_bytes!("../../../assets/icons/ui/doc.svg"),
-        PidScreen::AssetRules => include_bytes!("../../../assets/icons/ui/gear.svg"),
+        PidScreen::BatchConvert => include_bytes!("../../../assets/icons/ui/pid_sheets.svg"),
+        PidScreen::LegendMapping => include_bytes!("../../../assets/icons/ui/pid_map.svg"),
+        PidScreen::Review => include_bytes!("../../../assets/icons/ui/pid_inspect.svg"),
+        PidScreen::SppidFiles => include_bytes!("../../../assets/icons/ui/pid_folder.svg"),
+        PidScreen::Editor => include_bytes!("../../../assets/icons/ui/pid_draw.svg"),
+        PidScreen::Properties => include_bytes!("../../../assets/icons/ui/pid_table.svg"),
+        PidScreen::Validation => include_bytes!("../../../assets/icons/ui/pid_audit.svg"),
+        PidScreen::Deliverables => include_bytes!("../../../assets/icons/ui/pid_report.svg"),
+        PidScreen::AssetSymbols => include_bytes!("../../../assets/icons/ui/pid_library.svg"),
+        PidScreen::AssetFrames => include_bytes!("../../../assets/icons/ui/pid_layers.svg"),
+        PidScreen::AssetRules => include_bytes!("../../../assets/icons/ui/pid_rules.svg"),
     }
 }
 
-fn nav_entry<'a>(theme: PidTheme, screen: PidScreen, showing: bool) -> Element<'a, AppMessage> {
-    let implemented = screen.is_implemented();
-    let (icon, label, weight) = if showing {
-        (
-            ColorToken::Accent,
-            ColorToken::TextPrimary,
-            font::Weight::Semibold,
-        )
-    } else if implemented {
-        (
-            ColorToken::TextSecondary,
-            ColorToken::TextSecondary,
-            font::Weight::Normal,
-        )
+fn nav_entry<'a>(
+    theme: PidTheme,
+    screen: PidScreen,
+    active: bool,
+    rail: bool,
+    small: bool,
+) -> Element<'a, AppMessage> {
+    let ink = if active {
+        ColorToken::Accent.ui(theme)
     } else {
-        (
-            ColorToken::TextMuted,
-            ColorToken::TextMuted,
-            font::Weight::Normal,
-        )
+        pair(theme, 0x0b2737, 0xc5def6)
     };
-    let mut row_items = row![
-        crate::ui::icons::tinted(nav_icon(screen), 15.0, move |_| icon.color(theme)),
-        text(screen.title())
-            .size(12.5)
-            .font(ui_font(theme, weight))
-            .color(label.color(theme)),
-    ]
-    .spacing(10)
-    .align_y(alignment::Vertical::Center);
-    if !implemented {
-        let tag_label = if screen.workspace() == PidWorkspace::Edit {
-            "阶段二"
-        } else {
-            "规划中"
-        };
-        row_items = row_items.push(Space::new().width(Fill));
-        row_items = row_items.push(
-            container(
-                text(tag_label)
-                    .size(10)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
-            )
-            .padding([2, 6])
-            .style(move |_| chip(theme, ColorToken::BgRaised, None)),
+    let size = if rail { 36 } else { 66 };
+    let h = if rail {
+        36
+    } else if small {
+        50
+    } else {
+        73
+    };
+    let mut face = column![tinted(nav_icon(screen), if small { 18. } else { 21. }, ink)]
+        .spacing(if small { 3 } else { 6 })
+        .align_x(alignment::Horizontal::Center);
+    if !rail {
+        face = face.push(
+            text(nav_label(screen))
+                .size(if small { 12 } else { 13 })
+                .font(ui_font(
+                    theme,
+                    if active {
+                        font::Weight::Bold
+                    } else {
+                        font::Weight::Medium
+                    },
+                ))
+                .color(ink),
         );
     }
-
-    let entry = button(
-        container(row_items)
-            .width(Fill)
-            .padding([7, 10])
-            .style(move |_| {
-                if showing {
-                    chip(theme, ColorToken::AccentSoft, None)
-                } else {
-                    container::Style::default()
+    let indicator = container(Space::new())
+        .width(4)
+        .height(26)
+        .style(move |_| container::Style {
+            background: active.then_some(Background::Color(ink)),
+            border: Border {
+                radius: 2.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    let entry = button(stack![
+        container(face).center_x(size).center_y(h),
+        container(indicator).center_y(h)
+    ])
+    .padding(0)
+    .style(move |_, state| {
+        let fill = if active {
+            pair(theme, 0xffffff, 0x274867)
+        } else if matches!(state, button::Status::Hovered | button::Status::Pressed) {
+            pair(theme, 0xd9edfc, 0x284d71)
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(fill)),
+            border: Border {
+                radius: (if rail { 9.0 } else { 15.0 }).into(),
+                ..Default::default()
+            },
+            shadow: if active {
+                iced::Shadow {
+                    color: rgb(0x0b3656).scale_alpha(0.11),
+                    offset: iced::Vector::new(0., 4.),
+                    blur_radius: 10.,
                 }
-            }),
-    )
-    .width(Fill)
-    .padding(0)
-    .style(bare)
-    .on_press_maybe(implemented.then(|| AppMessage::PidShell(Message::Show(screen))));
-
-    PosReport::owned(nav_bounds_id(screen), entry).into()
-}
-
-fn rail_entry<'a>(theme: PidTheme, screen: PidScreen, showing: bool) -> Element<'a, AppMessage> {
-    let implemented = screen.is_implemented();
-    let icon_color = if showing {
-        ColorToken::Accent
-    } else if implemented {
-        ColorToken::TextSecondary
-    } else {
-        ColorToken::TextMuted
-    };
-    let entry = button(
-        container(crate::ui::icons::tinted(nav_icon(screen), 16.0, move |_| {
-            icon_color.color(theme)
-        }))
-        .width(32)
-        .height(32)
-        .center_x(32)
-        .center_y(32)
-        .style(move |_| {
-            if showing {
-                chip(theme, ColorToken::AccentSoft, None)
             } else {
-                container::Style::default()
-            }
-        }),
+                iced::Shadow::default()
+            },
+            ..Default::default()
+        }
+    })
+    .on_press_maybe(
+        screen
+            .is_implemented()
+            .then(|| AppMessage::PidShell(Message::Show(screen))),
+    );
+    PosReport::owned(
+        nav_bounds_id(screen),
+        pid_tooltip(theme, entry, screen.title(), Position::Right),
     )
-    .padding(0)
-    .style(bare)
-    .on_press_maybe(implemented.then(|| AppMessage::PidShell(Message::Show(screen))));
-
-    PosReport::owned(nav_bounds_id(screen), entry).into()
+    .into()
 }
 
 fn navigation<'a>(app: &'a OpenCADStudio, showing: PidScreen) -> Element<'a, AppMessage> {
     let theme = app.pid_shell.theme;
     let rail = app.pid_shell.use_rail(showing);
-
-    if rail {
-        let mut entries = column![].spacing(4).align_x(alignment::Horizontal::Center);
-        for (_, screens) in nav_groups_for(showing.workspace()) {
-            for screen in screens {
-                entries = entries.push(rail_entry(theme, screen, screen == showing));
-            }
-        }
-        let mut col = column![entries, Space::new().height(Fill)]
-            .width(Fill)
-            .align_x(alignment::Horizontal::Center);
-
-        if app.collab.wanted() {
-            let status = SyncStatus::of(app);
-            let dot = status.dot();
-            let sync_dot = PosReport::owned(
-                part("sync"),
-                container(Space::new())
-                    .width(9)
-                    .height(9)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(dot.color(theme))),
-                        border: Border {
-                            radius: 4.5.into(),
-                            ..Border::default()
-                        },
-                        ..container::Style::default()
-                    }),
-            );
-            col = col.push(sync_dot);
-        }
-
-        let toggle = PosReport::owned(
-            part("nav_toggle"),
-            super::style::pid_tooltip(
-                theme,
-                button(
-                    container(crate::ui::icons::tinted(
-                        include_bytes!("../../../assets/icons/ui/tri_right.svg"),
-                        12.0,
-                        move |_| ColorToken::TextMuted.color(theme),
-                    ))
-                    .width(32)
-                    .height(32)
-                    .center_x(32)
-                    .center_y(32)
-                    .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-                )
-                .padding(0)
-                .style(bare)
-                .on_press(AppMessage::PidShell(Message::ToggleNavRail)),
-                "展开左侧导航栏 · 查看完整菜单（Ctrl+B）",
-                iced::widget::tooltip::Position::Right,
-            ),
-        );
-        col = col.push(toggle);
-
-        return container(col)
-            .width(NAV_RAIL_WIDTH)
-            .height(Fill)
-            .padding([10, 8])
-            .style(move |_| panel(theme))
-            .into();
-    }
-
-    let mut entries = column![].spacing(2);
-    for (group, screens) in nav_groups_for(showing.workspace()) {
-        entries = entries.push(
-            container(
-                text(group.title())
-                    .size(10)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextMuted.color(theme)),
-            )
-            .width(Fill)
-            .padding(Padding {
-                top: 12.0,
-                right: 10.0,
-                bottom: 6.0,
-                left: 10.0,
-            }),
-        );
+    let height = app.pid_shell.window().map_or(1000., |s| s.1);
+    let small = height < 715.;
+    let icon = if rail {
+        30
+    } else if small {
+        34
+    } else {
+        42
+    };
+    let logo = container(tinted(
+        include_bytes!("../../../assets/icons/ui/pid_flow.svg"),
+        21.,
+        Color::WHITE,
+    ))
+    .center(icon)
+    .style(move |_| container::Style {
+        background: Some(appearance::action(theme)),
+        border: Border {
+            radius: 13.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let rule = || {
+        container(Space::new())
+            .width(if rail { 24 } else { 46 })
+            .height(1)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(
+                    pair(theme, 0xffffff, 0x5881a3).scale_alpha(0.72),
+                )),
+                ..Default::default()
+            })
+    };
+    let mut items = column![logo, rule()]
+        .spacing(if small { 4 } else { 12 })
+        .align_x(alignment::Horizontal::Center)
+        .width(Fill);
+    for (_, screens) in nav_groups_for(showing.workspace()) {
         for screen in screens {
-            entries = entries.push(nav_entry(theme, screen, screen == showing));
+            items = items.push(nav_entry(theme, screen, screen == showing, rail, small));
         }
     }
-
-    let mut col = column![entries, Space::new().height(Fill)];
-    if app.collab.wanted() {
-        let status = SyncStatus::of(app);
-        let dot = status.dot();
-        let sync = PosReport::owned(
-            part("sync"),
-            container(
-                row![
-                    container(Space::new())
-                        .width(7)
-                        .height(7)
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(dot.color(theme))),
-                            border: Border {
-                                radius: 3.5.into(),
-                                ..Border::default()
-                            },
-                            ..container::Style::default()
-                        }),
-                    text(status.label())
-                        .size(11)
-                        .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
-                ]
-                .spacing(8)
-                .align_y(alignment::Vertical::Center),
-            )
-            .width(Fill)
-            .padding(10)
-            .style(move |_| chip(theme, ColorToken::BgRaised, None)),
-        );
-        col = col.push(sync);
-    }
-
-    let collapse = PosReport::owned(
-        part("nav_toggle"),
-        super::style::pid_tooltip(
-            theme,
-            button(
-                container(
-                    row![
-                        crate::ui::icons::tinted(
-                            include_bytes!("../../../assets/icons/ui/tri_left.svg"),
-                            12.0,
-                            move |_| ColorToken::TextMuted.color(theme),
-                        ),
-                        text("收起导航")
-                            .size(11.5)
-                            .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextMuted.color(theme)),
-                    ]
-                    .spacing(8)
-                    .align_y(alignment::Vertical::Center),
-                )
-                .width(Fill)
-                .padding([6, 10])
-                .style(move |_| chip(theme, ColorToken::BgRaised, Some(ColorToken::Border))),
-            )
-            .width(Fill)
+    items = items.push(Space::new().height(Fill));
+    let tool = |key: &'static str, bytes: &'static [u8], tip: String, action: AppMessage| {
+        let ink = pair(theme, 0x0b2737, 0xc5def6);
+        let face = button(container(tinted(bytes, 19., ink)).center(icon))
             .padding(0)
-            .style(bare)
-            .on_press(AppMessage::PidShell(Message::ToggleNavRail)),
-            "收起左侧导航栏 · 释放更大画布（Ctrl+B）",
-            iced::widget::tooltip::Position::Right,
+            .style(move |_, state| button::Style {
+                background: matches!(state, button::Status::Hovered | button::Status::Pressed)
+                    .then_some(Background::Color(pair(theme, 0xd9edfc, 0x284d71))),
+                border: Border {
+                    radius: 10.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .on_press(action);
+        PosReport::owned(part(key), pid_tooltip(theme, face, tip, Position::Right))
+    };
+    let (symbol, mut hint): (&'static [u8], String) = match theme {
+        PidTheme::Light => (
+            include_bytes!("../../../assets/icons/ui/pid_sun.svg"),
+            "当前为渐变，切换到暗色".into(),
         ),
-    );
-    col = col.push(collapse);
-
-    container(col)
-        .width(NAV_WIDTH)
-        .height(Fill)
-        .padding([12, 8])
-        .style(move |_| panel(theme))
-        .into()
+        PidTheme::Dark => (
+            include_bytes!("../../../assets/icons/ui/pid_moon.svg"),
+            "当前为暗色，切换到渐变".into(),
+        ),
+    };
+    if let Some(error) = &app.pid_shell.appearance.warning {
+        hint.push_str(&format!(" · 偏好未保存。{error}"));
+    }
+    items = items
+        .push(rule())
+        .push(tool(
+            "nav_toggle",
+            include_bytes!("../../../assets/icons/ui/pid_panel.svg"),
+            if rail {
+                "显示导航文字（Ctrl+B）"
+            } else {
+                "收起导航文字（Ctrl+B）"
+            }
+            .into(),
+            AppMessage::PidShell(Message::ToggleNavRail),
+        ))
+        .push(tool(
+            "theme",
+            symbol,
+            hint,
+            AppMessage::PidShell(Message::ToggleTheme),
+        ))
+        .push(tool(
+            "help",
+            include_bytes!("../../../assets/icons/ui/help.svg"),
+            "打开帮助与快捷键指南（F1）".into(),
+            AppMessage::Command("HELP".to_owned()),
+        ));
+    container(
+        container(items)
+            .height(Fill)
+            .width(Fill)
+            .padding([if small { 6 } else { 10 }, if rail { 4 } else { 8 }])
+            .style(move |_| appearance::rail(theme)),
+    )
+    .width(app.pid_shell.nav_width_for(showing))
+    .height(Fill)
+    .padding(Padding {
+        left: if rail { 2. } else { 16. },
+        top: 10.,
+        right: if rail { 2. } else { 16. },
+        bottom: 16.,
+    })
+    .into()
 }
 
 fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppMessage> {
@@ -1054,7 +978,7 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
         text(label)
             .size(10)
             .font(mono_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextMuted.color(theme))
+            .color(ColorToken::TextMuted.ui(theme))
     };
 
     let pf = preflight_indicator(app, screen);
@@ -1067,7 +991,7 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
                     .width(7)
                     .height(7)
                     .style(move |_| container::Style {
-                        background: Some(Background::Color(dot_tok.color(theme))),
+                        background: Some(Background::Color(dot_tok.ui(theme))),
                         border: Border {
                             radius: 3.5.into(),
                             ..Border::default()
@@ -1077,7 +1001,7 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
                 text(pf.label)
                     .size(10)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -1099,9 +1023,19 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
                 text(reason)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             );
         }
+    }
+    if app.collab.wanted() {
+        let status = SyncStatus::of(app);
+        line = line.push(PosReport::owned(
+            part("sync"),
+            text(status.label())
+                .size(11)
+                .font(ui_font(theme, font::Weight::Medium))
+                .color(status.dot().ui(theme)),
+        ));
     }
     for (index, status) in status_parts(app, screen).into_iter().enumerate() {
         if index > 0 {
@@ -1134,7 +1068,7 @@ fn status_bar<'a>(app: &'a OpenCADStudio, screen: PidScreen) -> Element<'a, AppM
         .height(STATUS_BAR_HEIGHT)
         .padding([0, 14])
         .align_y(alignment::Vertical::Center)
-        .style(move |_| panel(theme))
+        .style(move |_| super::style::surface_style(theme, ColorToken::BgPanel, None, 0.))
         .into()
 }
 
@@ -1163,22 +1097,26 @@ pub(super) fn frame<'a>(
     content: Element<'a, AppMessage>,
 ) -> Element<'a, AppMessage> {
     let theme = app.pid_shell.theme;
-    container(column![
-        PosReport::owned(part("title"), shielded(app, title_bar(app, screen))),
-        row![
-            PosReport::owned(part("nav"), shielded(app, navigation(app, screen))),
+    let body = row![
+        PosReport::owned(part("nav"), shielded(app, navigation(app, screen))),
+        column![
+            PosReport::owned(part("title"), shielded(app, title_bar(app, screen))),
             container(content).width(Fill).height(Fill),
+            PosReport::owned(part("status"), shielded(app, status_bar(app, screen))),
         ]
-        .height(Fill),
-        PosReport::owned(part("status"), shielded(app, status_bar(app, screen))),
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(ColorToken::BgApp.color(theme))),
-        ..container::Style::default()
-    })
-    .into()
+        .width(Fill)
+        .height(Fill)
+    ]
+    .width(Fill)
+    .height(Fill);
+    container(body)
+        .width(Fill)
+        .height(Fill)
+        .style(move |_| container::Style {
+            background: Some(appearance::base(theme)),
+            ..Default::default()
+        })
+        .into()
 }
 
 #[cfg(test)]

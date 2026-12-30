@@ -1248,6 +1248,68 @@ fn bind_roundtrip_library_revision_and_source_guard() {
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
+// The candidate list scrolls inside the right pane. Both tracks must leave
+// room for the content when the two viewports overflow at the same time.
+fn check_mapping_scrollbars(app: &mut OpenCADStudio) {
+    use iced_test::core::widget::{self, operation::Scrollable};
+    use iced_test::core::{Rectangle, Vector};
+
+    #[derive(Default)]
+    struct Tracks(Vec<(Rectangle, Rectangle)>);
+
+    impl widget::Operation for Tracks {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn widget::Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            _offset: Vector,
+            _state: &mut dyn Scrollable,
+        ) {
+            if content.height > bounds.height + 1. {
+                self.0.push((bounds, content));
+            }
+        }
+    }
+
+    for (width, height) in [(854., 480.), (1024., 576.)] {
+        let _ = app.update(AppMessage::WindowResized(width, height));
+        let mut renderer = iced::futures::executor::block_on(
+            <Renderer as iced_test::core::renderer::Headless>::new(
+                renderer::Settings::default(),
+                Some("tiny-skia"),
+            ),
+        )
+        .unwrap();
+        let mut ui = UserInterface::build(
+            app.view_main(),
+            iced::Size::new(width, height),
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut tracks = Tracks::default();
+        ui.operate(&renderer, &mut widget::operation::black_box(&mut tracks));
+        tracks.0.retain(|(viewport, _)| viewport.x > width * 0.65);
+        assert!(
+            tracks.0.len() >= 2,
+            "expected nested scrolling at {width}: {:?}",
+            tracks.0
+        );
+        for (outer, inner) in tracks.0 {
+            let gap = outer.x + outer.width - inner.x - inner.width;
+            assert!(
+                gap >= 12.,
+                "scrollbar covers mapping content at {width}: {gap}"
+            );
+        }
+    }
+    let _ = app.update(AppMessage::WindowResized(1600., 1000.));
+}
+
 #[test]
 fn mapping_buttons_apply_save_and_undo_in_both_themes() {
     use crate::io::pid_convert::mapping as model;
@@ -1311,14 +1373,32 @@ fn mapping_buttons_apply_save_and_undo_in_both_themes() {
     );
     click(&mut app, &mapping_button);
     assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+    check_mapping_scrollbars(&mut app);
     click(&mut app, "球阀 · 阀门");
     capture(&app, "mapping-light.png");
+    assert!(says(&app, "展开图纸"));
+    click(&mut app, "逐行对照");
+    assert!(says(&app, "图例对照"));
+    capture(&app, "mapping-rows-gradient.png");
+    click(&mut app, "放大核对");
+    click(&mut app, "展开图纸");
+    assert!(says(&app, "收起图纸"));
+    capture(&app, "mapping-open-gradient.png");
     let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
     assert_eq!(app.pid_shell.theme, PidTheme::Dark);
+    assert!(says(&app, "收起图纸"));
+    capture(&app, "mapping-open-dark.png");
+    click(&mut app, "收起图纸");
+    click(&mut app, "逐行对照");
+    capture(&app, "mapping-rows-dark.png");
+    click(&mut app, "放大核对");
+    assert!(says(&app, "展开图纸"));
     capture(&app, "mapping-dark.png");
     click(&mut app, "预览影响");
     assert!(says(&app, "确认应用"), "{:?}", collect_all_texts(&app));
     capture(&app, "mapping-preview.png");
+    let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert!(says(&app, "确认应用"));
     click(&mut app, "确认应用");
     let h = app.pid_shell.batch_convert.mapping_sources[0].handle;
     let snapshot = app
@@ -1331,6 +1411,7 @@ fn mapping_buttons_apply_save_and_undo_in_both_themes() {
     click(&mut app, "暂存草稿");
     let file = model::Store::open(dir.0.join(".autopid-batch-mapping.json")).unwrap();
     assert_eq!(file.data.book.items.len(), 1);
+    let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
     click(&mut app, "撤销");
     assert!(app.pid_shell.mapping.snapshot(&path).is_none());
     click(&mut app, "导出清单");

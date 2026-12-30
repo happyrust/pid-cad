@@ -1,11 +1,10 @@
 //! 入口三：SPPID 文件（S06 统一导入空态 · S07 单图/成对浏览态 · S08 备份包浏览态）。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{
-    button, column, container, row, scrollable, stack, text, text_input, Space,
-};
+use iced::widget::{button, column, container, row, scrollable, stack, text, text_input, Space};
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
@@ -615,16 +614,15 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let header = container(
         row![
             text("SPPID 文件")
-                .size(18)
+                .size(23)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             Space::new().width(Fill),
         ]
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([16, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let dropzone = container(
         column![
@@ -638,15 +636,20 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .height(44)
             .center_x(44)
             .center_y(44)
-            .style(move |_| surface_style(theme, ColorToken::AccentSoft, None, md_radius)),
+            .style(move |_| surface_style(
+                theme,
+                ColorToken::AccentSoft,
+                None,
+                md_radius
+            )),
             text("打开 SPPID 文件或备份包")
                 .size(15)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             text("自动识别 .pid、.pid + XML 成对文件或完整备份包")
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             row![
                 action_button(
                     theme,
@@ -707,7 +710,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(err)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([10, 12])
@@ -720,12 +723,10 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .padding(20)
         .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
-    let mut rec_col = column![
-        text("最近打开")
-            .size(12.5)
-            .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
-    ]
+    let mut rec_col = column![text("最近打开")
+        .size(12.5)
+        .font(ui_font(theme, font::Weight::Semibold))
+        .color(ColorToken::TextPrimary.ui(theme)),]
     .spacing(10);
     if sp.recent.is_empty() {
         rec_col = rec_col.push(
@@ -733,11 +734,18 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("暂无最近打开记录，可从上方入口加载或拖入文件")
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             )
             .width(Fill)
             .padding([10, 12])
-            .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+            .style(move |_| {
+                surface_style(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    radius,
+                )
+            }),
         );
     } else {
         for (idx, r) in sp.recent.iter().enumerate() {
@@ -749,22 +757,35 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 text(r.title.clone())
                                     .size(12.5)
                                     .font(mono_font(theme, font::Weight::Semibold))
-                                    .color(ColorToken::TextPrimary.color(theme)),
+                                    .color(ColorToken::TextPrimary.ui(theme)),
                                 text(r.path.display().to_string())
                                     .size(11)
                                     .font(mono_font(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextMuted.color(theme)),
+                                    .color(ColorToken::TextMuted.ui(theme)),
                             ]
                             .spacing(2),
                             Space::new().width(Fill),
-                            badge(theme, r.mode_badge.clone(), ColorToken::Accent, ColorToken::AccentSoft, false),
+                            badge(
+                                theme,
+                                r.mode_badge.clone(),
+                                ColorToken::Accent,
+                                ColorToken::AccentSoft,
+                                false
+                            ),
                         ]
                         .spacing(12)
                         .align_y(alignment::Vertical::Center),
                     )
                     .width(Fill)
                     .padding([10, 14])
-                    .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                    .style(move |_| {
+                        surface_style(
+                            theme,
+                            ColorToken::BgRaised,
+                            Some(ColorToken::Border),
+                            radius,
+                        )
+                    }),
                 )
                 .width(Fill)
                 .padding(0)
@@ -836,7 +857,7 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             text(fname)
                 .size(13)
                 .font(mono_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             badge(
                 theme,
                 if has_xml {
@@ -921,12 +942,10 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     let outline_hdr = container(
         column![
-            row![
-                text(format!("图内对象大纲 ({})", items.len()))
-                    .size(12.5)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
-            ],
+            row![text(format!("图内对象大纲 ({})", items.len()))
+                .size(12.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.ui(theme)),],
             text_input("按位号或分类过滤…", &sp.single.outline_query)
                 .size(11.5)
                 .font(ui_font(theme, font::Weight::Normal))
@@ -959,11 +978,18 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text(it.tag.clone())
                             .size(12)
                             .font(mono_font(theme, font::Weight::Semibold))
-                            .color(if is_sel { ColorToken::Accent } else { ColorToken::TextPrimary }.color(theme)),
+                            .color(
+                                if is_sel {
+                                    ColorToken::Accent
+                                } else {
+                                    ColorToken::TextPrimary
+                                }
+                                .color(theme)
+                            ),
                         text(format!("{} · {}", it.kind_label, it.sppid_class))
                             .size(11)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(2),
                 )
@@ -997,7 +1023,7 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("适应画布")
                     .size(11)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             )
             .padding([5, 10])
             .style(bare_button)
@@ -1063,15 +1089,21 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         ro_col = ro_col.push(
             container(
                 column![
-                    badge(theme, "只读预览 · 点击升格可编辑", ColorToken::TextSecondary, ColorToken::BgRaised, false),
+                    badge(
+                        theme,
+                        "只读预览 · 点击升格可编辑",
+                        ColorToken::TextSecondary,
+                        ColorToken::BgRaised,
+                        false
+                    ),
                     text(it.tag.clone())
                         .size(16)
                         .font(mono_font(theme, font::Weight::Bold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     text(it.kind_label.clone())
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 ]
                 .spacing(6),
             )
@@ -1089,8 +1121,15 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         ] {
             props_col = props_col.push(
                 row![
-                    text(k).size(11.5).font(ui_font(theme, font::Weight::Normal)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(80.0)),
-                    text(v).size(11.5).font(mono_font(theme, font::Weight::Normal)).color(ColorToken::TextPrimary.color(theme)),
+                    text(k)
+                        .size(11.5)
+                        .font(ui_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextSecondary.ui(theme))
+                        .width(Length::Fixed(80.0)),
+                    text(v)
+                        .size(11.5)
+                        .font(mono_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextPrimary.ui(theme)),
                 ]
                 .spacing(8),
             );
@@ -1098,8 +1137,15 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         for (k, v) in it.xml_props.iter().cloned() {
             props_col = props_col.push(
                 row![
-                    text(k).size(11.5).font(ui_font(theme, font::Weight::Normal)).color(ColorToken::TextSecondary.color(theme)).width(Length::Fixed(80.0)),
-                    text(v).size(11.5).font(mono_font(theme, font::Weight::Normal)).color(ColorToken::TextPrimary.color(theme)),
+                    text(k)
+                        .size(11.5)
+                        .font(ui_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextSecondary.ui(theme))
+                        .width(Length::Fixed(80.0)),
+                    text(v)
+                        .size(11.5)
+                        .font(mono_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextPrimary.ui(theme)),
                 ]
                 .spacing(8),
             );
@@ -1112,11 +1158,11 @@ fn single_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("SPPID 只读属性检视器")
                         .size(13)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     text("在左侧大纲或画布中选择任意对象查看 UID、分类及 XML 属性；点击右上角「转入图纸核对」可升格为可编辑智能 P&ID。")
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 ]
                 .spacing(8),
             )

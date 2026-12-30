@@ -195,19 +195,42 @@ fn node_named<'a>(node: &'a Value, name: &str) -> Option<&'a Value> {
         .find_map(|child| node_named(child, name))
 }
 
-/// The sizes are the design's: read from the `.pen`, and what the window is
-/// actually divided by.
+/// Preserve the archived shell measurements separately from the new desktop geometry.
 #[test]
-fn the_three_bars_have_the_sizes_the_design_gives_them() {
+fn desktop_geometry_keeps_the_drawing_aligned_and_preserves_the_legacy_fixture() {
     let text = std::fs::read_to_string(PEN).unwrap_or_else(|e| panic!("{PEN}: {e}"));
     let pen: Value = serde_json::from_str(&text).expect("the design is JSON");
     for (shell_name, nav_name, expected_nav_w) in [
-        ("component/App Shell · Convert (Nav 200)", "Nav", chrome::NAV_WIDTH),
-        ("component/App Shell · Edit (Nav 200)", "Nav", chrome::NAV_WIDTH),
-        ("component/App Shell · Assets (Nav 200)", "Nav", chrome::NAV_WIDTH),
-        ("component/App Shell · Convert (Rail 48)", "Nav Rail", chrome::NAV_RAIL_WIDTH),
-        ("component/App Shell · Edit (Rail 48)", "Nav Rail", chrome::NAV_RAIL_WIDTH),
-        ("component/App Shell · Assets (Rail 48)", "Nav Rail", chrome::NAV_RAIL_WIDTH),
+        (
+            "component/App Shell · Convert (Nav 200)",
+            "Nav",
+            chrome::NAV_WIDTH,
+        ),
+        (
+            "component/App Shell · Edit (Nav 200)",
+            "Nav",
+            chrome::NAV_WIDTH,
+        ),
+        (
+            "component/App Shell · Assets (Nav 200)",
+            "Nav",
+            chrome::NAV_WIDTH,
+        ),
+        (
+            "component/App Shell · Convert (Rail 48)",
+            "Nav Rail",
+            chrome::NAV_RAIL_WIDTH,
+        ),
+        (
+            "component/App Shell · Edit (Rail 48)",
+            "Nav Rail",
+            chrome::NAV_RAIL_WIDTH,
+        ),
+        (
+            "component/App Shell · Assets (Rail 48)",
+            "Nav Rail",
+            chrome::NAV_RAIL_WIDTH,
+        ),
     ] {
         let shell_node = pen["children"]
             .as_array()
@@ -220,8 +243,15 @@ fn the_three_bars_have_the_sizes_the_design_gives_them() {
                 .as_f64()
                 .unwrap_or_else(|| panic!("{name} has no {side}")) as f32
         };
-        assert_eq!(chrome::TITLE_BAR_HEIGHT, designed("Title Bar", "height"));
-        assert_eq!(expected_nav_w, designed(nav_name, "width"));
+        assert_eq!(44., designed("Title Bar", "height"));
+        assert_eq!(
+            if nav_name == "Nav" {
+                200.
+            } else {
+                expected_nav_w
+            },
+            designed(nav_name, "width")
+        );
         assert_eq!(chrome::STATUS_BAR_HEIGHT, designed("Status Bar", "height"));
         assert_eq!(
             (WINDOW.width, WINDOW.height),
@@ -236,10 +266,11 @@ fn the_three_bars_have_the_sizes_the_design_gives_them() {
     let _one = crate::headless_ui_lock();
     let app = shell();
     let at = drawn(&app, WINDOW);
-    assert_eq!(at["PID_CHROME:title"], rect(0.0, 0.0, 1600.0, 44.0));
-    assert_eq!(at["PID_CHROME:nav"], rect(0.0, 44.0, 200.0, 930.0));
-    assert_eq!(at["PID_CHROME:status"], rect(0.0, 974.0, 1600.0, 26.0));
-    assert_eq!(at["PID_SHELL:editor"], rect(200.0, 44.0, 1400.0, 930.0));
+    assert_eq!(chrome::NAV_WIDTH, 16. + 82. + 16.);
+    assert_eq!(at["PID_CHROME:title"], rect(114., 0., 1486., 74.));
+    assert_eq!(at["PID_CHROME:nav"], rect(0., 0., 114., 1000.));
+    assert_eq!(at["PID_CHROME:status"], rect(114., 974., 1486., 26.));
+    assert_eq!(at["PID_SHELL:editor"], rect(114., 74., 1486., 900.));
     // What the drawing measures by is its own frame inside that area.
     assert_eq!(app.win_size, (CONTENT.width, CONTENT.height));
 }
@@ -261,7 +292,7 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
     }
 
     let _one = crate::headless_ui_lock();
-    // 1. Edit workspace starts expanded as Nav 200, collapses to Rail 48 on ToggleNavRail,
+    // 1. Edit workspace starts with labelled navigation, collapses to Rail 48 on ToggleNavRail,
     // and keeps that manual state across screen/workspace switches until toggled back.
     let mut app = shell();
     let at_edit = drawn(&app, WINDOW);
@@ -280,13 +311,16 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
                 entry.x >= nav_area.x && entry.x + entry.width <= nav_area.x + nav_area.width,
                 "{screen:?} is in the navigation: {entry:?}"
             );
-            assert!(says(&app, WINDOW, screen.title()), "{screen:?} is labelled");
+            assert!(
+                says(&app, WINDOW, chrome::nav_label(screen)),
+                "{screen:?} is labelled"
+            );
         }
     }
     assert!(says(&app, WINDOW, "绘图编辑"));
-    assert!(says(&app, WINDOW, "批量属性"));
-    assert!(says(&app, WINDOW, "工程校审"));
-    assert!(says(&app, WINDOW, "清册与移交"));
+    assert!(says(&app, WINDOW, "属性"));
+    assert!(says(&app, WINDOW, "校审"));
+    assert!(says(&app, WINDOW, "移交"));
 
     let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
     let at_rail = drawn(&app, WINDOW);
@@ -313,7 +347,7 @@ fn the_navigation_draws_the_implemented_screens_under_the_designs_groups() {
     assert!(app.show_pid_screen(PidScreen::BatchConvert));
     assert!(app.pid_shell.use_rail(PidScreen::BatchConvert));
 
-    // 2. Toggle back to Nav 200 and verify Convert workspace lists the 3 Phase-1 screens.
+    // 2. Toggle back to labelled navigation and verify Convert workspace lists the 3 Phase-1 screens.
     let _ = app.update(AppMessage::PidShell(Message::ToggleNavRail));
     assert!(!app.pid_shell.use_rail(PidScreen::BatchConvert));
     let at_conv = drawn(&app, WINDOW);
@@ -459,22 +493,22 @@ fn the_bars_say_what_is_in_front() {
     app.ortho_mode = false;
     assert_eq!(
         chrome::status_text(&app, PidScreen::Editor),
-        "编辑中 · 亮色主题 · 捕捉 开 · 正交 关"
+        "编辑中 · 渐变主题 · 捕捉 开 · 正交 关"
     );
     let _ = app.update(AppMessage::ToggleOrtho);
     let _ = app.update(AppMessage::ToggleSnapEnabled);
     assert_eq!(
         chrome::status_text(&app, PidScreen::Editor),
-        "编辑中 · 亮色主题 · 捕捉 关 · 正交 开"
+        "编辑中 · 渐变主题 · 捕捉 关 · 正交 开"
     );
     // On the bar it is three parts, two of them switches.
-    for part in ["编辑中 · 亮色主题", "捕捉 关", "正交 开"] {
+    for part in ["编辑中 · 渐变主题", "捕捉 关", "正交 开"] {
         assert!(says(&app, WINDOW, part), "the status bar says {part:?}");
     }
     app.collab.readonly = true;
     assert_eq!(
         chrome::status_text(&app, PidScreen::Editor),
-        "只读 · 亮色主题 · 捕捉 关 · 正交 开"
+        "只读 · 渐变主题 · 捕捉 关 · 正交 开"
     );
 }
 
@@ -1391,4 +1425,343 @@ fn pid_shell_snapshot_capture_when_requested() {
 
     let _ = light_app.show_pid_screen(PidScreen::AssetSymbols);
     save_shot("a01-assets.png", &mut light_app);
+    let _ = light_app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::QueryChanged("gate_valve".to_owned()),
+    )));
+    save_shot("a01-valve-gradient.png", &mut light_app);
+    let _ = light_app.update(AppMessage::PidShell(Message::ToggleTheme));
+    save_shot("a01-valve-dark.png", &mut light_app);
+}
+
+#[test]
+fn desktop_workspaces_and_theme_control_remain_reachable_at_small_widths() {
+    let _guard = crate::headless_ui_lock();
+    for width in [854., 1024., 1280., 1600.] {
+        let size = Size::new(width, 576.);
+        let mut app = launched(false, size);
+        for route in [
+            PidScreen::BatchConvert,
+            PidScreen::AssetRules,
+            PidScreen::Editor,
+        ] {
+            assert!(app.show_pid_screen(route));
+            let at = drawn(&app, size);
+            let nav = at["PID_CHROME:nav"];
+            assert_eq!(nav.y, 0.);
+            assert_eq!(nav.height, size.height);
+            let title = at["PID_CHROME:title"];
+            assert_eq!(title.x, nav.width);
+            let mut previous = title.x;
+            for id in ["ws:convert", "ws:edit", "ws:assets", "search"] {
+                let b = at[&format!("PID_CHROME:{id}")];
+                assert!(
+                    b.x >= previous
+                        && b.x + b.width <= size.width
+                        && b.width >= 24.
+                        && b.height >= 24.
+                        && b.y + b.height <= title.height,
+                    "{route:?} {width} {id} {b:?}"
+                );
+                previous = b.x + b.width;
+            }
+            for id in ["theme", "help", "nav_toggle"] {
+                let b = at[&format!("PID_CHROME:{id}")];
+                assert!(
+                    b.x >= 0.
+                        && b.x + b.width <= width
+                        && b.y >= 0.
+                        && b.y + b.height <= size.height
+                        && b.width >= 24.
+                        && b.height >= 24.,
+                    "{route:?} {width} {id} {b:?}"
+                );
+            }
+            if route == PidScreen::AssetRules {
+                let b = at["PID_ASSETS:rules:validation"];
+                assert!(
+                    b.width >= 116. && b.height <= 38. && b.x + b.width <= width,
+                    "{width} {b:?}"
+                );
+                assert_eq!(pointer(&mut app, size, &click(b.center())).len(), 1);
+                assert_eq!(app.pid_shell.current(), Some(PidScreen::Validation));
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_theme_selection_preserves_screen_nav_and_document() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = shell();
+    let tab = app.active_tab;
+    let frame = app.win_size;
+    for polarity in [PidTheme::Dark, PidTheme::Light] {
+        let at = drawn(&app, WINDOW);
+        let messages = pointer(&mut app, WINDOW, &click(at["PID_CHROME:theme"].center()));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(app.pid_shell.theme, polarity);
+        assert_eq!(PidTheme::from_iced(&app.active_theme), polarity);
+        assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+        assert_eq!(app.active_tab, tab);
+        assert_eq!(frame, app.win_size);
+        assert!(!app.pid_shell.use_rail(PidScreen::Editor));
+    }
+}
+
+#[test]
+fn desktop_status_filters_retain_source_indices_and_respect_empty_results() {
+    use batch_convert::{BatchFacet, BatchSheetRow};
+    let _guard = crate::headless_ui_lock();
+    let mut app = shell();
+    assert!(app.show_pid_screen(PidScreen::BatchConvert));
+    for index in 0..3 {
+        let name = format!("管道仪表流程图第{index}套设备与公用工程系统-长图号-A0-{index}.dxf");
+        app.pid_shell.batch_convert.results.push(BatchSheetRow {
+            path: name.clone().into(),
+            file_name: name,
+            format_tag: "DXF".into(),
+            drawing_number: format!("N-{index}"),
+            drawing_title: "设备与公用工程".into(),
+            symbol_count: 10,
+            high_count: 10 - index,
+            medium_count: index,
+            low_count: 0,
+            fallback_count: usize::from(index == 2),
+            pipe_runs: 2,
+            nozzle_count: 0,
+            duplicate_count: 0,
+            recognized_tags: vec![],
+            recognized_lines: vec![],
+            strict_ok: false,
+            error: None,
+        });
+    }
+    for width in [854., 1024., 1600.] {
+        let size = Size::new(width, 720.);
+        let _ = app.update(AppMessage::WindowResized(width, 720.));
+        let at = drawn(&app, size);
+        let key = at["PID_BATCH:facet:HasFallback"];
+        assert_eq!(pointer(&mut app, size, &click(key.center())).len(), 1);
+        assert_eq!(app.pid_shell.batch_convert.facet, BatchFacet::HasFallback);
+        let after = drawn(&app, size);
+        assert!(!after.contains_key("PID_BATCH:review:0"));
+        assert!(!after.contains_key("PID_BATCH:review:1"));
+        let target = after["PID_BATCH:review:2"];
+        assert!(
+            target.x > key.x + key.width && target.x + target.width <= width && target.width >= 48.
+        );
+        let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+        assert_eq!(app.pid_shell.batch_convert.facet, BatchFacet::HasFallback);
+        app.pid_shell.batch_convert.search_query = "unmatched".into();
+        assert!(says(&app, size, "当前筛选条件下无匹配图纸"));
+        app.pid_shell.batch_convert.search_query.clear();
+    }
+}
+
+#[test]
+fn desktop_narrow_review_and_canvas_keep_all_actions_on_one_line() {
+    let _guard = crate::headless_ui_lock();
+    for width in [854., 910., 1024., 1174., 1280., 1600.] {
+        let size = Size::new(width, 480.);
+        let mut app = launched(false, size);
+        let name = format!("{}-EQUIPMENT-000003.dxf", "合成窄窗测试长图名".repeat(8));
+        app.tabs[app.active_tab].current_path = Some(name.into());
+        for _ in 0..2 {
+            assert!(app.show_pid_screen(PidScreen::Review));
+            let at = drawn(&app, size);
+            let export = at["PID_REVIEW:export"];
+            let edit = at["PID_REVIEW:edit"];
+            assert!(export.x + export.width <= edit.x && edit.x + edit.width <= width);
+            for b in [export, edit] {
+                assert!(
+                    b.height >= 24. && b.height <= 34. && b.width >= 44.,
+                    "{width} {b:?}"
+                );
+            }
+            assert_eq!(pointer(&mut app, size, &click(edit.center())).len(), 1);
+            assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+            let at = drawn(&app, size);
+            let mut right = chrome::NAV_WIDTH + editor::PALETTE_WIDTH;
+            for id in ["Flow", "Isolation", "Revision"] {
+                let b = at[&editor::part(&format!("overlay:{id}"))];
+                assert!(
+                    b.x >= right && b.width >= 30. && b.height >= 22. && b.height < 30.,
+                    "{width} {id} {b:?}"
+                );
+                right = b.x + b.width;
+            }
+            assert!(right <= width - editor::INSPECTOR_WIDTH);
+            for id in ["save", "export_dual", "back_convert"] {
+                let b = at[&editor::part(id)];
+                assert!(
+                    b.width >= 42. && b.height <= 30. && b.x + b.width <= width,
+                    "{id} {width} {b:?}"
+                );
+            }
+            let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+        }
+    }
+}
+
+#[test]
+fn desktop_library_symbols_keep_identity_ports_and_selection_in_both_modes() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = shell();
+    let Some((category, symbol)) = app
+        .pid_symbols
+        .categories()
+        .iter()
+        .find_map(|category| category.symbols.first().map(|symbol| (category, symbol)))
+    else {
+        panic!("expected built-in symbol");
+    };
+    let block = crate::pid::symbols::block_name(&category.id, &symbol.id);
+    let preview = serde_json::to_value((&symbol.geometry, &symbol.ports)).unwrap();
+    let id = symbol.id.clone();
+    assert!(app.show_pid_screen(PidScreen::AssetSymbols));
+    let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+        assets_studio::Message::QueryChanged(id.clone()),
+    )));
+    for width in [854., 1280., 1600.] {
+        let size = Size::new(width, 576.);
+        let _ = app.update(AppMessage::WindowResized(width, size.height));
+        let at = drawn(&app, size);
+        let item = at[&format!("PID_ASSETS:symbol:{block}")];
+        assert_eq!(pointer(&mut app, size, &click(item.center())).len(), 1);
+        for _ in 0..2 {
+            let at = drawn(&app, size);
+            let preview_box = at["PID_ASSETS:preview"];
+            let insert = at["PID_ASSETS:insert"];
+            assert!(
+                insert.x + insert.width <= width && insert.width >= 95. && insert.height <= 34.
+            );
+            assert!(
+                preview_box.y >= insert.y + insert.height
+                    && preview_box.width >= 360.
+                    && preview_box.height >= 140.
+            );
+            assert!(says(&app, size, &id));
+            let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+            assert_eq!(
+                app.pid_shell.assets_studio.selected_symbol.as_ref(),
+                Some(&block)
+            );
+            let sym = app
+                .pid_symbols
+                .categories()
+                .iter()
+                .flat_map(|c| c.symbols.iter())
+                .find(|s| s.id == id)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value((&sym.geometry, &sym.ports)).unwrap(),
+                preview
+            );
+        }
+    }
+}
+
+#[test]
+fn desktop_scaled_layout_snapshots() {
+    use iced_test::core::{mouse, renderer, renderer::Headless as _};
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+    let Some(dir) = std::env::var_os("OCS_PID_SCALE_SNAPSHOT_DIR") else {
+        return;
+    };
+    let _guard = crate::headless_ui_lock();
+    let dir = std::path::PathBuf::from(dir).join("scale");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut renderer = headless();
+    let mut app = shell();
+    let current = app.active_tab;
+    app.tabs[current].current_path =
+        Some("合成设备与公用工程系统-循环冷却水泵组-第0007号图纸-P-1001-A.dxf".into());
+    for (w, h) in [(1280u32, 720u32), (1600, 1000), (1920, 1080)] {
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let size = Size::new(w as f32 / scale, h as f32 / scale);
+            let _ = app.update(AppMessage::WindowResized(size.width, size.height));
+            for mode in ["gradient", "dark"] {
+                for route in [
+                    PidScreen::BatchConvert,
+                    PidScreen::LegendMapping,
+                    PidScreen::Review,
+                    PidScreen::SppidFiles,
+                    PidScreen::Editor,
+                    PidScreen::Properties,
+                    PidScreen::Validation,
+                    PidScreen::Deliverables,
+                    PidScreen::AssetSymbols,
+                    PidScreen::AssetFrames,
+                    PidScreen::AssetRules,
+                ] {
+                    assert!(app.show_pid_screen(route));
+                    for layer in [false, true] {
+                        let name = match (route, layer) {
+                            (_, false) => route.id(),
+                            (PidScreen::BatchConvert, true) => {
+                                let _ = app.update(AppMessage::PidShell(Message::CommandPalette(
+                                    command_palette::Message::Open,
+                                )));
+                                "command-palette"
+                            }
+                            (PidScreen::AssetSymbols, true) => {
+                                let _ = app.update(AppMessage::PidShell(Message::AssetsStudio(
+                                    assets_studio::Message::OpenNewSymbol,
+                                )));
+                                "symbol-editor"
+                            }
+                            _ => continue,
+                        };
+                        {
+                            crate::ui::wrap_bar::forget_bounds("");
+                            let mut ui = UserInterface::build(
+                                app.view_main(),
+                                size,
+                                Cache::default(),
+                                &mut renderer,
+                            );
+                            ui.draw(
+                                &mut renderer,
+                                &app.active_theme,
+                                &renderer::Style {
+                                    text_color: app.active_theme.palette().background.base.text,
+                                },
+                                mouse::Cursor::Unavailable,
+                            );
+                            let pixels = renderer.screenshot(
+                                iced::Size::new(w, h),
+                                scale,
+                                iced::Color::BLACK,
+                            );
+                            let file = dir
+                                .join(format!("{w}x{h}-{}-{mode}-{name}", (scale * 100.) as u32));
+                            image::RgbaImage::from_raw(w, h, pixels)
+                                .unwrap()
+                                .save(file.with_extension("png"))
+                                .unwrap();
+                            let bounds: BTreeMap<_, _> = crate::ui::wrap_bar::recorded_bounds()
+                                .into_iter()
+                                .filter(|(key, _)| key.starts_with("PID_"))
+                                .map(|(key, b)| (key, [b.x, b.y, b.width, b.height]))
+                                .collect();
+                            std::fs::write(
+                                file.with_extension("json"),
+                                serde_json::to_vec(&bounds).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        if layer {
+                            let close = if route == PidScreen::BatchConvert {
+                                Message::CommandPalette(command_palette::Message::Close)
+                            } else {
+                                Message::AssetsStudio(assets_studio::Message::CloseEditor)
+                            };
+                            let _ = app.update(AppMessage::PidShell(close));
+                        }
+                    }
+                }
+                let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+            }
+        }
+    }
 }

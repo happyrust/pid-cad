@@ -28,6 +28,10 @@ pub enum Message {
     Intent(String),
     Reason(String),
     Zoom(f32),
+    ToggleReference,
+    CompareRows(bool),
+    FindGroup(String),
+    InspectGroup(usize),
     Locate,
     Preview,
     Ignore,
@@ -99,6 +103,9 @@ pub struct State {
     intent: String,
     reason: String,
     zoom: f32,
+    reference_open: bool,
+    rows_view: bool,
+    group_query: String,
     note: String,
     pending: Option<(Stamp, Preview)>,
     undo: Option<Undo>,
@@ -994,6 +1001,31 @@ pub(super) fn prepare_export(app: &mut OpenCADStudio, scope: &export_modal::Expo
     }
 }
 
+/// Recolouring invalidates render caches, including scene epochs used by the
+/// mapping guard. Only a preview or undo valid *before* this synchronous,
+/// display-only refresh may follow the new epochs. Real edits stay stale.
+pub(super) fn refresh_canvas_colours(app: &mut OpenCADStudio) {
+    let state = &app.pid_shell.mapping;
+    if state.pending.is_none() && state.undo.is_none() {
+        app.use_pid_canvas();
+        return;
+    }
+    let before = stamp(app);
+    app.use_pid_canvas();
+    let after = stamp(app);
+    let state = &mut app.pid_shell.mapping;
+    if let Some((prior, _)) = &mut state.pending {
+        if *prior == before {
+            *prior = after.clone();
+        }
+    }
+    if let Some(undo) = &mut state.undo {
+        if undo.stamp == before {
+            undo.stamp = after;
+        }
+    }
+}
+
 pub(super) fn entered(app: &mut OpenCADStudio) {
     let bc = &app.pid_shell.batch_convert;
     let active = app
@@ -1134,7 +1166,11 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
     }
     let lib = &app.pid_symbols;
     match m {
-        Message::Select(i) => {
+        Message::CompareRows(rows) => state.rows_view = rows,
+        Message::ToggleReference => state.reference_open = !state.reference_open,
+        Message::FindGroup(query) => state.group_query = query,
+        Message::Select(i) | Message::InspectGroup(i) => {
+            let inspect = matches!(m, Message::InspectGroup(_));
             let s = state.rows.get(i).ok_or("来源已变化，请重新选择")?;
             if !matches_filter(
                 s,
@@ -1145,7 +1181,12 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
                 state.filter.clear();
                 state.find_source.clear();
             }
-            state.choose(i, lib)
+            if !inspect || i != state.pos {
+                state.choose(i, lib);
+            }
+            if inspect {
+                state.rows_view = false;
+            }
         }
         msg @ (Message::Filter(_) | Message::FindSource(_)) => {
             match msg {
@@ -1374,7 +1415,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, m: Message) -> Task<AppMessage> {
         }
     } else {
         let mut state = std::mem::take(&mut app.pid_shell.mapping);
-        state.note.clear();
+        if !matches!(
+            m,
+            Message::ToggleReference | Message::CompareRows(_) | Message::FindGroup(_)
+        ) {
+            state.note.clear();
+        }
         if let Err(msg) = operate(app, &mut state, m) {
             state.note = msg
         }
@@ -1458,5 +1504,78 @@ mod tests {
             state.choose(1, &lib);
             assert_eq!(state.selected_scope(), Scope::Sheet);
         }
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_views_keep_draft_and_selection_until_the_batch_changes() {
+        let _guard = crate::headless_ui_lock();
+        let mut app = OpenCADStudio::new_for_test();
+        let mut state = State {
+            generation: app.pid_shell.batch_convert.generation,
+            rows: vec![Source {
+                name: "阀门 A".to_owned(),
+                ..Default::default()
+            }],
+            intent: "手动阀".into(),
+            reason: "复查方向".into(),
+            scope: Some(Scope::One),
+            query: "valve".into(),
+            zoom: 1.25,
+            ..Default::default()
+        };
+        assert!(!state.rows_view && !state.reference_open);
+        for m in [
+            Message::ToggleReference,
+            Message::CompareRows(true),
+            Message::FindGroup("阀".into()),
+            Message::InspectGroup(0),
+        ] {
+            operate(&mut app, &mut state, m).unwrap();
+        }
+        assert!(!state.rows_view && state.reference_open);
+        assert_eq!(state.pos, 0);
+        assert_eq!(state.intent, "手动阀");
+        assert_eq!(state.reason, "复查方向");
+        assert_eq!(state.query, "valve");
+        assert_eq!(state.group_query, "阀");
+        assert_eq!(state.zoom, 1.25);
+        assert_eq!(state.selected_scope(), Scope::One);
+        state.invalidate();
+        assert!(!state.rows_view && !state.reference_open);
+        assert!(state.group_query.is_empty());
+    }
+
+    #[test]
+    fn desktop_recolouring_keeps_only_current_mapping_guards() {
+        let _guard = crate::headless_ui_lock();
+        let mut app = OpenCADStudio::new_for_test();
+        assert!(app.show_pid_screen(PidScreen::Editor));
+        let active = app.active_tab;
+        assert!(!app.tabs[active].is_start);
+        let prior = stamp(&app);
+        app.pid_shell.mapping.undo = Some(Undo {
+            stamp: prior.clone(),
+            book: Book::default(),
+            documents: BTreeMap::new(),
+            originals: Vec::new(),
+        });
+        let toggle = || AppMessage::PidShell(Shell::ToggleTheme);
+        let _ = app.update(toggle());
+        let dark = stamp(&app);
+        assert_ne!(dark, prior, "theme repainted a real drawing");
+        assert_eq!(app.pid_shell.mapping.undo.as_ref().unwrap().stamp, dark);
+        app.tabs[active].scene.bump_geometry();
+        let _ = app.update(toggle());
+        let mut state = std::mem::take(&mut app.pid_shell.mapping);
+        assert_eq!(state.undo.as_ref().unwrap().stamp, dark);
+        assert!(
+            state.undo(&mut app).is_err(),
+            "must not overwrite later edits"
+        );
     }
 }

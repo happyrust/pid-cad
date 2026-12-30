@@ -2,6 +2,7 @@
 //!
 //! 边界红线：本界面为「轻检视 + 复核微调」，严禁出现画管线、画分支、放阀门/仪表工具栏与符号调色板。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 use document::objects::XRecordEntry;
 use document::Document;
 use iced::widget::{
@@ -165,8 +166,14 @@ pub enum Message {
     SetFacet(ReviewFacet),
     ToggleConfidenceTint,
     ToggleLayerMenu(bool),
-    ToggleLayer { name: String, on: bool },
-    ToggleRole { name: String, on: bool },
+    ToggleLayer {
+        name: String,
+        on: bool,
+    },
+    ToggleRole {
+        name: String,
+        on: bool,
+    },
     ToggleEvidence,
     SelectQueueItem(document::Handle),
     NextAnomaly,
@@ -457,7 +464,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 anomalies
             };
             if list.is_empty() {
-                app.command_line.push_info("PIDREVIEW: 当前图纸无待复核对象。");
+                app.command_line
+                    .push_info("PIDREVIEW: 当前图纸无待复核对象。");
                 return Task::none();
             }
             let cur = app.pid_shell.review.selected_queue_handle;
@@ -485,7 +493,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 selected
             };
             if targets.is_empty() {
-                app.command_line.push_info("PIDREVIEW: 请先选择要采纳的对象。");
+                app.command_line
+                    .push_info("PIDREVIEW: 请先选择要采纳的对象。");
                 return Task::none();
             }
             app.push_undo_snapshot(i, "PIDREVIEW_ACCEPT");
@@ -517,7 +526,8 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 selected
             };
             if targets.is_empty() {
-                app.command_line.push_info("PIDREVIEW: 请先选择要驳回的对象。");
+                app.command_line
+                    .push_info("PIDREVIEW: 请先选择要驳回的对象。");
                 return Task::none();
             }
             app.push_undo_snapshot(i, "PIDREVIEW_REJECT");
@@ -567,8 +577,9 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 app.tabs[i].dirty = true;
             }
             app.refresh_properties();
-            app.command_line
-                .push_output(&format!("PIDREVIEW DEDUP: 已消解 {renamed} 处重复位号冲突。"));
+            app.command_line.push_output(&format!(
+                "PIDREVIEW DEDUP: 已消解 {renamed} 处重复位号冲突。"
+            ));
             Task::none()
         }
         Message::PromoteCurrent => app.dispatch_command("PIDPROMOTE"),
@@ -750,11 +761,11 @@ fn no_drawing_view<'a>(_app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, 
             text("当前尚未打开待核对图纸")
                 .size(17)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             text("请在「批量转换」中拖入图纸并点击「去核对」，或打开本地 DWG / DXF / .pid 文件开始复核。")
                 .size(12.5)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             row![
                 action_button(
                     theme,
@@ -856,10 +867,13 @@ fn review_toolbar<'a>(
     let radius = NumberToken::RadiusSm.value(theme);
 
     let anomaly_sheets = batch_anomaly_indices(app);
-    let sheet_pos = current_batch_row_index(app)
-        .and_then(|r| anomaly_sheets.iter().position(|&x| x == r));
+    let sheet_pos =
+        current_batch_row_index(app).and_then(|r| anomaly_sheets.iter().position(|&x| x == r));
 
-    let icon_ctrl = |svg: &'static [u8], msg: Option<AppMessage>, tip: &'static str| -> Element<'a, AppMessage> {
+    let icon_ctrl = |svg: &'static [u8],
+                     msg: Option<AppMessage>,
+                     tip: &'static str|
+     -> Element<'a, AppMessage> {
         let fg = if msg.is_some() {
             ColorToken::TextPrimary
         } else {
@@ -871,7 +885,12 @@ fn review_toolbar<'a>(
             .center_x(28)
             .center_y(28)
             .style(move |_| {
-                surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)
+                surface_style(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    radius,
+                )
             });
         let mut btn = button(box_el).padding(0).style(bare_button);
         if let Some(m) = msg {
@@ -880,20 +899,67 @@ fn review_toolbar<'a>(
         pid_tooltip(theme, btn, tip, iced::widget::tooltip::Position::Bottom)
     };
 
-    let mut bar = row![
-        action_button(
+    let width = app.pid_shell.window().map_or(1600., |w| w.0)
+        - app.pid_shell.nav_width_for(PidScreen::Review);
+    let sheet_pos = sheet_pos.filter(|_| anomaly_sheets.len() > 1);
+    let available = width - if sheet_pos.is_some() { 166. } else { 0. };
+    let compact = available < 1060.;
+    let tight = available < 730.;
+    // Only the document caption may shrink. Keep both the actions and the canvas origin stable.
+    let caption = format!("{title_hint} · {sym_count} 符号");
+    let limit = if tight {
+        5
+    } else if compact {
+        12
+    } else {
+        18
+    };
+    let summary = |s: &str| super::chrome::short_label(&s.replace(['\r', '\n', '\t'], " "), limit);
+    let info = pid_tooltip(
+        theme,
+        container(
+            column![
+                text(summary(&fname))
+                    .size(11.5)
+                    .font(mono_font(theme, font::Weight::Semibold))
+                    .wrapping(text::Wrapping::None)
+                    .color(ColorToken::Accent.ui(theme)),
+                text(summary(&caption))
+                    .size(11)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .wrapping(text::Wrapping::None)
+                    .color(ColorToken::TextSecondary.ui(theme)),
+            ]
+            .spacing(1),
+        )
+        .width(Fill)
+        .clip(true),
+        format!("{fname} · {caption}"),
+        iced::widget::tooltip::Position::Bottom,
+    );
+    let secondary = |full: &'static str, short: &'static str, msg: AppMessage| {
+        let control = action_button(
             theme,
-            "← 返回清单",
+            if compact { short } else { full },
             None,
             ButtonTone::Secondary,
-            Some(send(Message::BackToBatch)),
-        ),
+            Some(msg),
+        );
+        if compact {
+            pid_tooltip(
+                theme,
+                control,
+                full,
+                iced::widget::tooltip::Position::Bottom,
+            )
+        } else {
+            control
+        }
+    };
+    let mut bar = row![
+        secondary("← 返回清单", "清单", send(Message::BackToBatch)),
         sep(),
-        badge(theme, fname, ColorToken::Accent, ColorToken::AccentSoft, true),
-        text(format!("{title_hint} · {sym_count} 符号"))
-            .size(12)
-            .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+        info,
         sep(),
         icon_ctrl(
             include_bytes!("../../../assets/icons/ui/undo.svg"),
@@ -914,42 +980,28 @@ fn review_toolbar<'a>(
             },
         ),
         sep(),
-        action_button(
-            theme,
+        secondary(
             "图层过滤",
-            Some(include_bytes!("../../../assets/icons/ui/eye.svg")),
-            ButtonTone::Secondary,
-            Some(send(Message::ToggleLayerMenu(!layer_open))),
+            "图层",
+            send(Message::ToggleLayerMenu(!layer_open))
         ),
-        action_button(
-            theme,
+        secondary(
             if tint_on {
                 "置信度着色：开"
             } else {
                 "置信度着色：关"
             },
-            None,
-            ButtonTone::Secondary,
-            Some(send(Message::ToggleConfidenceTint)),
+            if tint_on { "着色开" } else { "着色关" },
+            send(Message::ToggleConfidenceTint),
         ),
-        action_button(
-            theme,
+        secondary(
             "图例映射",
-            None,
-            ButtonTone::Secondary,
-            Some(AppMessage::PidShell(ShellMessage::Mapping(
-                super::mapping::Message::FromReview
-            )))
+            "映射",
+            AppMessage::PidShell(ShellMessage::Mapping(super::mapping::Message::FromReview))
         ),
-        action_button(
-            theme,
-            "下一异常 (N)",
-            None,
-            ButtonTone::Secondary,
-            Some(send(Message::NextAnomaly)),
-        ),
+        secondary("下一异常 (N)", "下一异常", send(Message::NextAnomaly)),
     ]
-    .spacing(8)
+    .spacing(if compact { 4 } else { 8 })
     .align_y(alignment::Vertical::Center);
 
     if !anomaly_sheets.is_empty() && (anomaly_sheets.len() > 1 || sheet_pos.is_none()) {
@@ -960,15 +1012,26 @@ fn review_toolbar<'a>(
                 Some(send(Message::PrevAnomalySheet)),
                 "切换上一张待复核异常图",
             ))
-            .push(
-                text(match sheet_pos {
-                    Some(pos) => format!("异常图 {}/{}", pos + 1, anomaly_sheets.len()),
-                    None => format!("剩余 {} 张", anomaly_sheets.len()),
+            .push(pid_tooltip(
+                theme,
+                text(if let Some(pos) = sheet_pos {
+                    if compact {
+                        format!("{}/{}", pos + 1, anomaly_sheets.len())
+                    } else {
+                        format!("异常图 {}/{}", pos + 1, anomaly_sheets.len())
+                    }
+                } else {
+                    format!("剩余 {} 张", anomaly_sheets.len())
                 })
                 .size(11.5)
                 .font(mono_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
-            )
+                .color(ColorToken::TextSecondary.ui(theme)),
+                match sheet_pos {
+                    Some(pos) => format!("第 {} 张异常图，共 {} 张", pos + 1, anomaly_sheets.len()),
+                    None => format!("剩余 {} 张待复核异常图", anomaly_sheets.len()),
+                },
+                iced::widget::tooltip::Position::Bottom,
+            ))
             .push(icon_ctrl(
                 include_bytes!("../../../assets/icons/ui/tri_right.svg"),
                 Some(send(Message::NextAnomalySheet)),
@@ -977,31 +1040,34 @@ fn review_toolbar<'a>(
     }
 
     bar = bar
-        .push(Space::new().width(Fill))
-        .push(pid_tooltip(
-            theme,
-            action_button(
+        .push(PosReport::owned(
+            "PID_REVIEW:export".into(),
+            pid_tooltip(
                 theme,
-                "导出 .pid + XML",
-                Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
-                ButtonTone::Primary,
-                Some(send(Message::OpenExport)),
+                action_button(
+                    theme,
+                    if compact {
+                        "导出"
+                    } else {
+                        "导出 .pid + XML"
+                    },
+                    Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+                    ButtonTone::Primary,
+                    Some(send(Message::OpenExport)),
+                ),
+                "校验并导出当前图纸的 .pid 和 XML",
+                iced::widget::tooltip::Position::Bottom,
             ),
-            "校验并导出当前图纸的智能格式与 XML",
-            iced::widget::tooltip::Position::Bottom,
         ))
-        .push(action_button(
-            theme,
-            "去绘图编辑 →",
-            None,
-            ButtonTone::Secondary,
-            Some(send(Message::GoToEdit)),
+        .push(PosReport::owned(
+            "PID_REVIEW:edit".into(),
+            secondary("去绘图编辑 →", "编辑", send(Message::GoToEdit)),
         ));
 
     container(bar)
         .width(Fill)
         .height(TOOLBAR_HEIGHT)
-        .padding([0, 14])
+        .padding([0, if compact { 8 } else { 14 }])
         .align_y(alignment::Vertical::Center)
         .style(move |_| panel_style(theme))
         .into()
@@ -1010,25 +1076,23 @@ fn review_toolbar<'a>(
 fn layer_filter_popover<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
     let summary = PidViewSummary::of(&app.tabs[app.active_tab].scene.document);
     let radius = NumberToken::RadiusMd.value(theme);
-    let mut rows_col = column![
-        row![
-            text("图纸图层与导入角色过滤")
-                .size(12.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
-            Space::new().width(Fill),
-            button(
-                text("关闭")
-                    .size(11.5)
-                    .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Accent.color(theme)),
-            )
-            .padding(0)
-            .style(bare_button)
-            .on_press(send(Message::ToggleLayerMenu(false))),
-        ]
-        .align_y(alignment::Vertical::Center),
+    let mut rows_col = column![row![
+        text("图纸图层与导入角色过滤")
+            .size(12.5)
+            .font(ui_font(theme, font::Weight::Semibold))
+            .color(ColorToken::TextPrimary.ui(theme)),
+        Space::new().width(Fill),
+        button(
+            text("关闭")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Medium))
+                .color(ColorToken::Accent.ui(theme)),
+        )
+        .padding(0)
+        .style(bare_button)
+        .on_press(send(Message::ToggleLayerMenu(false))),
     ]
+    .align_y(alignment::Vertical::Center),]
     .spacing(8);
 
     if summary.is_empty() {
@@ -1036,7 +1100,7 @@ fn layer_filter_popover<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<
             text("当前图纸暂未携带 SPPID 分层记录，所有可见图层已显示。")
                 .size(11.5)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         );
     } else {
         for layer in summary.layers.iter().take(12) {
@@ -1045,13 +1109,18 @@ fn layer_filter_popover<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<
             rows_col = rows_col.push(
                 button(
                     row![
-                        text(if layer.on { "●" } else { "○" })
-                            .size(12)
-                            .color(if layer.on { ColorToken::Success } else { ColorToken::TextMuted }.color(theme)),
+                        text(if layer.on { "●" } else { "○" }).size(12).color(
+                            if layer.on {
+                                ColorToken::Success
+                            } else {
+                                ColorToken::TextMuted
+                            }
+                            .color(theme)
+                        ),
                         text(format!("{} ({})", layer.name, layer.entities))
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextPrimary.color(theme)),
+                            .color(ColorToken::TextPrimary.ui(theme)),
                     ]
                     .spacing(6),
                 )
@@ -1067,13 +1136,18 @@ fn layer_filter_popover<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<
             rows_col = rows_col.push(
                 button(
                     row![
-                        text(if role.on { "●" } else { "○" })
-                            .size(12)
-                            .color(if role.on { ColorToken::Accent } else { ColorToken::TextMuted }.color(theme)),
+                        text(if role.on { "●" } else { "○" }).size(12).color(
+                            if role.on {
+                                ColorToken::Accent
+                            } else {
+                                ColorToken::TextMuted
+                            }
+                            .color(theme)
+                        ),
                         text(format!("角色 {} ({})", role.name, role.entities))
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(6),
                 )
@@ -1089,7 +1163,14 @@ fn layer_filter_popover<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<
         container(scrollable(rows_col).height(Length::Fixed(360.0)))
             .width(Length::Fixed(290.0))
             .padding(14)
-            .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::BorderStrong), radius)),
+            .style(move |_| {
+                surface_style(
+                    theme,
+                    ColorToken::BgPanel,
+                    Some(ColorToken::BorderStrong),
+                    radius,
+                )
+            }),
     )
     .width(Fill)
     .height(Fill)
@@ -1114,15 +1195,15 @@ fn review_queue_pane<'a>(
                     text("›")
                         .size(14)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                     text("队")
                         .size(11)
                         .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                     text("列")
                         .size(11)
                         .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                 ]
                 .spacing(4)
                 .align_x(alignment::Horizontal::Center),
@@ -1146,8 +1227,7 @@ fn review_queue_pane<'a>(
 
     let cur_facet = app.pid_shell.review.facet;
     let filtered = filter_queue(items, cur_facet);
-    let selected_h = app
-        .tabs[app.active_tab]
+    let selected_h = app.tabs[app.active_tab]
         .scene
         .selected_handles_in_order()
         .first()
@@ -1178,17 +1258,17 @@ fn review_queue_pane<'a>(
                 text("复核队列")
                     .size(12.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 Space::new().width(Fill),
                 text(format!("{cur_pos} / {}", filtered.len()))
                     .size(11.5)
                     .font(mono_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
                 button(
                     text("‹")
                         .size(14)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 )
                 .padding([0, 4])
                 .style(bare_button)
@@ -1197,10 +1277,30 @@ fn review_queue_pane<'a>(
             .spacing(6)
             .align_y(alignment::Vertical::Center),
             row![
-                facet_btn(format!("全部 {all_n}"), ReviewFacet::All, ColorToken::TextPrimary, ColorToken::BgRaised),
-                facet_btn(format!("重号 {dup_n}"), ReviewFacet::Duplicates, ColorToken::Danger, ColorToken::DangerSoft),
-                facet_btn(format!("低 {low_n}"), ReviewFacet::Low, ColorToken::TextSecondary, ColorToken::BgRaised),
-                facet_btn(format!("中 {med_n}"), ReviewFacet::Medium, ColorToken::TextSecondary, ColorToken::BgRaised),
+                facet_btn(
+                    format!("全部 {all_n}"),
+                    ReviewFacet::All,
+                    ColorToken::TextPrimary,
+                    ColorToken::BgRaised
+                ),
+                facet_btn(
+                    format!("重号 {dup_n}"),
+                    ReviewFacet::Duplicates,
+                    ColorToken::Danger,
+                    ColorToken::DangerSoft
+                ),
+                facet_btn(
+                    format!("低 {low_n}"),
+                    ReviewFacet::Low,
+                    ColorToken::TextSecondary,
+                    ColorToken::BgRaised
+                ),
+                facet_btn(
+                    format!("中 {med_n}"),
+                    ReviewFacet::Medium,
+                    ColorToken::TextSecondary,
+                    ColorToken::BgRaised
+                ),
             ]
             .spacing(4),
         ]
@@ -1219,7 +1319,7 @@ fn review_queue_pane<'a>(
                     text("当前图纸暂无待复核对象")
                         .size(12)
                         .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                     action_button(
                         theme,
                         "智能识别生成对象",
@@ -1237,19 +1337,39 @@ fn review_queue_pane<'a>(
             text("当前分面下暂无条目")
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         );
     } else {
         for it in filtered {
             let is_sel = selected_h == Some(it.handle);
             let (b_label, b_fg, b_bg) = if it.duplicated {
-                ("重号冲突".to_owned(), ColorToken::Danger, ColorToken::DangerSoft)
+                (
+                    "重号冲突".to_owned(),
+                    ColorToken::Danger,
+                    ColorToken::DangerSoft,
+                )
             } else {
                 match it.tier.as_str() {
-                    "low" => (format!("低 {}", it.confidence), ColorToken::Danger, ColorToken::DangerSoft),
-                    "medium" => (format!("中 {}", it.confidence), ColorToken::Amber, ColorToken::AmberSoft),
-                    "confirmed" => ("已确认".to_owned(), ColorToken::Success, ColorToken::SuccessSoft),
-                    _ => (format!("高 {}", it.confidence), ColorToken::Success, ColorToken::SuccessSoft),
+                    "low" => (
+                        format!("低 {}", it.confidence),
+                        ColorToken::Danger,
+                        ColorToken::DangerSoft,
+                    ),
+                    "medium" => (
+                        format!("中 {}", it.confidence),
+                        ColorToken::Amber,
+                        ColorToken::AmberSoft,
+                    ),
+                    "confirmed" => (
+                        "已确认".to_owned(),
+                        ColorToken::Success,
+                        ColorToken::SuccessSoft,
+                    ),
+                    _ => (
+                        format!("高 {}", it.confidence),
+                        ColorToken::Success,
+                        ColorToken::SuccessSoft,
+                    ),
                 }
             };
             let card = button(
@@ -1259,12 +1379,14 @@ fn review_queue_pane<'a>(
                             text(it.tag.clone())
                                 .size(12)
                                 .font(mono_font(theme, font::Weight::Semibold))
-                                .color(if it.duplicated {
-                                    ColorToken::Danger
-                                } else {
-                                    ColorToken::TextPrimary
-                                }
-                                .color(theme)),
+                                .color(
+                                    if it.duplicated {
+                                        ColorToken::Danger
+                                    } else {
+                                        ColorToken::TextPrimary
+                                    }
+                                    .color(theme)
+                                ),
                             Space::new().width(Fill),
                             badge(theme, b_label, b_fg, b_bg, false),
                         ]
@@ -1272,7 +1394,7 @@ fn review_queue_pane<'a>(
                         text(format!("{} · {}", it.type_code, it.sppid_class))
                             .size(11)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(4),
                 )
@@ -1313,13 +1435,13 @@ fn review_queue_pane<'a>(
             text("A 采纳 · R 驳回 · D 消重 · N 下一条")
                 .size(10.5)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
             Space::new().width(Fill),
             button(
                 text("消重")
                     .size(10.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::Accent.color(theme)),
+                    .color(ColorToken::Accent.ui(theme)),
             )
             .padding([2, 4])
             .style(bare_button)
@@ -1414,13 +1536,33 @@ fn object_inspector<'a>(
     let duplicated = author.tag_status == "duplicated";
 
     let (b_label, b_fg, b_bg) = if duplicated {
-        ("重号冲突".to_owned(), ColorToken::Danger, ColorToken::DangerSoft)
+        (
+            "重号冲突".to_owned(),
+            ColorToken::Danger,
+            ColorToken::DangerSoft,
+        )
     } else {
         match tier.as_str() {
-            "low" => (format!("低 {conf}"), ColorToken::Danger, ColorToken::DangerSoft),
-            "medium" => (format!("中 {conf}"), ColorToken::Amber, ColorToken::AmberSoft),
-            "confirmed" => ("已确认".to_owned(), ColorToken::Success, ColorToken::SuccessSoft),
-            _ => (format!("高 {conf}"), ColorToken::Success, ColorToken::SuccessSoft),
+            "low" => (
+                format!("低 {conf}"),
+                ColorToken::Danger,
+                ColorToken::DangerSoft,
+            ),
+            "medium" => (
+                format!("中 {conf}"),
+                ColorToken::Amber,
+                ColorToken::AmberSoft,
+            ),
+            "confirmed" => (
+                "已确认".to_owned(),
+                ColorToken::Success,
+                ColorToken::SuccessSoft,
+            ),
+            _ => (
+                format!("高 {conf}"),
+                ColorToken::Success,
+                ColorToken::SuccessSoft,
+            ),
         }
     };
 
@@ -1430,7 +1572,7 @@ fn object_inspector<'a>(
                 text(tag_display.clone())
                     .size(16)
                     .font(mono_font(theme, font::Weight::Bold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 Space::new().width(Fill),
                 badge(theme, b_label, b_fg, b_bg, false),
             ]
@@ -1438,7 +1580,7 @@ fn object_inspector<'a>(
             text(format!("{} · 已纳入拓扑", author.type_code))
                 .size(11.5)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             row![
                 pid_tooltip(
                     theme,
@@ -1480,7 +1622,8 @@ fn object_inspector<'a>(
     .padding([12, 14])
     .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
-    let kind_fields: Vec<String> = if matches!(author.type_code.as_str(), "PIPE_LINE" | "PIPE_RUN") {
+    let kind_fields: Vec<String> = if matches!(author.type_code.as_str(), "PIPE_LINE" | "PIPE_RUN")
+    {
         LINE_FIELDS.iter().map(|s| (*s).to_owned()).collect()
     } else {
         TypeLib::embedded()
@@ -1510,7 +1653,7 @@ fn object_inspector<'a>(
         text("对象类别")
             .size(11.5)
             .font(ui_font(theme, font::Weight::Medium))
-            .color(ColorToken::TextSecondary.color(theme))
+            .color(ColorToken::TextSecondary.ui(theme))
             .width(Length::Fixed(64.0)),
         pick_list(current_class, CLASS_CHOICES, |c| c.to_string())
             .text_size(12)
@@ -1520,34 +1663,34 @@ fn object_inspector<'a>(
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
-    let same_block_banner = app
-        .pid_shell
-        .review
-        .last_reclass
-        .as_ref()
-        .and_then(|(blk, new_code)| {
-            let cur_blk = source_block_key(doc, handle, &author)?;
-            if &cur_blk != blk || &author.type_code != new_code {
-                return None;
-            }
-            let same_n = doc
-                .entities()
-                .filter(|e| {
-                    let h = e.common().handle;
-                    PidAuthor::load(doc, h).is_some_and(|a| {
-                        a.type_code != *new_code
-                            && source_block_key(doc, h, &a).as_deref() == Some(blk.as_str())
+    let same_block_banner =
+        app.pid_shell
+            .review
+            .last_reclass
+            .as_ref()
+            .and_then(|(blk, new_code)| {
+                let cur_blk = source_block_key(doc, handle, &author)?;
+                if &cur_blk != blk || &author.type_code != new_code {
+                    return None;
+                }
+                let same_n = doc
+                    .entities()
+                    .filter(|e| {
+                        let h = e.common().handle;
+                        PidAuthor::load(doc, h).is_some_and(|a| {
+                            a.type_code != *new_code
+                                && source_block_key(doc, h, &a).as_deref() == Some(blk.as_str())
+                        })
                     })
-                })
-                .count();
-            (same_n > 0).then(|| (same_n, new_code.clone()))
-        });
+                    .count();
+                (same_n > 0).then(|| (same_n, new_code.clone()))
+            });
 
     let mut g1 = column![
         text("P&ID 属性")
             .size(11.5)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
         class_row,
     ]
     .spacing(9);
@@ -1560,7 +1703,7 @@ fn object_inspector<'a>(
                     text(format!("同图另有 {same_n} 处相同图块"))
                         .size(11)
                         .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::Accent.color(theme))
+                        .color(ColorToken::Accent.ui(theme))
                         .width(Fill),
                     action_button(
                         theme,
@@ -1576,7 +1719,12 @@ fn object_inspector<'a>(
             .width(Fill)
             .padding([6, 8])
             .style(move |_| {
-                surface_style(theme, ColorToken::AccentSoft, Some(ColorToken::Accent), radius)
+                surface_style(
+                    theme,
+                    ColorToken::AccentSoft,
+                    Some(ColorToken::Accent),
+                    radius,
+                )
             }),
         );
     }
@@ -1607,7 +1755,7 @@ fn object_inspector<'a>(
         text("修改位号回车后同步刷新图面标注（支持撤销）")
             .size(10.5)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
     );
 
     let g1_box = container(g1)
@@ -1616,34 +1764,56 @@ fn object_inspector<'a>(
         .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
     let ev_expanded = app.pid_shell.review.evidence_expanded;
-    let mut g2 = column![
-        button(
-            row![
-                text("识别来源与依据（只读）")
-                    .size(11.5)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextSecondary.color(theme)),
-                Space::new().width(Fill),
-                text(if ev_expanded { "▾" } else { "▸" })
-                    .size(12)
-                    .color(ColorToken::TextMuted.color(theme)),
-            ]
-            .align_y(alignment::Vertical::Center),
-        )
-        .width(Fill)
-        .padding(0)
-        .style(bare_button)
-        .on_press(send(Message::ToggleEvidence)),
-    ]
+    let mut g2 = column![button(
+        row![
+            text("识别来源与依据（只读）")
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextSecondary.ui(theme)),
+            Space::new().width(Fill),
+            text(if ev_expanded { "▾" } else { "▸" })
+                .size(12)
+                .color(ColorToken::TextMuted.ui(theme)),
+        ]
+        .align_y(alignment::Vertical::Center),
+    )
+    .width(Fill)
+    .padding(0)
+    .style(bare_button)
+    .on_press(send(Message::ToggleEvidence)),]
     .spacing(8);
 
     if ev_expanded {
         let ev_rows = [
-            ("原图块名", values.get("_source").cloned().unwrap_or_else(|| "-".to_owned())),
+            (
+                "原图块名",
+                values
+                    .get("_source")
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_owned()),
+            ),
             ("实体句柄", format!("0x{:X}", handle.value())),
-            ("SPPID 类", values.get("_sppid_class").cloned().unwrap_or_else(|| author.type_code.clone())),
-            ("映射变体", values.get("_variant_id").cloned().unwrap_or_else(|| "-".to_owned())),
-            ("对象标识", values.get("_graphic_oid").cloned().unwrap_or_else(|| "-".to_owned())),
+            (
+                "SPPID 类",
+                values
+                    .get("_sppid_class")
+                    .cloned()
+                    .unwrap_or_else(|| author.type_code.clone()),
+            ),
+            (
+                "映射变体",
+                values
+                    .get("_variant_id")
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_owned()),
+            ),
+            (
+                "对象标识",
+                values
+                    .get("_graphic_oid")
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_owned()),
+            ),
             ("识别分值", conf),
         ];
         for (lbl, val) in ev_rows {
@@ -1652,13 +1822,13 @@ fn object_inspector<'a>(
                     text(lbl)
                         .size(11.5)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme))
+                        .color(ColorToken::TextSecondary.ui(theme))
                         .width(Length::Fixed(84.0)),
                     container(
                         text(val)
                             .size(11.5)
                             .font(mono_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     )
                     .width(Fill)
                     .padding([5, 8])
@@ -1710,27 +1880,27 @@ fn prop_edit_row<'a>(
         text(label)
             .size(11.5)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(if is_override {
-                ColorToken::Accent
-            } else {
-                ColorToken::TextSecondary
-            }
-            .color(theme)),
+            .color(
+                if is_override {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::TextSecondary
+                }
+                .color(theme),
+            ),
     );
 
-    let mut input_row = row![
-        text_input("", &typed.unwrap_or(value))
-            .size(11.5)
-            .font(mono_font(theme, font::Weight::Normal))
-            .padding([5, 8])
-            .style(move |g, s| input_style(theme, g, s))
-            .on_input(move |t| send(Message::FieldInput {
-                handle,
-                field: fid.clone(),
-                text: t,
-            }))
-            .on_submit(send(Message::FieldSubmit)),
-    ]
+    let mut input_row = row![text_input("", &typed.unwrap_or(value))
+        .size(11.5)
+        .font(mono_font(theme, font::Weight::Normal))
+        .padding([5, 8])
+        .style(move |g, s| input_style(theme, g, s))
+        .on_input(move |t| send(Message::FieldInput {
+            handle,
+            field: fid.clone(),
+            text: t,
+        }))
+        .on_submit(send(Message::FieldSubmit)),]
     .spacing(4)
     .width(Fill)
     .align_y(alignment::Vertical::Center);
@@ -1778,7 +1948,7 @@ fn title_block_inspector<'a>(
             text(label)
                 .size(11.5)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme))
+                .color(ColorToken::TextSecondary.ui(theme))
                 .width(Length::Fixed(84.0)),
             text_input("点击编辑…", &val)
                 .size(11.5)
@@ -1797,15 +1967,21 @@ fn title_block_inspector<'a>(
 
     let header = container(
         column![
-            badge(theme, "未选中对象 · 图签信息", ColorToken::Accent, ColorToken::AccentSoft, false),
+            badge(
+                theme,
+                "未选中对象 · 图签信息",
+                ColorToken::Accent,
+                ColorToken::AccentSoft,
+                false
+            ),
             text("图纸图签信息")
                 .size(14)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             text("保存后同步写入导出清册（回车提交）")
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
         ]
         .spacing(6),
     )
@@ -1815,8 +1991,16 @@ fn title_block_inspector<'a>(
 
     let fields = container(
         column![
-            tb_row("图号", "drawing_number", tb.drawing_number.unwrap_or_default()),
-            tb_row("图名", "drawing_title", tb.drawing_title.unwrap_or_default()),
+            tb_row(
+                "图号",
+                "drawing_number",
+                tb.drawing_number.unwrap_or_default()
+            ),
+            tb_row(
+                "图名",
+                "drawing_title",
+                tb.drawing_title.unwrap_or_default()
+            ),
             tb_row("版次", "revision", tb.revision.unwrap_or_default()),
             tb_row("工段代号", "unit_code", ov.unit_code),
             tb_row("种子模板", "seed_template", ov.seed_template),
@@ -1831,13 +2015,19 @@ fn title_block_inspector<'a>(
         (
             ColorToken::Danger,
             ColorToken::DangerSoft,
-            format!("当前存在 {} 处重号冲突，导出已被 gate_save 阻断", rev.duplicated_tags),
+            format!(
+                "当前存在 {} 处重号冲突，导出已被 gate_save 阻断",
+                rev.duplicated_tags
+            ),
         )
     } else {
         (
             ColorToken::Success,
             ColorToken::SuccessSoft,
-            format!("0 处重号 · 已升格 {} 个对象 · 可安全导出", rev.total_authored_symbols),
+            format!(
+                "0 处重号 · 已升格 {} 个对象 · 可安全导出",
+                rev.total_authored_symbols
+            ),
         )
     };
 

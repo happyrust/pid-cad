@@ -1,5 +1,6 @@
 //! 入口一：批量转换（S01 空态与拖放导入 · S02 转换结果与分面表 · S02b 外置表干跑预览）。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::pid_convert::load_version_checked;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +15,7 @@ use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
     action_button, badge, bare_button, card_style, icon_tinted, input_style, kpi_card,
-    modal_backdrop_style, mono_font, panel_style, pid_tooltip, surface_style, ui_font, ButtonTone,
+    modal_backdrop_style, mono_font, pid_tooltip, surface_style, ui_font, ButtonTone,
 };
 use super::{export_modal, Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -1613,15 +1614,15 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("批量转换 · 确认队列与配置")
-                    .size(18)
+                    .size(23)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(format!(
                     "已就绪 {total} 张图纸 · 确认以下规则配置后即可开始批量识别"
                 ))
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(4),
             Space::new().width(Fill),
@@ -1651,8 +1652,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([16, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let stepper = workflow_stepper(theme, 1, false);
     let props_summary = short_name(&bc.external_props_path, "未挂载（仅识别图面属性）");
@@ -1670,11 +1670,11 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(title)
                         .size(11.5)
                         .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                     text(value)
                         .size(12)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                 ]
                 .spacing(3)
                 .width(Fill),
@@ -1732,12 +1732,12 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(format!("{:02}", idx + 1))
                         .size(11.5)
                         .font(mono_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme))
+                        .color(ColorToken::TextMuted.ui(theme))
                         .width(Length::Fixed(28.0)),
                     text(label)
                         .size(12.5)
                         .font(mono_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextPrimary.color(theme))
+                        .color(ColorToken::TextPrimary.ui(theme))
                         .width(Fill),
                     badge(
                         theme,
@@ -1776,7 +1776,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(format!("待转换队列（{total} 张图纸）"))
                     .size(13)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 Space::new().width(Fill),
                 checkbox(bc.preview_only)
                     .label("仅识别预览，暂不导出")
@@ -1806,7 +1806,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     set.excluded
                 ))
                 .size(12)
-                .color(ColorToken::TextPrimary.color(theme))
+                .color(ColorToken::TextPrimary.ui(theme))
                 .width(Fill),
                 pid_tooltip(
                     theme,
@@ -1835,7 +1835,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             row![
                 text("正在核对图框与来源，请稍候…")
                     .size(13)
-                    .color(ColorToken::TextPrimary.color(theme))
+                    .color(ColorToken::TextPrimary.ui(theme))
                     .width(Fill),
                 action_button(
                     theme,
@@ -1868,7 +1868,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .on_toggle(|v| send(Message::FilterProcess(v))),
                 text("多幅合图可先分幅，再移除不需要的图幅。")
                     .size(12)
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             ]
             .spacing(14)
             .align_y(alignment::Vertical::Center)
@@ -1879,7 +1879,7 @@ fn queue_ready_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     parts = parts.push(queue_card);
     if let Some(reason) = &bc.status_error {
-        parts = parts.push(text(reason).size(12).color(ColorToken::Danger.color(theme)));
+        parts = parts.push(text(reason).size(12).color(ColorToken::Danger.ui(theme)));
     }
     let body = scrollable(parts.spacing(16).padding([18, 24]).width(Fill)).height(Fill);
 
@@ -1902,13 +1902,13 @@ fn progress_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("批量转换 · 正在识别与映射")
-                    .size(18)
+                    .size(23)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(format!("1. 正在识别与映射（已完成 {done}/{total} 张图纸，损坏文件将自动跳过并保留摘要）"))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(4),
             Space::new().width(Fill),
@@ -1924,8 +1924,7 @@ fn progress_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([16, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let props_summary = short_name(&bc.external_props_path, "未挂载");
     let map_summary = short_name(&bc.class_map_path, "企业默认库");
@@ -1937,12 +1936,12 @@ fn progress_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ))
             .size(14)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
             iced::widget::progress_bar(0.0..=total.max(1) as f32, done as f32)
                 .girth(6)
                 .style(move |_| iced::widget::progress_bar::Style {
-                    background: ColorToken::BgRaised.color(theme).into(),
-                    bar: ColorToken::Accent.color(theme).into(),
+                    background: ColorToken::BgRaised.ui(theme).into(),
+                    bar: ColorToken::Accent.ui(theme).into(),
                     border: iced::Border::default().rounded(3),
                 }),
             container(
@@ -1952,12 +1951,12 @@ fn progress_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     ))
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
                     Space::new().width(Fill),
                     text("单图读取异常不会中断其余批次")
                         .size(11)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                 ]
                 .align_y(alignment::Vertical::Center),
             )
@@ -1999,9 +1998,9 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let header = container(
         row![
             text("批量转换")
-                .size(18)
+                .size(23)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             Space::new().width(Fill),
             action_button(
                 theme,
@@ -2019,8 +2018,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([16, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let mut dz_col = column![
         container(icon_tinted(
@@ -2037,11 +2035,11 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         text("拖入 DWG 或 DXF 图纸开始转换")
             .size(15)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
         text("支持单图、多选或整套图纸目录 · 仅支持 .dwg / .dxf 存量图纸")
             .size(12)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
         row![
             action_button(
                 theme,
@@ -2095,13 +2093,13 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(name)
                         .size(11.5)
                         .font(mono_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     Space::new().width(Fill),
                     button(
                         text("移除")
                             .size(11)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextMuted.color(theme)),
+                            .color(ColorToken::TextMuted.ui(theme)),
                     )
                     .padding([2, 6])
                     .style(bare_button)
@@ -2115,7 +2113,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(format!("…以及其他 {} 个图纸文件", bc.inputs.len() - 6))
                     .size(11)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             );
         }
         dz_col = dz_col.push(
@@ -2125,13 +2123,13 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text(format!("已加入待转换队列：{} 张图纸", bc.inputs.len()))
                             .size(12)
                             .font(ui_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::Accent.color(theme)),
+                            .color(ColorToken::Accent.ui(theme)),
                         Space::new().width(Fill),
                         button(
                             text("清空列表")
                                 .size(11)
                                 .font(ui_font(theme, font::Weight::Normal))
-                                .color(ColorToken::Danger.color(theme)),
+                                .color(ColorToken::Danger.ui(theme)),
                         )
                         .padding(0)
                         .style(bare_button)
@@ -2202,7 +2200,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(collapsed_summary)
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
                 super::style::pid_tooltip(
                     theme,
                     icon_tinted(
@@ -2222,7 +2220,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 })
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
@@ -2295,7 +2293,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     })
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Accent.color(theme)),
+                    .color(ColorToken::Accent.ui(theme)),
                 )
                 .padding(0)
                 .style(bare_button)
@@ -2356,7 +2354,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(err)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([10, 12])
@@ -2373,18 +2371,18 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         text("继续最近工作")
             .size(12.5)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
         Space::new().width(Fill),
         text("最近批次仅恢复输入与输出目录，已保存的核对结果随图读取")
             .size(11)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
     ]
     .align_y(alignment::Vertical::Center);
 
     let mut recent_col = column![recent_header].spacing(10);
     if let Some(reason) = &bc.history_error {
-        recent_col = recent_col.push(text(reason).size(12).color(ColorToken::Danger.color(theme)));
+        recent_col = recent_col.push(text(reason).size(12).color(ColorToken::Danger.ui(theme)));
     }
     if bc.recent_batches.is_empty() {
         recent_col = recent_col.push(
@@ -2393,13 +2391,13 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("暂无最近转换批次")
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                     Space::new().width(Fill),
                     button(
                         text("打开 SPPID 文件 →")
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Medium))
-                            .color(ColorToken::Accent.color(theme)),
+                            .color(ColorToken::Accent.ui(theme)),
                     )
                     .padding([2, 6])
                     .style(bare_button)
@@ -2438,18 +2436,18 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 text(r.label.clone())
                                     .size(12.5)
                                     .font(ui_font(theme, font::Weight::Semibold))
-                                    .color(ColorToken::TextPrimary.color(theme)),
+                                    .color(ColorToken::TextPrimary.ui(theme)),
                                 text(format!("共 {} 张图纸 · 恢复输入后重新预检", r.file_count))
                                     .size(11)
                                     .font(mono_font(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextSecondary.color(theme)),
+                                    .color(ColorToken::TextSecondary.ui(theme)),
                             ]
                             .spacing(2),
                             Space::new().width(Fill),
                             text("恢复队列 →")
                                 .size(11.5)
                                 .font(ui_font(theme, font::Weight::Medium))
-                                .color(ColorToken::Amber.color(theme)),
+                                .color(ColorToken::Amber.ui(theme)),
                         ]
                         .spacing(10)
                         .align_y(alignment::Vertical::Center),
@@ -2526,7 +2524,7 @@ fn workflow_stepper<'a>(
                     text(format!("{num}"))
                         .size(11)
                         .font(mono_font(theme, font::Weight::Semibold))
-                        .color(fg.color(theme)),
+                        .color(fg.ui(theme)),
                     text(label)
                         .size(11.5)
                         .font(ui_font(
@@ -2538,9 +2536,9 @@ fn workflow_stepper<'a>(
                             },
                         ))
                         .color(if is_current || is_done {
-                            fg.color(theme)
+                            fg.ui(theme)
                         } else {
-                            ColorToken::TextSecondary.color(theme)
+                            ColorToken::TextSecondary.ui(theme)
                         }),
                 ]
                 .spacing(6)
@@ -2687,197 +2685,293 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         format!("DXF {dxf_n} / DWG {dwg_n}")
     };
 
-    let header = container(
-        row![
-            column![
-                text("批量转换 · 批次结果")
-                    .size(18)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
-                text(format!(
-                    "批次 {}（共 {total} 张图纸：{format_desc}）",
-                    if bc.batch_label.is_empty() {
-                        "当前批次"
-                    } else {
-                        &bc.batch_label
-                    }
-                ))
-                .size(12)
-                .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
-            ]
-            .spacing(4),
-            Space::new().width(Fill),
-            action_button(
-                theme,
-                if bc.cancelled {
-                    "返回队列重新开始"
-                } else {
-                    "添加/替换图纸"
-                },
-                Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
-                ButtonTone::Secondary,
-                Some(send(Message::BackToImport)),
-            ),
-            action_button(
-                theme,
-                {
-                    let notes = bc.mapping_sources.iter().filter(|s| s.is_text()).count();
-                    if notes == 0 {
-                        format!("图例映射 · {} 处", bc.mapping_sources.len())
-                    } else {
-                        format!(
-                            "图例映射 · {} 处 · {notes} 条原文",
-                            bc.mapping_sources.len() - notes
-                        )
-                    }
-                },
-                None,
-                ButtonTone::Secondary,
-                Some(AppMessage::PidShell(super::Message::Mapping(
-                    super::mapping::Message::FromBatch
-                )))
-            ),
-            action_button(
-                theme,
-                "属性表预览",
-                Some(include_bytes!("../../../assets/icons/ui/preview.svg")),
-                ButtonTone::Secondary,
-                Some(send(Message::OpenPropsPreview)),
-            ),
-            pid_tooltip(
-                theme,
-                action_button(
-                    theme,
-                    "批量导出 .pid + XML",
-                    Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
-                    ButtonTone::Primary,
-                    (exportable_count > 0).then(|| send(Message::OpenBatchExport)),
-                ),
-                if exportable_count == 0 {
-                    "当前没有可导出图纸，请修复读取或重号问题后重新识别"
-                } else {
-                    "将已通过预检的图纸批量导出为智能图纸与 XML"
-                },
-                iced::widget::tooltip::Position::Bottom,
-            ),
-        ]
-        .spacing(10)
-        .align_y(alignment::Vertical::Center),
-    )
-    .width(Fill)
-    .padding([16, 24])
-    .style(move |_| panel_style(theme));
-
-    let kpis = row![
-        kpi_card(
+    let width = app.pid_shell.window().map_or(1600., |size| size.0)
+        - app.pid_shell.nav_width_for(PidScreen::BatchConvert);
+    let compact = width < 1140.;
+    let tight = width < 920.;
+    let actions = row![
+        action_button(
             theme,
-            "图纸总数",
-            format!("{total}"),
-            format!("共识别 {total_syms} 处设备/阀门/仪表"),
-            ColorToken::TextPrimary,
-        ),
-        kpi_card(
-            theme,
-            "预检通过（可直接导出）",
-            format!("{exportable_count}"),
-            "标准合规就绪 · 0 重号阻断".to_owned(),
-            ColorToken::Success,
-        ),
-        kpi_card(
-            theme,
-            "需人工复核（中/低置信）",
-            format!("{review_count}"),
-            format!("其中兜底映射 {fallback_sheets} 张图"),
-            ColorToken::Amber,
-        ),
-        kpi_card(
-            theme,
-            "重号阻断",
-            format!("{dup_count}"),
-            if dup_count > 0 {
-                "点击去核对可自动消重".to_owned()
+            if bc.cancelled {
+                "返回队列重新开始"
             } else {
-                "无重复位号冲突".to_owned()
+                "添加/替换图纸"
             },
-            if dup_count > 0 {
-                ColorToken::Danger
+            Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
+            ButtonTone::Secondary,
+            Some(send(Message::BackToImport)),
+        ),
+        action_button(
+            theme,
+            {
+                let notes = bc.mapping_sources.iter().filter(|s| s.is_text()).count();
+                if notes == 0 {
+                    format!("图例映射 · {} 处", bc.mapping_sources.len())
+                } else {
+                    format!(
+                        "图例映射 · {} 处 · {notes} 条原文",
+                        bc.mapping_sources.len() - notes
+                    )
+                }
+            },
+            None,
+            ButtonTone::Secondary,
+            Some(AppMessage::PidShell(super::Message::Mapping(
+                super::mapping::Message::FromBatch
+            )))
+        ),
+        action_button(
+            theme,
+            "属性表预览",
+            Some(include_bytes!("../../../assets/icons/ui/preview.svg")),
+            ButtonTone::Secondary,
+            Some(send(Message::OpenPropsPreview)),
+        ),
+        pid_tooltip(
+            theme,
+            action_button(
+                theme,
+                "批量导出 .pid + XML",
+                Some(include_bytes!("../../../assets/icons/ui/file_export.svg")),
+                ButtonTone::Primary,
+                (exportable_count > 0).then(|| send(Message::OpenBatchExport)),
+            ),
+            if exportable_count == 0 {
+                "当前没有可导出图纸，请修复读取或重号问题后重新识别"
             } else {
-                ColorToken::TextPrimary
+                "将已通过预检的图纸批量导出为智能图纸与 XML"
             },
+            iced::widget::tooltip::Position::Bottom,
         ),
     ]
-    .spacing(14)
-    .width(Fill);
-
-    let facet_chip = |label: String, facet: BatchFacet, fg: ColorToken, bg: ColorToken| {
-        let active = bc.facet == facet;
-        button(badge(
-            theme,
-            label,
-            if active { ColorToken::Accent } else { fg },
-            if active { ColorToken::AccentSoft } else { bg },
-            false,
+    .spacing(8)
+    .align_y(alignment::Vertical::Center)
+    .wrap();
+    let heading = column![
+        text("批量转换")
+            .size(if compact { 21 } else { 28 })
+            .font(ui_font(theme, font::Weight::Bold))
+            .color(ColorToken::TextPrimary.ui(theme)),
+        text(format!(
+            "{} · {total} 张图纸 · {format_desc}",
+            if bc.batch_label.is_empty() {
+                "当前批次"
+            } else {
+                &bc.batch_label
+            }
         ))
-        .padding(0)
-        .style(bare_button)
-        .on_press(send(Message::SetFacet(facet)))
+        .size(12)
+        .font(ui_font(theme, font::Weight::Normal))
+        .color(ColorToken::TextSecondary.ui(theme))
+        .wrapping(iced::widget::text::Wrapping::None)
+        .ellipsis(iced::widget::text::Ellipsis::End),
+    ]
+    .spacing(2)
+    .width(Fill);
+    let header: Element<'_, AppMessage> = if compact {
+        column![heading, actions].spacing(6).into()
+    } else {
+        row![heading, container(actions).width(665)]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center)
+            .into()
     };
+    let header = container(header).padding([4, 12]).width(Fill);
 
-    let filter_bar = container(
-        row![
-            facet_chip(
-                format!("全部 {total}"),
-                BatchFacet::All,
-                ColorToken::TextPrimary,
-                ColorToken::BgRaised
+    let facets = [
+        (
+            BatchFacet::All,
+            "全部图纸",
+            total,
+            ColorToken::TextPrimary,
+            include_bytes!("../../../assets/icons/ui/pid_sheets.svg").as_slice(),
+        ),
+        (
+            BatchFacet::HasDuplicate,
+            "重号阻断",
+            dup_count,
+            ColorToken::Danger,
+            include_bytes!("../../../assets/icons/ui/warning_triangle.svg").as_slice(),
+        ),
+        (
+            BatchFacet::NeedsReview,
+            "需复核",
+            review_count,
+            ColorToken::Amber,
+            include_bytes!("../../../assets/icons/ui/pid_inspect.svg").as_slice(),
+        ),
+        (
+            BatchFacet::HasFallback,
+            "兜底映射",
+            fallback_sheets,
+            ColorToken::TextSecondary,
+            include_bytes!("../../../assets/icons/ui/pid_layers.svg").as_slice(),
+        ),
+        (
+            BatchFacet::Exportable,
+            "可导出",
+            exportable_count,
+            ColorToken::Success,
+            include_bytes!("../../../assets/icons/ui/check.svg").as_slice(),
+        ),
+    ];
+    let mut sidebar = column![text("预检状态")
+        .size(if compact { 15 } else { 19 })
+        .font(ui_font(theme, font::Weight::Bold))
+        .color(ColorToken::TextPrimary.ui(theme)),]
+    .spacing(if compact { 5 } else { 12 })
+    .padding(if compact { 8 } else { 14 });
+    let mut current = "全部图纸";
+    for (facet, label, count, tone, glyph) in facets {
+        let active = bc.facet == facet;
+        if active {
+            current = label;
+        }
+        let ink = if active {
+            ColorToken::Accent
+        } else {
+            ColorToken::TextPrimary
+        };
+        let face = row![
+            icon_tinted(
+                glyph,
+                if tight { 14. } else { 17. },
+                theme,
+                if active { ink } else { tone }
             ),
-            facet_chip(
-                format!("失败 {failed}"),
-                BatchFacet::Failed,
-                ColorToken::Danger,
-                ColorToken::DangerSoft
-            ),
-            facet_chip(
-                format!("需复核 {review_count}"),
-                BatchFacet::NeedsReview,
-                ColorToken::Amber,
-                ColorToken::AmberSoft
-            ),
-            facet_chip(
-                format!("有兜底映射 {fallback_sheets}"),
-                BatchFacet::HasFallback,
-                ColorToken::TextSecondary,
-                ColorToken::BgRaised
-            ),
-            facet_chip(
-                format!("重号阻断 {dup_count}"),
-                BatchFacet::HasDuplicate,
-                ColorToken::Danger,
-                ColorToken::DangerSoft
-            ),
-            facet_chip(
-                format!("可导出 {exportable_count}"),
-                BatchFacet::Exportable,
-                ColorToken::Success,
-                ColorToken::SuccessSoft
-            ),
-            Space::new().width(Fill),
-            text_input("按文件名或图号搜索…", &bc.search_query)
-                .width(Length::Fixed(240.0))
-                .size(12)
-                .font(ui_font(theme, font::Weight::Normal))
-                .padding([5, 10])
-                .style(move |g, s| input_style(theme, g, s))
-                .on_input(|v| send(Message::SearchChanged(v))),
+            text(label)
+                .font(ui_font(
+                    theme,
+                    if active {
+                        font::Weight::Bold
+                    } else {
+                        font::Weight::Medium
+                    }
+                ))
+                .size(if tight { 12 } else { 14 })
+                .color(ink.ui(theme))
+                .width(Fill),
+            text(count.to_string())
+                .font(mono_font(theme, font::Weight::Bold))
+                .size(if tight { 12 } else { 14 })
+                .color((if active { ink } else { tone }).ui(theme))
         ]
-        .spacing(8)
-        .align_y(alignment::Vertical::Center),
-    )
-    .width(Fill)
-    .padding([10, 14])
-    .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
-
+        .spacing(if tight { 4 } else { 9 })
+        .align_y(alignment::Vertical::Center);
+        sidebar = sidebar.push(PosReport::owned(
+            format!("PID_BATCH:facet:{facet:?}"),
+            button(
+                container(face)
+                    .width(Fill)
+                    .center_y(if compact { 35 } else { 51 })
+                    .padding([0, if tight { 5 } else { 12 }]),
+            )
+            .width(Fill)
+            .padding(0)
+            .style(move |_, state| button::Style {
+                background: if active {
+                    Some(iced::Background::Color(ColorToken::BgPanel.ui(theme)))
+                } else if matches!(state, button::Status::Hovered | button::Status::Pressed) {
+                    Some(iced::Background::Color(ColorToken::AccentSoft.ui(theme)))
+                } else {
+                    None
+                },
+                border: iced::Border {
+                    radius: 11.0.into(),
+                    width: if active { 1. } else { 0. },
+                    color: ColorToken::Border.ui(theme),
+                },
+                ..Default::default()
+            })
+            .on_press(send(Message::SetFacet(facet))),
+        ));
+    }
+    let overlap = bc
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| r.fallback_count > 0 && counts[*i].pending() > 0)
+        .count();
+    if overlap > 0 {
+        sidebar = sidebar.push(
+            text(format!("需复核中有 {overlap} 张含兜底映射"))
+                .size(11)
+                .color(ColorToken::TextSecondary.ui(theme)),
+        );
+    }
+    sidebar = sidebar.push(
+        text("本批图纸")
+            .size(14)
+            .font(ui_font(theme, font::Weight::Semibold))
+            .color(ColorToken::TextPrimary.ui(theme)),
+    );
+    for (label, value, unit) in [
+        ("DWG", dwg_n, "张"),
+        ("DXF", dxf_n, "张"),
+        ("PID", pid_n, "张"),
+        ("识别符号", total_syms, "个"),
+    ] {
+        if label == "PID" && value == 0 {
+            continue;
+        }
+        sidebar = sidebar.push(
+            row![
+                text(label)
+                    .size(12)
+                    .width(Fill)
+                    .color(ColorToken::TextSecondary.ui(theme)),
+                text(format!("{value} {unit}"))
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Bold))
+                    .color(ColorToken::TextPrimary.ui(theme))
+            ]
+            .spacing(4),
+        );
+    }
+    if let Some(idx) = counts.iter().position(|n| n.duplicates > 0) {
+        let sheet = &bc.results[idx];
+        sidebar = sidebar.push(
+            container(
+                column![
+                    text("重号阻断")
+                        .size(13)
+                        .color(ColorToken::Danger.ui(theme)),
+                    text(format!(
+                        "{} · {} 处",
+                        sheet.file_name, counts[idx].duplicates
+                    ))
+                    .size(12)
+                    .color(ColorToken::TextPrimary.ui(theme)),
+                    action_button(
+                        theme,
+                        "去核对",
+                        None,
+                        ButtonTone::Subtle,
+                        sheet
+                            .error
+                            .is_none()
+                            .then(|| send(Message::OpenForReview(idx)))
+                    )
+                ]
+                .spacing(6),
+            )
+            .width(Fill)
+            .padding(10)
+            .style(move |_| surface_style(theme, ColorToken::BgPanel, None, 12.)),
+        );
+    }
+    let filters = container(scrollable(sidebar).height(Fill))
+        .height(Fill)
+        .width(if tight {
+            146
+        } else if compact {
+            184
+        } else if width < 1380. {
+            216
+        } else {
+            277
+        })
+        .style(move |_| card_style(theme, ColorToken::BgHover, ColorToken::Border));
     let q = bc.search_query.trim().to_ascii_lowercase();
     let filtered: Vec<(usize, &BatchSheetRow)> = bc
         .results
@@ -2899,58 +2993,108 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         })
         .collect();
 
-    let tbl_header = container(
+    let filter_bar = container(
         row![
-            text("文件名与图签信息")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::FillPortion(3)),
-            text("识别符号")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::FillPortion(1)),
-            text("高 / 中 / 低置信度")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::FillPortion(2)),
-            text("兜底映射")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::FillPortion(1)),
-            text("管段 / 管口")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::FillPortion(1)),
-            text("预检状态")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::FillPortion(2)),
-            text("操作")
-                .size(11.5)
-                .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme))
-                .width(Length::Fixed(160.0)),
+            text(current)
+                .size(if compact { 16 } else { 20 })
+                .font(ui_font(theme, font::Weight::Bold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+            text(format!("{} 张", filtered.len()))
+                .size(13)
+                .color(ColorToken::TextSecondary.ui(theme)),
+            Space::new().width(Fill),
+            text_input("按图号或文件名搜索", &bc.search_query)
+                .width(if tight {
+                    170
+                } else if compact {
+                    210
+                } else {
+                    296
+                })
+                .size(13)
+                .font(ui_font(theme, font::Weight::Normal))
+                .padding([8, 12])
+                .style(move |g, s| input_style(theme, g, s))
+                .on_input(|v| send(Message::SearchChanged(v))),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([10, 16])
-    .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 0.0));
+    .padding(if compact { [8, 10] } else { [14, 18] });
+
+    let tbl_header: Element<'_, AppMessage> = if compact {
+        container(
+            row![
+                text("文件名与图签信息")
+                    .size(12)
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Fill),
+                text("预检状态")
+                    .size(12)
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(112),
+                text("操作")
+                    .size(12)
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(140),
+            ]
+            .spacing(6),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .style(move |_| surface_style(theme, ColorToken::BgRaised, None, 0.))
+        .into()
+    } else {
+        container(
+            row![
+                text("文件名与图签信息")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::FillPortion(3)),
+                text("识别符号")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::FillPortion(1)),
+                text("高 / 中 / 低置信度")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::FillPortion(2)),
+                text("兜底映射")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::FillPortion(1)),
+                text("管段 / 管口")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::FillPortion(1)),
+                text("预检状态")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::FillPortion(2)),
+                text("操作")
+                    .size(11.5)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Length::Fixed(160.0)),
+            ]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([10, 16])
+        .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 0.0))
+        .into()
+    };
 
     let mut rows_col = column![].width(Fill);
-    for (vis_idx, (orig_idx, r)) in filtered.iter().enumerate() {
-        let row_bg = if vis_idx % 2 == 0 {
-            ColorToken::BgPanel
-        } else {
-            ColorToken::BgRaised
-        };
+    for &(orig_idx, r) in &filtered {
         let status_badge = if let Some(ref err) = r.error {
             badge(
                 theme,
@@ -2959,15 +3103,15 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::DangerSoft,
                 false,
             )
-        } else if counts[*orig_idx].duplicates > 0 {
+        } else if counts[orig_idx].duplicates > 0 {
             badge(
                 theme,
-                format!("重号阻断 · {}", counts[*orig_idx].duplicates),
+                format!("重号阻断 · {}", counts[orig_idx].duplicates),
                 ColorToken::Danger,
                 ColorToken::DangerSoft,
                 false,
             )
-        } else if !exportable(*orig_idx) {
+        } else if !exportable(orig_idx) {
             badge(
                 theme,
                 "请重新识别",
@@ -2975,10 +3119,10 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::AmberSoft,
                 false,
             )
-        } else if counts[*orig_idx].pending() > 0 {
+        } else if counts[orig_idx].pending() > 0 {
             badge(
                 theme,
-                format!("待复核 {} 项", counts[*orig_idx].pending()),
+                format!("待复核 {} 项", counts[orig_idx].pending()),
                 ColorToken::Amber,
                 ColorToken::AmberSoft,
                 false,
@@ -2992,50 +3136,93 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 false,
             )
         };
-        let row_el = container(
-            row![
-                column![
-                    row![
-                        text(r.file_name.clone())
-                            .size(12)
-                            .font(mono_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextPrimary.color(theme)),
-                        badge(
-                            theme,
-                            r.format_tag.clone(),
-                            ColorToken::TextSecondary,
-                            ColorToken::BgApp,
-                            true
-                        ),
-                    ]
-                    .spacing(6)
-                    .align_y(alignment::Vertical::Center),
-                    text(if r.drawing_title.is_empty() {
-                        format!("图号：{}", r.drawing_number)
+        let actions = row![
+            PosReport::owned(
+                format!("PID_BATCH:review:{orig_idx}"),
+                pid_tooltip(
+                    theme,
+                    action_button(
+                        theme,
+                        "去核对",
+                        None,
+                        ButtonTone::Secondary,
+                        r.error
+                            .is_none()
+                            .then(|| send(Message::OpenForReview(orig_idx))),
+                    ),
+                    if r.error.is_none() {
+                        "打开单图核对界面，处理低置信或重号项"
                     } else {
-                        format!("图号：{} · {}", r.drawing_number, r.drawing_title)
-                    })
-                    .size(11)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
-                ]
-                .spacing(2)
-                .width(Length::FillPortion(3)),
+                        "源文件损坏或已换版，请检查路径后重新导入"
+                    },
+                    iced::widget::tooltip::Position::Top
+                )
+            ),
+            action_button(
+                theme,
+                "目录",
+                None,
+                ButtonTone::Subtle,
+                Some(send(Message::OpenSheetDir(orig_idx))),
+            ),
+        ]
+        .spacing(6)
+        .width(if compact { 140 } else { 160 });
+        let mut name = column![
+            text(r.file_name.clone())
+                .size(13)
+                .font(mono_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+            text(format!(
+                "{}  {}  {}",
+                r.format_tag, r.drawing_number, r.drawing_title
+            ))
+            .size(12)
+            .font(ui_font(theme, font::Weight::Normal))
+            .color(ColorToken::TextSecondary.ui(theme)),
+        ]
+        .spacing(4);
+        let row_el: Element<'_, AppMessage> = if compact {
+            name = name.push(
+                text(format!(
+                    "符号 {} · 高/中/低 {}/{}/{} · 兜底 {} · 管段/管口 {}/{}",
+                    counts[orig_idx].high + counts[orig_idx].pending(),
+                    r.high_count,
+                    r.medium_count,
+                    r.low_count,
+                    r.fallback_count,
+                    r.pipe_runs,
+                    r.nozzle_count
+                ))
+                .size(11)
+                .color(ColorToken::TextSecondary.ui(theme)),
+            );
+            row![
+                name.width(Fill),
+                container(status_badge).width(112),
+                actions
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center)
+            .into()
+        } else {
+            row![
+                name.width(Length::FillPortion(3)),
                 text(format!(
                     "{}",
-                    counts[*orig_idx].high + counts[*orig_idx].pending()
+                    counts[orig_idx].high + counts[orig_idx].pending()
                 ))
                 .size(12)
                 .font(mono_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme))
+                .color(ColorToken::TextPrimary.ui(theme))
                 .width(Length::FillPortion(1)),
                 text(format!(
                     "{} / {} / {}",
-                    counts[*orig_idx].high, counts[*orig_idx].medium, counts[*orig_idx].low
+                    counts[orig_idx].high, counts[orig_idx].medium, counts[orig_idx].low
                 ))
                 .size(12)
                 .font(mono_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme))
+                .color(ColorToken::TextSecondary.ui(theme))
                 .width(Length::FillPortion(2)),
                 text(format!("{}", r.fallback_count))
                     .size(12)
@@ -3046,52 +3233,33 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         } else {
                             ColorToken::TextSecondary
                         }
-                        .color(theme)
+                        .ui(theme)
                     )
                     .width(Length::FillPortion(1)),
                 text(format!("{} / {}", r.pipe_runs, r.nozzle_count))
                     .size(12)
                     .font(mono_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme))
+                    .color(ColorToken::TextSecondary.ui(theme))
                     .width(Length::FillPortion(1)),
                 container(status_badge).width(Length::FillPortion(2)),
-                row![
-                    pid_tooltip(
-                        theme,
-                        action_button(
-                            theme,
-                            "去核对",
-                            None,
-                            ButtonTone::Secondary,
-                            r.error
-                                .is_none()
-                                .then(|| send(Message::OpenForReview(*orig_idx))),
-                        ),
-                        if r.error.is_none() {
-                            "打开单图核对界面，处理低置信或重号项"
-                        } else {
-                            "源文件损坏或已换版，请检查路径后重新导入"
-                        },
-                        iced::widget::tooltip::Position::Top
-                    ),
-                    action_button(
-                        theme,
-                        "目录",
-                        None,
-                        ButtonTone::Subtle,
-                        Some(send(Message::OpenSheetDir(*orig_idx))),
-                    ),
-                ]
-                .spacing(6)
-                .width(Length::Fixed(160.0)),
+                actions,
             ]
             .spacing(12)
-            .align_y(alignment::Vertical::Center),
-        )
-        .width(Fill)
-        .padding([10, 16])
-        .style(move |_| surface_style(theme, row_bg, None, 0.0));
-        rows_col = rows_col.push(row_el);
+            .align_y(alignment::Vertical::Center)
+            .into()
+        };
+        rows_col = rows_col
+            .push(
+                container(row_el)
+                    .width(Fill)
+                    .padding(if compact { [10, 12] } else { [18, 16] }),
+            )
+            .push(
+                container(Space::new())
+                    .height(1)
+                    .width(Fill)
+                    .style(move |_| surface_style(theme, ColorToken::Border, None, 0.)),
+            );
     }
 
     if bc.cancelled {
@@ -3099,7 +3267,7 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             rows_col = rows_col.push(
                 text(format!("{} · {}", item.path.display(), item.status))
                     .size(12)
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             );
         }
     }
@@ -3109,7 +3277,7 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("当前筛选条件下无匹配图纸")
                     .size(12.5)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             )
             .width(Fill)
             .padding(24)
@@ -3118,17 +3286,14 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
 
     let table_card = container(
-        column![tbl_header, scrollable(rows_col).height(Fill)]
+        column![filter_bar, tbl_header, scrollable(rows_col).height(Fill)]
             .width(Fill)
             .height(Fill),
     )
     .width(Fill)
     .height(Fill)
     .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
-
-    let step_strip = workflow_stepper(theme, 2, true);
-
-    let mut content = column![step_strip, kpis, filter_bar];
+    let mut content = column![].spacing(6).height(Fill);
     if failed > 0 || bc.status_error.is_some() {
         content = content.push(
             row![
@@ -3139,7 +3304,7 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 )
                 .width(Fill)
                 .size(12)
-                .color(ColorToken::Danger.color(theme)),
+                .color(ColorToken::Danger.ui(theme)),
                 action_button(
                     theme,
                     "整批重新预检（不写出）",
@@ -3151,10 +3316,21 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .align_y(alignment::Vertical::Center),
         );
     }
-    let body = container(content.push(table_card).spacing(14).height(Fill))
-        .width(Fill)
-        .height(Fill)
-        .padding(20);
+    let body = container(
+        content.push(
+            row![filters, table_card]
+                .spacing(if compact { 8 } else { 16 })
+                .height(Fill),
+        ),
+    )
+    .width(Fill)
+    .height(Fill)
+    .padding(iced::Padding {
+        top: 6.,
+        right: if compact { 10. } else { 24. },
+        bottom: 6.,
+        left: 4.,
+    });
 
     PosReport::owned(
         "PID_BATCH:results".to_owned(),
@@ -3178,11 +3354,11 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                 text("外置工程属性表 · 模拟写入预览")
                     .size(16)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(format!("来源：{}", modal.source_name))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
@@ -3209,7 +3385,7 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                 text(format!("解析外置表失败：{err}"))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([10, 12])
@@ -3258,27 +3434,27 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                 text("位号 / 线号")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextSecondary.color(theme))
+                    .color(ColorToken::TextSecondary.ui(theme))
                     .width(Length::Fixed(135.0)),
                 text("属性字段")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextSecondary.color(theme))
+                    .color(ColorToken::TextSecondary.ui(theme))
                     .width(Length::Fixed(120.0)),
                 text("原值")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextSecondary.color(theme))
+                    .color(ColorToken::TextSecondary.ui(theme))
                     .width(Length::Fixed(85.0)),
                 text("新值（注入）")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextSecondary.color(theme))
+                    .color(ColorToken::TextSecondary.ui(theme))
                     .width(Length::Fixed(115.0)),
                 text("写入目标")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextSecondary.color(theme))
+                    .color(ColorToken::TextSecondary.ui(theme))
                     .width(Fill),
             ]
             .spacing(8),
@@ -3300,27 +3476,27 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                         text(d.key.clone())
                             .size(11.5)
                             .font(mono_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextPrimary.color(theme))
+                            .color(ColorToken::TextPrimary.ui(theme))
                             .width(Length::Fixed(135.0)),
                         text(d.field.clone())
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme))
+                            .color(ColorToken::TextSecondary.ui(theme))
                             .width(Length::Fixed(120.0)),
                         text(d.old_val.clone())
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextMuted.color(theme))
+                            .color(ColorToken::TextMuted.ui(theme))
                             .width(Length::Fixed(85.0)),
                         text(d.new_val.clone())
                             .size(11.5)
                             .font(mono_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::Accent.color(theme))
+                            .color(ColorToken::Accent.ui(theme))
                             .width(Length::Fixed(115.0)),
                         text(d.target.clone())
                             .size(11)
                             .font(mono_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme))
+                            .color(ColorToken::TextSecondary.ui(theme))
                             .width(Fill),
                     ]
                     .spacing(8),
@@ -3353,7 +3529,7 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
                     ))
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Amber.color(theme)),
+                    .color(ColorToken::Amber.ui(theme)),
                 )
                 .width(Fill)
                 .padding([9, 12])
@@ -3374,7 +3550,7 @@ pub(crate) fn props_preview_modal(app: &OpenCADStudio) -> Option<Element<'_, App
             text("注：注入后仍保留单步 UNDO 回退能力，且不覆盖手工锁定字段")
                 .size(11.5)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme))
+                .color(ColorToken::TextMuted.ui(theme))
                 .width(Fill),
             action_button(
                 theme,
@@ -3447,7 +3623,7 @@ fn config_row<'a>(
         text(title)
             .size(12)
             .font(ui_font(theme, font::Weight::Medium))
-            .color(ColorToken::TextPrimary.color(theme))
+            .color(ColorToken::TextPrimary.ui(theme))
             .width(Length::Fixed(210.0)),
         text_input(placeholder, val)
             .size(12)

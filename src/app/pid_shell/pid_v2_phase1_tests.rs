@@ -588,7 +588,7 @@ fn a01_assets_studio_review_collapse_and_nav_rail_toggle() {
     assert_eq!(review::QUEUE_WIDTH, 240.0);
     assert_eq!(review::INSPECTOR_WIDTH, 292.0);
 
-    // Editor and Review stay expanded (Nav 200) by default, collapse manually on ToggleNavRail,
+    // Editor and Review stay expanded (labelled navigation) by default, collapse manually on ToggleNavRail,
     // and preserve manual state across screen switches until toggled back.
     assert!(app.show_pid_screen(PidScreen::Editor));
     assert!(!app.pid_shell.use_rail(PidScreen::Editor));
@@ -638,7 +638,7 @@ fn e01_v22_editor_drawer_inspector_tabs_and_overlays() {
     let mut app = launched_default();
     assert!(app.command_line_hidden);
     assert!(app.show_pid_screen(PidScreen::Editor));
-    assert_eq!(app.win_size, (864.0, 892.0));
+    assert_eq!(app.win_size, (950.0, 862.0));
 
     let _ = app.update(AppMessage::PidShell(Message::Editor(
         editor::Message::SetDockTab(editor::DockTab::Layers),
@@ -670,7 +670,7 @@ fn e01_v22_editor_drawer_inspector_tabs_and_overlays() {
         editor::Message::ToggleDock,
     )));
     assert!(app.pid_shell.editor.dock_collapsed);
-    assert_eq!(app.win_size, (1108.0, 892.0));
+    assert_eq!(app.win_size, (1194.0, 862.0));
     render_once(&app);
 }
 
