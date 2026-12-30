@@ -1300,7 +1300,9 @@ fn valve_285_shared_cross_does_not_certify_a_model_or_bypass_the_missing_tag_che
         convert_document_to_dual(&original, "CROSS", &opts),
         promote::save_author_document_to_dual(&doc, "CROSS", &opts),
     ] {
-        let error = result.err().expect("unresolved valve must block delivery");
+        let Err(error) = result else {
+            panic!("unresolved valve must block delivery");
+        };
         assert!(error.contains("缺少阀门位号"), "{error}");
     }
 }
