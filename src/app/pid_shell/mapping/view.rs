@@ -947,7 +947,6 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .style(move |_| card_style(theme, C::BgRaised, C::Border));
     let mut middle = column![
         row![
-            title(theme, "图例对照"),
             flag(theme, statuses[st.pos]),
             Space::new().width(Fill),
             caption(theme, s.tag.clone())
@@ -1190,59 +1189,38 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             )
         ]
         .spacing(3)
-        .width(Fill),
-        ctrl(
-            theme,
-            if st.reference_open {
-                "收起图纸"
-            } else {
-                "展开图纸"
-            },
-            Message::ToggleReference,
-            false,
-            None
-        )
+        .width(Fill)
     ]
     .spacing(6)
     .align_y(alignment::Vertical::Center);
-    middle = middle.push(
-        row![
-            reference.width(Fill),
-            ctrl(theme, "定位原图", Message::Locate, false, None),
-        ]
-        .spacing(6)
-        .align_y(alignment::Vertical::Center)
-        .wrap(),
-    );
+    middle = middle.push(reference);
     if st.reference_open {
-        middle = middle
-            .push(PosReport::owned(
+        middle = column![
+            PosReport::owned(
                 "PID_MAPPING:drawing".to_owned(),
                 source_detail(theme, s, st.zoom),
-            ))
-            .push(
-                row![
-                    ctrl(
-                        theme,
-                        "上一处",
-                        Message::Select(ids[(j + ids.len() - 1) % ids.len()]),
-                        false,
-                        None
-                    ),
-                    ctrl(
-                        theme,
-                        "下一处",
-                        Message::Select(ids[(j + 1) % ids.len()]),
-                        false,
-                        None
-                    ),
-                    ctrl(theme, "−", Message::Zoom(0.8), false, None),
-                    ctrl(theme, "＋", Message::Zoom(1.25), false, None)
-                ]
-                .spacing(5)
-                .wrap(),
-            )
-            .push(caption(
+            ),
+            row![
+                ctrl(
+                    theme,
+                    "上一处",
+                    Message::Select(ids[(j + ids.len() - 1) % ids.len()]),
+                    false,
+                    None
+                ),
+                ctrl(
+                    theme,
+                    "下一处",
+                    Message::Select(ids[(j + 1) % ids.len()]),
+                    false,
+                    None
+                ),
+                ctrl(theme, "−", Message::Zoom(0.8), false, None),
+                ctrl(theme, "＋", Message::Zoom(1.25), false, None)
+            ]
+            .spacing(5)
+            .wrap(),
+            caption(
                 theme,
                 format!(
                     "位置 {:.2}, {:.2} · {}°{} · 关联管线 {}",
@@ -1256,13 +1234,46 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         s.lines.join("、")
                     }
                 ),
-            ));
+            ),
+            middle
+        ]
+        .spacing(if compact { 7 } else { 12 })
+        .width(Fill);
     }
-    let middle = container(scrollable(middle).spacing(4))
-        .padding(pad)
-        .width(Length::FillPortion(if narrow { 46 } else { 53 }))
-        .height(Fill)
-        .style(move |_| card_style(theme, C::BgPanel, C::Border));
+    // The drawing actions must stay reachable even with a long source history.
+    let actions = row![
+        title(theme, "图例对照"),
+        Space::new().width(Fill),
+        ctrl(
+            theme,
+            if st.reference_open {
+                "收起图纸"
+            } else {
+                "展开图纸"
+            },
+            Message::ToggleReference,
+            false,
+            None
+        ),
+        ctrl(theme, "定位原图", Message::Locate, false, None)
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center);
+    let middle = container(
+        column![
+            actions,
+            PosReport::owned(
+                "PID_MAPPING:viewport".to_owned(),
+                scrollable(middle).spacing(4).height(Fill)
+            )
+        ]
+        .spacing(if compact { 7 } else { 12 })
+        .height(Fill),
+    )
+    .padding(pad)
+    .width(Length::FillPortion(if narrow { 46 } else { 53 }))
+    .height(Fill)
+    .style(move |_| card_style(theme, C::BgPanel, C::Border));
     let mut right = column![
         title(theme, "平台元件"),
         caption(

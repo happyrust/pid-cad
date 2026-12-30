@@ -1311,6 +1311,161 @@ fn check_mapping_scrollbars(app: &mut OpenCADStudio) {
 }
 
 #[test]
+fn ui287_mapping_reference_actions_stay_visible_in_the_middle_pane() {
+    use super::super::mapping::Message as Map;
+    use crate::ui::wrap_bar::{forget_bounds, recorded_bounds};
+    use iced_test::core::renderer::Headless as _;
+
+    let _guard = crate::headless_ui_lock();
+    let dir = Scratch::new();
+    let mut app = launched_default();
+    let path = dir.drawing("M-287");
+    let original = fs::read(&path).unwrap();
+    recognize(&mut app, std::slice::from_ref(&path));
+    let task = app.update(AppMessage::PidShell(Message::Mapping(Map::FromBatch)));
+    app.drive_headless_task(task).unwrap();
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::LegendMapping));
+    assert!(says(&app, "展开图纸"));
+    let mut renderer =
+        iced::futures::executor::block_on(<Renderer as iced_test::core::renderer::Headless>::new(
+            renderer::Settings::default(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    for read_only in [false, true] {
+        app.read_only = read_only;
+        for _ in 0..2 {
+            for (width, height) in [(1280, 720), (1920, 1080), (1067, 600), (1600, 1000)] {
+                // Use physical client sizes at 125%, deliberately shrinking the same window.
+                let size = iced::Size::new(width as f32 / 1.25, height as f32 / 1.25);
+                let _ = app.update(AppMessage::WindowResized(size.width, size.height));
+                let mut closed = None;
+                for open in [false, true] {
+                    // Last-drawn rectangles survive a resize, even for clipped children.
+                    forget_bounds("PID_MAPPING:");
+                    let mut ui = UserInterface::build(
+                        app.view_main(),
+                        size,
+                        Cache::default(),
+                        &mut renderer,
+                    );
+                    ui.draw(
+                        &mut renderer,
+                        &app.active_theme,
+                        &renderer::Style::default(),
+                        mouse::Cursor::Unavailable,
+                    );
+                    drop(ui);
+                    if let Some(dir) = std::env::var_os("UI287_PICTURES") {
+                        let pixels =
+                            renderer.screenshot(Size::new(width, height), 1.25, iced::Color::BLACK);
+                        let name = format!(
+                            "{width}x{height}-{:?}-readonly{read_only}-open{open}.png",
+                            app.pid_shell.theme
+                        );
+                        image::RgbaImage::from_raw(width, height, pixels)
+                            .unwrap()
+                            .save(PathBuf::from(dir).join(name))
+                            .unwrap();
+                    }
+                    let at: std::collections::BTreeMap<_, _> =
+                        recorded_bounds().into_iter().collect();
+                    let context = format!(
+                        "{width}x{height} read_only={read_only} open={open} {:?}",
+                        app.pid_shell.theme
+                    );
+                    let button = |id: &str| {
+                        *at.get(id)
+                            .unwrap_or_else(|| panic!("missing {id} on first paint: {context}"))
+                    };
+                    let expand = button("PID_MAPPING:reference");
+                    let locate = button("PID_MAPPING:locate");
+                    let bottom = button("PID_MAPPING:preview").y;
+                    let viewport = button("PID_MAPPING:viewport");
+                    let first = if open {
+                        "PID_MAPPING:drawing"
+                    } else {
+                        "PID_MAPPING:pair"
+                    };
+                    let visible = button(first);
+                    assert!(
+                        viewport.height >= 100. && viewport.y + viewport.height <= bottom,
+                        "{context}"
+                    );
+                    assert!(
+                        visible.y < viewport.y + viewport.height
+                            && visible.y + visible.height > viewport.y,
+                        "{first} {context}"
+                    );
+                    assert_eq!(at.contains_key("PID_MAPPING:drawing"), open, "{context}");
+                    for b in [expand, locate] {
+                        assert!(
+                            b.x >= viewport.x - 0.1
+                                && b.x + b.width <= viewport.x + viewport.width + 0.1
+                                && b.y >= 74.
+                                && b.y + b.height < viewport.y
+                                && b.width >= 64.
+                                && (24.0..=35.0).contains(&b.height),
+                            "clipped reference action: {b:?} {context}"
+                        );
+                    }
+                    assert!(expand.x + expand.width <= locate.x, "{context}");
+                    assert_eq!(expand.y, locate.y, "{context}");
+                    if let Some(before) = closed {
+                        assert_eq!(before, [expand, locate], "{context}");
+                    } else {
+                        closed = Some([expand, locate]);
+                    }
+                    let mut jump =
+                        iced_test::Simulator::with_size(Default::default(), size, app.view_main());
+                    jump.click("定位原图")
+                        .unwrap_or_else(|e| panic!("{context}: {e:?}"));
+                    assert!(
+                        matches!(
+                            jump.into_messages().collect::<Vec<_>>().as_slice(),
+                            [AppMessage::PidShell(Message::DrawingInput {
+                                tab,
+                                generation,
+                                screen: PidScreen::LegendMapping,
+                                action,
+                            })] if *tab == app.tabs[app.active_tab].id
+                                && *generation == app.pid_shell.input_generation
+                                && matches!(action.as_ref(), Message::Mapping(Map::Locate))
+                        ),
+                        "{context}"
+                    );
+                    let label = if open { "收起图纸" } else { "展开图纸" };
+                    let mut sim =
+                        iced_test::Simulator::with_size(Default::default(), size, app.view_main());
+                    sim.click(label)
+                        .unwrap_or_else(|e| panic!("{context}: {e:?}"));
+                    let events: Vec<_> = sim.into_messages().collect();
+                    assert!(
+                        matches!(
+                            events.as_slice(),
+                            [AppMessage::PidShell(Message::DrawingInput {
+                                tab,
+                                generation,
+                                screen: PidScreen::LegendMapping,
+                                action,
+                            })] if *tab == app.tabs[app.active_tab].id
+                                && *generation == app.pid_shell.input_generation
+                                && matches!(action.as_ref(), Message::Mapping(Map::ToggleReference))
+                        ),
+                        "{context}"
+                    );
+                    for event in events {
+                        let _ = app.update(event);
+                    }
+                }
+            }
+            let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn mapping_buttons_apply_save_and_undo_in_both_themes() {
     use crate::io::pid_convert::mapping as model;
     use crate::pid::symbols::SymbolLibrary;
