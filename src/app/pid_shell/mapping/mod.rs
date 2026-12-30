@@ -1559,6 +1559,9 @@ mod comparison_tests {
         assert!(!app.tabs[active].is_start);
         let prior = stamp(&app);
         app.pid_shell.mapping.undo = Some(Undo {
+            paths: Default::default(),
+            live: Default::default(),
+            drafts: Default::default(),
             stamp: prior.clone(),
             book: Book::default(),
             documents: BTreeMap::new(),
