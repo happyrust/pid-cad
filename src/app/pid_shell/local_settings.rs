@@ -1,4 +1,4 @@
-//! Two independent desktop profiles. Opening a profile is read-only; the bytes observed at
+//! Independent desktop profiles. Opening a profile is read-only; the bytes observed at
 //! startup are also the precondition for replacing it (including the first, missing file).
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -178,6 +178,10 @@ impl PidShell {
         shell.assets_studio.restore_custom(dir);
         shell.asset_frames.restore(dir, &mut shell.editor);
         shell.tag_rules.restore(dir, &mut shell.properties);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            shell.appearance = super::appearance::Appearance::open(dir);
+        }
         shell
     }
 }

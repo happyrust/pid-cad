@@ -346,3 +346,56 @@ fn wave4_local_settings_two_windows_preserve_newer_rules_and_unknown_legacy_ids(
     );
     assert_eq!(restored.pid_shell.tag_rules.tag_step_override["RETIRED"], 9);
 }
+
+#[test]
+fn desktop_appearance_survives_restart_and_never_overwrites_a_newer_choice() {
+    use crate::ui::style::pid_tokens::PidTheme;
+    let _guard = crate::headless_ui_lock();
+    let scratch = Scratch::new();
+    let mut first = launch(&scratch.0);
+    assert!(first.show_pid_screen(crate::app::pid_shell::PidScreen::BatchConvert));
+    let mut stale = launch(&scratch.0);
+    assert!(!scratch.0.join("appearance.json").exists());
+    let _ = first.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert_eq!(first.pid_shell.theme, PidTheme::Dark);
+    let mut next = launch(&scratch.0);
+    assert!(next.show_pid_screen(crate::app::pid_shell::PidScreen::AssetSymbols));
+    assert_eq!(next.pid_shell.theme, PidTheme::Dark);
+    let _ = next.update(AppMessage::PidShell(Message::ToggleTheme));
+    let path = scratch.0.join("appearance.json");
+    let bytes = fs::read(&path).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("gradient"));
+    let _ = stale.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert!(stale.pid_shell.appearance.warning.is_some());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(&path, br#"{"version":1,"settings":"unknown"}"#).unwrap();
+    let mut invalid = launch(&scratch.0);
+    let _ = invalid.update(AppMessage::PidShell(Message::ToggleTheme));
+    assert!(invalid.pid_shell.appearance.warning.is_some());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        br#"{"version":1,"settings":"unknown"}"#
+    );
+}
+
+#[test]
+fn desktop_legacy_light_modes_open_as_gradient_and_save_only_current_modes() {
+    use crate::ui::style::pid_tokens::PidTheme;
+    let _guard = crate::headless_ui_lock();
+    for legacy in ["light", "solid"] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("appearance.json");
+        let initial = serde_json::json!({"version": 1, "settings": legacy}).to_string();
+        fs::write(&path, &initial).unwrap();
+        let mut app = launch(&scratch.0);
+        assert!(app.show_pid_screen(crate::app::pid_shell::PidScreen::BatchConvert));
+        assert_eq!(app.pid_shell.theme, PidTheme::Light);
+        assert!(app.pid_shell.appearance.warning.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        for mode in ["dark", "gradient"] {
+            let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+            let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc["settings"], mode);
+        }
+    }
+}

@@ -2,6 +2,7 @@
 //! 展示仓库真实 `SymbolLibrary`（`app.pid_symbols`）中的分类、矢量预览、端口数量与插入到画布入口。
 
 mod custom;
+use crate::app::pid_shell::appearance::InterfaceColor;
 use crate::pid::symbols::SymbolDefinition;
 pub(crate) mod project;
 
@@ -18,7 +19,7 @@ use super::{Message as ShellMessage, PidScreen};
 use crate::app::{Message as AppMessage, OpenCADStudio};
 use crate::pid::symbols::{block_name, Geometry, PortDef, PortDir, PortKind, SymbolCategory};
 use crate::ui::style::pid_tokens::{ColorToken, NumberToken};
-use crate::ui::window::pid_palette::{symbol_icon, PidPaletteMsg};
+use crate::ui::window::pid_palette::{symbol_icon, symbol_preview, PidPaletteMsg};
 use crate::ui::wrap_bar::PosReport;
 
 /// A02 符号编辑器内置标准工业矢量轮廓预设。
@@ -361,6 +362,10 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
     let radius = NumberToken::RadiusSm.value(theme);
     let st = &app.pid_shell.assets_studio;
+    let compact = app
+        .pid_shell
+        .window()
+        .is_some_and(|(width, _)| width < 1280.);
     let categories = app.pid_symbols.categories();
     let total_symbols: usize = categories.iter().map(|c| c.symbols.len()).sum();
 
@@ -368,22 +373,22 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("元件库与建库")
-                    .size(18)
+                    .size(if compact { 21 } else { 28 })
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(format!(
                     "标准图元库 · 共 {} 个分类 / {total_symbols} 个可用符号",
                     categories.len()
                 ))
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
             action_button(
                 theme,
-                "+ 新建自定义符号",
+                "新建自定义符号",
                 Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
                 ButtonTone::Secondary,
                 (app.pid_symbols.catalogue().is_none() && app.pid_symbols.unavailable.is_none())
@@ -401,8 +406,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([14, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     if st.project.browsing && app.pid_symbols.catalogue().is_some() {
         return column![header, project::toolbar(app), project::browse(app)]
@@ -438,27 +442,25 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .and_then(|sel| flat_items.iter().find(|(_, _, blk)| blk == sel))
         .or_else(|| flat_items.first());
 
-    // 左侧 320px 目录树与筛选列表
-    let mut filter_chips = row![
-        button(badge(
-            theme,
-            format!("全部 {total_symbols}"),
-            if st.selected_category.is_none() {
-                ColorToken::Accent
-            } else {
-                ColorToken::TextSecondary
-            },
-            if st.selected_category.is_none() {
-                ColorToken::AccentSoft
-            } else {
-                ColorToken::BgRaised
-            },
-            false,
-        ))
-        .padding(0)
-        .style(bare_button)
-        .on_press(send(Message::SelectCategory(None))),
-    ]
+    // Narrow windows keep the library list and scroll details independently.
+    let mut filter_chips = row![button(badge(
+        theme,
+        format!("全部 {total_symbols}"),
+        if st.selected_category.is_none() {
+            ColorToken::Accent
+        } else {
+            ColorToken::TextSecondary
+        },
+        if st.selected_category.is_none() {
+            ColorToken::AccentSoft
+        } else {
+            ColorToken::BgRaised
+        },
+        false,
+    ))
+    .padding(0)
+    .style(bare_button)
+    .on_press(send(Message::SelectCategory(None))),]
     .spacing(6);
     for cat in categories.iter().take(4) {
         let active = st.selected_category.as_deref() == Some(cat.id.as_str());
@@ -487,6 +489,10 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     let left_header = container(
         column![
+            text("图例目录")
+                .size(15)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.ui(theme)),
             text_input("搜索符号名称或编号…", &st.query)
                 .width(Fill)
                 .size(12)
@@ -506,31 +512,37 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding(12)
     .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
-    let mut list_col = column![].width(Fill);
+    let mut list_col = column![].width(Fill).spacing(5);
     for (cat, sym, blk) in &flat_items {
         let is_active = selected.is_some_and(|(_, _, sb)| sb == blk);
         let blk_click = blk.clone();
         let row_card = container(
             row![
+                symbol_icon(
+                    &sym.geometry,
+                    if compact { 26. } else { 34. },
+                    if is_active {
+                        ColorToken::Accent
+                    } else {
+                        ColorToken::TextSecondary
+                    }
+                    .ui(theme)
+                ),
                 column![
                     text(sym.label.clone())
                         .size(12.5)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
-                    text(format!("{} · {} 个端口", cat.label, sym.ports.len()))
+                        .color(ColorToken::TextPrimary.ui(theme)),
+                    text(cat.label.clone())
                         .size(11)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 ]
                 .spacing(2)
                 .width(Fill),
                 badge(
                     theme,
-                    if sym.ports.is_empty() {
-                        cat.label.clone()
-                    } else {
-                        format!("{} 端口", sym.ports.len())
-                    },
+                    format!("{} 口", sym.ports.len()),
                     if is_active {
                         ColorToken::Accent
                     } else {
@@ -557,94 +569,102 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 } else {
                     ColorToken::BgPanel
                 },
-                Some(ColorToken::Border),
-                0.0,
+                Some(if is_active {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::Border
+                }),
+                10.0,
             )
         });
-        list_col = list_col.push(
+        list_col = list_col.push(PosReport::owned(
+            format!("PID_ASSETS:symbol:{blk}"),
             button(row_card)
                 .width(Fill)
                 .padding(0)
                 .style(bare_button)
                 .on_press(send(Message::SelectSymbol(blk_click))),
-        );
+        ));
     }
 
     let left_panel = container(column![left_header, scrollable(list_col).height(Fill)])
-        .width(Length::Fixed(320.0))
+        .width(if compact { 240 } else { 320 })
         .height(Fill)
-        .style(move |_| panel_style(theme));
+        .padding(8)
+        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
     // 右侧详情卡片
     let right_body: Element<'_, AppMessage> = if let Some((cat, sym, blk)) = selected {
-        let ink = ColorToken::LineProcess.color(theme);
-        let preview_box = container(symbol_icon(&sym.geometry, 88.0, ink))
-            .width(Length::Fixed(160.0))
-            .height(Length::Fixed(96.0))
-            .center_x(160.0)
-            .center_y(96.0)
-            .style(move |_| surface_style(theme, ColorToken::BgCanvas, Some(ColorToken::Border), radius));
-
-        let header_card = container(
-            row![
-                preview_box,
+        let ink = ColorToken::Accent.ui(theme);
+        let preview_box = PosReport::owned(
+            "PID_ASSETS:preview".into(),
+            container(
                 column![
-                    row![
-                        text(sym.label.clone())
-                            .size(16)
-                            .font(ui_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextPrimary.color(theme)),
-                        badge(
-                            theme,
-                            cat.label.clone(),
-                            ColorToken::Success,
-                            ColorToken::SuccessSoft,
-                            false,
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(alignment::Vertical::Center),
-                    text(format!(
-                        "分类：{} · 连接端口 {} 处 · 标准工业符号",
-                        cat.label,
-                        sym.ports.len()
-                    ))
-                    .size(11.5)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    symbol_preview(sym, if compact { 124. } else { 200. }, ink),
+                    text(sym.id.clone())
+                        .size(11.5)
+                        .font(super::style::mono_font(theme, font::Weight::Medium))
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 ]
-                .spacing(6)
-                .width(Fill),
-                if st
-                    .custom
-                    .items
-                    .iter()
-                    .any(|item| item.block() == blk.as_str())
-                {
-                    action_button(
-                        theme,
-                        "编辑自定义符号",
-                        None,
-                        ButtonTone::Secondary,
-                        Some(send(Message::EditCustomSymbol(blk.clone()))),
-                    )
-                } else {
-                    Space::new().width(0).into()
-                },
-                action_button(
-                    theme,
-                    "插入到画布",
-                    Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
-                    ButtonTone::Primary,
-                    Some(send(Message::InsertIntoEditor(blk.clone()))),
-                ),
-            ]
-            .spacing(18)
-            .align_y(alignment::Vertical::Center),
-        )
-        .width(Fill)
-        .padding(18)
-        .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
+                .width(Fill)
+                .align_x(alignment::Horizontal::Center)
+                .spacing(6),
+            )
+            .width(Fill)
+            .padding([10, 16])
+            .style(move |_| {
+                surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 13.)
+            }),
+        );
+        let custom = st
+            .custom
+            .items
+            .iter()
+            .any(|item| item.block() == blk.as_str());
+        let mut actions = row![].spacing(8).align_y(alignment::Vertical::Center);
+        if custom {
+            actions = actions.push(action_button(
+                theme,
+                "编辑自定义符号",
+                None,
+                ButtonTone::Secondary,
+                Some(send(Message::EditCustomSymbol(blk.clone()))),
+            ));
+        }
+        actions = actions.push(PosReport::owned(
+            "PID_ASSETS:insert".into(),
+            action_button(
+                theme,
+                "插入到画布",
+                Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
+                ButtonTone::Primary,
+                Some(send(Message::InsertIntoEditor(blk.clone()))),
+            ),
+        ));
+        let identity = column![
+            text(sym.label.clone())
+                .size(if compact { 16 } else { 20 })
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+            text(format!("{} · {} 个连接端口", cat.label, sym.ports.len()))
+                .size(11.5)
+                .font(ui_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextSecondary.ui(theme)),
+        ]
+        .spacing(3)
+        .width(Fill);
+        let heading: Element<'_, AppMessage> = if compact && custom {
+            column![identity, actions.wrap()].spacing(8).into()
+        } else {
+            row![identity, actions]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center)
+                .into()
+        };
+        let header_card = container(column![heading, preview_box].width(Fill).spacing(12))
+            .width(Fill)
+            .padding(if compact { 12 } else { 18 })
+            .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
         let port_list = if sym.ports.is_empty() {
             "自由符号（无固定连接端口）".to_owned()
@@ -669,16 +689,21 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .width(Length::Fixed(108.0))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
                 container(
                     text(value)
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                 )
                 .width(Fill)
                 .padding([6, 10])
-                .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                .style(move |_| surface_style(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    radius
+                )),
             ]
             .spacing(10)
             .align_y(alignment::Vertical::Center)
@@ -687,9 +712,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         let spec_card = container(
             column![
                 text("端口与属性定义")
-                    .size(13)
+                    .size(17)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 meta_row("所属分类", cat.label.clone()),
                 meta_row("默认位号前缀", default_prefix.to_owned()),
                 meta_row("连接端口", port_list),
@@ -703,11 +728,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         let mapping_card = container(
             column![
                 text("关联 DWG 块名映射（默认规则）")
-                    .size(13)
+                    .size(17)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 meta_row("图例类别", format!("{} · 自动匹配标准图形", cat.label)),
-                meta_row("交互放置", "点击「插入到画布」后可在主画布直接落点并自动吸附管线".to_owned()),
+                meta_row(
+                    "交互放置",
+                    "点击「插入到画布」后可在主画布直接落点并自动吸附管线".to_owned()
+                ),
             ]
             .spacing(10),
         )
@@ -721,11 +749,15 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(msg)
                         .size(12)
                         .font(ui_font(theme, font::Weight::Medium))
-                        .color(ColorToken::Success.color(theme)),
+                        .color(ColorToken::Success.ui(theme)),
                 )
                 .width(Fill)
                 .padding([10, 14])
-                .style(move |_| card_style(theme, ColorToken::SuccessSoft, ColorToken::Success)),
+                .style(move |_| card_style(
+                    theme,
+                    ColorToken::SuccessSoft,
+                    ColorToken::Success
+                )),
                 header_card,
                 spec_card,
                 mapping_card,
@@ -733,20 +765,22 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         } else {
             column![header_card, spec_card, mapping_card]
         }
-        .spacing(16)
-        .padding(24)
+        .spacing(if compact { 8 } else { 16 })
+        .padding(iced::Padding {
+            top: 0.,
+            right: if compact { 8. } else { 18. },
+            bottom: 12.,
+            left: if compact { 8. } else { 16. },
+        })
         .width(Fill);
 
-        scrollable(detail_col)
-            .width(Fill)
-            .height(Fill)
-            .into()
+        scrollable(detail_col).width(Fill).height(Fill).into()
     } else {
         container(
             text("未匹配到符号，请调整搜索关键词")
                 .size(13)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         )
         .center_x(Fill)
         .center_y(Fill)
@@ -790,7 +824,7 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             text("符号编辑器 · 自定义建库")
                 .size(15)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             badge(
                 theme,
                 st.draft_preset.label(),
@@ -869,7 +903,7 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         })
                         .size(13)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                         port_row,
                     ]
                     .spacing(12)
@@ -973,7 +1007,7 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         text("符号名称（显示在元件抽屉）")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
         text_input("例如：夹套球阀、高温截止阀…", &st.draft_name)
             .size(12.5)
             .font(ui_font(theme, font::Weight::Normal))
@@ -984,14 +1018,14 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         text("所属分类")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
         scrollable(cat_chips).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::default(),
         )),
         text("工业矢量轮廓模板")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
         preset_col,
         checkbox(st.draft_two_ports)
             .label("自动标定双端连接点（P1 / P2）与位号锚点")
@@ -1009,7 +1043,7 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(err)
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([8, 10])

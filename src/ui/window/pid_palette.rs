@@ -198,6 +198,7 @@ pub fn cell_bounds_id(block: &str) -> String {
 /// insertion.
 fn cell<'a>(symbol: &'a SymbolDefinition, block: String) -> Element<'a, Message> {
     let icon = canvas(SymbolIcon {
+        ports: &[],
         geometry: &symbol.geometry,
         ink: None,
         pad: CELL_PAD,
@@ -272,12 +273,31 @@ pub fn symbol_icon<'a>(
     ink: iced::Color,
 ) -> Element<'a, Message> {
     canvas(SymbolIcon {
+        ports: &[],
         geometry,
         ink: Some(ink),
         pad: 2.0,
     })
     .width(Length::Fixed(side))
     .height(Length::Fixed(side))
+    .into()
+}
+
+/// Larger library view. Display ports in the same coordinate system as the
+/// original symbol without modifying its geometry or the palette thumbnails.
+pub(crate) fn symbol_preview(
+    symbol: &SymbolDefinition,
+    height: f32,
+    ink: iced::Color,
+) -> Element<'_, Message> {
+    canvas(SymbolIcon {
+        geometry: &symbol.geometry,
+        ports: &symbol.ports,
+        ink: Some(ink),
+        pad: 12.0,
+    })
+    .width(Fill)
+    .height(height)
     .into()
 }
 
@@ -332,6 +352,7 @@ pub fn geometry_bounds(geometry: &[Geometry]) -> Option<(f64, f64, f64, f64)> {
 
 /// Canvas program drawing one symbol's geometry fit-to-box.
 struct SymbolIcon<'a> {
+    ports: &'a [crate::pid::symbols::PortDef],
     geometry: &'a [Geometry],
     /// The stroke colour; the theme's text colour when `None`.
     ink: Option<iced::Color>,
@@ -354,18 +375,32 @@ impl<'a> Program<Message> for SymbolIcon<'a> {
         let ink = self
             .ink
             .unwrap_or_else(|| theme.palette().background.base.text);
-        draw_symbol(&mut frame, self.geometry, bounds.size(), ink, self.pad);
+        draw_symbol(
+            &mut frame,
+            self.geometry,
+            self.ports,
+            bounds.size(),
+            ink,
+            self.pad,
+        );
         vec![frame.into_geometry()]
     }
 }
 
 /// Draw `geometry` fit into `size` less `pad` on every side, centred, in
 /// `ink`.
-fn draw_symbol(frame: &mut Frame, geometry: &[Geometry], size: Size, ink: iced::Color, pad: f32) {
+fn draw_symbol(
+    frame: &mut Frame,
+    geometry: &[Geometry],
+    ports: &[crate::pid::symbols::PortDef],
+    size: Size,
+    ink: iced::Color,
+    pad: f32,
+) {
     let stroke = Stroke::default().with_color(ink).with_width(1.4);
     let (pad_x, pad_y, inner_w, inner_h) = fit_rect_padded(size, pad);
 
-    let Some((min_x, min_y, max_x, max_y)) = geometry_bounds(geometry) else {
+    let Some((mut min_x, mut min_y, mut max_x, mut max_y)) = geometry_bounds(geometry) else {
         // Nothing drawable: a mark so the cell is still visibly occupied.
         frame.fill(
             &Path::circle(Point::new(size.width * 0.5, size.height * 0.5), 2.0),
@@ -373,6 +408,14 @@ fn draw_symbol(frame: &mut Frame, geometry: &[Geometry], size: Size, ink: iced::
         );
         return;
     };
+    let visible_ports = ports.iter().filter(|p| p.at.iter().all(|n| n.is_finite()));
+    for port in visible_ports.clone() {
+        let [x, y] = port.at;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
     let span_x = (max_x - min_x).max(1e-6);
     let span_y = (max_y - min_y).max(1e-6);
     let scale = (inner_w as f64 / span_x).min(inner_h as f64 / span_y) as f32;
@@ -462,6 +505,10 @@ fn draw_symbol(frame: &mut Frame, geometry: &[Geometry], size: Size, ink: iced::
                 });
             }
         }
+    }
+    for port in visible_ports {
+        let point = map(port.at[0], port.at[1]);
+        frame.stroke(&Path::circle(point, 4.0), stroke.with_width(1.8));
     }
 }
 

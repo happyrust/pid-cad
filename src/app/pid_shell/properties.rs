@@ -2,16 +2,17 @@
 //! 读取活动图纸的工艺语义对象，支持类别/关键词筛选、多行勾选、修改前影响预览、
 //! 原子批量改写及一键撤回。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 use std::collections::{BTreeMap, BTreeSet};
 
-use document::{Document, Handle};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use super::project_index;
+use document::{Document, Handle};
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, text, text_input, tooltip::Position,
     Space,
 };
 use iced::{alignment, font, Element, Fill, Length, Task};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::style::{
     action_button, badge, bare_button, card_style, input_style, panel_style, pid_tooltip,
@@ -600,16 +601,19 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("批量属性")
-                    .size(18)
+                    .size(23)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(format!(
                     "{} · {} 张图 / 共 {} 个工艺对象 / 已勾选 {} 项",
-                    snap.scope.label(), snap.summaries.len(), all_rows.len(), selected_count
+                    snap.scope.label(),
+                    snap.summaries.len(),
+                    all_rows.len(),
+                    selected_count
                 ))
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
@@ -648,10 +652,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([14, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
-    let header=column![header,project_index::scope_bar(app)].spacing(6);
+    let header = column![header, project_index::scope_bar(app)].spacing(6);
     if all_rows.is_empty() {
         let empty = container(
             container(
@@ -659,11 +662,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("暂无待汇总的工艺对象")
                         .size(16)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     text("当前图纸尚未识别或绘制设备、阀门、仪表与管线对象。请先前往绘图画布创建对象。")
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                     action_button(
                         theme,
                         "前往绘图画布",
@@ -724,7 +727,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(msg)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Success.color(theme)),
+                    .color(ColorToken::Success.ui(theme)),
             )
             .width(Fill)
             .padding([10, 14])
@@ -737,7 +740,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(err)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([10, 14])
@@ -784,24 +787,30 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(tag_show)
                         .size(12.5)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(if r.duplicated {
-                            ColorToken::Danger
-                        } else {
-                            ColorToken::TextPrimary
-                        }
-                        .color(theme))
+                        .color(
+                            if r.duplicated {
+                                ColorToken::Danger
+                            } else {
+                                ColorToken::TextPrimary
+                            }
+                            .color(theme)
+                        )
                         .width(Length::Fixed(140.0)),
-                    text(format!("{} · {}名称：{name_val} · 规格/等级：{spec_val} · 直径：{dn_val}",r.drawing,if editable {""} else {"只读 · "}))
-                        .size(12)
-                        .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme))
-                        .width(Fill),
+                    text(format!(
+                        "{} · {}名称：{name_val} · 规格/等级：{spec_val} · 直径：{dn_val}",
+                        r.drawing,
+                        if editable { "" } else { "只读 · " }
+                    ))
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .width(Fill),
                     action_button(
                         theme,
                         "定位",
                         None,
                         ButtonTone::Subtle,
-                        h.tab.map(|_|send(Message::LocateInEditor(h))),
+                        h.tab.map(|_| send(Message::LocateInEditor(h))),
                     ),
                 ]
                 .spacing(10)
@@ -856,7 +865,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         ))
                         .size(11.5)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     );
                 }
             }
@@ -867,19 +876,23 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text(c.clone())
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::Danger.color(theme)),
+                            .color(ColorToken::Danger.ui(theme)),
                     );
                 }
                 for (_, old_tag, new_tag) in plan.into_iter().take(6) {
                     preview_lines = preview_lines.push(
                         text(format!(
                             "{} → {}",
-                            if old_tag.is_empty() { "（空位号）" } else { old_tag.as_str() },
+                            if old_tag.is_empty() {
+                                "（空位号）"
+                            } else {
+                                old_tag.as_str()
+                            },
                             new_tag
                         ))
                         .size(11.5)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     );
                 }
             }
@@ -887,10 +900,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         preview_box = Some(
             container(
                 column![
-                    text(format!("改前影响预览（{} 张图 / 已选 {} 个对象）", selected_drawings,selected_count))
-                        .size(12)
-                        .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::Accent.color(theme)),
+                    text(format!(
+                        "改前影响预览（{} 张图 / 已选 {} 个对象）",
+                        selected_drawings, selected_count
+                    ))
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Semibold))
+                    .color(ColorToken::Accent.ui(theme)),
                     preview_lines,
                 ]
                 .spacing(6),
@@ -943,7 +959,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             text("前缀")
                 .size(12)
                 .font(ui_font(theme, font::Weight::Medium))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             text_input("例如 V-", &st.renum_prefix)
                 .size(12)
                 .padding([6, 8])

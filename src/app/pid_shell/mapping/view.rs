@@ -1,9 +1,10 @@
+use super::super::appearance::{pair, InterfaceColor};
 use super::super::style::{
-    action_button, badge, bare_button, card_style, input_style, panel_style, pid_tooltip, ui_font,
-    ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, pid_tooltip, ui_font, ButtonTone,
 };
 use super::*;
 use crate::ui::style::pid_tokens::{ColorToken as C, PidTheme};
+use crate::ui::wrap_bar::PosReport;
 use iced::widget::{
     button, column, container, row, scrollable, svg, text, text_input, tooltip, Space,
 };
@@ -40,6 +41,9 @@ fn ctrl<'a>(
                 Message::Restore => "恢复已忽略的来源",
                 Message::Range(_) => "限定应用对象",
                 Message::Zoom(_) => "调整原图显示比例",
+                Message::ToggleReference => "在当前图例下展开或收起图纸",
+                Message::CompareRows(true) => "逐行查看来源与元件",
+                Message::CompareRows(false) => "并排查看原图图例与平台元件",
                 Message::Select(_) => "切换当前实例",
                 _ => "查看或调整当前映射",
             }
@@ -55,6 +59,9 @@ fn ctrl<'a>(
         Message::Locate => Some("locate"),
         Message::Missing => Some("missing"),
         Message::Csv => Some("csv"),
+        Message::ToggleReference => Some("reference"),
+        Message::CompareRows(true) => Some("rows"),
+        Message::CompareRows(false) => Some("detail"),
         _ => None,
     };
     let control = pid_tooltip(
@@ -83,32 +90,54 @@ fn title<'a>(theme: PidTheme, s: impl Into<String>) -> Element<'a, AppMessage> {
     text(s.into())
         .font(ui_font(theme, font::Weight::Semibold))
         .size(15)
-        .color(C::TextPrimary.color(theme))
+        .color(C::TextPrimary.ui(theme))
         .into()
 }
 fn caption<'a>(theme: PidTheme, s: impl Into<String>) -> Element<'a, AppMessage> {
     text(s.into())
         .font(ui_font(theme, font::Weight::Normal))
         .size(12)
-        .color(C::TextSecondary.color(theme))
+        .color(C::TextSecondary.ui(theme))
         .into()
 }
 fn hex(color: iced::Color) -> String {
     let [r, g, b, _] = color.into_rgba8();
     format!("#{r:02x}{g:02x}{b:02x}")
 }
+fn display_span(ink: &[Stroke], ports: &[Point]) -> f64 {
+    let Some((l, b, r, t)) = bounds(ink) else {
+        return 0.;
+    };
+    let (cx, cy) = ((l + r) * 0.5, (t + b) * 0.5);
+    ports.iter().fold((r - l).max(t - b), |span, (x, y)| {
+        span.max(2. * (x - cx).abs()).max(2. * (y - cy).abs())
+    })
+}
+
+struct DrawingStyle {
+    zoom: f32,
+    height: f32,
+    stroke: C,
+    common_span: Option<f64>,
+}
+
 fn drawing<'a>(
     theme: PidTheme,
     ink: &[Stroke],
     context: &[Stroke],
     ports: &[Point],
-    zoom: f32,
-    height: f32,
+    style: DrawingStyle,
 ) -> Element<'a, AppMessage> {
+    let DrawingStyle {
+        zoom,
+        height,
+        stroke,
+        common_span,
+    } = style;
     let Some((l, b, r, t)) = bounds(ink) else {
         return caption(theme, "无可用轮廓");
     };
-    let span = (r - l).max(t - b).max(0.001);
+    let span = common_span.unwrap_or_else(|| (r - l).max(t - b)).max(0.001);
     let z = if context.is_empty() { 1.4 } else { 3.5 } / f64::from(zoom);
     let width = span * z;
     let center = ((l + r) * 0.5, (b + t) * 0.5);
@@ -119,11 +148,11 @@ fn drawing<'a>(
         width,
         width
     );
-    for (lines, color) in [(context, C::LineProcess), (ink, C::Accent)] {
+    for (lines, color) in [(context, C::LineProcess), (ink, stroke)] {
         let _ = write!(
             out,
             "<path stroke='{}' stroke-width='{}' fill='none' d='",
-            hex(color.color(theme)),
+            hex(color.ui(theme)),
             width / 130.
         );
         for &((x, y), (a, b)) in lines {
@@ -145,7 +174,7 @@ fn drawing<'a>(
             x - center.0,
             center.1 - y,
             width / 42.,
-            hex(C::Success.color(theme))
+            hex(C::Success.ui(theme))
         );
     }
     out.push_str("</svg>");
@@ -157,6 +186,24 @@ fn drawing<'a>(
 fn flag<'a>(theme: PidTheme, s: &str) -> Element<'a, AppMessage> {
     let (c, b) = match s {
         "冲突" => (C::Danger, C::DangerSoft),
+        "待补库" => {
+            return container(
+                text(s.to_owned())
+                    .size(11)
+                    .font(ui_font(theme, font::Weight::Medium))
+                    .color(pair(theme, 0x624d9b, 0xc9b3ff)),
+            )
+            .padding([3, 8])
+            .style(move |_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(pair(theme, 0xf2ecff, 0x352c50))),
+                border: iced::Border {
+                    radius: 7.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+        }
         "已确认" => (C::Success, C::SuccessSoft),
         "已忽略" => (C::TextSecondary, C::BgRaised),
         _ => (C::Amber, C::AmberSoft),
@@ -175,13 +222,28 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     } else {
         None
     };
+    let (window, height) = app.pid_shell.window().unwrap_or((1600., 1000.));
+    let width = window - app.pid_shell.nav_width_for(PidScreen::LegendMapping);
+    let compact = width < 1130.;
+    let narrow = width < 900.;
+    let gap = if compact { 7 } else { 16 };
+    let pad = if compact { 7 } else { 14 };
     let mut head = row![
-        title(theme, "图例映射"),
+        text("图例映射")
+            .size(if compact { 21 } else { 28 })
+            .font(ui_font(theme, font::Weight::Bold))
+            .color(C::TextPrimary.ui(theme)),
         caption(
             theme,
             format!("{} 张图纸 · {} 处来源", st.versions.len(), st.rows.len())
         ),
-        Space::new().width(Fill),
+        Space::new().width(if compact {
+            4
+        } else if width > 1370. {
+            200
+        } else {
+            24
+        }),
         ctrl(
             theme,
             "撤销",
@@ -209,9 +271,31 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             Some(AppMessage::PidShell(Shell::Show(PidScreen::BatchConvert))),
         ))
     }
-    let mut page = column![head]
-        .spacing(10)
-        .padding(14)
+    if !st.rows.is_empty() && !bc.running {
+        head = head
+            .push(ctrl(
+                theme,
+                "逐行对照",
+                Message::CompareRows(true),
+                st.rows_view,
+                None,
+            ))
+            .push(ctrl(
+                theme,
+                "放大核对",
+                Message::CompareRows(false),
+                !st.rows_view,
+                None,
+            ));
+    }
+    let mut page = column![head.wrap()]
+        .spacing(if compact { 7 } else { 14 })
+        .padding(iced::Padding {
+            top: 5.,
+            right: if compact { 10. } else { 24. },
+            bottom: 8.,
+            left: 4.,
+        })
         .width(Fill)
         .height(Fill);
     if app.read_only || app.collab.readonly {
@@ -285,13 +369,15 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             C::TextSecondary
         };
         filters = filters.push(
-            button(text(label).size(12).color(color.color(theme)))
+            button(text(label).size(12).color(color.ui(theme)))
                 .padding(5)
                 .style(bare_button)
                 .on_press(send(Message::Filter(f.into()))),
         );
     }
-    let mut list = column![].spacing(6);
+    let mut list = column![].spacing(5).width(Fill);
+    let mut matches = 0;
+    let query = st.group_query.trim().to_lowercase();
     for ((_, status, _), ids) in &groups {
         if !st.filter.is_empty() && st.filter != *status {
             continue;
@@ -304,43 +390,230 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .map(|&j| &st.rows[j].path)
             .collect::<BTreeSet<_>>()
             .len();
-        let inner = row![
-            container(drawing(theme, &s.ink, &[], &[], 1., 36.)).width(46),
-            column![
-                caption(theme, s.name.clone()),
-                caption(theme, format!("{n} 图 · {} 处", ids.len()))
-            ]
-            .width(Fill),
-            flag(theme, status)
-        ]
-        .align_y(alignment::Vertical::Center)
-        .spacing(6);
-        list = list.push(
-            button(container(inner).padding(9).style(move |_| {
-                card_style(
+        let index = if active { st.pos } else { i };
+        let row: Element<'_, AppMessage> = if st.rows_view {
+            let item = &st.rows[index];
+            let choice = if active {
+                st.pick.and_then(|idx| st.ts.get(idx))
+            } else if let Some(draft) = st.store.data.drafts.get(&item.id()) {
+                draft
+                    .choice
+                    .as_ref()
+                    .filter(|target| st.ts.contains(target))
+            } else if let Some(d) = st.book.get(item) {
+                match &d.choice {
+                    Choice::Bound(t) if st.ts.contains(t) => Some(t),
+                    _ => None,
+                }
+            } else {
+                st.project_choices
+                    .get(&item.group())
+                    .filter(|target| st.ts.contains(target))
+            };
+            if !query.is_empty()
+                && !matches_group(item, choice, &query)
+                && !ids
+                    .iter()
+                    .any(|&j| st.rows[j].tag.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            let (target, hint): (Element<'_, AppMessage>, String) = if let Some(t) = choice {
+                if let Some(def) = lib.preview(&t.block) {
+                    let ports = def
+                        .ports
+                        .iter()
+                        .map(|p| (p.at[0], p.at[1]))
+                        .collect::<Vec<_>>();
+                    let target = row![
+                        container(drawing(
+                            theme,
+                            &symbol_strokes(def),
+                            &[],
+                            &ports,
+                            DrawingStyle {
+                                zoom: 1.,
+                                height: 48.,
+                                stroke: C::Accent,
+                                common_span: None
+                            },
+                        ))
+                        .width(if compact { 50 } else { 78 }),
+                        column![
+                            caption(theme, t.title.clone()),
+                            caption(theme, format!("{} · {} 口", label(&t.kind), ports.len()))
+                        ]
+                        .width(Fill)
+                    ]
+                    .spacing(7)
+                    .align_y(alignment::Vertical::Center);
+                    let hint = if ports.len() != item.ports.len() {
+                        "连接点数量不同"
+                    } else if *status == "已确认" {
+                        "已核对"
+                    } else {
+                        "核对连接点与方向"
+                    };
+                    (target.into(), hint.into())
+                } else {
+                    (caption(theme, "元件不可用"), "刷新元件库".into())
+                }
+            } else {
+                let hint = match *status {
+                    "已忽略" => "已保留原图",
+                    "冲突" => "检查候选冲突",
+                    "待补库" => "缺少标准元件",
+                    _ => "打开核对并选择候选",
+                };
+                (caption(theme, "尚未选择元件"), hint.into())
+            };
+            row![
+                container(drawing(
                     theme,
-                    if active { C::AccentSoft } else { C::BgPanel },
-                    if active { C::Accent } else { C::Border },
+                    &item.ink,
+                    &[],
+                    &item.ports,
+                    DrawingStyle {
+                        zoom: 1.,
+                        height: 48.,
+                        stroke: C::TextPrimary,
+                        common_span: None
+                    },
+                ))
+                .width(if compact { 50 } else { 78 }),
+                column![
+                    caption(theme, item.name.clone()),
+                    caption(theme, format!("{n} 张图纸 · {} 处", ids.len()))
+                ]
+                .width(Length::FillPortion(3)),
+                super::super::style::icon_tinted(
+                    include_bytes!("../../../../assets/icons/ui/arrow_long_right.svg"),
+                    16.,
+                    theme,
+                    C::Accent
+                ),
+                container(target).width(Length::FillPortion(4)),
+                container(flag(theme, status)).width(78),
+                container(caption(theme, hint)).width(Length::FillPortion(2)),
+                super::super::style::icon_tinted(
+                    include_bytes!("../../../../assets/icons/ui/tri_right.svg"),
+                    11.,
+                    theme,
+                    C::TextSecondary
                 )
-            }))
+            ]
+            .spacing(if compact { 5 } else { 14 })
+            .align_y(alignment::Vertical::Center)
+            .into()
+        } else {
+            let details = column![
+                caption(theme, s.name.clone()),
+                caption(theme, format!("{n} 图 · {} 处", ids.len())),
+            ]
+            .spacing(3)
+            .width(Fill);
+            let mut inner = row![container(drawing(
+                theme,
+                &s.ink,
+                &[],
+                &[],
+                DrawingStyle {
+                    zoom: 1.,
+                    height: if compact { 30. } else { 40. },
+                    stroke: if active { C::Accent } else { C::TextPrimary },
+                    common_span: None
+                },
+            ))
+            .width(if compact { 32 } else { 50 })]
+            .align_y(alignment::Vertical::Center)
+            .spacing(6);
+            if compact {
+                inner = inner.push(details.push(flag(theme, status)));
+            } else {
+                inner = inner.push(details).push(flag(theme, status));
+            }
+            inner.into()
+        };
+        let action = if st.rows_view || active {
+            Message::InspectGroup(index)
+        } else {
+            Message::Select(index)
+        };
+        matches += 1;
+        list = list.push(PosReport::owned(
+            format!("PID_MAPPING:group:{index}"),
+            button(
+                container(row)
+                    .padding(if compact { 6 } else { 12 })
+                    .width(Fill)
+                    .style(move |_| {
+                        card_style(
+                            theme,
+                            if active { C::AccentSoft } else { C::BgPanel },
+                            if active { C::BorderStrong } else { C::Border },
+                        )
+                    }),
+            )
             .padding(0)
             .width(Fill)
             .style(bare_button)
-            .on_press(send(Message::Select(i))),
-        );
+            .on_press(send(action)),
+        ));
+    }
+    if matches == 0 {
+        list = list.push(caption(theme, "无匹配图例，请调整筛选或搜索条件"));
+    }
+    if st.rows_view {
+        let search = text_input("搜索图例、位号或元件", &st.group_query)
+            .on_input(|v| send(Message::FindGroup(v)))
+            .width(if compact { 195 } else { 282 })
+            .size(13)
+            .padding(9)
+            .font(ui_font(theme, font::Weight::Normal))
+            .style(move |g, s| input_style(theme, g, s));
+        let rows = column![
+            row![
+                title(theme, "图例对照"),
+                caption(theme, format!("{matches} 组")),
+                Space::new().width(Fill),
+                search
+            ]
+            .align_y(alignment::Vertical::Center)
+            .spacing(10),
+            filters.wrap(),
+            row![
+                container(caption(theme, "原图图例与出现次数")).width(Length::FillPortion(4)),
+                container(caption(theme, "平台元件")).width(Length::FillPortion(4)),
+                container(caption(theme, "映射状态")).width(78),
+                container(caption(theme, "核对提示")).width(Length::FillPortion(2))
+            ]
+            .spacing(12),
+            scrollable(list).spacing(4).height(Fill)
+        ]
+        .spacing(10)
+        .height(Fill);
+        return page
+            .push(
+                container(rows)
+                    .padding(pad)
+                    .width(Fill)
+                    .height(Fill)
+                    .style(move |_| card_style(theme, C::BgPanel, C::Border)),
+            )
+            .into();
     }
     let left = container(
         column![
-            title(theme, "源符号"),
+            title(theme, format!("原图图例 · {} 组", groups.len())),
             filters.wrap(),
-            scrollable(list).height(Fill)
+            scrollable(list).spacing(4).height(Fill)
         ]
-        .spacing(8),
+        .spacing(7),
     )
-    .padding(10)
-    .width(Length::FillPortion(27))
+    .padding(pad)
+    .width(Length::FillPortion(if narrow { 24 } else { 22 }))
     .height(Fill)
-    .style(move |_| panel_style(theme));
+    .style(move |_| card_style(theme, C::BgPanel, C::Border));
     let Some(s) = st.selected() else {
         return page
             .push(row![
@@ -351,70 +624,139 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     };
     let ids = groups.values().find(|v| v.contains(&st.pos)).unwrap();
     let j = ids.iter().position(|&i| i == st.pos).unwrap_or_default();
+    let focus_height = if height < 660. {
+        85.
+    } else if compact {
+        120.
+    } else {
+        190.
+    };
+    let selected = st.pick.and_then(|i| st.ts.get(i));
+    let symbol = selected.and_then(|t| {
+        lib.preview(&t.block).map(|def| {
+            let ports = def
+                .ports
+                .iter()
+                .map(|p| (p.at[0], p.at[1]))
+                .collect::<Vec<_>>();
+            (t, symbol_strokes(def), ports)
+        })
+    });
+    let source_span = display_span(&s.ink, &s.ports);
+    let span = symbol.as_ref().map_or(source_span, |(_, ink, ports)| {
+        source_span.max(display_span(ink, ports))
+    });
+    let source = container(
+        column![
+            caption(theme, "原图图例"),
+            title(theme, s.name.clone()),
+            drawing(
+                theme,
+                &s.ink,
+                &[],
+                &s.ports,
+                DrawingStyle {
+                    zoom: 1.,
+                    height: focus_height,
+                    stroke: C::TextPrimary,
+                    common_span: Some(span)
+                },
+            ),
+            caption(theme, format!("{} 个连接点", s.ports.len())),
+        ]
+        .spacing(7)
+        .align_x(alignment::Horizontal::Center)
+        .width(Fill),
+    )
+    .padding(pad)
+    .width(Fill)
+    .style(move |_| card_style(theme, C::BgRaised, C::Border));
+    let target: Element<'_, AppMessage> = if let Some((t, ink, ports)) = symbol {
+        column![
+            caption(theme, "平台元件"),
+            text(t.title.clone())
+                .size(15)
+                .font(ui_font(theme, font::Weight::Bold))
+                .color(C::Accent.ui(theme)),
+            drawing(
+                theme,
+                &ink,
+                &[],
+                &ports,
+                DrawingStyle {
+                    zoom: 1.,
+                    height: focus_height,
+                    stroke: C::Accent,
+                    common_span: Some(span)
+                },
+            ),
+            caption(theme, format!("{} · {} 口", t.spec, ports.len()))
+        ]
+        .spacing(7)
+        .align_x(alignment::Horizontal::Center)
+        .width(Fill)
+        .into()
+    } else {
+        column![
+            caption(theme, "平台元件"),
+            container(caption(
+                theme,
+                if selected.is_some() {
+                    "元件已失效，请刷新元件库"
+                } else {
+                    "请在右栏选择元件"
+                }
+            ))
+            .center_x(Fill)
+            .center_y(focus_height + 36.)
+        ]
+        .spacing(7)
+        .align_x(alignment::Horizontal::Center)
+        .width(Fill)
+        .into()
+    };
+    let target = container(target)
+        .width(Fill)
+        .padding(pad)
+        .style(move |_| card_style(theme, C::BgRaised, C::Border));
     let mut middle = column![
         row![
-            title(theme, "原图与元件对照"),
+            title(theme, "图例对照"),
+            flag(theme, statuses[st.pos]),
             Space::new().width(Fill),
-            ctrl(theme, "定位原图", Message::Locate, false, None)
+            caption(theme, s.tag.clone())
         ]
-        .align_y(alignment::Vertical::Center),
-        row![
-            ctrl(
-                theme,
-                "上一处",
-                Message::Select(ids[(j + ids.len() - 1) % ids.len()]),
-                false,
-                None
-            ),
-            caption(theme, format!("{} / {}", j + 1, ids.len())),
-            ctrl(
-                theme,
-                "下一处",
-                Message::Select(ids[(j + 1) % ids.len()]),
-                false,
-                None
-            ),
-            Space::new().width(Fill),
-            ctrl(theme, "−", Message::Zoom(0.8), false, None),
-            ctrl(theme, "＋", Message::Zoom(1.25), false, None)
-        ]
-        .spacing(5)
-        .align_y(alignment::Vertical::Center),
+        .align_y(alignment::Vertical::Center)
+        .spacing(7),
+        PosReport::owned(
+            "PID_MAPPING:pair".to_owned(),
+            row![
+                source,
+                super::super::style::icon_tinted(
+                    include_bytes!("../../../../assets/icons/ui/arrow_long_right.svg"),
+                    if narrow { 12. } else { 19. },
+                    theme,
+                    C::Accent
+                ),
+                target
+            ]
+            .align_y(alignment::Vertical::Center)
+            .spacing(if compact { 3 } else { 8 })
+        ),
         caption(
             theme,
             format!(
-                "{} · {} · 图层 {}",
-                s.path.file_name().unwrap_or_default().to_string_lossy(),
-                s.tag,
+                "原图识别置信度 {:.0}% · 图层 {}",
+                s.confidence * 100.,
                 s.layer
-            )
-        ),
-        drawing(theme, &s.ink, &s.context, &s.ports, st.zoom, 190.),
-        caption(
-            theme,
-            format!(
-                "位置 {:.2}, {:.2} · {}°{} · {} 个来源连接点",
-                s.at.0,
-                s.at.1,
-                s.angle,
-                if s.mirrored { " · 镜像" } else { "" },
-                s.ports.len()
-            )
-        ),
-        caption(
-            theme,
-            format!(
-                "关联管线 {} · 识别置信度 {:.0}%",
-                if s.lines.is_empty() {
-                    "尚未确定".into()
-                } else {
-                    s.lines.join("、")
-                },
-                s.confidence * 100.
             )
         )
     ]
-    .spacing(10);
+    .spacing(if compact { 7 } else { 12 })
+    .width(Fill);
+    if let Some(reason) = &s.valve_hold {
+        middle = middle.push(flag(theme, reason));
+    }
     if s.ignored && st.book.get(s).is_none() {
         middle = middle.push(caption(
             theme,
@@ -456,21 +798,6 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 theme,
                 format!("目标连接点 {} 个 · {}", ports.len(), directions),
             ));
-            middle = middle.push(
-                row![
-                    column![
-                        caption(theme, "源符号"),
-                        drawing(theme, &s.ink, &[], &s.ports, 1., 90.)
-                    ]
-                    .width(Fill),
-                    column![
-                        caption(theme, t.title.clone()),
-                        drawing(theme, &symbol_strokes(def), &[], &ports, 1., 90.)
-                    ]
-                    .width(Fill)
-                ]
-                .spacing(8),
-            );
             let info = recommend(s, lib, std::slice::from_ref(t), "");
             if let Some(candidate) = info.first() {
                 middle = middle.push(caption(
@@ -488,7 +815,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     t.standard,
                     label(&t.kind),
                     t.spec,
-                    &t.revision[..8]
+                    t.revision.chars().take(8).collect::<String>()
                 ),
             ));
         }
@@ -496,26 +823,136 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     if st.project_choices.contains_key(&s.group()) && st.book.get(s).is_none() {
         middle = middle.push(caption(theme, "已有本项目规则 · 核对后可预览应用"));
     }
-    let middle = container(scrollable(middle))
-        .padding(14)
-        .width(Length::FillPortion(43))
+    let reference = row![
+        container(drawing(
+            theme,
+            &s.ink,
+            &s.context,
+            &s.ports,
+            DrawingStyle {
+                zoom: 1.,
+                height: 44.,
+                stroke: C::TextPrimary,
+                common_span: None
+            },
+        ))
+        .width(if compact { 40 } else { 78 }),
+        column![
+            caption(theme, "原图参考"),
+            caption(
+                theme,
+                format!(
+                    "{} · 第 {} 处，共 {} 处",
+                    s.path.file_name().unwrap_or_default().to_string_lossy(),
+                    j + 1,
+                    ids.len()
+                )
+            )
+        ]
+        .spacing(3)
+        .width(Fill),
+        ctrl(
+            theme,
+            if st.reference_open {
+                "收起图纸"
+            } else {
+                "展开图纸"
+            },
+            Message::ToggleReference,
+            false,
+            None
+        )
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center);
+    middle = middle.push(reference);
+    if st.reference_open {
+        middle = middle
+            .push(PosReport::owned(
+                "PID_MAPPING:drawing".to_owned(),
+                drawing(
+                    theme,
+                    &s.ink,
+                    &s.context,
+                    &s.ports,
+                    DrawingStyle {
+                        zoom: st.zoom,
+                        height: 190.,
+                        stroke: C::Accent,
+                        common_span: None,
+                    },
+                ),
+            ))
+            .push(
+                row![
+                    ctrl(
+                        theme,
+                        "上一处",
+                        Message::Select(ids[(j + ids.len() - 1) % ids.len()]),
+                        false,
+                        None
+                    ),
+                    ctrl(
+                        theme,
+                        "下一处",
+                        Message::Select(ids[(j + 1) % ids.len()]),
+                        false,
+                        None
+                    ),
+                    ctrl(theme, "定位原图", Message::Locate, false, None),
+                    ctrl(theme, "−", Message::Zoom(0.8), false, None),
+                    ctrl(theme, "＋", Message::Zoom(1.25), false, None)
+                ]
+                .spacing(5)
+                .wrap(),
+            )
+            .push(caption(
+                theme,
+                format!(
+                    "位置 {:.2}, {:.2} · {}°{} · 关联管线 {}",
+                    s.at.0,
+                    s.at.1,
+                    s.angle,
+                    if s.mirrored { " · 镜像" } else { "" },
+                    if s.lines.is_empty() {
+                        "尚未确定".into()
+                    } else {
+                        s.lines.join("、")
+                    }
+                ),
+            ));
+    }
+    let middle = container(scrollable(middle).spacing(4))
+        .padding(pad)
+        .width(Length::FillPortion(if narrow { 46 } else { 53 }))
         .height(Fill)
-        .style(move |_| panel_style(theme));
+        .style(move |_| card_style(theme, C::BgPanel, C::Border));
     let mut right = column![
         title(theme, "平台元件"),
         caption(
             theme,
             format!("{} · 选择元件与适用类型", lib.current_standard())
         ),
-        text_input("搜索名称、别名、规格或类型", &st.query)
-            .on_input(|s| send(Message::Query(s)))
-            .style(move |g, s| input_style(theme, g, s))
-            .padding(8)
+        text_input(
+            if narrow {
+                "名称、别名或规格"
+            } else {
+                "搜索名称、别名、规格或类型"
+            },
+            &st.query
+        )
+        .size(12)
+        .font(ui_font(theme, font::Weight::Normal))
+        .on_input(|s| send(Message::Query(s)))
+        .style(move |g, s| input_style(theme, g, s))
+        .padding(8)
     ]
     .spacing(9);
     if let Some(msg) = &st.library_error {
         right = right.push(caption(theme, msg.clone()));
     }
+    // The choices and their parent scroll independently on shorter windows.
+    // Each embedded scrollbar needs its own gutter to keep the final glyphs visible.
     let mut choices = column![].spacing(5);
     let available = recommend(s, lib, &st.ts, &st.query);
     if available.is_empty() {
@@ -532,8 +969,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         };
         let visual = crate::ui::window::pid_palette::symbol_icon(
             &def.geometry,
-            36.,
-            C::TextPrimary.color(theme),
+            if compact { 27. } else { 40. },
+            C::TextPrimary.ui(theme),
         );
         let summary = column![
             caption(theme, format!("{} · {}", t.title, label(&t.kind))),
@@ -547,7 +984,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 )
             )
         ]
-        .spacing(2);
+        .spacing(3)
+        .width(Fill);
         choices = choices.push(
             button(
                 container(row![visual, summary].spacing(7))
@@ -568,7 +1006,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         );
     }
     right = right
-        .push(scrollable(choices).height(202))
+        .push(scrollable(choices).spacing(4).height(if height < 660. {
+            125
+        } else if compact {
+            190
+        } else {
+            250
+        }))
         .push(
             text_input("意向元件", &st.intent)
                 .on_input(|v| send(Message::Intent(v)))
@@ -607,14 +1051,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .spacing(5)
             .wrap(),
         );
-    let right = container(scrollable(right))
-        .padding(12)
-        .width(Length::FillPortion(30))
+    let right = container(scrollable(right).spacing(4))
+        .padding(pad)
+        .width(Length::FillPortion(if narrow { 30 } else { 25 }))
         .height(Fill)
-        .style(move |_| panel_style(theme));
+        .style(move |_| card_style(theme, C::BgPanel, C::Border));
     page = page.push(
         row![left, middle, right]
-            .spacing(10)
+            .spacing(gap)
             .width(Fill)
             .height(Fill),
     );
@@ -664,7 +1108,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             p.protected
                         )
                     ),
-                    scrollable(details).height(82)
+                    scrollable(details).spacing(4).height(82)
                 ]
                 .width(Fill),
                 ctrl(theme, "取消", Message::Cancel, false, None),
@@ -674,7 +1118,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .align_y(alignment::Vertical::Center),
         );
     } else {
-        let mut bar = row![flag(theme, statuses[st.pos]), Space::new().width(Fill)]
+        let mut bar = row![caption(theme, "应用范围"), Space::new().width(Fill)]
             .spacing(8)
             .align_y(alignment::Vertical::Center);
         for scope in [Scope::One, Scope::Sheet, Scope::Batch] {
@@ -694,4 +1138,28 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         )));
     }
     page.into()
+}
+
+fn matches_group(source: &Source, target: Option<&Target>, query: &str) -> bool {
+    source.name.to_lowercase().contains(query)
+        || target.is_some_and(|t| {
+            [t.title.as_str(), t.spec.as_str(), t.block.as_str()]
+                .iter()
+                .any(|name| name.to_lowercase().contains(query))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_includes_off_outline_ports_and_uses_a_common_scale() {
+        let a = [((-3., -1.), (3., 1.))];
+        let b = [((10., 20.), (18., 22.))];
+        assert_eq!(display_span(&a, &[]), 6.);
+        assert_eq!(display_span(&a, &[(5., 0.)]), 10.);
+        assert_eq!(display_span(&b, &[]), 8.);
+        assert_eq!(display_span(&[], &[]), 0.);
+    }
 }

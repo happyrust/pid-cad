@@ -43,6 +43,7 @@
 pub(in crate::app) mod drafting;
 pub(in crate::app) mod flow;
 pub(super) mod template;
+use crate::app::pid_shell::appearance::InterfaceColor;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -1194,9 +1195,9 @@ fn mono(theme: PidTheme, weight: font::Weight) -> iced::Font {
 /// the strength it shows at (see `chrome`).
 fn panel(theme: PidTheme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(ColorToken::BgPanel.color(theme))),
+        background: Some(Background::Color(ColorToken::BgPanel.ui(theme))),
         border: Border {
-            color: ColorToken::Border.color(theme).scale_alpha(0.5),
+            color: ColorToken::Border.ui(theme).scale_alpha(0.5),
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -1323,19 +1324,19 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let usable = has_drawing(app) && writable(app);
     let radius = NumberToken::RadiusSm.value(theme);
 
-    let mut strip = row![].spacing(6).align_y(alignment::Vertical::Center);
+    let mut tabs = row![].spacing(6).align_y(alignment::Vertical::Center);
     if has_drawing(app) && template::missing_reference(&app.tabs[app.active_tab].scene.document) {
-        strip = strip.push(
+        tabs = tabs.push(
             text("参考底图丢失，请恢复原路径后重开")
                 .size(11)
-                .color(ColorToken::Danger.color(theme)),
+                .color(ColorToken::Danger.ui(theme)),
         );
     }
     if let Some(msg) = app.pid_shell.editor.edit_error.as_ref() {
-        strip = strip.push(
+        tabs = tabs.push(
             text(msg.clone())
                 .size(11)
-                .color(ColorToken::Danger.color(theme)),
+                .color(ColorToken::Danger.ui(theme)),
         );
     }
     let mut open_tabs_count = 0usize;
@@ -1350,7 +1351,8 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         } else {
             ColorToken::TextSecondary
         };
-        let mut label_str = tab.tab_display_name();
+        let name = tab.tab_display_name();
+        let mut label_str = chrome::short_label(&name, 18);
         if tab.dirty {
             label_str.push_str(" *");
         }
@@ -1367,7 +1369,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             font::Weight::Normal
                         },
                     ))
-                    .color(ink.color(theme)),
+                    .color(ink.ui(theme)),
             )
             .padding([0, 2])
             .style(bare)
@@ -1389,11 +1391,19 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .style(bare)
             .on_press(AppMessage::TabClose(tab.id)),
         );
-        strip = strip.push(
+        tabs = tabs.push(
             container(
-                row![switch, close]
-                    .spacing(4)
-                    .align_y(alignment::Vertical::Center),
+                row![
+                    super::style::pid_tooltip(
+                        theme,
+                        switch,
+                        name,
+                        iced::widget::tooltip::Position::Bottom
+                    ),
+                    close
+                ]
+                .spacing(4)
+                .align_y(alignment::Vertical::Center),
             )
             .padding([4, 9])
             .style(move |_| {
@@ -1415,6 +1425,20 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         );
     }
 
+    // Keep document tabs scrollable independently of save, export and workspace controls.
+    let mut strip = row![].spacing(6).align_y(alignment::Vertical::Center);
+    if open_tabs_count > 0 || app.pid_shell.editor.edit_error.is_some() {
+        strip = strip.push(
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default().width(3).scroller_width(3),
+                ))
+                .width(Fill),
+        );
+    } else {
+        strip = strip.push(Space::new().width(Fill));
+    }
+
     let chip_btn = |id: &str, label: &'static str, art: &'static [u8], msg: AppMessage| {
         PosReport::owned(
             part(id),
@@ -1425,7 +1449,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text(label)
                             .size(11)
                             .font(ui(theme, font::Weight::Medium))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(5)
                     .align_y(alignment::Vertical::Center),
@@ -1456,11 +1480,9 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             text(format!("已打开 {open_tabs_count} 图"))
                 .size(10.5)
                 .font(mono(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         );
     }
-    strip = strip.push(Space::new().width(Fill));
-
     if app.pid_shell.editor.dock_collapsed {
         strip = strip.push(
             button(
@@ -1475,7 +1497,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text("元件面板")
                             .size(11)
                             .font(ui(theme, font::Weight::Medium))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(4)
                     .align_y(alignment::Vertical::Center),
@@ -1671,7 +1693,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("导出")
                         .size(11.5)
                         .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                 ]
                 .spacing(5)
                 .align_y(alignment::Vertical::Center),
@@ -1705,7 +1727,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("← 智能转换")
                     .size(11.5)
                     .font(ui(theme, font::Weight::Medium))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             )
             .padding([4, 10])
             .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
@@ -1858,7 +1880,7 @@ fn floating_toolbar<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
                         text(connector_label(kind))
                             .size(11.5)
                             .font(ui(theme, font::Weight::Normal))
-                            .color(ColorToken::TextPrimary.color(theme)),
+                            .color(ColorToken::TextPrimary.ui(theme)),
                     )
                     .width(Fill)
                     .padding([5, 10]),
@@ -1867,7 +1889,7 @@ fn floating_toolbar<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
                 .padding(0)
                 .style(move |_, status| button::Style {
                     background: matches!(status, button::Status::Hovered | button::Status::Pressed)
-                        .then(|| Background::Color(ColorToken::BgHover.color(theme))),
+                        .then(|| Background::Color(ColorToken::BgHover.ui(theme))),
                     border: Border {
                         radius: 3.0.into(),
                         ..Border::default()
@@ -1901,11 +1923,22 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
     let interactive = !app.dialog_is_up();
     let active_ov = app.pid_shell.editor.active_overlay;
 
-    let ov_pill = |ov: CanvasOverlay, label: &'static str| {
+    let dock = if app.pid_shell.editor.dock_collapsed {
+        PALETTE_COLLAPSED_WIDTH
+    } else {
+        PALETTE_WIDTH
+    };
+    let width = app.pid_shell.window().map_or(1600., |w| w.0)
+        - app.pid_shell.nav_width_for(PidScreen::Editor)
+        - dock
+        - INSPECTOR_WIDTH;
+    let compact = width < 249.;
+    let ov_pill = |ov: CanvasOverlay, label: &'static str, short: &'static str| {
         let active = active_ov == Some(ov);
-        button(
+        let control = button(
             container(
-                text(label)
+                text(if compact { short } else { label })
+                    .wrapping(text::Wrapping::None)
                     .size(11)
                     .font(ui(
                         theme,
@@ -1921,13 +1954,18 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
                         } else {
                             ColorToken::TextSecondary
                         }
-                        .color(theme),
+                        .ui(theme),
                     ),
             )
-            .padding([3, 7])
+            .padding([5, if compact { 6 } else { 7 }])
             .style(move |_| {
                 if active {
-                    filled(theme, ColorToken::AccentSoft, Some(ColorToken::Accent), radius)
+                    filled(
+                        theme,
+                        ColorToken::AccentSoft,
+                        Some(ColorToken::Accent),
+                        radius,
+                    )
                 } else {
                     container::Style::default()
                 }
@@ -1935,21 +1973,32 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
         )
         .padding(0)
         .style(bare)
-        .on_press_maybe(interactive.then(|| send(Message::ToggleOverlay(ov))))
+        .on_press_maybe(interactive.then(|| send(Message::ToggleOverlay(ov))));
+        PosReport::owned(
+            part(&format!("overlay:{ov:?}")),
+            super::style::pid_tooltip(
+                theme,
+                control,
+                format!("叠加层 · {label}"),
+                iced::widget::tooltip::Position::Bottom,
+            ),
+        )
     };
 
-    let overlay_strip = container(
-        row![
+    let mut options = row![].spacing(4).align_y(alignment::Vertical::Center);
+    if width >= 292. {
+        options = options.push(
             text("叠加层")
                 .size(11)
                 .font(ui(theme, font::Weight::Medium))
-                .color(ColorToken::TextMuted.color(theme)),
-            ov_pill(CanvasOverlay::Flow, "工艺流路"),
-            ov_pill(CanvasOverlay::Isolation, "隔离标注"),
-            ov_pill(CanvasOverlay::Revision, "版次比对"),
-        ]
-        .spacing(4)
-        .align_y(alignment::Vertical::Center),
+                .color(ColorToken::TextMuted.ui(theme)),
+        );
+    }
+    let overlay_strip = container(
+        options
+            .push(ov_pill(CanvasOverlay::Flow, "工艺流路", "流路"))
+            .push(ov_pill(CanvasOverlay::Isolation, "隔离标注", "隔离"))
+            .push(ov_pill(CanvasOverlay::Revision, "版次比对", "比对")),
     )
     .padding([4, 8])
     .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius));
@@ -1993,7 +2042,7 @@ fn flow_trace_drawer<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
     let mut nodes_row = row![text("工艺流路追踪")
         .size(11.5)
         .font(ui(theme, font::Weight::Semibold))
-        .color(ColorToken::Accent.color(theme)),]
+        .color(ColorToken::Accent.ui(theme)),]
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
@@ -2018,7 +2067,7 @@ fn flow_trace_drawer<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
             text("当前图纸暂无可追踪的工艺连接节点")
                 .size(11.5)
                 .font(ui(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         );
     }
 
@@ -2130,7 +2179,7 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
                 text("新建标准图纸与参考底图")
                     .size(15)
                     .font(ui(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 Space::new().width(Fill),
                 button(icon(
                     include_bytes!("../../../assets/icons/ui/close.svg"),
@@ -2147,7 +2196,7 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
                 text("选择标准图幅 · 横向 · 毫米")
                     .size(12)
                     .font(ui(theme, font::Weight::Medium))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
                 Space::new().width(Fill),
                 button(text("管理图框模板 →").size(12))
                     .style(bare)
@@ -2158,7 +2207,7 @@ pub(crate) fn template_modal_view(app: &OpenCADStudio) -> Option<Element<'_, App
             text("图纸图号与名称（可选，后续可在图签内补充）")
                 .size(12)
                 .font(ui(theme, font::Weight::Medium))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             text_input("图号，例如 PID-1001-01", &ed.template_dwg_no)
                 .size(12.5)
                 .font(ui(theme, font::Weight::Normal))
@@ -2427,7 +2476,7 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             text(card_sub)
                                 .size(9.5)
                                 .font(ui(theme, font::Weight::Normal))
-                                .color(ColorToken::TextMuted.color(theme)),
+                                .color(ColorToken::TextMuted.ui(theme)),
                         ]
                         .spacing(3)
                         .align_x(alignment::Horizontal::Center),
@@ -2455,11 +2504,16 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 text(format!("{} · {}", cat.label, sym.label))
                                     .size(11)
                                     .font(ui(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextPrimary.color(theme)),
+                                    .color(ColorToken::TextPrimary.ui(theme)),
                             )
                             .padding([4, 8])
                             .style(move |_| {
-                                filled(theme, ColorToken::BgRaised, Some(ColorToken::BorderStrong), radius)
+                                filled(
+                                    theme,
+                                    ColorToken::BgRaised,
+                                    Some(ColorToken::BorderStrong),
+                                    radius,
+                                )
                             }),
                             iced::widget::tooltip::Position::Right,
                         )
@@ -2477,12 +2531,19 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("+ 新建自定义符号 →")
                         .size(11)
                         .font(ui(theme, font::Weight::Medium))
-                        .color(ColorToken::Accent.color(theme)),
+                        .color(ColorToken::Accent.ui(theme)),
                 )
                 .width(Fill)
                 .padding([6, 10])
                 .align_x(alignment::Horizontal::Center)
-                .style(move |_| filled(theme, ColorToken::AccentSoft, Some(ColorToken::Border), radius)),
+                .style(move |_| {
+                    filled(
+                        theme,
+                        ColorToken::AccentSoft,
+                        Some(ColorToken::Border),
+                        radius,
+                    )
+                }),
             )
             .width(Fill)
             .padding(0)
@@ -2499,7 +2560,7 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text(format!("图层 ({})", summary.layers.len()))
                             .size(11)
                             .font(ui(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     );
                     for layer in summary.layers.iter().take(4) {
                         let lname = layer.name.clone();
@@ -2606,12 +2667,12 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                     text(layer.name.clone())
                                         .size(11.5)
                                         .font(ui(theme, font::Weight::Medium))
-                                        .color(ColorToken::TextPrimary.color(theme)),
+                                        .color(ColorToken::TextPrimary.ui(theme)),
                                     Space::new().width(Fill),
                                     text(format!("{}", layer.entities))
                                         .size(11)
                                         .font(mono(theme, font::Weight::Normal))
-                                        .color(ColorToken::TextMuted.color(theme)),
+                                        .color(ColorToken::TextMuted.ui(theme)),
                                 ]
                                 .spacing(8)
                                 .align_y(alignment::Vertical::Center),
@@ -2657,12 +2718,12 @@ fn palette(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                     text(tag)
                                         .size(11.5)
                                         .font(mono(theme, font::Weight::Semibold))
-                                        .color(ColorToken::TextPrimary.color(theme)),
+                                        .color(ColorToken::TextPrimary.ui(theme)),
                                     Space::new().width(Fill),
                                     text(kind)
                                         .size(10.5)
                                         .font(ui(theme, font::Weight::Normal))
-                                        .color(ColorToken::TextSecondary.color(theme)),
+                                        .color(ColorToken::TextSecondary.ui(theme)),
                                 ]
                                 .spacing(6)
                                 .align_y(alignment::Vertical::Center),
@@ -2731,11 +2792,11 @@ pub(in crate::app) fn no_drawing(app: &OpenCADStudio) -> Element<'_, AppMessage>
             text("没有打开的图纸")
                 .size(14)
                 .font(ui(theme, font::Weight::Semibold))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
             text("新建一张，或打开已有的图纸文件。")
                 .size(12)
                 .font(ui(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
             row![
                 action(
                     "empty-new",
@@ -2841,7 +2902,7 @@ fn field<'a>(
     let mut heading = row![text(label.clone())
         .size(11)
         .font(ui(theme, font::Weight::Normal))
-        .color(ColorToken::TextSecondary.color(theme))]
+        .color(ColorToken::TextSecondary.ui(theme))]
     .spacing(4)
     .align_y(alignment::Vertical::Center);
     if required {
@@ -2849,7 +2910,7 @@ fn field<'a>(
             text("*")
                 .size(11)
                 .font(ui(theme, font::Weight::Normal))
-                .color(ColorToken::Danger.color(theme)),
+                .color(ColorToken::Danger.ui(theme)),
         );
     }
     if let Some(caption) = writer_caption {
@@ -2859,7 +2920,7 @@ fn field<'a>(
             text(caption)
                 .size(10)
                 .font(mono(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         ));
     }
     let lit = field
@@ -2901,8 +2962,8 @@ fn field<'a>(
                     // The box round it is the row's; the field is flat.
                     background: Background::Color(Color::TRANSPARENT),
                     border: Border::default(),
-                    value: ColorToken::TextPrimary.color(theme),
-                    selection: ColorToken::AccentSoft.color(theme),
+                    value: ColorToken::TextPrimary.ui(theme),
+                    selection: ColorToken::AccentSoft.ui(theme),
                     ..text_input::default(general, status)
                 })
                 .on_input(move |text| {
@@ -2919,7 +2980,7 @@ fn field<'a>(
             text(value)
                 .size(12)
                 .font(mono(theme, font::Weight::Normal))
-                .color(ColorToken::TextPrimary.color(theme))
+                .color(ColorToken::TextPrimary.ui(theme))
                 .into(),
         )
         .into(),
@@ -2933,12 +2994,12 @@ fn key_value<'a>(theme: PidTheme, key: &'static str, value: String) -> Element<'
         text(key)
             .size(12)
             .font(ui(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
         Space::new().width(Fill),
         text(value)
             .size(12)
             .font(mono(theme, font::Weight::Normal))
-            .color(ColorToken::TextPrimary.color(theme)),
+            .color(ColorToken::TextPrimary.ui(theme)),
     ]
     .width(Fill)
     .into()
@@ -2950,7 +3011,7 @@ fn note<'a>(theme: PidTheme, line: String) -> Element<'a, AppMessage> {
         text(line)
             .size(12)
             .font(ui(theme, font::Weight::Normal))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
     )
     .padding(16)
     .into()
@@ -2983,7 +3044,7 @@ fn hairline<'a>(theme: PidTheme) -> Element<'a, AppMessage> {
         .height(1)
         .style(move |_| container::Style {
             background: Some(Background::Color(
-                ColorToken::Border.color(theme).scale_alpha(0.5),
+                ColorToken::Border.ui(theme).scale_alpha(0.5),
             )),
             ..container::Style::default()
         })
@@ -3019,12 +3080,12 @@ fn imported_symbol<'a>(app: &'a OpenCADStudio, symbol: ImportedSymbol) -> Elemen
         text("标注")
             .size(11)
             .font(ui(theme, font::Weight::Semibold))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
         Space::new().width(Fill),
         text(format!("{count} 条"))
             .size(12)
             .font(mono(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
     ]
     .width(Fill)]
     .spacing(10);
@@ -3033,7 +3094,7 @@ fn imported_symbol<'a>(app: &'a OpenCADStudio, symbol: ImportedSymbol) -> Elemen
             text(label)
                 .size(12)
                 .font(mono(theme, font::Weight::Normal))
-                .color(ColorToken::TextPrimary.color(theme)),
+                .color(ColorToken::TextPrimary.ui(theme)),
         );
     }
     if count > LABELS_LISTED {
@@ -3041,7 +3102,7 @@ fn imported_symbol<'a>(app: &'a OpenCADStudio, symbol: ImportedSymbol) -> Elemen
             text(format!("另有 {} 条", count - LABELS_LISTED))
                 .size(12)
                 .font(ui(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         );
     }
 
@@ -3067,7 +3128,7 @@ fn imported_label<'a>(theme: PidTheme, label: ImportedLabel) -> Element<'a, AppM
             text(label.of)
                 .size(12)
                 .font(ui(theme, font::Weight::Normal))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
         ]
         .spacing(8),
     )
@@ -3138,12 +3199,10 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
     if cur_tab == InspectorTab::Recent {
-        let mut hist_col = column![
-            text("当前图纸撤销队列")
-                .size(11.5)
-                .font(ui(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme)),
-        ]
+        let mut hist_col = column![text("当前图纸撤销队列")
+            .size(11.5)
+            .font(ui(theme, font::Weight::Semibold))
+            .color(ColorToken::TextSecondary.ui(theme)),]
         .spacing(8)
         .padding(14);
         if !has_drawing(app) {
@@ -3151,7 +3210,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("暂无打开图纸")
                     .size(12)
                     .font(ui(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             );
         } else {
             let undo_stack = &app.tabs[app.active_tab].history.undo_stack;
@@ -3160,7 +3219,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("暂无历史操作记录")
                         .size(12)
                         .font(ui(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                 );
             } else {
                 for (step_idx, entry) in undo_stack.iter().rev().take(15).enumerate() {
@@ -3170,7 +3229,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 text(format!("#{}", undo_stack.len() - step_idx))
                                     .size(11)
                                     .font(mono(theme, font::Weight::Semibold))
-                                    .color(ColorToken::Accent.color(theme)),
+                                    .color(ColorToken::Accent.ui(theme)),
                                 text(match entry.label().to_string().as_str() {
                                     "PIDPROP" => "编辑对象属性".to_string(),
                                     "PIDPIPE" => "绘制管线或分支".to_string(),
@@ -3181,7 +3240,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 })
                                 .size(11.5)
                                 .font(ui(theme, font::Weight::Normal))
-                                .color(ColorToken::TextPrimary.color(theme)),
+                                .color(ColorToken::TextPrimary.ui(theme)),
                             ]
                             .spacing(8)
                             .align_y(alignment::Vertical::Center),
@@ -3211,11 +3270,11 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("没有选中对象")
                     .size(12.5)
                     .font(ui(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text("点击画布中的设备、阀门或管线，即可编辑位号、工艺参数与查看拓扑连接。")
                     .size(11.5)
                     .font(ui(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             ]
             .spacing(6),
         )
@@ -3238,7 +3297,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(object.tag.clone())
                     .size(15)
                     .font(mono(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 Space::new().width(Fill),
             ]
             .spacing(8)
@@ -3251,7 +3310,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             text("修改历史")
                                 .size(10.5)
                                 .font(ui(theme, font::Weight::Medium))
-                                .color(ColorToken::Accent.color(theme)),
+                                .color(ColorToken::Accent.ui(theme)),
                         )
                         .padding([2, 6])
                         .style(move |_| {
@@ -3275,7 +3334,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 text("已连接")
                                     .size(11)
                                     .font(ui(theme, font::Weight::Medium))
-                                    .color(ColorToken::Success.color(theme)),
+                                    .color(ColorToken::Success.ui(theme)),
                             ]
                             .spacing(5)
                             .align_y(alignment::Vertical::Center),
@@ -3294,7 +3353,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(kind)
                     .size(11)
                     .font(ui(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             ]
             .spacing(8);
             if let Some(line) = &object.line {
@@ -3302,7 +3361,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(format!("所在管线 {line}"))
                         .size(11)
                         .font(mono(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 );
             }
             if let Some((holder, exp)) = &remote_claim {
@@ -3372,7 +3431,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     container(
                         text(msg.clone())
                             .size(12)
-                            .color(ColorToken::Danger.color(theme)),
+                            .color(ColorToken::Danger.ui(theme)),
                     )
                     .padding(8),
                 );
@@ -3417,7 +3476,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             let mut topology = column![text("拓扑")
                 .size(11)
                 .font(ui(theme, font::Weight::Semibold))
-                .color(ColorToken::TextMuted.color(theme))]
+                .color(ColorToken::TextMuted.ui(theme))]
             .spacing(10);
             let mut recorded = false;
             if let Some(run) = &object.run {
@@ -3467,7 +3526,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text("对象上下文操作")
                             .size(11)
                             .font(ui(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextMuted.color(theme)),
+                            .color(ColorToken::TextMuted.ui(theme)),
                         ctx_row,
                     ]
                     .spacing(8),

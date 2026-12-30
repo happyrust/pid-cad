@@ -10,9 +10,10 @@ use iced::widget::{
 };
 use iced::{alignment, font, Element, Fill, Length, Task};
 
+use super::appearance::InterfaceColor;
 use super::style::{
-    action_button, badge, bare_button, card_style, input_style, panel_style, pid_tooltip,
-    surface_style, ui_font, ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, pid_tooltip, surface_style,
+    ui_font, ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -272,12 +273,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                 font::Weight::Normal
                             },
                         ))
-                        .color(if active {
-                            ColorToken::Accent
-                        } else {
-                            ColorToken::TextSecondary
-                        }
-                        .color(theme)),
+                        .color(
+                            if active {
+                                ColorToken::Accent
+                            } else {
+                                ColorToken::TextSecondary
+                            }
+                            .ui(theme),
+                        ),
                 )
                 .padding([6, 12])
                 .style(move |_| {
@@ -304,51 +307,56 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
 
     let header = container(
-        row![
-            column![
-                text("工程规则中心")
-                    .size(18)
-                    .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
-                text("集中管理位号格式、管线色板、工程校审规则与项目主数据")
-                    .size(12)
-                    .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+        column![
+            row![
+                column![
+                    text("工程规则中心")
+                        .size(23)
+                        .font(ui_font(theme, font::Weight::Bold))
+                        .color(ColorToken::TextPrimary.ui(theme)),
+                    text("集中管理位号格式、管线色板、工程校审规则与项目主数据")
+                        .size(12)
+                        .font(ui_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextSecondary.ui(theme)),
+                ]
+                .spacing(3)
+                .width(Fill),
+                pid_tooltip(
+                    theme,
+                    action_button(
+                        theme,
+                        "恢复默认规则",
+                        None,
+                        ButtonTone::Secondary,
+                        Some(send(Message::ResetDefaults)),
+                    ),
+                    "重置全部校审规则开关与位号起始号段为内置默认",
+                    Position::Bottom,
+                ),
+                PosReport::owned(
+                    "PID_ASSETS:rules:validation".to_owned(),
+                    pid_tooltip(
+                        theme,
+                        action_button(
+                            theme,
+                            "前往工程校审 →",
+                            Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
+                            ButtonTone::Primary,
+                            Some(send(Message::GoToValidation)),
+                        ),
+                        "按当前规则开关立即重算并跳转工程校审",
+                        Position::Bottom,
+                    )
+                ),
             ]
-            .spacing(3),
-            Space::new().width(Fill),
-            tabs_row,
-            pid_tooltip(
-                theme,
-                action_button(
-                    theme,
-                    "恢复默认规则",
-                    None,
-                    ButtonTone::Secondary,
-                    Some(send(Message::ResetDefaults)),
-                ),
-                "重置全部校审规则开关与位号起始号段为内置默认",
-                Position::Bottom,
-            ),
-            pid_tooltip(
-                theme,
-                action_button(
-                    theme,
-                    "前往工程校审 →",
-                    Some(include_bytes!("../../../assets/icons/ui/verify.svg")),
-                    ButtonTone::Primary,
-                    Some(send(Message::GoToValidation)),
-                ),
-                "按当前规则开关立即重算并跳转工程校审",
-                Position::Bottom,
-            ),
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+            tabs_row.wrap(),
         ]
-        .spacing(10)
-        .align_y(alignment::Vertical::Center),
+        .spacing(10),
     )
     .width(Fill)
-    .padding([14, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 18]);
 
     let body: Element<'_, AppMessage> = match st.active_tab {
         RuleTab::TagRules => tag_rules_tab(theme, st),
@@ -367,7 +375,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(msg)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ink.color(theme)),
+                    .color(ink.ui(theme)),
             )
             .width(Fill)
             .padding([10, 14])
@@ -427,11 +435,11 @@ fn tag_rules_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) 
                             text(title_str)
                                 .size(13)
                                 .font(ui_font(theme, font::Weight::Semibold))
-                                .color(ColorToken::TextPrimary.color(theme)),
+                                .color(ColorToken::TextPrimary.ui(theme)),
                             text(format!("拼装模板：{pattern} · 规则继承自 {source}"))
                                 .size(11.5)
                                 .font(ui_font(theme, font::Weight::Normal))
-                                .color(ColorToken::TextSecondary.color(theme)),
+                                .color(ColorToken::TextSecondary.ui(theme)),
                         ]
                         .spacing(3)
                         .width(Fill),
@@ -539,15 +547,21 @@ fn pipe_colors_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme) -> Element
                         text(name)
                             .size(13)
                             .font(ui_font(theme, font::Weight::Semibold))
-                            .color(ColorToken::TextPrimary.color(theme)),
+                            .color(ColorToken::TextPrimary.ui(theme)),
                         text(desc)
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(3)
                     .width(Fill),
-                    badge(theme, "自动随主题适配", ColorToken::Success, ColorToken::SuccessSoft, false),
+                    badge(
+                        theme,
+                        "自动随主题适配",
+                        ColorToken::Success,
+                        ColorToken::SuccessSoft,
+                        false
+                    ),
                 ]
                 .spacing(14)
                 .align_y(alignment::Vertical::Center),
@@ -671,7 +685,7 @@ fn master_data_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme) -> Element
                     text(title)
                         .size(13)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     Space::new().width(Fill),
                     badge(
                         theme,
@@ -685,7 +699,7 @@ fn master_data_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme) -> Element
                 text(body)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(8),
         )

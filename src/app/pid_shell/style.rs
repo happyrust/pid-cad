@@ -1,5 +1,6 @@
-//! 阶段一 v2 界面公共样式原语：全部读取 `pid_tokens` 与 `pid_fonts`，无硬编码色值。
+//! Shared controls use the desktop appearance, leaving drawing tokens untouched.
 
+use super::appearance::{self, InterfaceColor};
 use std::time::Duration;
 
 use iced::widget::{button, container, row, text, text_input, tooltip};
@@ -23,7 +24,7 @@ pub fn icon_tinted<'a>(
     theme: PidTheme,
     tint: ColorToken,
 ) -> Element<'a, AppMessage> {
-    crate::ui::icons::tinted(bytes, size, move |_| tint.color(theme))
+    crate::ui::icons::tinted(bytes, size, move |_| tint.ui(theme))
 }
 
 /// 统一 400ms 悬浮提示气泡（Wave 0 规范：深对比底，短句，含快捷键说明）。
@@ -40,7 +41,7 @@ pub fn pid_tooltip<'a>(
             text(tip.into())
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::BgPanel.color(theme)),
+                .color(ColorToken::BgPanel.ui(theme)),
         )
         .padding([5, 9])
         .style(move |_| {
@@ -87,9 +88,9 @@ pub fn icon_action<'a>(
 
 pub fn panel_style(theme: PidTheme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(ColorToken::BgPanel.color(theme))),
+        background: Some(Background::Color(ColorToken::BgPanel.ui(theme))),
         border: Border {
-            color: ColorToken::Border.color(theme).scale_alpha(0.5),
+            color: ColorToken::Border.ui(theme).scale_alpha(0.5),
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -104,9 +105,9 @@ pub fn surface_style(
     radius: f32,
 ) -> container::Style {
     container::Style {
-        background: Some(Background::Color(fill.color(theme))),
+        background: Some(Background::Color(fill.ui(theme))),
         border: Border {
-            color: stroke.map_or(Color::TRANSPARENT, |s| s.color(theme)),
+            color: stroke.map_or(Color::TRANSPARENT, |s| s.ui(theme)),
             width: if stroke.is_some() { 1.0 } else { 0.0 },
             radius: radius.into(),
         },
@@ -115,7 +116,7 @@ pub fn surface_style(
 }
 
 pub fn card_style(theme: PidTheme, fill: ColorToken, stroke: ColorToken) -> container::Style {
-    surface_style(theme, fill, Some(stroke), NumberToken::RadiusMd.value(theme))
+    surface_style(theme, fill, Some(stroke), 15.)
 }
 
 pub fn chip_style(
@@ -128,7 +129,7 @@ pub fn chip_style(
 
 pub fn modal_backdrop_style(theme: PidTheme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(ColorToken::Overlay.color(theme))),
+        background: Some(Background::Color(ColorToken::Overlay.ui(theme))),
         ..container::Style::default()
     }
 }
@@ -200,31 +201,43 @@ pub fn action_button<'a>(
             ),
         }
     };
-    let radius = NumberToken::RadiusSm.value(theme);
+    let radius = 9.0_f32;
+    let fg = if enabled && tone == ButtonTone::Primary {
+        Color::WHITE
+    } else if enabled && tone == ButtonTone::Danger && theme == PidTheme::Dark {
+        ColorToken::BgApp.ui(theme)
+    } else {
+        fg.ui(theme)
+    };
     let mut inner = row![].spacing(6).align_y(alignment::Vertical::Center);
     if let Some(bytes) = icon_bytes {
-        inner = inner.push(icon_tinted(bytes, 14.0, theme, fg));
+        inner = inner.push(crate::ui::icons::tinted(bytes, 14.0, move |_| fg));
     }
-    inner = inner.push(
-        text(label)
-            .size(12)
-            .font(ui_font(theme, weight))
-            .color(fg.color(theme)),
-    );
+    inner = inner.push(text(label).size(12).font(ui_font(theme, weight)).color(fg));
     let mut btn = button(inner)
         .padding(Padding::from([6, 12]))
         .style(move |_, status| {
             let fill = match status {
-                button::Status::Hovered | button::Status::Pressed if enabled => {
-                    hover_bg.color(theme)
-                }
-                _ => bg.color(theme),
+                button::Status::Hovered | button::Status::Pressed if enabled => hover_bg.ui(theme),
+                _ => bg.ui(theme),
             };
             button::Style {
-                background: Some(Background::Color(fill)),
-                text_color: fg.color(theme),
+                background: Some(if enabled && tone == ButtonTone::Primary {
+                    match status {
+                        button::Status::Hovered => Background::Color(appearance::rgb(0x125eab)),
+                        button::Status::Pressed => Background::Color(appearance::rgb(0x104d90)),
+                        _ => appearance::action(theme),
+                    }
+                } else {
+                    Background::Color(fill)
+                }),
+                text_color: fg,
                 border: Border {
-                    color: stroke.color(theme),
+                    color: if enabled && tone == ButtonTone::Primary {
+                        Color::TRANSPARENT
+                    } else {
+                        stroke.ui(theme)
+                    },
                     width: 1.0,
                     radius: radius.into(),
                 },
@@ -251,33 +264,37 @@ pub fn badge<'a>(
     } else {
         ui_font(theme, font::Weight::Medium)
     };
-    container(
-        text(label.into())
-            .size(11)
-            .font(f)
-            .color(fg.color(theme)),
-    )
-    .padding([3, 8])
-    .style(move |_| surface_style(theme, bg, None, radius))
-    .into()
+    container(text(label.into()).size(11).font(f).color(fg.ui(theme)))
+        .padding([3, 8])
+        .style(move |_| surface_style(theme, bg, None, radius))
+        .into()
 }
 
-pub fn input_style(theme: PidTheme, general: &iced::Theme, status: text_input::Status) -> text_input::Style {
+pub fn input_style(
+    theme: PidTheme,
+    general: &iced::Theme,
+    status: text_input::Status,
+) -> text_input::Style {
     let radius = NumberToken::RadiusSm.value(theme);
     let border_color = match status {
         text_input::Status::Focused { .. } => ColorToken::Accent,
+        text_input::Status::Hovered => ColorToken::BorderStrong,
         _ => ColorToken::BorderControl,
     };
     text_input::Style {
-        background: Background::Color(ColorToken::BgInput.color(theme)),
+        background: Background::Color(ColorToken::BgInput.ui(theme)),
         border: Border {
-            color: border_color.color(theme),
-            width: 1.0,
+            color: border_color.ui(theme),
+            width: if matches!(status, text_input::Status::Focused { .. }) {
+                2.
+            } else {
+                1.
+            },
             radius: radius.into(),
         },
-        placeholder: ColorToken::TextMuted.color(theme),
-        value: ColorToken::TextPrimary.color(theme),
-        selection: ColorToken::AccentSoft.color(theme),
+        placeholder: ColorToken::TextMuted.ui(theme),
+        value: ColorToken::TextPrimary.ui(theme),
+        selection: ColorToken::AccentSoft.ui(theme),
         ..text_input::default(general, status)
     }
 }
@@ -295,15 +312,15 @@ pub fn kpi_card<'a>(
             text(label)
                 .size(12)
                 .font(ui_font(theme, font::Weight::Medium))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             text(value)
                 .size(24)
                 .font(mono_font(theme, font::Weight::Bold))
-                .color(value_color.color(theme)),
+                .color(value_color.ui(theme)),
             text(sub)
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         ]
         .spacing(6),
     )

@@ -1,6 +1,7 @@
 //! 第三工作区「标准与模板」· 图框与标题栏模板编辑器（A03）。
 //! 支持标准图幅（A0–A3）预览与标题栏字段绑定，保存后热同步至 `E01b` 新建图纸与 `S04` 图签校验。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, text, text_input, tooltip::Position,
     Space,
@@ -236,13 +237,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("图框与标题栏")
-                    .size(18)
+                    .size(23)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text("标准图幅预设、有效绘图安全区与标题栏字段映射模板")
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
@@ -275,8 +276,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([14, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let mut size_row = row![].spacing(10);
     for (sz, dims, desc) in SIZE_OPTIONS {
@@ -318,11 +318,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         text(dims)
                             .size(11.5)
                             .font(ui_font(theme, font::Weight::Medium))
-                            .color(ColorToken::TextSecondary.color(theme)),
+                            .color(ColorToken::TextSecondary.ui(theme)),
                         text(desc)
                             .size(11)
                             .font(ui_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextMuted.color(theme)),
+                            .color(ColorToken::TextMuted.ui(theme)),
                     ]
                     .spacing(4),
                 )
@@ -363,7 +363,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(format!("{} 标准图幅与标题栏预览", st.selected_size))
                     .size(13)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 Space::new().width(Fill),
                 badge(
                     theme,
@@ -383,7 +383,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(safe_hint)
                         .size(11)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                     Space::new().height(Fill),
                     row![
                         Space::new().width(Fill),
@@ -393,35 +393,33 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                     text("图号")
                                         .size(11)
                                         .font(ui_font(theme, font::Weight::Medium))
-                                        .color(ColorToken::TextMuted.color(theme))
+                                        .color(ColorToken::TextMuted.ui(theme))
                                         .width(Length::Fixed(52.0)),
                                     text(st.default_dwg_no.trim())
                                         .size(12)
                                         .font(ui_font(theme, font::Weight::Semibold))
-                                        .color(ColorToken::TextPrimary.color(theme)),
+                                        .color(ColorToken::TextPrimary.ui(theme)),
                                 ],
                                 row![
                                     text("图名")
                                         .size(11)
                                         .font(ui_font(theme, font::Weight::Medium))
-                                        .color(ColorToken::TextMuted.color(theme))
+                                        .color(ColorToken::TextMuted.ui(theme))
                                         .width(Length::Fixed(52.0)),
                                     text(st.default_dwg_title.trim())
                                         .size(12)
                                         .font(ui_font(theme, font::Weight::Semibold))
-                                        .color(ColorToken::TextPrimary.color(theme)),
+                                        .color(ColorToken::TextPrimary.ui(theme)),
                                 ],
-                                row![
-                                    text(format!(
-                                        "版次 {} · 工段 {} · 等级 {}",
-                                        st.default_revision.trim(),
-                                        st.default_unit_code.trim(),
-                                        st.default_pipe_spec.trim()
-                                    ))
-                                    .size(11)
-                                    .font(ui_font(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextSecondary.color(theme)),
-                                ],
+                                row![text(format!(
+                                    "版次 {} · 工段 {} · 等级 {}",
+                                    st.default_revision.trim(),
+                                    st.default_unit_code.trim(),
+                                    st.default_pipe_spec.trim()
+                                ))
+                                .size(11)
+                                .font(ui_font(theme, font::Weight::Normal))
+                                .color(ColorToken::TextSecondary.ui(theme)),],
                             ]
                             .spacing(6),
                         )
@@ -483,7 +481,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             text(label)
                 .size(11.5)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextSecondary.color(theme)),
+                .color(ColorToken::TextSecondary.ui(theme)),
             text_input("", value)
                 .size(12)
                 .padding([7, 10])
@@ -499,16 +497,20 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text("标题栏元数据绑定")
                     .size(14)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text("保存后自动同步给「新建标准图纸」弹窗及图签属性核对")
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
                 field_box("默认图号", &st.default_dwg_no, Message::DwgNoChanged),
                 field_box("默认图名", &st.default_dwg_title, Message::DwgTitleChanged),
                 field_box("默认版次", &st.default_revision, Message::RevisionChanged),
                 field_box("默认工段", &st.default_unit_code, Message::UnitCodeChanged),
-                field_box("主管道等级", &st.default_pipe_spec, Message::PipeSpecChanged),
+                field_box(
+                    "主管道等级",
+                    &st.default_pipe_spec,
+                    Message::PipeSpecChanged
+                ),
                 checkbox(st.show_safe_margin)
                     .label("显示安全绘图区边界虚线框")
                     .size(14)
@@ -519,11 +521,16 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("提示：所有模板字段均使用工程标准命名，保存后即刻生效。")
                         .size(11)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 )
                 .width(Fill)
                 .padding(10)
-                .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                .style(move |_| surface_style(
+                    theme,
+                    ColorToken::BgRaised,
+                    Some(ColorToken::Border),
+                    radius
+                )),
             ]
             .spacing(12)
             .padding(18),

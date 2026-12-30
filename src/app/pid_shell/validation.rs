@@ -2,9 +2,10 @@
 //! 调用内置规则检查当前图纸工艺对象、支持按严重度分面筛选、
 //! 原地跳转编辑器定位问题对象，以及对非阻断警告记录豁免原因并写回图纸。
 
+use super::project_index::{self, Snapshot};
+use crate::app::pid_shell::appearance::InterfaceColor;
 use std::cell::RefCell;
 use std::sync::Arc;
-use super::project_index::{self, Snapshot};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{
@@ -13,8 +14,8 @@ use iced::widget::{
 use iced::{alignment, font, Element, Fill, Length, Task};
 
 use super::style::{
-    action_button, badge, bare_button, card_style, input_style, kpi_card, panel_style, pid_tooltip,
-    ui_font, ButtonTone,
+    action_button, badge, bare_button, card_style, input_style, kpi_card, pid_tooltip, ui_font,
+    ButtonTone,
 };
 use super::{Message as ShellMessage, PidScreen, ViewFn};
 use crate::app::{Message as AppMessage, OpenCADStudio};
@@ -289,13 +290,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("工程校审")
-                    .size(18)
+                    .size(23)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text("连通性、孤立端、跨图配对与工程必填属性规则校审")
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
@@ -344,13 +345,17 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([14, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let header = column![header, project_index::scope_bar(app)].spacing(6);
     if let Err(reason) = &snapshot {
         if has_drawing {
-            return column![header, text(format!("所选范围未能校审：{reason}；不能据此发布。")).size(14)].spacing(10).into();
+            return column![
+                header,
+                text(format!("所选范围未能校审：{reason}；不能据此发布。")).size(14)
+            ]
+            .spacing(10)
+            .into();
         }
     }
     if !has_drawing {
@@ -360,11 +365,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("当前未打开工程图纸")
                         .size(16)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     text("请先打开或新建一张工艺流程图，再执行工程校审。")
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                 ]
                 .spacing(10)
                 .align_x(alignment::Horizontal::Center),
@@ -475,7 +480,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             body = body.push(
                 text(note.message.clone())
                     .size(12)
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
             );
         }
     }
@@ -485,7 +490,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(msg)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Success.color(theme)),
+                    .color(ColorToken::Success.ui(theme)),
             )
             .width(Fill)
             .padding([10, 14])
@@ -498,7 +503,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(err)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([10, 14])
@@ -513,19 +518,22 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text(format!("登记警告豁免原因（规则 {rule_id}）"))
                         .size(13)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                     text(format!("目标对象标识：{obj_key}"))
                         .size(11.5)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                        .color(ColorToken::TextSecondary.ui(theme)),
                     row![
-                        text_input("请输入工程豁免事由（必填，最多 200 字）…", &st.waiver_reason)
-                            .size(12)
-                            .padding([7, 10])
-                            .style(move |general, status| input_style(theme, general, status))
-                            .on_input(|v| send(Message::WaiverReasonChanged(v)))
-                            .on_submit(send(Message::SubmitWaiver))
-                            .width(Fill),
+                        text_input(
+                            "请输入工程豁免事由（必填，最多 200 字）…",
+                            &st.waiver_reason
+                        )
+                        .size(12)
+                        .padding([7, 10])
+                        .style(move |general, status| input_style(theme, general, status))
+                        .on_input(|v| send(Message::WaiverReasonChanged(v)))
+                        .on_submit(send(Message::SubmitWaiver))
+                        .width(Fill),
                         action_button(
                             theme,
                             "确认豁免",
@@ -568,9 +576,8 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .unwrap_or_default();
 
     if items.is_empty() && report.as_ref().is_some_and(|r| r.missing_required_checks()) {
-        body = body.push(
-            text("必检未完成，修复主数据后请重新校审。").color(ColorToken::Danger.color(theme)),
-        );
+        body = body
+            .push(text("必检未完成，修复主数据后请重新校审。").color(ColorToken::Danger.ui(theme)));
     } else if items.is_empty() {
         body = body.push(
             container(
@@ -578,7 +585,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     text("当前筛选条件下未发现违规")
                         .size(14)
                         .font(ui_font(theme, font::Weight::Semibold))
-                        .color(ColorToken::Success.color(theme)),
+                        .color(ColorToken::Success.ui(theme)),
                     text(if summary.errors > 0 {
                         "其他筛选中仍有严重错误；请切换到「严重错误」整改后再打包。"
                     } else if summary.warnings + summary.infos > 0 {
@@ -586,9 +593,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     } else {
                         "当前工程校审没有未处理的严重错误；可前往「清册与移交」查看发布门禁。"
                     })
-                        .size(12)
-                        .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextSecondary.color(theme)),
+                    .size(12)
+                    .font(ui_font(theme, font::Weight::Normal))
+                    .color(ColorToken::TextSecondary.ui(theme)),
                 ]
                 .spacing(6),
             )
@@ -670,28 +677,34 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         column![
                             row![
                                 badge(theme, sev_label, sev_fg, sev_bg, false),
-                                badge(theme, r.rule_id.clone(), ColorToken::TextSecondary, ColorToken::BgRaised, false),
+                                badge(
+                                    theme,
+                                    r.rule_id.clone(),
+                                    ColorToken::TextSecondary,
+                                    ColorToken::BgRaised,
+                                    false
+                                ),
                                 text(format!("{} · {} · 图号 {}", r.rule_name, target_tag, owner))
                                     .size(13)
                                     .font(ui_font(theme, font::Weight::Semibold))
-                                    .color(ColorToken::TextPrimary.color(theme)),
+                                    .color(ColorToken::TextPrimary.ui(theme)),
                             ]
                             .spacing(8)
                             .align_y(alignment::Vertical::Center),
                             text(format!("{}{}", r.message, waiver_line))
                                 .size(12)
                                 .font(ui_font(theme, font::Weight::Normal))
-                                .color(ColorToken::TextSecondary.color(theme)),
+                                .color(ColorToken::TextSecondary.ui(theme)),
                             if r.fix.trim().is_empty() {
                                 text("建议核对对象属性与端口连线。")
                                     .size(11)
                                     .font(ui_font(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextMuted.color(theme))
+                                    .color(ColorToken::TextMuted.ui(theme))
                             } else {
                                 text(format!("修复建议：{}", r.fix))
                                     .size(11)
                                     .font(ui_font(theme, font::Weight::Normal))
-                                    .color(ColorToken::TextMuted.color(theme))
+                                    .color(ColorToken::TextMuted.ui(theme))
                             },
                         ]
                         .spacing(5)

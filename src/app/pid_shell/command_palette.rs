@@ -1,5 +1,6 @@
 //! S09 全局命令与跨图位号面板（Ctrl K）。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 use iced::widget::{button, column, container, opaque, row, scrollable, text, text_input, Space};
 use iced::{alignment, font, Background, Border, Color, Element, Fill, Length, Task};
 
@@ -371,24 +372,21 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                 theme,
                 ColorToken::Accent,
             ),
-            text_input(
-                "输入位号/管线跨图检索，或输入 > 执行工程命令",
-                query,
-            )
-            .id(iced::widget::Id::new(SEARCH_INPUT_ID))
-            .size(13)
-            .font(ui_font(theme, font::Weight::Normal))
-            .padding([4, 6])
-            .style(move |general, status| text_input::Style {
-                background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
-                placeholder: ColorToken::TextMuted.color(theme),
-                value: ColorToken::TextPrimary.color(theme),
-                selection: ColorToken::AccentSoft.color(theme),
-                ..text_input::default(general, status)
-            })
-            .on_input(|val| send(Message::QueryChanged(val)))
-            .on_submit(send(Message::Submit)),
+            text_input("输入位号/管线跨图检索，或输入 > 执行工程命令", query,)
+                .id(iced::widget::Id::new(SEARCH_INPUT_ID))
+                .size(13)
+                .font(ui_font(theme, font::Weight::Normal))
+                .padding([4, 6])
+                .style(move |general, status| text_input::Style {
+                    background: Background::Color(Color::TRANSPARENT),
+                    border: Border::default(),
+                    placeholder: ColorToken::TextMuted.ui(theme),
+                    value: ColorToken::TextPrimary.ui(theme),
+                    selection: ColorToken::AccentSoft.ui(theme),
+                    ..text_input::default(general, status)
+                })
+                .on_input(|val| send(Message::QueryChanged(val)))
+                .on_submit(send(Message::Submit)),
             button(badge(
                 theme,
                 "Esc",
@@ -407,7 +405,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     .padding([12, 16])
     .style(move |_| container::Style {
         border: Border {
-            color: ColorToken::Border.color(theme),
+            color: ColorToken::Border.ui(theme),
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -420,7 +418,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             text("跨标签页对象与管线检索（PIDFIND ALLTABS）")
                 .size(11)
                 .font(ui_font(theme, font::Weight::Semibold))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
         );
         if hits.is_empty() {
             let msg = if query.trim().is_empty() {
@@ -433,7 +431,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                     text(msg)
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
-                        .color(ColorToken::TextMuted.color(theme)),
+                        .color(ColorToken::TextMuted.ui(theme)),
                 )
                 .padding([8, 10]),
             );
@@ -469,14 +467,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                                 ))
                                 .size(11.5)
                                 .font(ui_font(theme, font::Weight::Normal))
-                                .color(ColorToken::TextSecondary.color(theme)),
+                                .color(ColorToken::TextSecondary.ui(theme)),
                             ]
                             .spacing(2),
                             Space::new().width(Fill),
                             text(right_hint)
                                 .size(11)
                                 .font(ui_font(theme, font::Weight::Normal))
-                                .color(ColorToken::TextMuted.color(theme)),
+                                .color(ColorToken::TextMuted.ui(theme)),
                         ]
                         .spacing(10)
                         .align_y(alignment::Vertical::Center),
@@ -511,7 +509,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                 text("工程命令快捷执行（以 > 开头）")
                     .size(11)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextMuted.color(theme)),
+                    .color(ColorToken::TextMuted.ui(theme)),
             )
             .padding(iced::Padding {
                 top: 6.0,
@@ -531,23 +529,25 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                             text(format!("> {}", entry.command))
                                 .size(12.5)
                                 .font(mono_font(theme, font::Weight::Semibold))
-                                .color(if selected {
-                                    ColorToken::Accent
-                                } else {
-                                    ColorToken::TextPrimary
-                                }
-                                .color(theme)),
+                                .color(
+                                    if selected {
+                                        ColorToken::Accent
+                                    } else {
+                                        ColorToken::TextPrimary
+                                    }
+                                    .color(theme)
+                                ),
                             text(entry.desc)
                                 .size(11.5)
                                 .font(ui_font(theme, font::Weight::Normal))
-                                .color(ColorToken::TextSecondary.color(theme)),
+                                .color(ColorToken::TextSecondary.ui(theme)),
                         ]
                         .spacing(2),
                         Space::new().width(Fill),
                         text(entry.shortcut)
                             .size(11)
                             .font(mono_font(theme, font::Weight::Normal))
-                            .color(ColorToken::TextMuted.color(theme)),
+                            .color(ColorToken::TextMuted.ui(theme)),
                     ]
                     .spacing(10)
                     .align_y(alignment::Vertical::Center),
@@ -584,13 +584,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             text("↑↓ 选择 · Enter 跨图跳转或执行 · Tab 切换 > 命令模式")
                 .size(11)
                 .font(ui_font(theme, font::Weight::Normal))
-                .color(ColorToken::TextMuted.color(theme)),
+                .color(ColorToken::TextMuted.ui(theme)),
             Space::new().width(Fill),
             button(
                 text("切换 > 命令")
                     .size(11)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Accent.color(theme)),
+                    .color(ColorToken::Accent.ui(theme)),
             )
             .padding(0)
             .style(bare_button)
@@ -601,9 +601,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
     .width(Fill)
     .padding([8, 14])
     .style(move |_| container::Style {
-        background: Some(Background::Color(ColorToken::BgRaised.color(theme))),
+        background: Some(Background::Color(ColorToken::BgRaised.ui(theme))),
         border: Border {
-            color: ColorToken::Border.color(theme),
+            color: ColorToken::Border.ui(theme),
             width: 1.0,
             radius: 0.0.into(),
         },

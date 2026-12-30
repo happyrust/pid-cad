@@ -1,5 +1,6 @@
 //! S05 预检导出对话框（.pid + publish XML）。
 
+use crate::app::pid_shell::appearance::InterfaceColor;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -1261,7 +1262,7 @@ fn preflight_card<'a>(
         text(detail)
             .size(11.5)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
     ]
     .spacing(3)
     .width(Fill),]
@@ -1293,11 +1294,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                 text("预检并导出 .pid + XML")
                     .size(16)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(pf.scope_desc.clone())
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
@@ -1363,7 +1364,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             row![
                 text("保留重号，仅供核对，禁止交付")
                     .size(12)
-                    .color(ColorToken::Danger.color(theme))
+                    .color(ColorToken::Danger.ui(theme))
                     .width(Fill),
                 action_button(
                     theme,
@@ -1386,7 +1387,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         text("交付前实时预检")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
         preflight_card(
             theme,
             if pf.strict_ok {
@@ -1421,11 +1422,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         )
         .size(11.5)
         .font(ui_font(theme, font::Weight::Normal))
-        .color(ColorToken::TextSecondary.color(theme)),
+        .color(ColorToken::TextSecondary.ui(theme)),
         text("输出目录与产物选项")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
         row![
             text_input("导出目标目录…", &modal.out_dir)
                 .size(12)
@@ -1518,7 +1519,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
         body = body.push(
             text(format!("{name} · 使用未保存的核对快照，源文件保持不变"))
                 .size(12)
-                .color(ColorToken::Amber.color(theme)),
+                .color(ColorToken::Amber.ui(theme)),
         );
     }
     if !pf.exclusions.is_empty() {
@@ -1530,7 +1531,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             ))
             .size(12)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::Amber.color(theme)),
+            .color(ColorToken::Amber.ui(theme)),
         );
     }
     if let Some(ref err) = modal.error {
@@ -1540,7 +1541,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                 text(format!("导出失败：{err}"))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             )
             .width(Fill)
             .padding([10, 12])
@@ -1553,7 +1554,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             body = body.push(
                 text("仅供核对 · 含未处理重号，禁止交付")
                     .size(13)
-                    .color(ColorToken::Danger.color(theme)),
+                    .color(ColorToken::Danger.ui(theme)),
             );
         }
 
@@ -1589,7 +1590,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             ))
             .size(11.5)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
             text(format!(
                 "{} · 规范校验：{} · 出图校验：{}",
                 if sum.review_only {
@@ -1602,35 +1603,35 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
             ))
             .size(11.5)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextSecondary.color(theme)),
+            .color(ColorToken::TextSecondary.ui(theme)),
         ]
         .spacing(6);
         for (drawing, checks) in &sum.checks {
             summary_col = summary_col.push(
                 text(check_label(drawing, checks))
                     .size(11)
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             );
         }
         for (reason, count) in &sum.skipped_reasons {
             summary_col = summary_col.push(
                 text(format!("未写 {count} 项 · {reason}"))
                     .size(11.5)
-                    .color(ColorToken::Amber.color(theme)),
+                    .color(ColorToken::Amber.ui(theme)),
             );
         }
         for (path, digest) in &sum.inputs {
             summary_col = summary_col.push(
                 text(format!("输入图纸 · {} · SHA-256 {digest}", path.display()))
                     .size(11)
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             );
         }
         for (path, digest) in &sum.artifacts {
             summary_col = summary_col.push(
                 text(format!("{} · SHA-256 {digest}", path.display()))
                     .size(11)
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             );
         }
         if !sum.notes.is_empty() {
@@ -1638,7 +1639,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage>> {
                 text(sum.notes.join("；"))
                     .size(11.5)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::Amber.color(theme)),
+                    .color(ColorToken::Amber.ui(theme)),
             );
         }
         summary_col = summary_col.push(row![

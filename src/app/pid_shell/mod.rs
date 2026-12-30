@@ -40,6 +40,7 @@ pub mod backup {
         raw.trim()
     }
 }
+mod appearance;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backup_export_ui;
 pub mod bom;
@@ -271,6 +272,7 @@ pub struct PidShell {
     input_generation: u64,
     current: Option<PidScreen>,
     pub theme: PidTheme,
+    appearance: appearance::Appearance,
     window: Option<(f32, f32)>,
     pub last_convert_screen: Option<PidScreen>,
     pub last_edit_screen: Option<PidScreen>,
@@ -552,6 +554,7 @@ impl OpenCADStudio {
             STARTUP_SCREEN
         };
 
+        self.restore_pid_appearance();
         let on = self.pid_shell.show(target);
         if on {
             self.command_line_hidden = true;
@@ -662,12 +665,10 @@ impl OpenCADStudio {
                     PidTheme::Light => PidTheme::Dark,
                     PidTheme::Dark => PidTheme::Light,
                 };
-                self.pid_shell.theme = next;
-                self.active_theme = match next {
-                    PidTheme::Light => iced::Theme::Light,
-                    PidTheme::Dark => iced::Theme::Dark,
-                };
-                self.use_pid_canvas();
+                self.apply_pid_appearance(next);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pid_shell.appearance.remember(next);
+                mapping::refresh_canvas_colours(self);
                 Task::none()
             }
             Message::BatchConvert(m) => batch_convert::update(self, m),
@@ -696,6 +697,20 @@ impl OpenCADStudio {
         }
     }
 
+    fn apply_pid_appearance(&mut self, theme: PidTheme) {
+        self.pid_shell.theme = theme;
+        self.active_theme = match theme {
+            PidTheme::Light => iced::Theme::Light,
+            PidTheme::Dark => iced::Theme::Dark,
+        };
+    }
+
+    fn restore_pid_appearance(&mut self) {
+        if let Some(theme) = self.pid_shell.appearance.preferred() {
+            self.apply_pid_appearance(theme);
+        }
+    }
+
     pub(in crate::app) fn show_pid_screen(&mut self, screen: PidScreen) -> bool {
         let entering = self.pid_shell.current().is_none();
         if !self.pid_shell.show(screen) {
@@ -707,12 +722,12 @@ impl OpenCADStudio {
             return false;
         }
         if entering {
+            self.restore_pid_appearance();
             self.command_line_hidden = true;
         }
         crate::ui::wrap_bar::forget_bounds(BOUNDS_PREFIX);
         self.use_pid_canvas();
-        if screen == PidScreen::Editor
-            && self.tabs.get(self.active_tab).is_some_and(|t| t.is_start)
+        if screen == PidScreen::Editor && self.tabs.get(self.active_tab).is_some_and(|t| t.is_start)
         {
             let _ = self.update(AppMessage::TabNew);
         }

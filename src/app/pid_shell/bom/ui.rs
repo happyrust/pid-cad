@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::pid_shell::appearance::InterfaceColor;
 use iced::widget::column;
 
 pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
@@ -21,13 +22,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         row![
             column![
                 text("清册与移交")
-                    .size(18)
+                    .size(23)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text("11 套工程清册（00–10）与 4 项安全合规底稿（S1–S4）发布前聚合校验")
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(3),
             Space::new().width(Fill),
@@ -62,15 +63,14 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .align_y(alignment::Vertical::Center),
     )
     .width(Fill)
-    .padding([14, 24])
-    .style(move |_| panel_style(theme));
+    .padding([8, 16]);
 
     let mut left_list = column![].spacing(4).padding(12);
     left_list = left_list.push(
         text("工程清册（00–10）")
             .size(11)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
     );
     for item in CATALOG.iter().filter(|c| !c.is_safety) {
         let active = st.selected_code == item.code;
@@ -80,7 +80,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         text("安全合规底稿（S1–S4）")
             .size(11)
             .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
     );
     for item in CATALOG.iter().filter(|c| c.is_safety) {
         let active = st.selected_code == item.code;
@@ -98,11 +98,11 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(current_cat.title)
                     .size(15)
                     .font(ui_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme)),
+                    .color(ColorToken::TextPrimary.ui(theme)),
                 text(current_cat.desc)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             ]
             .spacing(4)
             .width(Fill),
@@ -142,13 +142,13 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 text(format!("{} · {} 张图", tables.scope, tables.drawings))
                     .size(12)
                     .font(ui_font(theme, font::Weight::Medium))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
             );
             for note in tables.notes.iter().chain(&tables.measurement) {
                 right_col = right_col.push(
                     text(note.clone())
                         .size(12)
-                        .color(ColorToken::TextPrimary.color(theme)),
+                        .color(ColorToken::TextPrimary.ui(theme)),
                 );
             }
             if let Some(book) = tables
@@ -191,7 +191,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .width(Fill)
                     .size(12)
                     .font(ui_font(theme, font::Weight::Normal))
-                    .color(ColorToken::TextSecondary.color(theme)),
+                    .color(ColorToken::TextSecondary.ui(theme)),
                 pid_tooltip(
                     theme,
                     action_button(
@@ -371,7 +371,7 @@ fn table_card<'a>(
     ))
     .size(11)
     .font(ui_font(theme, font::Weight::Normal))
-    .color(ColorToken::TextMuted.color(theme))
+    .color(ColorToken::TextMuted.ui(theme))
     .width(Fill)]
     .spacing(6)
     .align_y(alignment::Vertical::Center);
@@ -480,7 +480,7 @@ fn empty_table_card<'a>(
         text(msg)
             .size(12)
             .font(ui_font(theme, font::Weight::Normal))
-            .color(ColorToken::TextMuted.color(theme)),
+            .color(ColorToken::TextMuted.ui(theme)),
     )
     .width(Fill)
     .padding(18)
