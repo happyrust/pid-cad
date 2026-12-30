@@ -289,9 +289,7 @@ pub(super) fn browse(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let mut matches: Vec<_> = c
         .entries
         .iter()
-        .filter(|(_, r)| {
-            s.role.as_ref().is_none_or(|k| k == &r.role) && (q.is_empty() || r.search.contains(&q))
-        })
+        .filter(|(_, r)| s.role.as_ref().is_none_or(|k| k == &r.role) && r.matches_directory(&q))
         .collect();
     matches.sort_by_key(|(_, r)| std::cmp::Reverse(r.usage));
     let mut roles = row![].spacing(6);
@@ -350,6 +348,15 @@ pub(super) fn browse(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .push(text(&r.preview.label).size(18))
             .push(text(&r.path).size(12))
             .push(text(&r.note).size(13));
+        if !r.directory_aliases().is_empty() {
+            detail = detail.push(
+                text(format!(
+                    "检索别名　{}（工程名称以校审结果为准）",
+                    r.directory_aliases()
+                ))
+                .size(12),
+            );
+        }
         if !r.preview.geometry.is_empty() {
             detail = detail.push(symbol_icon(
                 &r.preview.geometry,
@@ -381,7 +388,7 @@ pub(super) fn browse(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     container(
         column![
             row![
-                text_input("搜索中英文名称、目录或编码", &state.query)
+                text_input("搜索名称、别名、编码、路径、类别或用途", &state.query)
                     .on_input(|v| send(Message::QueryChanged(v)))
                     .width(Length::Fixed(320.)),
                 Space::new().width(Fill),
