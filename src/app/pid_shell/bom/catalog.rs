@@ -11,6 +11,8 @@ pub(super) struct Volume {
     pub item: CatalogItem,
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// Structural identity for interactive rows. Never parse a formatted CSV cell.
+    pub links: Vec<super::RowLink>,
 }
 
 impl Volume {
@@ -67,6 +69,7 @@ impl Volume {
             item,
             header: words(headers),
             rows: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -173,9 +176,17 @@ impl Registers {
                 ObjectKind::Fitting => Some(5),
                 _ => None,
             };
+            let link = super::RowLink {
+                kind: row.kind,
+                tag: row.tag.clone(),
+                type_code: row.type_code.clone(),
+                drawings: row.drawings.clone(),
+            };
             if let Some(n) = n {
+                books[n].links.push(link.clone());
                 books[n].rows.push(cells.clone());
             }
+            books[10].links.push(link);
             books[10].rows.push(cells);
         }
         let mut pipes = bom::pipe_summary_rows(b).into_iter();

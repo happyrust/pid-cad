@@ -958,3 +958,109 @@ fn issue229_measurement_notes_survive_single_and_package() {
     }
     assert!(registers(false).measurement.is_empty());
 }
+
+#[test]
+fn issue_292_register_identity_and_csv_across_drawings() {
+    use model::ObjectKind::*;
+    let mut a = drawing(
+        "A",
+        vec![
+            obj(Equipment, "EQUIPMENT", "E-01"),
+            obj(Valve, "VALVE", "V-02"),
+        ],
+    );
+    let mut b = drawing("B", vec![obj(Instrument, "INSTRUMENT", "I-04")]);
+    a.objects[0].handle = "A1".into();
+    a.objects[1].handle = "A2".into();
+    b.objects[0].handle = "A1".into();
+    for (sheet, handle) in [(&mut a, "A3"), (&mut b, "B3")] {
+        sheet.segments.push(model::SummarySegment {
+            line: "L-03".into(),
+            run: None,
+            a: [0., 0.],
+            b: [1000., 0.],
+            length: 1000.,
+            joint_a: None,
+            joint_b: None,
+            handle: handle.into(),
+        });
+    }
+    let sheets = [a, b];
+    let data = bom::build(
+        &sheets,
+        &BomOptions {
+            scope: BomScope::project(),
+            source: BomSource::Live,
+            generated_at: 1,
+            symbol_labels: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let tables =
+        Registers::new("全项目", &sheets, &[], None, &data, &register_report(false)).unwrap();
+    let out = Scratch::new();
+    let dir = export::write(&tables, &out.0, false, Selection::All)
+        .unwrap()
+        .dir;
+    for (n, tag, index, handle) in [
+        (1, "E-01", 0, 0xA1),
+        (2, "V-02", 0, 0xA2),
+        (3, "L-03", 0, 0xA3),
+        (3, "L-03", 1, 0xB3),
+        (4, "I-04", 1, 0xA1),
+    ] {
+        let book = &tables.books[n];
+        assert_eq!(book.rows.len(), 1);
+        let link = &book.links[0];
+        assert_eq!(link.tag, tag);
+        assert_eq!(link.handle(&sheets[index]).unwrap().value(), handle);
+        if n != 3 {
+            assert!(link.handle(&sheets[1 - index]).is_none());
+        }
+        let csv = fs::read_to_string(dir.join(book.filename())).unwrap();
+        assert!(csv.contains(tag) && csv.lines().count() == 2, "{csv}");
+    }
+    assert_eq!(tables.books[3].links[0].drawings, ["A", "B"]);
+}
+
+#[test]
+fn issue_292_register_click_rejects_same_handle_in_other_project() {
+    let _lock = crate::headless_ui_lock();
+    let (a, b) = (Scratch::new(), Scratch::new());
+    let mut app = OpenCADStudio::new_for_test();
+    assert!(app.show_pid_screen(PidScreen::Editor));
+    let i = app.active_tab;
+    let set = |app: &mut OpenCADStudio, dir: &Scratch| {
+        let t = &mut app.tabs[i];
+        t.current_path = Some(dir.0.join("same.dwg"));
+        t.scene.document = coverage_document(Some("E-101"));
+        t.scene.bump_geometry();
+    };
+    set(&mut app, &a);
+    assert!(app.show_pid_screen(PidScreen::Deliverables));
+    let _ = update(&mut app, Message::SelectCatalog("01"));
+    let request = |app: &OpenCADStudio| {
+        let tables = preview(app).unwrap();
+        let row = &tables.books[1].links[0];
+        Message::Locate(locate::Request::new(
+            Arc::downgrade(&tables),
+            "01",
+            0,
+            &row.drawings[0],
+        ))
+    };
+    let stale = request(&app);
+    set(&mut app, &b);
+    let _ = update(&mut app, stale);
+    assert!(app.pid_shell.bom.locate_error.is_some());
+    assert!(app.tabs[i].scene.selected_handles_in_order().is_empty());
+    let click = request(&app);
+    let _ = update(&mut app, click);
+    assert_eq!(app.pid_shell.bom.locate_error, None);
+    assert_eq!(app.pid_shell.current(), Some(PidScreen::Editor));
+    assert_eq!(app.tabs[i].scene.selected_handles_in_order().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "workflow292.rs"]
+mod workflow292;

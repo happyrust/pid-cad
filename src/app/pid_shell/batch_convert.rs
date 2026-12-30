@@ -33,6 +33,7 @@ pub enum BatchFacet {
     HasFallback,
     HasDuplicate,
     Exportable,
+    Failed,
 }
 
 #[derive(Clone, Debug)]
@@ -57,16 +58,13 @@ pub struct BatchSheetRow {
 }
 
 impl BatchSheetRow {
-    pub fn needs_review(&self) -> bool {
-        self.medium_count > 0 || self.low_count > 0
-    }
-
     pub fn is_exportable(&self) -> bool {
         self.strict_ok && self.error.is_none() && self.duplicate_count == 0
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecentBatchEntry {
     pub label: String,
     pub file_count: usize,
@@ -187,10 +185,54 @@ pub struct State {
     pub facet: BatchFacet,
     pub search_query: String,
     pub recent_batches: Vec<RecentBatchEntry>,
+    history_file: Option<super::local_settings::LocalFile>,
+    history_error: Option<String>,
+    project_dir: Option<PathBuf>,
     pub props_preview: PropsPreviewModal,
     /// 打开特定图纸进 `图纸核对` 时记下路径，待 `FileOpened` 后自动升格并切屏。
     pub pending_open_for_review: Option<PathBuf>,
     pub(super) locate_conflict: bool,
+}
+
+impl super::local_settings::Profile for Vec<RecentBatchEntry> {
+    const FILENAME: &'static str = "recent-batches.json";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.len() > 6
+            || self.iter().any(|entry| {
+                entry.files.is_empty()
+                    || entry.file_count != entry.files.len()
+                    || entry
+                        .files
+                        .iter()
+                        .any(|p| !p.is_absolute() || !is_supported_drawing_file(p))
+            })
+        {
+            return Err("最近批次的文件数或路径无效".into());
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn restore_history(&mut self, dir: Option<&Path>) {
+        let (file, loaded) = super::local_settings::LocalFile::open::<Vec<RecentBatchEntry>>(dir);
+        self.history_file = Some(file);
+        match loaded {
+            Ok(entries) => self.recent_batches = entries.unwrap_or_default(),
+            Err(reason) => self.history_error = Some(reason),
+        }
+    }
+
+    pub(super) fn remember(&mut self, entry: RecentBatchEntry) {
+        self.recent_batches.retain(|r| r.files != entry.files);
+        self.recent_batches.insert(0, entry);
+        self.recent_batches.truncate(6);
+        if let Some(file) = &mut self.history_file {
+            self.history_error = file.save(&self.recent_batches).err();
+        }
+    }
 }
 
 impl Default for State {
@@ -228,6 +270,9 @@ impl Default for State {
             facet: BatchFacet::All,
             search_query: String::new(),
             recent_batches: Vec::new(),
+            history_file: None,
+            history_error: None,
+            project_dir: None,
             props_preview: PropsPreviewModal::default(),
             pending_open_for_review: None,
             locate_conflict: false,
@@ -252,6 +297,10 @@ pub enum Message {
     ),
     PickFiles,
     PickFolder,
+    #[cfg(not(target_arch = "wasm32"))]
+    NewProject,
+    #[cfg(not(target_arch = "wasm32"))]
+    CreateProject(Option<PathBuf>),
     PickExternalProps,
     PickClassMap,
     PickSeedPid,
@@ -282,6 +331,7 @@ pub enum Message {
     RemoveInput(usize),
     ClearInputs,
     BackToImport,
+    RetryPreview,
     StartBatch,
     CancelBatch,
     BatchFinished(Arc<BatchRun>, usize, Result<Box<RecognizedSheet>, String>),
@@ -514,6 +564,38 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         return Task::none();
     }
     match message {
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::NewProject => Task::perform(
+            async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("新建项目 · 选择空文件夹")
+                    .pick_folder()
+                    .await
+                    .map(|h| h.path().to_owned())
+            },
+            |dir| send(Message::CreateProject(dir)),
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::CreateProject(dir) => {
+            if let Some(dir) = dir {
+                let bc = &mut app.pid_shell.batch_convert;
+                if !bc.inputs.is_empty()
+                    || !bc.results.is_empty()
+                    || app.pid_shell.export_modal.running
+                {
+                    bc.status_error = Some("请先完成当前批次后再新建项目。".into());
+                    return Task::none();
+                }
+                match super::project_index::create_empty(&dir) {
+                    Ok(()) => {
+                        bc.status_error = None;
+                        bc.project_dir = Some(dir);
+                    }
+                    Err(reason) => bc.status_error = Some(reason),
+                }
+            }
+            Task::none()
+        }
         Message::PickFiles => {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -751,6 +833,19 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             app.pid_shell.batch_convert.status_error = None;
             Task::none()
         }
+        Message::RetryPreview => {
+            if app.pid_shell.export_modal.running
+                || app
+                    .pid_shell
+                    .batch_convert
+                    .pending_open_for_review
+                    .is_some()
+            {
+                return Task::none();
+            }
+            app.pid_shell.batch_convert.preview_only = true;
+            update(app, Message::StartBatch)
+        }
         Message::BackToImport => {
             app.pid_shell.batch_convert.results.clear();
             app.pid_shell.batch_convert.facet = BatchFacet::All;
@@ -937,6 +1032,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 bc.source_versions.clear();
                 bc.mapping_sources.clear();
                 bc.facet = BatchFacet::All;
+                bc.search_query.clear();
                 bc.pending_open_for_review = None;
                 bc.locate_conflict = false;
                 let ext_props = (!bc.external_props_path.trim().is_empty())
@@ -1083,9 +1179,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 bc.status_error = Some("本次没有发布任何图纸，请查看逐图结果。".into());
                 return Task::none();
             }
-            bc.recent_batches.retain(|r| r.files != rec.files);
-            bc.recent_batches.insert(0, rec);
-            bc.recent_batches.truncate(6);
+            bc.remember(rec);
             let available = bc.results.iter().filter(|r| r.is_exportable()).count();
             app.command_line.push_output(&format!(
                 "已完成 {} 张图纸识别与分析，可导出 {available} 张。",
@@ -1157,20 +1251,35 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::OpenBatchExport => export_modal::open_for(app, export_modal::ExportScope::Batch),
         Message::RestoreRecent(idx) => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                app.pid_shell.batch_convert.prepared = None;
+            let bc = &mut app.pid_shell.batch_convert;
+            let Some(entry) = bc.recent_batches.get(idx).cloned() else {
+                return Task::none();
+            };
+            if app.pid_shell.export_modal.running || bc.pending_open_for_review.is_some() {
+                bc.status_error = Some("请等图纸打开或导出结束后再恢复批次。".into());
+                return Task::none();
             }
-            if let Some(entry) = app.pid_shell.batch_convert.recent_batches.get(idx).cloned() {
-                app.pid_shell.batch_convert.results.clear();
-                app.pid_shell.batch_convert.source_versions.clear();
-                app.pid_shell.batch_convert.mapping_sources.clear();
-                app.pid_shell.batch_convert.outcomes.clear();
-                app.pid_shell.batch_convert.inputs = entry.files;
-                app.pid_shell.batch_convert.batch_label = entry.label;
-                app.pid_shell.batch_convert.output_dir = entry.output_dir;
-                app.pid_shell.batch_convert.show_recent = false;
+            if let Some(path) = entry.files.iter().find(|p| !p.is_file()) {
+                bc.status_error = Some(format!(
+                    "无法读取 {}，请恢复源文件后重试，或重新选择图纸。",
+                    path.display()
+                ));
+                return Task::none();
             }
+            // History describes inputs only. Never carry write mode or overrides
+            // across projects. Keep the provenance of already open review tabs.
+            *bc = State {
+                inputs: entry.files,
+                batch_label: entry.label,
+                output_dir: entry.output_dir,
+                recent_batches: std::mem::take(&mut bc.recent_batches),
+                history_file: bc.history_file.take(),
+                history_error: bc.history_error.take(),
+                auto_reviews: std::mem::take(&mut bc.auto_reviews),
+                generation: bc.generation.wrapping_add(1),
+                ..State::default()
+            };
+            app.pid_shell.mapping.invalidate();
             Task::none()
         }
     }
@@ -1340,6 +1449,12 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
         .unwrap_or("SHEET")
         .to_owned();
     let rec = recognise_sppid_sheet(&doc, legend_map, ConfidenceThresholds::default());
+    let mut counts = ReviewCounts {
+        high: rec.confidence_summary.high,
+        medium: rec.confidence_summary.medium,
+        low: rec.confidence_summary.low,
+        duplicates: 0,
+    };
     let mut tag_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut recognized_tags = Vec::new();
     let mut recognized_lines = Vec::new();
@@ -1375,6 +1490,7 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
         let mut reviewed = doc.clone();
         duplicate_count =
             crate::io::pid_convert::sync_author_after_edit(&mut reviewed).duplicated_tags;
+        counts = author_counts(&reviewed);
         // Recognition generates XML only, even with a seed in the queue.
         let xml = ConvertOptions {
             seed_pid_path: None,
@@ -1442,10 +1558,10 @@ fn recognize_sheet(run: &BatchRun, index: usize) -> Result<RecognizedSheet, Stri
             format_tag,
             drawing_number: dwg_no,
             drawing_title: dwg_title,
-            symbol_count: rec.confidence_summary.total_symbols(),
-            high_count: rec.confidence_summary.high,
-            medium_count: rec.confidence_summary.medium,
-            low_count: rec.confidence_summary.low,
+            symbol_count: counts.high + counts.pending(),
+            high_count: counts.high,
+            medium_count: counts.medium,
+            low_count: counts.low,
             fallback_count,
             pipe_runs,
             nozzle_count,
@@ -1947,6 +2063,25 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .spacing(10)
     .align_x(alignment::Horizontal::Center);
 
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        dz_col = dz_col.push(action_button(
+            theme,
+            "新建项目（空文件夹）",
+            None,
+            ButtonTone::Secondary,
+            Some(send(Message::NewProject)),
+        ));
+        if let Some(dir) = &bc.project_dir {
+            dz_col = dz_col.push(
+                text(format!(
+                    "已创建 {}。请将项目 DWG 保存到此目录，再选择该文件夹导入。",
+                    dir.display()
+                ))
+                .size(12),
+            );
+        }
+    }
     if !bc.inputs.is_empty() {
         let mut list = column![].spacing(4);
         for (idx, p) in bc.inputs.iter().take(6).enumerate() {
@@ -2240,7 +2375,7 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .font(ui_font(theme, font::Weight::Semibold))
             .color(ColorToken::TextPrimary.color(theme)),
         Space::new().width(Fill),
-        text("点击直接回到上次图纸现场")
+        text("最近批次仅恢复输入与输出目录，已保存的核对结果随图读取")
             .size(11)
             .font(ui_font(theme, font::Weight::Normal))
             .color(ColorToken::TextMuted.color(theme)),
@@ -2248,6 +2383,9 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .align_y(alignment::Vertical::Center);
 
     let mut recent_col = column![recent_header].spacing(10);
+    if let Some(reason) = &bc.history_error {
+        recent_col = recent_col.push(text(reason).size(12).color(ColorToken::Danger.color(theme)));
+    }
     if bc.recent_batches.is_empty() {
         recent_col = recent_col.push(
             container(
@@ -2301,14 +2439,14 @@ fn empty_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                     .size(12.5)
                                     .font(ui_font(theme, font::Weight::Semibold))
                                     .color(ColorToken::TextPrimary.color(theme)),
-                                text(format!("共 {} 张图纸 · 点击一键续接上次进度", r.file_count))
+                                text(format!("共 {} 张图纸 · 恢复输入后重新预检", r.file_count))
                                     .size(11)
                                     .font(mono_font(theme, font::Weight::Normal))
                                     .color(ColorToken::TextSecondary.color(theme)),
                             ]
                             .spacing(2),
                             Space::new().width(Fill),
-                            text("继续核对 →")
+                            text("恢复队列 →")
                                 .size(11.5)
                                 .font(ui_font(theme, font::Weight::Medium))
                                 .color(ColorToken::Amber.color(theme)),
@@ -2472,21 +2610,48 @@ fn workflow_stepper<'a>(
 }
 
 /// An edited review may have fixed a duplicate or introduced one since recognition.
-pub(super) fn review_duplicates(app: &OpenCADStudio, row: &BatchSheetRow) -> usize {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReviewCounts {
+    high: usize,
+    medium: usize,
+    low: usize,
+    pub(super) duplicates: usize,
+}
+
+impl ReviewCounts {
+    pub(super) fn pending(self) -> usize {
+        self.medium + self.low
+    }
+}
+
+pub(super) fn review_counts(app: &OpenCADStudio, row: &BatchSheetRow) -> ReviewCounts {
     if let Some(i) = export_modal::matching_tab(app, &row.path) {
         let t = &app.tabs[i];
-        if !matches!(review_source(app, i), Some(Some(_)))
-            && (review_source(app, i) == Some(None)
-                || crate::io::pid_convert::promote::is_reviewed(&t.scene.document))
+        let source = review_source(app, i);
+        if source == Some(None)
+            || (source.is_none() && crate::io::pid_convert::promote::is_reviewed(&t.scene.document))
         {
-            return crate::io::pid_convert::summarize_author_review(&t.scene.document)
-                .duplicated_tags
-                .max(usize::from(
-                    crate::pid::propagate::gate_save(&t.scene.document).is_err(),
-                ));
+            return author_counts(&t.scene.document);
         }
     }
-    row.duplicate_count
+    ReviewCounts {
+        high: row.high_count,
+        medium: row.medium_count,
+        low: row.low_count,
+        duplicates: row.duplicate_count,
+    }
+}
+
+fn author_counts(doc: &document::Document) -> ReviewCounts {
+    let stats = crate::io::pid_convert::summarize_author_review(doc);
+    ReviewCounts {
+        high: stats.high + stats.confirmed,
+        medium: stats.medium,
+        low: stats.low,
+        duplicates: stats
+            .duplicated_tags
+            .max(usize::from(crate::pid::propagate::gate_save(doc).is_err())),
+    }
 }
 
 fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
@@ -2494,23 +2659,20 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let bc = &app.pid_shell.batch_convert;
 
     let total = bc.results.len();
-    let duplicates: Vec<_> = bc
-        .results
-        .iter()
-        .map(|r| review_duplicates(app, r))
-        .collect();
+    let failed = bc.results.iter().filter(|r| r.error.is_some()).count();
+    let counts: Vec<_> = bc.results.iter().map(|r| review_counts(app, r)).collect();
     let exportable = |i: usize| {
         let r = &bc.results[i];
         r.strict_ok
             && r.error.is_none()
-            && duplicates[i] == 0
+            && counts[i].duplicates == 0
             && bc.source_versions.contains_key(&r.path)
     };
     let exportable_count = (0..bc.results.len()).filter(|&i| exportable(i)).count();
-    let review_count = bc.results.iter().filter(|r| r.needs_review()).count();
-    let dup_count = duplicates.iter().filter(|&&n| n > 0).count();
+    let review_count = counts.iter().filter(|r| r.pending() > 0).count();
+    let dup_count = counts.iter().filter(|c| c.duplicates > 0).count();
     let fallback_sheets = bc.results.iter().filter(|r| r.fallback_count > 0).count();
-    let total_syms: usize = bc.results.iter().map(|r| r.symbol_count).sum();
+    let total_syms: usize = counts.iter().map(|r| r.high + r.pending()).sum();
     let dxf_n = bc.results.iter().filter(|r| r.format_tag == "DXF").count();
     let dwg_n = bc.results.iter().filter(|r| r.format_tag == "DWG").count();
     let pid_n = bc
@@ -2661,6 +2823,12 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::BgRaised
             ),
             facet_chip(
+                format!("失败 {failed}"),
+                BatchFacet::Failed,
+                ColorToken::Danger,
+                ColorToken::DangerSoft
+            ),
+            facet_chip(
                 format!("需复核 {review_count}"),
                 BatchFacet::NeedsReview,
                 ColorToken::Amber,
@@ -2707,9 +2875,10 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .enumerate()
         .filter(|(i, r)| match bc.facet {
             BatchFacet::All => true,
-            BatchFacet::NeedsReview => r.needs_review(),
+            BatchFacet::Failed => r.error.is_some(),
+            BatchFacet::NeedsReview => counts[*i].pending() > 0,
             BatchFacet::HasFallback => r.fallback_count > 0,
-            BatchFacet::HasDuplicate => duplicates[*i] > 0,
+            BatchFacet::HasDuplicate => counts[*i].duplicates > 0,
             BatchFacet::Exportable => exportable(*i),
         })
         .filter(|(_, r)| {
@@ -2780,10 +2949,10 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::DangerSoft,
                 false,
             )
-        } else if duplicates[*orig_idx] > 0 {
+        } else if counts[*orig_idx].duplicates > 0 {
             badge(
                 theme,
-                format!("重号阻断 · {}", duplicates[*orig_idx]),
+                format!("重号阻断 · {}", counts[*orig_idx].duplicates),
                 ColorToken::Danger,
                 ColorToken::DangerSoft,
                 false,
@@ -2796,10 +2965,10 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ColorToken::AmberSoft,
                 false,
             )
-        } else if r.needs_review() {
+        } else if counts[*orig_idx].pending() > 0 {
             badge(
                 theme,
-                format!("待复核 {} 项", r.medium_count + r.low_count),
+                format!("待复核 {} 项", counts[*orig_idx].pending()),
                 ColorToken::Amber,
                 ColorToken::AmberSoft,
                 false,
@@ -2842,14 +3011,17 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ]
                 .spacing(2)
                 .width(Length::FillPortion(3)),
-                text(format!("{}", r.symbol_count))
-                    .size(12)
-                    .font(mono_font(theme, font::Weight::Semibold))
-                    .color(ColorToken::TextPrimary.color(theme))
-                    .width(Length::FillPortion(1)),
+                text(format!(
+                    "{}",
+                    counts[*orig_idx].high + counts[*orig_idx].pending()
+                ))
+                .size(12)
+                .font(mono_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.color(theme))
+                .width(Length::FillPortion(1)),
                 text(format!(
                     "{} / {} / {}",
-                    r.high_count, r.medium_count, r.low_count
+                    counts[*orig_idx].high, counts[*orig_idx].medium, counts[*orig_idx].low
                 ))
                 .size(12)
                 .font(mono_font(theme, font::Weight::Normal))
@@ -2946,14 +3118,33 @@ fn results_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
 
     let step_strip = workflow_stepper(theme, 2, true);
 
-    let body = container(
-        column![step_strip, kpis, filter_bar, table_card]
-            .spacing(14)
-            .height(Fill),
-    )
-    .width(Fill)
-    .height(Fill)
-    .padding(20);
+    let mut content = column![step_strip, kpis, filter_bar];
+    if failed > 0 || bc.status_error.is_some() {
+        content = content.push(
+            row![
+                text(
+                    bc.status_error
+                        .as_deref()
+                        .unwrap_or("请修复或替换失败的源图，再重新预检整批图纸。")
+                )
+                .width(Fill)
+                .size(12)
+                .color(ColorToken::Danger.color(theme)),
+                action_button(
+                    theme,
+                    "整批重新预检（不写出）",
+                    None,
+                    ButtonTone::Secondary,
+                    Some(send(Message::RetryPreview))
+                )
+            ]
+            .align_y(alignment::Vertical::Center),
+        );
+    }
+    let body = container(content.push(table_card).spacing(14).height(Fill))
+        .width(Fill)
+        .height(Fill)
+        .padding(20);
 
     PosReport::owned(
         "PID_BATCH:results".to_owned(),

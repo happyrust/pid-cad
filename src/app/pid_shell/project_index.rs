@@ -188,6 +188,30 @@ fn linked(m: &fs::Metadata) -> bool {
     m.file_type().is_symlink()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn create_empty(dir: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let root = checked_path(dir)?;
+    if root.parent().is_none()
+        || fs::read_dir(&root)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err("请选择本机空文件夹，已有项目请直接选择文件夹导入。".into());
+    }
+    let path = root.join(master_data::PROJECT_FILE);
+    let marker = serde_json::json!({"version": master_data::PROJECT_FILE_VERSION, "drawings": []});
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("无法新建项目，请检查目录权限或换用空文件夹。{e}"))?;
+    file.write_all(marker.to_string().as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("写入失败，请检查项目标记文件后再试。{e}"))
+}
+
 fn checked_path(p: &Path) -> Result<PathBuf, String> {
     if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!("路径必须是明确的本地绝对路径：{}", p.display()));
