@@ -1,7 +1,7 @@
 //! Disambiguate legacy pipe strokes, annotations and inline fittings using the original drawing.
-use super::{is_sppid_line_label, ConvertedSymbol, PipeLabelHit, PipeSegmentHit};
+use super::{is_sppid_line_label, BubbleSource, ConvertedSymbol, PipeLabelHit, PipeSegmentHit};
 use document::{Document, EntityType};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Point = (f64, f64);
 
@@ -283,13 +283,34 @@ fn flange_pair(doc: &Document, s: &ConvertedSymbol, all: &[ConvertedSymbol]) -> 
     stem && bars == [true, true] && neighbours == [1, 1]
 }
 
-pub(super) fn refine_valves(doc: &Document, symbols: &mut Vec<ConvertedSymbol>) {
+pub(super) fn refine_valves(
+    doc: &Document,
+    symbols: &mut Vec<ConvertedSymbol>,
+    borrowed: &mut BTreeMap<usize, Vec<BubbleSource>>,
+) {
     let skip: Vec<_> = symbols
         .iter()
         .filter(|s| flange_pair(doc, s, symbols))
         .map(|s| s.member_handles.clone())
         .collect();
-    symbols.retain(|s| !skip.contains(&s.member_handles));
+    if !skip.is_empty() {
+        // Borrowed labels belong to positions in this exact sequence. Move
+        // them with the retained symbols before fittings can reuse an index.
+        let mut previous = std::mem::take(borrowed);
+        let (mut old, mut kept) = (0, 0);
+        symbols.retain(|s| {
+            let index = old;
+            old += 1;
+            if skip.contains(&s.member_handles) {
+                return false;
+            }
+            if let Some(sources) = previous.remove(&index) {
+                borrowed.insert(kept, sources);
+            }
+            kept += 1;
+            true
+        });
+    }
     let mut votes = vec![BTreeSet::new(); symbols.len()];
     for e in doc.model_space_entities().filter(|e| shown(doc, e)) {
         let EntityType::Text(t) = e else { continue };
@@ -914,7 +935,7 @@ mod tests {
             Text::with_value("2″", Vector3::new(9., 9., 0.)).with_height(2.),
         ))
         .unwrap();
-        refine_valves(&doc, &mut all);
+        refine_valves(&doc, &mut all, &mut BTreeMap::new());
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].nominal_diameter.as_deref(), Some("2 in"));
         assert!(all[1].nominal_diameter.is_none());

@@ -1937,7 +1937,7 @@ fn fuse_legacy_autocad_recognition(
         }
     }
     let before = fused_syms.len();
-    legacy_headers::refine_valves(doc, &mut fused_syms);
+    legacy_headers::refine_valves(doc, &mut fused_syms, &mut borrowed_bubbles);
     for sym in &mut fused_syms {
         super::valve_recovery::expand_ring_bounds(doc, sym);
     }
@@ -2258,6 +2258,10 @@ fn extract_title_block(
         number,
     )
 }
+
+#[cfg(test)]
+#[path = "borrowed_source_tests.rs"]
+mod borrowed_source_tests;
 
 #[cfg(test)]
 #[path = "recognize_sheet_number_tests.rs"]
