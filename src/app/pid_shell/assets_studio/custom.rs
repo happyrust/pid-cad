@@ -4,7 +4,7 @@ use super::{ShapePreset, State};
 use crate::app::OpenCADStudio;
 use crate::pid::symbols::{block_name, SymbolDefinition, SymbolLibrary};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Item {
     pub category: String,
@@ -18,6 +18,16 @@ impl Item {
     pub fn block(&self) -> String {
         block_name(&self.category, &self.id)
     }
+    pub(super) fn definition(&self) -> SymbolDefinition {
+        SymbolDefinition {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            default_scale: 1.,
+            geometry: self.shape.geometry(),
+            ports: self.shape.ports(self.two_ports),
+        }
+    }
+
     fn install(&self, lib: &mut SymbolLibrary) -> Result<String, String> {
         let types: &[&str] = match self.category.as_str() {
             "valve" | "valves" => &["VALVE_GATE"],
@@ -25,14 +35,7 @@ impl Item {
             "fitting" | "fittings" => &["FITTING"],
             _ => &["EQUIPMENT"],
         };
-        let definition = SymbolDefinition {
-            id: self.id.clone(),
-            label: self.label.clone(),
-            default_scale: 1.,
-            geometry: self.shape.geometry(),
-            ports: self.shape.ports(self.two_ports),
-        };
-        lib.upsert_custom_symbol(&self.category, definition, types)
+        lib.upsert_custom_symbol(&self.category, self.definition(), types)
             .map_err(|e| e.to_string())
     }
 }
@@ -66,6 +69,9 @@ impl Profile for Library {
 
 impl State {
     pub(in crate::app::pid_shell) fn restore_custom(&mut self, dir: Option<&std::path::Path>) {
+        self.close_editor();
+        *self.revisions = super::revisions::Store::open(dir);
+        self.custom = Library::default();
         let (file, result) = LocalFile::open::<Library>(dir);
         self.local = Some(file);
         match result {
@@ -99,23 +105,52 @@ impl State {
     }
 }
 
+pub(super) fn blocked(app: &OpenCADStudio) -> Option<&'static str> {
+    if !super::super::editor::writable(app) {
+        Some("当前图纸或协作会话只读，请取得编辑权限后再保存。")
+    } else if app.pid_symbols.catalogue().is_some() || app.pid_symbols.unavailable.is_some() {
+        Some("项目库已锁定或不可用，请先切回可编辑的本地符号库。")
+    } else if app.pid_shell.assets_studio.custom_conflict {
+        Some("请先解决自定义库与标准库的冲突。")
+    } else {
+        None
+    }
+}
+
+pub(super) fn source<'a>(app: &'a OpenCADStudio, block: &str) -> Option<&'a Item> {
+    let st = &app.pid_shell.assets_studio;
+    if st.custom_conflict
+        || app.pid_symbols.catalogue().is_some()
+        || app.pid_symbols.unavailable.is_some()
+    {
+        return None;
+    }
+    st.custom.items.iter().find(|item| {
+        item.block() == block && app.pid_symbols.symbol(block) == Some(&item.definition())
+    })
+}
+
 pub(super) fn save(app: &mut OpenCADStudio) -> Result<String, String> {
-    if app.pid_symbols.catalogue().is_some() || app.pid_symbols.unavailable.is_some() {
-        return Err("项目库已锁定或不可用，请先切回可编辑的本地符号库".into());
+    if let Some(reason) = blocked(app) {
+        return Err(reason.into());
     }
     let st = &app.pid_shell.assets_studio;
-    if st.custom_conflict {
-        return Err("请先解决自定义库与标准库的冲突".into());
+    if st.base_revision.is_some() {
+        return Err("待审修订不能同步到本机符号库，请另存修订。".into());
     }
     let label = st.draft_name.trim().to_owned();
     if label.is_empty() {
         return Err("请填写自定义符号中文名称后再保存".into());
     }
     let old = st.edit_block.as_deref();
+    let _writer = st.revisions.writer()?;
+    let unchanged_name = old.filter(|block| {
+        source(app, block)
+            .is_some_and(|item| item.label.trim().to_lowercase() == label.to_lowercase())
+    });
+    st.revisions.check_local_name(&label, unchanged_name)?;
     let mut custom = st.custom.clone();
-    let previous = old
-        .and_then(|name| custom.items.iter().find(|s| s.block() == name))
-        .cloned();
+    let previous = old.and_then(|name| source(app, name)).cloned();
     if old.is_some() && previous.is_none() {
         return Err("仅能修改本地创建的自定义符号。".into());
     }

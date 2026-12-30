@@ -61,6 +61,7 @@ pub struct State {
     pub notice: Option<String>,
     pub(super) error: Option<String>,
     file: super::local_settings::LocalFile,
+    pending: Option<std::path::PathBuf>,
 }
 
 impl Default for State {
@@ -75,6 +76,7 @@ impl Default for State {
             notice: None,
             error: None,
             file: Default::default(),
+            pending: None,
         }
     }
 }
@@ -127,9 +129,17 @@ impl State {
         self.tag_step_override = profile.tag_step_override;
     }
 
-    pub(super) fn restore(&mut self, dir: Option<&std::path::Path>, props: &mut super::properties::State) {
+    pub(super) fn restore(
+        &mut self,
+        dir: Option<&std::path::Path>,
+        props: &mut super::properties::State,
+    ) {
         let (file, result) = super::local_settings::LocalFile::open::<RuleProfile>(dir);
         self.file = file;
+        self.pending = dir.map(|root| {
+            root.join(<RuleProfile as super::local_settings::Profile>::FILENAME)
+                .with_extension("json.pending")
+        });
         match result {
             Ok(Some(profile)) => {
                 self.install(profile);
@@ -194,7 +204,18 @@ pub(crate) fn open_drc_switches(app: &mut OpenCADStudio) {
     let _ = app.show_pid_screen(PidScreen::AssetRules);
 }
 
+fn read_only_reason(app: &OpenCADStudio) -> Option<&'static str> {
+    if app.collab.readonly {
+        Some("协作会话只读，请取得编辑权限后再修改规则。")
+    } else if app.read_only {
+        Some("当前图纸只读，请切换到可编辑图纸后再修改规则。")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    let read_only = read_only_reason(app);
     let st = &mut app.pid_shell.tag_rules;
     // Browsing and filtering are transient; only effective changes go to disk.
     let edit = match message {
@@ -208,6 +229,27 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         edit => edit,
     };
+    if let Some(reason) = read_only {
+        st.notice = None;
+        st.error = Some(match st.pending.as_ref().filter(|path| path.exists()) {
+            Some(path) => format!("{reason} 另有待完成的保存，请保留 {}", path.display()),
+            None => reason.into(),
+        });
+        return Task::none();
+    }
+    let known = match &edit {
+        Message::ToggleRule { id, .. } => builtin_rules::builtin().rule(id).is_some(),
+        Message::BumpTagStart { type_code, .. } | Message::BumpTagStep { type_code, .. } => {
+            TypeLib::embedded().get(type_code).is_some()
+        }
+        Message::ResetDefaults => true,
+        _ => false,
+    };
+    if !known {
+        st.notice = None;
+        st.error = Some("未找到对应的内置规则或类型，请重新选择。".into());
+        return Task::none();
+    }
     let mut next = st.profile();
     let active_type = category_type(app.pid_shell.properties.category);
     let (notice, update_start, update_step) = match edit {
@@ -255,6 +297,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
 pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let theme = app.pid_shell.theme;
     let st = &app.pid_shell.tag_rules;
+    let reason = read_only_reason(app);
     let radius = NumberToken::RadiusSm.value(theme);
 
     let mut tabs_row = row![].spacing(6);
@@ -314,7 +357,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         .size(23)
                         .font(ui_font(theme, font::Weight::Bold))
                         .color(ColorToken::TextPrimary.ui(theme)),
-                    text("集中管理位号格式、管线色板、工程校审规则与项目主数据")
+                    text(reason.unwrap_or("集中管理位号格式、管线色板、工程校审规则与项目主数据"))
                         .size(12)
                         .font(ui_font(theme, font::Weight::Normal))
                         .color(ColorToken::TextSecondary.ui(theme)),
@@ -328,9 +371,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         "恢复默认规则",
                         None,
                         ButtonTone::Secondary,
-                        Some(send(Message::ResetDefaults)),
+                        reason.is_none().then(|| send(Message::ResetDefaults)),
                     ),
-                    "重置全部校审规则开关与位号起始号段为内置默认",
+                    reason.unwrap_or("重置全部校审规则开关与位号起始号段为内置默认"),
                     Position::Bottom,
                 ),
                 PosReport::owned(
@@ -359,9 +402,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .padding([8, 18]);
 
     let body: Element<'_, AppMessage> = match st.active_tab {
-        RuleTab::TagRules => tag_rules_tab(theme, st),
+        RuleTab::TagRules => tag_rules_tab(theme, st, reason),
         RuleTab::PipeColors => pipe_colors_tab(theme),
-        RuleTab::DrcSwitches => drc_switches_tab(theme, st),
+        RuleTab::DrcSwitches => drc_switches_tab(theme, st, reason),
         RuleTab::MasterData => master_data_tab(theme),
     };
 
@@ -393,7 +436,24 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     .into()
 }
 
-fn tag_rules_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) -> Element<'a, AppMessage> {
+fn tag_rules_tab<'a>(
+    theme: crate::ui::style::pid_tokens::PidTheme,
+    st: &State,
+    reason: Option<&'static str>,
+) -> Element<'a, AppMessage> {
+    let adjust = |label: &'static str, action: Message| {
+        let button = action_button(
+            theme,
+            label,
+            None,
+            ButtonTone::Subtle,
+            reason.is_none().then(|| send(action)),
+        );
+        match reason {
+            Some(tip) => pid_tooltip(theme, button, tip, Position::Bottom),
+            None => button,
+        }
+    };
     let lib = TypeLib::embedded();
     let mut rows = column![].spacing(10).width(Fill);
     let mut nodes: Vec<_> = lib.types().collect();
@@ -451,25 +511,19 @@ fn tag_rules_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) 
                                 ColorToken::AccentSoft,
                                 false,
                             ),
-                            action_button(
-                                theme,
+                            adjust(
                                 "-",
-                                None,
-                                ButtonTone::Subtle,
-                                Some(send(Message::BumpTagStart {
+                                Message::BumpTagStart {
                                     type_code: code_s_dec,
                                     delta: -10,
-                                })),
+                                },
                             ),
-                            action_button(
-                                theme,
+                            adjust(
                                 "+",
-                                None,
-                                ButtonTone::Subtle,
-                                Some(send(Message::BumpTagStart {
+                                Message::BumpTagStart {
                                     type_code: code_s_inc,
                                     delta: 10,
-                                })),
+                                },
                             ),
                             badge(
                                 theme,
@@ -478,25 +532,19 @@ fn tag_rules_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) 
                                 ColorToken::BgRaised,
                                 false,
                             ),
-                            action_button(
-                                theme,
+                            adjust(
                                 "-1",
-                                None,
-                                ButtonTone::Subtle,
-                                Some(send(Message::BumpTagStep {
+                                Message::BumpTagStep {
                                     type_code: code_st_dec,
                                     delta: -1,
-                                })),
+                                },
                             ),
-                            action_button(
-                                theme,
+                            adjust(
                                 "+1",
-                                None,
-                                ButtonTone::Subtle,
-                                Some(send(Message::BumpTagStep {
+                                Message::BumpTagStep {
                                     type_code: code_st_inc,
                                     delta: 1,
-                                })),
+                                },
                             ),
                         ]
                         .spacing(6)
@@ -574,7 +622,11 @@ fn pipe_colors_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme) -> Element
     col.into()
 }
 
-fn drc_switches_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &State) -> Element<'a, AppMessage> {
+fn drc_switches_tab<'a>(
+    theme: crate::ui::style::pid_tokens::PidTheme,
+    st: &State,
+    reason: Option<&'static str>,
+) -> Element<'a, AppMessage> {
     let ruleset = st.effective_ruleset();
     let q = st.rule_query.trim().to_ascii_lowercase();
     let total = ruleset.rules.len();
@@ -618,6 +670,21 @@ fn drc_switches_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &Stat
         }
         let is_on = !st.disabled_rules.contains(&rule.id);
         let rule_id = rule.id.clone();
+        let toggle = checkbox(is_on)
+            .label(format!("{} · {}", rule.id, rule.name))
+            .size(15)
+            .text_size(12.5)
+            .font(ui_font(theme, font::Weight::Medium))
+            .on_toggle_maybe(reason.is_none().then_some(move |enabled| {
+                send(Message::ToggleRule {
+                    id: rule_id.clone(),
+                    enabled,
+                })
+            }));
+        let toggle: Element<'_, AppMessage> = match reason {
+            Some(tip) => pid_tooltip(theme, toggle, tip, Position::Bottom),
+            None => toggle.into(),
+        };
         let (sev_label, sev_fg, sev_bg) = match rule.severity {
             Severity::Error => ("严重阻断", ColorToken::Danger, ColorToken::DangerSoft),
             Severity::Warning => ("一般警告", ColorToken::Amber, ColorToken::AmberSoft),
@@ -626,17 +693,15 @@ fn drc_switches_tab<'a>(theme: crate::ui::style::pid_tokens::PidTheme, st: &Stat
         list = list.push(
             container(
                 row![
-                    checkbox(is_on)
-                        .label(format!("{} · {}", rule.id, rule.name))
-                        .size(15)
-                        .text_size(12.5)
-                        .font(ui_font(theme, font::Weight::Medium))
-                        .on_toggle(move |v| send(Message::ToggleRule {
-                            id: rule_id.clone(),
-                            enabled: v,
-                        })),
+                    toggle,
                     Space::new().width(Fill),
-                    badge(theme, rule.set.clone(), ColorToken::TextMuted, ColorToken::BgRaised, false),
+                    badge(
+                        theme,
+                        rule.set.clone(),
+                        ColorToken::TextMuted,
+                        ColorToken::BgRaised,
+                        false
+                    ),
                     badge(theme, sev_label, sev_fg, sev_bg, false),
                 ]
                 .spacing(10)
