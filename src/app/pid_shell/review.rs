@@ -29,7 +29,11 @@ use crate::pid::type_lib::TypeLib;
 use crate::ui::style::pid_tokens::{ColorToken, NumberToken, PidTheme};
 use crate::ui::wrap_bar::PosReport;
 
+mod compare;
+
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
+pub(super) const VIEW_HEADER: f32 = 38.;
+pub(super) const PANE_GAP: f32 = 8.;
 pub const QUEUE_WIDTH: f32 = 240.0;
 pub const QUEUE_COLLAPSED_WIDTH: f32 = 30.0;
 pub const INSPECTOR_WIDTH: f32 = 292.0;
@@ -105,6 +109,8 @@ const CLASS_CHOICES: [PidClassChoice; 5] = [
 
 #[derive(Debug)]
 pub struct State {
+    pub(super) paired: bool,
+    original: Option<compare::Original>,
     pub queue_collapsed: bool,
     pub facet: ReviewFacet,
     pub confidence_tint: bool,
@@ -117,6 +123,23 @@ pub struct State {
 }
 
 impl State {
+    pub(super) fn canvas_size(&self, width: f32, height: f32) -> (f32, f32) {
+        let width = if self.paired {
+            (width - PANE_GAP) * 0.5
+        } else {
+            width
+                - if self.queue_collapsed {
+                    QUEUE_COLLAPSED_WIDTH
+                } else {
+                    QUEUE_WIDTH
+                }
+        };
+        (
+            width.max(1.),
+            (height - TOOLBAR_HEIGHT - VIEW_HEADER - shelf_height(height)).max(1.),
+        )
+    }
+
     pub(super) fn selection_changed(&mut self, selected: &[document::Handle]) {
         if selected.is_empty() {
             self.selected_queue_handle = None;
@@ -133,6 +156,7 @@ impl State {
     }
 
     pub(super) fn drop_drawing_draft(&mut self) {
+        self.original = None;
         self.editing = None;
         self.tb_editing = None;
         self.selected_queue_handle = None;
@@ -144,6 +168,8 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            paired: false,
+            original: None,
             queue_collapsed: false,
             facet: ReviewFacet::All,
             confidence_tint: true,
@@ -366,6 +392,25 @@ pub(super) fn select_and_focus_handle(app: &mut OpenCADStudio, handle: document:
 }
 
 pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    if !super::editor::writable(app)
+        && matches!(
+            &message,
+            Message::AcceptSelected
+                | Message::RejectSelected
+                | Message::DedupAll
+                | Message::PromoteCurrent
+                | Message::ChangeSelectedClass(_)
+                | Message::ApplyClassToSameBlock
+                | Message::FieldInput { .. }
+                | Message::FieldSubmit
+                | Message::TitleBlockInput { .. }
+                | Message::TitleBlockSubmit
+                | Message::Undo
+                | Message::Redo
+        )
+    {
+        return Task::none();
+    }
     match message {
         Message::BackToBatch => {
             app.pid_shell.review.layer_menu_open = false;
@@ -446,7 +491,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
         }
         Message::SelectQueueItem(handle) => {
             select_and_focus_handle(app, handle);
-            Task::none()
+            super::view_switch::show_selected_card()
         }
         Message::NextAnomaly => {
             let i = app.active_tab;
@@ -475,7 +520,7 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
                 .unwrap_or(0);
             let target = list[next_idx].handle;
             select_and_focus_handle(app, target);
-            Task::none()
+            super::view_switch::show_selected_card()
         }
         Message::AcceptSelected => {
             let i = app.active_tab;
@@ -737,14 +782,68 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let rev_stats = summarize_author_review(doc);
 
     let toolbar = review_toolbar(app, theme, rev_stats.total_authored_symbols);
-    let left_queue = review_queue_pane(app, theme, &queue_items);
-    let canvas_area = review_canvas_pane(app, theme);
-    let right_inspector = review_inspector_pane(app, theme);
-
-    let split = row![left_queue, canvas_area, right_inspector]
+    let height = app.pid_shell.window().map_or(1000., |w| w.1)
+        - super::chrome::TITLE_BAR_HEIGHT
+        - super::chrome::STATUS_BAR_HEIGHT;
+    let paired = app.pid_shell.review.paired;
+    let queue = PosReport::owned(
+        "PID_REVIEW:queue".into(),
+        review_queue_pane(app, theme, &queue_items),
+    );
+    let inspector = PosReport::owned(
+        "PID_REVIEW:inspector".into(),
+        review_inspector_pane(app, theme),
+    );
+    let result = column![
+        canvas_header(
+            app,
+            theme,
+            if paired {
+                "识别结果"
+            } else {
+                "原图定位"
+            }
+        ),
+        PosReport::owned("PID_REVIEW:result".into(), review_canvas_pane(app, theme))
+    ]
+    .height(Fill)
+    .width(Fill);
+    let split: Element<'_, AppMessage> = if paired {
+        let source = column![
+            original_header(app, theme),
+            PosReport::owned("PID_REVIEW:original".into(), compare::source(app, theme)),
+        ]
+        .height(Fill)
+        .width(Fill);
+        column![
+            row![source, result]
+                .spacing(PANE_GAP)
+                .width(Fill)
+                .height(Fill),
+            row![queue, inspector]
+                .spacing(PANE_GAP)
+                .width(Fill)
+                .height(shelf_height(height))
+        ]
         .width(Fill)
-        .height(Fill);
-
+        .height(Fill)
+        .into()
+    } else {
+        row![
+            queue,
+            column![
+                result,
+                container(inspector)
+                    .height(shelf_height(height))
+                    .width(Fill)
+            ]
+            .height(Fill)
+            .width(Fill)
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    };
     let mut content = column![toolbar, split].width(Fill).height(Fill);
     if app.pid_shell.review.layer_menu_open {
         let base: Element<'_, AppMessage> = content.into();
@@ -753,6 +852,121 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
 
     PosReport::owned("PID_REVIEW:root".to_owned(), content).into()
+}
+
+pub(super) fn sync_original(app: &mut OpenCADStudio) {
+    app.pid_shell.review.original = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.pid_shell.current() == Some(PidScreen::Review) && app.pid_shell.review.paired {
+        app.pid_shell.review.original = compare::Original::load(app);
+    }
+}
+
+fn shelf_height(height: f32) -> f32 {
+    (height * 0.23).clamp(116., 178.)
+}
+
+fn original_header<'a>(app: &OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
+    let name = app.tabs[app.active_tab]
+        .current_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    container(
+        row![
+            text("原图")
+                .size(13)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+            text(super::chrome::short_label(name, 17))
+                .size(11)
+                .font(mono_font(theme, font::Weight::Normal))
+                .color(ColorToken::TextSecondary.ui(theme))
+                .width(Fill)
+                .wrapping(text::Wrapping::None),
+            badge(
+                theme,
+                "只读",
+                ColorToken::Accent,
+                ColorToken::AccentSoft,
+                false
+            )
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding([0, 12])
+    .width(Fill)
+    .height(VIEW_HEADER)
+    .align_y(alignment::Vertical::Center)
+    .style(move |_| panel_style(theme))
+    .into()
+}
+
+fn canvas_header<'a>(
+    app: &OpenCADStudio,
+    theme: PidTheme,
+    title: &'static str,
+) -> Element<'a, AppMessage> {
+    let tint = app.pid_shell.review.confidence_tint;
+    let compact = app.win_size.0 < 470.;
+    let action = |key: &str, label: &'static str, tip: &'static str, msg: Message| {
+        PosReport::owned(
+            format!("PID_REVIEW:{key}"),
+            pid_tooltip(
+                theme,
+                action_button(theme, label, None, ButtonTone::Secondary, Some(send(msg))),
+                tip,
+                iced::widget::tooltip::Position::Bottom,
+            ),
+        )
+    };
+    container(
+        row![
+            text(title)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .size(13)
+                .color(ColorToken::TextPrimary.ui(theme)),
+            Space::new().width(Fill),
+            action(
+                "layers",
+                if compact { "图层" } else { "图层过滤" },
+                "图层过滤",
+                Message::ToggleLayerMenu(!app.pid_shell.review.layer_menu_open)
+            ),
+            action(
+                "confidence",
+                if compact {
+                    if tint {
+                        "着色开"
+                    } else {
+                        "着色关"
+                    }
+                } else if tint {
+                    "置信度着色：开"
+                } else {
+                    "置信度着色：关"
+                },
+                "切换置信度着色",
+                Message::ToggleConfidenceTint
+            ),
+            action(
+                "fit",
+                if compact { "适应" } else { "适应画布" },
+                "适应画布",
+                Message::FitCanvas
+            )
+        ]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding([0, 10])
+    .width(Fill)
+    .height(VIEW_HEADER)
+    .align_y(alignment::Vertical::Center)
+    .style(move |_| panel_style(theme))
+    .into()
 }
 
 fn no_drawing_view<'a>(_app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
@@ -852,8 +1066,6 @@ fn review_toolbar<'a>(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("智能图纸核对");
-    let tint_on = app.pid_shell.review.confidence_tint;
-    let layer_open = app.pid_shell.review.layer_menu_open;
 
     let sep = || {
         container(Space::new())
@@ -862,8 +1074,10 @@ fn review_toolbar<'a>(
             .style(move |_| surface_style(theme, ColorToken::Border, None, 0.0))
     };
 
-    let can_undo = !app.tabs[app.active_tab].history.undo_stack.is_empty();
-    let can_redo = !app.tabs[app.active_tab].history.redo_stack.is_empty();
+    let can_undo =
+        super::editor::writable(app) && !app.tabs[app.active_tab].history.undo_stack.is_empty();
+    let can_redo =
+        super::editor::writable(app) && !app.tabs[app.active_tab].history.redo_stack.is_empty();
     let radius = NumberToken::RadiusSm.value(theme);
 
     let anomaly_sheets = batch_anomaly_indices(app);
@@ -902,9 +1116,9 @@ fn review_toolbar<'a>(
     let width = app.pid_shell.window().map_or(1600., |w| w.0)
         - app.pid_shell.nav_width_for(PidScreen::Review);
     let sheet_pos = sheet_pos.filter(|_| anomaly_sheets.len() > 1);
-    let available = width - if sheet_pos.is_some() { 166. } else { 0. };
-    let compact = available < 1060.;
-    let tight = available < 730.;
+    let available = width - if !anomaly_sheets.is_empty() { 166. } else { 0. };
+    let compact = available < 1280.;
+    let tight = available < 950.;
     // Only the document caption may shrink. Keep both the actions and the canvas origin stable.
     let caption = format!("{title_hint} · {sym_count} 符号");
     let limit = if tight {
@@ -956,11 +1170,24 @@ fn review_toolbar<'a>(
             control
         }
     };
-    let mut bar = row![
-        secondary("← 返回清单", "清单", send(Message::BackToBatch)),
-        sep(),
-        info,
-        sep(),
+    let mut bar = row![];
+    if !tight {
+        bar = bar.push(
+            text("图纸核对")
+                .size(16)
+                .font(ui_font(theme, font::Weight::Bold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+        );
+    }
+    bar = bar
+        .push(info)
+        .push(super::view_switch::control(
+            app,
+            PidScreen::Review,
+            available,
+        ))
+        .push(secondary("← 返回清单", "清单", send(Message::BackToBatch)));
+    let actions = row![
         icon_ctrl(
             include_bytes!("../../../assets/icons/ui/undo.svg"),
             can_undo.then(|| send(Message::Undo)),
@@ -979,30 +1206,23 @@ fn review_toolbar<'a>(
                 "请先撤销一次调整，再重做"
             },
         ),
-        sep(),
-        secondary(
-            "图层过滤",
-            "图层",
-            send(Message::ToggleLayerMenu(!layer_open))
-        ),
-        secondary(
-            if tint_on {
-                "置信度着色：开"
-            } else {
-                "置信度着色：关"
-            },
-            if tint_on { "着色开" } else { "着色关" },
-            send(Message::ToggleConfidenceTint),
-        ),
-        secondary(
+    ]
+    .spacing(4)
+    .align_y(alignment::Vertical::Center);
+    bar = bar.push(actions);
+    bar = bar
+        .push(secondary(
             "图例映射",
             "映射",
-            AppMessage::PidShell(ShellMessage::Mapping(super::mapping::Message::FromReview))
-        ),
-        secondary("下一异常 (N)", "下一异常", send(Message::NextAnomaly)),
-    ]
-    .spacing(if compact { 4 } else { 8 })
-    .align_y(alignment::Vertical::Center);
+            AppMessage::PidShell(ShellMessage::Mapping(super::mapping::Message::FromReview)),
+        ))
+        .push(secondary(
+            "下一异常 (N)",
+            "下一异常",
+            send(Message::NextAnomaly),
+        ))
+        .spacing(if compact { 5 } else { 8 })
+        .align_y(alignment::Vertical::Center);
 
     if !anomaly_sheets.is_empty() && (anomaly_sheets.len() > 1 || sheet_pos.is_none()) {
         bar = bar
@@ -1183,12 +1403,24 @@ fn layer_filter_popover<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<
     .into()
 }
 
+fn queue_card<'a>(
+    card: iced::widget::Container<'a, AppMessage>,
+    selected: bool,
+) -> iced::widget::Container<'a, AppMessage> {
+    if selected {
+        card.id(super::view_switch::CURRENT_CARD)
+    } else {
+        card
+    }
+}
+
 fn review_queue_pane<'a>(
     app: &'a OpenCADStudio,
     theme: PidTheme,
     items: &[QueueItem],
 ) -> Element<'a, AppMessage> {
-    if app.pid_shell.review.queue_collapsed {
+    let paired = app.pid_shell.review.paired;
+    if !paired && app.pid_shell.review.queue_collapsed {
         return container(
             button(
                 column![
@@ -1227,12 +1459,7 @@ fn review_queue_pane<'a>(
 
     let cur_facet = app.pid_shell.review.facet;
     let filtered = filter_queue(items, cur_facet);
-    let selected_h = app.tabs[app.active_tab]
-        .scene
-        .selected_handles_in_order()
-        .first()
-        .copied()
-        .or(app.pid_shell.review.selected_queue_handle);
+    let selected_h = selected_author(app);
     let cur_pos = selected_h
         .and_then(|h| filtered.iter().position(|it| it.handle == h))
         .map(|i| i + 1)
@@ -1251,6 +1478,163 @@ fn review_queue_pane<'a>(
         .style(bare_button)
         .on_press(send(Message::SetFacet(f)))
     };
+
+    if paired {
+        let mut header = row![
+            text(format!("复核  {cur_pos} / {}", filtered.len()))
+                .size(12)
+                .font(ui_font(theme, font::Weight::Semibold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+            Space::new().width(Fill),
+            facet_btn(
+                "全部".into(),
+                ReviewFacet::All,
+                ColorToken::TextSecondary,
+                ColorToken::BgRaised
+            ),
+            facet_btn(
+                format!("重号 {dup_n}"),
+                ReviewFacet::Duplicates,
+                ColorToken::Danger,
+                ColorToken::DangerSoft
+            ),
+            facet_btn(
+                format!("低 {low_n}"),
+                ReviewFacet::Low,
+                ColorToken::Amber,
+                ColorToken::AmberSoft
+            ),
+            facet_btn(
+                format!("中 {med_n}"),
+                ReviewFacet::Medium,
+                ColorToken::Accent,
+                ColorToken::AccentSoft
+            ),
+        ]
+        .spacing(4)
+        .align_y(alignment::Vertical::Center);
+        if dup_n > 0 {
+            header = header.push(
+                button(
+                    text("消重")
+                        .size(11)
+                        .font(ui_font(theme, font::Weight::Medium))
+                        .color(ColorToken::Accent.ui(theme)),
+                )
+                .padding([2, 4])
+                .style(bare_button)
+                .on_press_maybe(super::editor::writable(app).then_some(send(Message::DedupAll))),
+            );
+        }
+        // Use the measured half-pane width. Even at the minimum window width four
+        // short tags fit without obscuring a confirmed item at the end of the queue.
+        let card_width = ((app.win_size.0 - 20. - 3. * 6.) / 4.)
+            .floor()
+            .clamp(80., 126.);
+        let compact = card_width < 106.;
+        let mut cards = row![].spacing(6);
+        for item in &filtered {
+            let selected = Some(item.handle) == selected_h;
+            let ink = if selected {
+                ColorToken::Accent
+            } else if item.duplicated {
+                ColorToken::Danger
+            } else {
+                ColorToken::TextPrimary
+            };
+            let badge = if item.duplicated {
+                "重号冲突"
+            } else {
+                match item.tier.as_str() {
+                    "confirmed" => "已确认",
+                    "low" => "低置信度",
+                    "medium" => "中置信度",
+                    _ => "高置信度",
+                }
+            };
+            let card = container(
+                column![
+                    text(super::chrome::short_label(
+                        &item.tag,
+                        if compact { 10 } else { 13 }
+                    ))
+                    .size(if compact { 11. } else { 12. })
+                    .font(mono_font(theme, font::Weight::Semibold))
+                    .color(ink.ui(theme))
+                    .wrapping(text::Wrapping::None),
+                    text(badge)
+                        .size(11)
+                        .font(ui_font(theme, font::Weight::Normal))
+                        .color(ColorToken::TextSecondary.ui(theme)),
+                ]
+                .spacing(5),
+            )
+            .width(card_width)
+            .height(56)
+            .clip(true)
+            .padding([9, if compact { 5 } else { 9 }])
+            .style(move |_| {
+                surface_style(
+                    theme,
+                    if selected {
+                        ColorToken::AccentSoft
+                    } else {
+                        ColorToken::BgRaised
+                    },
+                    Some(if selected {
+                        ColorToken::Accent
+                    } else {
+                        ColorToken::Border
+                    }),
+                    8.,
+                )
+            });
+            cards = cards.push(PosReport::owned(
+                format!("PID_REVIEW:item:{}", item.handle.value()),
+                pid_tooltip(
+                    theme,
+                    button(queue_card(card, selected))
+                        .padding(0)
+                        .style(bare_button)
+                        .on_press(send(Message::SelectQueueItem(item.handle))),
+                    format!("{} · {}", item.tag, item.type_code),
+                    iced::widget::tooltip::Position::Top,
+                ),
+            ));
+        }
+        let body: Element<'a, AppMessage> = if filtered.is_empty() {
+            if items.is_empty() {
+                action_button(
+                    theme,
+                    "智能识别生成对象",
+                    None,
+                    ButtonTone::Secondary,
+                    super::editor::writable(app).then_some(send(Message::PromoteCurrent)),
+                )
+            } else {
+                text("当前筛选条件下无匹配项")
+                    .size(12)
+                    .color(ColorToken::TextSecondary.ui(theme))
+                    .into()
+            }
+        } else {
+            scrollable(cards)
+                .id(super::view_switch::QUEUE)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default().width(6).scroller_width(6),
+                ))
+                .spacing(3)
+                .width(Fill)
+                .height(Fill)
+                .into()
+        };
+        return container(column![header, body].spacing(7))
+            .padding([8, 10])
+            .width(Length::FillPortion(3))
+            .height(Fill)
+            .style(move |_| panel_style(theme))
+            .into();
+    }
 
     let q_header = container(
         column![
@@ -1311,7 +1695,10 @@ fn review_queue_pane<'a>(
     .style(move |_| surface_style(theme, ColorToken::BgPanel, Some(ColorToken::Border), 0.0));
 
     let radius = NumberToken::RadiusSm.value(theme);
-    let mut list_col = column![].spacing(6).padding(10);
+    let short = app.win_size.1 < 255.;
+    let mut list_col = column![]
+        .spacing(if short { 4 } else { 6 })
+        .padding(if short { 6 } else { 10 });
     if items.is_empty() {
         list_col = list_col.push(
             container(
@@ -1325,7 +1712,7 @@ fn review_queue_pane<'a>(
                         "智能识别生成对象",
                         None,
                         ButtonTone::Secondary,
-                        Some(send(Message::PromoteCurrent)),
+                        super::editor::writable(app).then_some(send(Message::PromoteCurrent)),
                     ),
                 ]
                 .spacing(10),
@@ -1334,7 +1721,7 @@ fn review_queue_pane<'a>(
         );
     } else if filtered.is_empty() {
         list_col = list_col.push(
-            text("当前分面下暂无条目")
+            text("当前筛选条件下无匹配项")
                 .size(12)
                 .font(ui_font(theme, font::Weight::Normal))
                 .color(ColorToken::TextMuted.ui(theme)),
@@ -1372,7 +1759,7 @@ fn review_queue_pane<'a>(
                     ),
                 }
             };
-            let card = button(
+            let card = button(queue_card(
                 container(
                     column![
                         row![
@@ -1399,7 +1786,7 @@ fn review_queue_pane<'a>(
                     .spacing(4),
                 )
                 .width(Fill)
-                .padding([9, 10])
+                .padding([if short { 5 } else { 9 }, 10])
                 .style(move |_| {
                     surface_style(
                         theme,
@@ -1416,14 +1803,15 @@ fn review_queue_pane<'a>(
                         radius,
                     )
                 }),
-            )
+                is_sel,
+            ))
             .width(Fill)
             .padding(0)
             .style(bare_button)
             .on_press(send(Message::SelectQueueItem(it.handle)));
             list_col = list_col.push(pid_tooltip(
                 theme,
-                card,
+                PosReport::owned(format!("PID_REVIEW:item:{}", it.handle.value()), card),
                 "定位 · 在画布高亮当前对象",
                 iced::widget::tooltip::Position::Right,
             ));
@@ -1445,7 +1833,9 @@ fn review_queue_pane<'a>(
             )
             .padding([2, 4])
             .style(bare_button)
-            .on_press_maybe((dup_n > 0).then(|| send(Message::DedupAll))),
+            .on_press_maybe(
+                (dup_n > 0 && super::editor::writable(app)).then(|| send(Message::DedupAll))
+            ),
         ]
         .align_y(alignment::Vertical::Center),
     )
@@ -1453,11 +1843,20 @@ fn review_queue_pane<'a>(
     .padding([8, 12])
     .style(move |_| surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 0.0));
 
-    container(column![q_header, scrollable(list_col).height(Fill), footer].height(Fill))
-        .width(QUEUE_WIDTH)
-        .height(Fill)
-        .style(move |_| panel_style(theme))
-        .into()
+    container(
+        column![
+            q_header,
+            scrollable(list_col)
+                .id(super::view_switch::QUEUE)
+                .height(Fill),
+            footer
+        ]
+        .height(Fill),
+    )
+    .width(QUEUE_WIDTH)
+    .height(Fill)
+    .style(move |_| panel_style(theme))
+    .into()
 }
 
 fn review_canvas_pane<'a>(app: &'a OpenCADStudio, _theme: PidTheme) -> Element<'a, AppMessage> {
@@ -1477,12 +1876,12 @@ fn source_block_key(doc: &Document, h: document::Handle, author: &PidAuthor) -> 
     None
 }
 
-fn review_inspector_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
+fn selected_author(app: &OpenCADStudio) -> Option<document::Handle> {
     let tab = &app.tabs[app.active_tab];
     let doc = &tab.scene.document;
     let selected = tab.scene.selected_handles_in_order();
 
-    let resolved_handle = match selected.as_slice() {
+    match selected.as_slice() {
         [] => None,
         &[h] if PidAuthor::load(doc, h).is_some() => Some(h),
         [_] => crate::io::pid_convert::resolve_owning_author_handles(doc, &selected)
@@ -1494,18 +1893,33 @@ fn review_inspector_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element
             let members = expand_author_member_handles(doc, &[owner]);
             members.len() == selected.len() && members.iter().all(|h| selected.contains(h))
         }),
-    };
+    }
+}
+
+fn review_inspector_pane<'a>(app: &'a OpenCADStudio, theme: PidTheme) -> Element<'a, AppMessage> {
+    let tab = &app.tabs[app.active_tab];
+    let doc = &tab.scene.document;
+    let resolved_handle = selected_author(app);
 
     let inner: Element<'a, AppMessage> = match resolved_handle {
         Some(h) => object_inspector(app, theme, doc, h),
         None => title_block_inspector(app, theme, doc),
     };
 
-    container(scrollable(inner).height(Fill))
-        .width(INSPECTOR_WIDTH)
-        .height(Fill)
-        .style(move |_| panel_style(theme))
-        .into()
+    container(
+        scrollable(inner)
+            .id(super::view_switch::PROPERTIES)
+            .spacing(4)
+            .height(Fill),
+    )
+    .width(if app.pid_shell.review.paired {
+        Length::FillPortion(3)
+    } else {
+        Fill
+    })
+    .height(Fill)
+    .style(move |_| panel_style(theme))
+    .into()
 }
 
 fn object_inspector<'a>(
@@ -1589,7 +2003,7 @@ fn object_inspector<'a>(
                         "采纳确认 (A)",
                         None,
                         ButtonTone::Secondary,
-                        Some(send(Message::AcceptSelected)),
+                        super::editor::writable(app).then_some(send(Message::AcceptSelected)),
                     ),
                     "采纳确认 · 保留当前识别结果（A）",
                     iced::widget::tooltip::Position::Bottom,
@@ -1601,7 +2015,7 @@ fn object_inspector<'a>(
                         "驳回 (R)",
                         None,
                         ButtonTone::Secondary,
-                        Some(send(Message::RejectSelected)),
+                        super::editor::writable(app).then_some(send(Message::RejectSelected)),
                     ),
                     "驳回 · 还原为原始图形（R）",
                     iced::widget::tooltip::Position::Bottom,
@@ -1649,16 +2063,31 @@ fn object_inspector<'a>(
         .iter()
         .find(|c| c.code.eq_ignore_ascii_case(&author.type_code))
         .copied();
+    let class_selector: Element<'a, AppMessage> = if super::editor::writable(app) {
+        pick_list(current_class, CLASS_CHOICES, |c| c.to_string())
+            .text_size(12)
+            .width(Fill)
+            .on_select(|picked| send(Message::ChangeSelectedClass(picked.code.to_owned())))
+            .into()
+    } else {
+        text(
+            current_class
+                .map_or(author.type_code.as_str(), |choice| choice.label)
+                .to_owned(),
+        )
+        .size(12)
+        .font(ui_font(theme, font::Weight::Medium))
+        .color(ColorToken::TextSecondary.ui(theme))
+        .width(Fill)
+        .into()
+    };
     let class_row = row![
         text("对象类别")
             .size(11.5)
             .font(ui_font(theme, font::Weight::Medium))
             .color(ColorToken::TextSecondary.ui(theme))
             .width(Length::Fixed(64.0)),
-        pick_list(current_class, CLASS_CHOICES, |c| c.to_string())
-            .text_size(12)
-            .width(Fill)
-            .on_select(|picked| send(Message::ChangeSelectedClass(picked.code.to_owned()))),
+        class_selector,
     ]
     .spacing(8)
     .align_y(alignment::Vertical::Center);
@@ -1710,7 +2139,8 @@ fn object_inspector<'a>(
                         "应用到同类块",
                         None,
                         ButtonTone::Secondary,
-                        Some(send(Message::ApplyClassToSameBlock)),
+                        super::editor::writable(app)
+                            .then_some(send(Message::ApplyClassToSameBlock)),
                     ),
                 ]
                 .spacing(6)
@@ -1846,7 +2276,34 @@ fn object_inspector<'a>(
     }
 
     let g2_box = container(g2).width(Fill).padding([12, 14]);
-    column![summary_sec, g1_box, g2_box].width(Fill).into()
+    if app.win_size.0 >= 625. {
+        row![
+            container(summary_sec).width(298),
+            column![g1_box, g2_box].width(Fill)
+        ]
+        .width(Fill)
+        .into()
+    } else {
+        column![summary_sec, g1_box, g2_box].width(Fill).into()
+    }
+}
+
+pub(super) fn draft_focus(app: &OpenCADStudio) -> Option<iced::widget::Id> {
+    let state = &app.pid_shell.review;
+    if !super::editor::writable(app) {
+        return None;
+    }
+    if let Some((handle, field, _)) = &state.editing {
+        Some(iced::widget::Id::from(format!(
+            "pid-review:{}:{field}",
+            handle.value()
+        )))
+    } else {
+        state
+            .tb_editing
+            .as_ref()
+            .map(|(field, _)| iced::widget::Id::from(format!("pid-review:title:{field}")))
+    }
 }
 
 fn prop_edit_row<'a>(
@@ -1891,15 +2348,21 @@ fn prop_edit_row<'a>(
     );
 
     let mut input_row = row![text_input("", &typed.unwrap_or(value))
+        .id(iced::widget::Id::from(format!(
+            "pid-review:{}:{field_id}",
+            handle.value()
+        )))
         .size(11.5)
         .font(mono_font(theme, font::Weight::Normal))
         .padding([5, 8])
         .style(move |g, s| input_style(theme, g, s))
-        .on_input(move |t| send(Message::FieldInput {
-            handle,
-            field: fid.clone(),
-            text: t,
-        }))
+        .on_input_maybe(super::editor::writable(app).then_some(move |t| send(
+            Message::FieldInput {
+                handle,
+                field: fid.clone(),
+                text: t,
+            }
+        )))
         .on_submit(send(Message::FieldSubmit)),]
     .spacing(4)
     .width(Fill)
@@ -1951,14 +2414,19 @@ fn title_block_inspector<'a>(
                 .color(ColorToken::TextSecondary.ui(theme))
                 .width(Length::Fixed(84.0)),
             text_input("点击编辑…", &val)
+                .id(iced::widget::Id::from(format!(
+                    "pid-review:title:{field_key}"
+                )))
                 .size(11.5)
                 .font(mono_font(theme, font::Weight::Normal))
                 .padding([5, 8])
                 .style(move |g, s| input_style(theme, g, s))
-                .on_input(move |t| send(Message::TitleBlockInput {
-                    field: field_key.to_owned(),
-                    text: t,
-                }))
+                .on_input_maybe(super::editor::writable(app).then_some(move |t| send(
+                    Message::TitleBlockInput {
+                        field: field_key.to_owned(),
+                        text: t,
+                    }
+                )))
                 .on_submit(send(Message::TitleBlockSubmit)),
         ]
         .spacing(8)
@@ -2045,5 +2513,14 @@ fn title_block_inspector<'a>(
     .width(Fill)
     .padding([0, 14]);
 
-    column![header, fields, info_card].width(Fill).into()
+    if app.win_size.0 >= 580. {
+        column![
+            row![container(header).width(208), fields].width(Fill),
+            info_card
+        ]
+        .width(Fill)
+        .into()
+    } else {
+        column![header, fields, info_card].width(Fill).into()
+    }
 }

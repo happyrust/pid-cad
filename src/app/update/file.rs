@@ -2285,6 +2285,7 @@ impl OpenCADStudio {
         let sel_widen = f32::from(self.model_space.selection_highlight_widen.min(6));
         self.default_bg_color = Some(model_bg);
         self.default_paper_bg_color = Some(paper_bg);
+        self.pid_shell.review.refresh_original_colour(model_bg);
 
         for tab in &mut self.tabs {
             let old_bg = tab.scene.bg_color;

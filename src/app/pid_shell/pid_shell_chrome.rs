@@ -1765,3 +1765,85 @@ fn desktop_scaled_layout_snapshots() {
         }
     }
 }
+
+#[test]
+fn ui287_view_switches_are_reachable_and_independent() {
+    let _guard = crate::headless_ui_lock();
+    let mut app = launched(false, WINDOW);
+    let mut wide = false;
+    let mut paired = false;
+    for (w, h) in [
+        (854., 480.),
+        (1024., 576.),
+        (1280., 800.),
+        (1536., 864.),
+        (1600., 1000.),
+    ] {
+        let size = Size::new(w, h);
+        let _ = app.update(AppMessage::WindowResized(w, h));
+        for _ in 0..2 {
+            for (screen, id, a, b, state) in [
+                (
+                    PidScreen::Editor,
+                    "PID_EDITOR:",
+                    "标准绘图",
+                    "宽画布",
+                    &mut wide,
+                ),
+                (
+                    PidScreen::Review,
+                    "PID_REVIEW:",
+                    "清单定位",
+                    "并排对照",
+                    &mut paired,
+                ),
+            ] {
+                assert!(app.show_pid_screen(screen));
+                let before = app.active_tab;
+                let theme = app.pid_shell.theme;
+                let modified = app.tabs[before].dirty;
+                let revision = app.tabs[before].edit_revision;
+                let undo = app.tabs[before].history.undo_stack.len();
+                for step in 0..2 {
+                    crate::ui::wrap_bar::forget_bounds(id);
+                    let at = drawn(&app, size);
+                    let lookup = |k: &str| {
+                        *at.get(&format!("{id}{k}"))
+                            .unwrap_or_else(|| panic!("missing {id}{k} at {w}×{h}"))
+                    };
+                    let first = lookup("view:a");
+                    let other = lookup("view:b");
+                    let marker = lookup("view:active");
+                    assert!(says(&app, size, a) && says(&app, size, b));
+                    assert!(
+                        first.x >= chrome::NAV_WIDTH
+                            && first.x + first.width <= other.x
+                            && first.y == other.y
+                            && other.x + other.width <= w
+                            && other.y + other.height <= chrome::TITLE_BAR_HEIGHT + 44.0,
+                        "{screen:?} {w} {first:?} {other:?}"
+                    );
+                    assert!(
+                        first.width >= 50.
+                            && other.width >= 50.
+                            && first.height >= 22.
+                            && other.height >= 22.
+                    );
+                    assert_eq!(marker, if *state { other } else { first });
+                    if step == 0 {
+                        let b = if *state { first } else { other };
+                        assert_eq!(pointer(&mut app, size, &click(b.center())).len(), 1);
+                        *state = !*state;
+                    }
+                    assert_eq!(app.active_tab, before);
+                    assert_eq!(app.pid_shell.current(), Some(screen));
+                    assert_eq!(app.pid_shell.theme, theme);
+                    assert_eq!(app.tabs[before].dirty, modified);
+                    assert_eq!(app.tabs[before].edit_revision, revision);
+                    assert_eq!(app.tabs[before].history.undo_stack.len(), undo);
+                }
+            }
+            let _ = app.update(AppMessage::PidShell(Message::ToggleTheme));
+        }
+    }
+}
