@@ -313,12 +313,17 @@ impl OpenCADStudio {
                 return Some(self.unfocus_widgets());
             }
 
-            // The check the program makes at start, on request: the notice
-            // when a newer release is out, a line saying so when not.
+            // Manual only. A skipped check says nothing about available versions.
             "CHECKFORUPDATES" => {
                 if cfg!(target_arch = "wasm32") {
                     self.command_line
                         .push_output(&crate::tr!("view", "web-always-latest"));
+                    return Some(Task::none());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !crate::io::update_check::enabled() {
+                    self.command_line
+                        .push_info("当前策略未启用公网更新检查，未查询版本。");
                     return Some(Task::none());
                 }
                 self.command_line

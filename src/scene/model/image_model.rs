@@ -1450,9 +1450,16 @@ fn decode_or_note(attempt: DecodeAttempt, path: &str) -> Option<DecodedImage> {
 /// `ureq`; the web build defers to [`fetch_remote`] in the wasm block below.
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_remote(url: &str) -> Option<Vec<u8>> {
+    let origin = std::env::var("AUTOPID_IMAGE_ORIGIN").ok();
+    fetch_configured_image(url, origin.as_deref())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_configured_image(url: &str, origin: Option<&str>) -> Option<Vec<u8>> {
+    let url = crate::network::image_url(url, origin)?;
     let agent = crate::network::agent(std::time::Duration::from_secs(8));
     let mut resp = agent
-        .get(url)
+        .get(url.as_str())
         .header(
             "User-Agent",
             concat!("OpenCADStudio/", env!("OCS_APP_VERSION")),

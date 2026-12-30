@@ -21,7 +21,15 @@ pub struct UpdateInfo {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enabled() -> bool {
+    !crate::config::managed() && crate::network::public_enabled()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn check_for_update() -> Option<UpdateInfo> {
+    if !enabled() {
+        return None;
+    }
     std::thread::spawn(fetch_latest_if_outdated)
         .join()
         .ok()

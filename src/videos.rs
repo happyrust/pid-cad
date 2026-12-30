@@ -65,6 +65,7 @@ pub fn load_cached() -> Vec<VideoEntry> {
 /// keeps whatever [`load_cached`] provided.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_playlist() -> Result<Vec<VideoEntry>, String> {
+    crate::network::require_public()?;
     let agent = crate::network::agent(std::time::Duration::from_secs(15));
     let page = agent
         .get(PLAYLIST_URL)
@@ -213,15 +214,7 @@ pub async fn fetch_playlist_web() -> Result<Vec<VideoEntry>, String> {
 #[cfg(target_arch = "wasm32")]
 async fn fetch_thumbnail_web(id: String) -> Result<Vec<u8>, String> {
     let local = format!("video_thumbs/{id}.jpg");
-    match fetch_thumbnail_url(&local).await {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => {
-            // Local development uses the checked-in JSON snapshot without
-            // binary thumbnails. YouTube's image CDN explicitly permits CORS,
-            // so it is a safe fallback; deployed Pages builds use local files.
-            fetch_thumbnail_url(&format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")).await
-        }
-    }
+    fetch_thumbnail_url(&local).await
 }
 
 #[cfg(target_arch = "wasm32")]

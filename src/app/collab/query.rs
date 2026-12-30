@@ -332,6 +332,9 @@ pub struct HttpQueryClient;
 fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(3)))
+        // Keep the selected server as the sole destination, including POSTs.
+        .proxy(None)
+        .max_redirects(0)
         .http_status_as_error(false)
         .build();
     ureq::Agent::new_with_config(config)

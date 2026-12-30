@@ -21,6 +21,7 @@ pub(crate) const REGISTRY_URL: &str =
 
 /// Fetch the curated plugin registry (`plugins/registry.json`).
 pub fn fetch_registry() -> Result<Vec<RegistryEntry>, String> {
+    crate::network::require_public()?;
     let body = download_string(REGISTRY_URL)?;
     let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let arr = json.as_array().ok_or("registry is not a JSON array")?;
@@ -115,7 +116,7 @@ fn external_lib_ext() -> &'static str {
 }
 
 fn agent() -> ureq::Agent {
-    crate::network::agent(std::time::Duration::from_secs(15))
+    crate::network::public_agent(std::time::Duration::from_secs(15))
 }
 
 const UA: &str = concat!("OpenCADStudio/", env!("OCS_APP_VERSION"));
@@ -124,6 +125,7 @@ const UA: &str = concat!("OpenCADStudio/", env!("OCS_APP_VERSION"));
 /// supplies tags and the expanded-assets endpoint supplies download links.
 /// Fall back to the API only if GitHub changes either public representation.
 pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
+    crate::network::require_public()?;
     match fetch_releases_public(repo) {
         Ok(releases) => Ok(releases),
         Err(public_error) => fetch_releases_api(repo).map_err(|api_error| {
@@ -277,6 +279,7 @@ pub fn fetch_release_info(repo: &str) -> Result<Vec<ReleaseInfo>, String> {
 
 /// Fetch the repository README from its default branch as raw Markdown.
 pub fn fetch_readme(repo: &str) -> Result<String, String> {
+    crate::network::require_public()?;
     // GitHub's raw host is not subject to the unauthenticated REST API's
     // 60-request/hour limit. `HEAD` resolves the repository's default branch.
     let raw_url = format!("https://raw.githubusercontent.com/{repo}/HEAD/README.md");
@@ -326,6 +329,7 @@ fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
 /// `plugin.toml` passes the API-version (and, before v14, ABI) checks before
 /// anything is written. Returns the installed plugin ids, comma-separated.
 pub fn install(release: &Release, repository: &str) -> Result<String, String> {
+    crate::network::require_public()?;
     let mut packages = Vec::new();
     if let (Some(lib), Some(toml)) = (release.lib_asset(), release.toml_asset()) {
         let toml_text = download_string(&toml.url)?;

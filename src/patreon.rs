@@ -41,6 +41,7 @@ const SUPPORTERS_URL: &str = "https://www.opencadstudio.com/app/supporters.json"
 /// cents)`. `Err` when the site cannot be reached or the file is malformed.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_patrons() -> Result<Vec<(String, i64)>, String> {
+    crate::network::require_public()?;
     let body = crate::network::agent(std::time::Duration::from_secs(15))
         .get(SUPPORTERS_URL)
         .header(

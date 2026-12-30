@@ -5,6 +5,41 @@ pub mod clipboard_link;
 pub mod startup_times;
 pub mod ui_font;
 
+/// Offline deployments can suppress browser hand-offs without disabling
+/// the file manager. Local paths include Windows drive-letter paths.
+#[cfg(not(target_arch = "wasm32"))]
+fn blocked_link(target: &str, offline: bool) -> bool {
+    offline
+        && target.trim().split_once(':').is_some_and(|(scheme, _)| {
+            ["http", "https", "mailto"]
+                .iter()
+                .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+        })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn links_disabled(target: &str) -> bool {
+    blocked_link(
+        target,
+        std::env::var_os("AUTOPID_DISABLE_EXTERNAL_LINKS").is_some_and(|value| value == "1"),
+    )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn offline_links_keep_local_folder_actions() {
+    for url in [
+        "https://example.org",
+        " HTTP://example.org",
+        "mailto:a@example.org",
+    ] {
+        assert!(blocked_link(url, true));
+        assert!(!blocked_link(url, false));
+    }
+    assert!(!blocked_link(r"D:\drawings", true));
+    assert!(!blocked_link("/tmp/drawings", true));
+}
+
 /// Drawing hyperlinks may open web pages, never local files or custom handlers.
 pub(crate) fn web_hyperlink(value: &str) -> Option<String> {
     if value.chars().any(char::is_control) {
@@ -146,6 +181,9 @@ pub fn open_url<Message: Send + 'static>(
     url: &str,
     parent: Option<iced::window::Id>,
 ) -> iced::Task<Message> {
+    if links_disabled(url) {
+        return iced::Task::none();
+    }
     let url = url.to_string();
     match parent {
         Some(parent) => iced::window::run(parent, move |window| {
@@ -207,6 +245,9 @@ fn open_url_linux(url: &str, activation_token: Option<String>) {
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "linux")))]
 pub fn open_url<Message>(url: &str, _parent: Option<iced::window::Id>) -> iced::Task<Message> {
+    if links_disabled(url) {
+        return iced::Task::none();
+    }
     let _ = system_open(url);
     iced::Task::none()
 }

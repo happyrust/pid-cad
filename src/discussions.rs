@@ -59,6 +59,7 @@ pub fn load_cached() -> Vec<DiscussionEntry> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_discussions() -> Result<Vec<DiscussionEntry>, String> {
+    crate::network::require_public()?;
     let agent = crate::network::agent(std::time::Duration::from_secs(15));
     let feed = get_text(&agent, FEED_URL)?;
     let page = get_text(&agent, DISCUSSIONS_URL)?;
