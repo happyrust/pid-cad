@@ -1,7 +1,7 @@
-"""Read-only #250 audit of process queues and ordered #283 controls.
+"""Read-only #250 queue audit, including #247 refusals on ordered #283 controls.
 
 Exit 0 for a complete technical queue, 1 for a consistent missing-valve-tag
-failure, 2 for missing, inconsistent or unsupported evidence. No handover.
+or explicit capacity failure, 2 for missing, inconsistent or unsupported evidence. No handover.
 """
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def check_coverage(sheet, pdf):
             "failed cross-file check")
 
 
-def check_log(cli, report):
+def check_log(cli, report, *, empty_retry=False):
     """Compare the captured stdout and stderr with the receipt, not just the exit code."""
     lines = (cli / "command.log").read_text(encoding="utf-8-sig").splitlines()
     require([line for line in lines if line.startswith("convert error: ")]
@@ -135,17 +135,95 @@ def check_log(cli, report):
     expected = (f"pid_convert: converted={report['files_converted']} failed={report['files_failed']} "
                 f"pid_written={report['pid_files_written']} pdf_plotted={report['pdf_files_plotted']} "
                 f"items={report['total_items_written']} relations={report['total_relations_written']} ")
+    variants = "0" if empty_retry else "[0-9]+"
     require(len(summaries) == 1 and re.fullmatch(
-        re.escape(expected) + r"variant_exact=[0-9]+ variant_fallback=[0-9]+ handover_ready=false",
+        re.escape(expected) + f"variant_exact={variants} variant_fallback={variants} handover_ready=false",
         summaries[0]), "wrong CLI totals")
 
 
-def audit_cli(cli, selected, hashes):
+CAPACITY_STAGES = ("frames", "graphics", "shared", "attributes", "loose")
+
+
+def capacity_refusal(reason, stage):
+    """Check reported #247 arithmetic. Actual seed occupancy needs independent verification."""
+    if stage == "frames":
+        match = re.fullmatch(r"检测到 ([0-9]+) 个图框。为防止编号耗尽和跨幅误连，请先自动分幅，再逐张导出。", reason)
+        return match is not None and int(match[1]) > 1
+    if stage == "loose":
+        return re.fullmatch(
+            r"图纸编号余量不足，仍有 [1-9][0-9]* 条散线或标注未写入。请按已核图幅拆分后重新导出。", reason
+        ) is not None
+    if stage == "attributes":
+        match = re.fullmatch(r"属性编号容量不足，请先分幅。需要 ([0-9]+)，属性段 ([0-9]+) 可用 ([0-9]+)", reason)
+        return (match is not None and int(match[2]) < 2**19
+                and int(match[3]) <= 8191 and int(match[1]) > int(match[3]))
+    match = re.fullmatch(
+        r"图形编号容量不足，请先分幅。图形需要 ([0-9]+)，属性需要 ([0-9]+)，"
+        r"图纸段 \[((?:[0-9]+(?:, [0-9]+)*)?)\] 可用 ([0-9]+)，起始编号 ([0-9]+)", reason)
+    if not match or stage not in ("graphics", "shared"):
+        return False
+    graphics, attributes, room, start = (int(match[i]) for i in (1, 2, 4, 5))
+    segments = {int(s) for s in match[3].split(", ")} if match[3] else set()
+    if start >= 2**32 or any(s >= 2**19 for s in segments):
+        return False
+    # Count only reachable slots. An unavailable segment ends the run and
+    # offset zero in every segment is reserved. Occupancy can reduce this upper bound.
+    segment, offset = divmod(start, 8192)
+    if segments:
+        end = segment
+        while end in segments:
+            end += 1
+    else:
+        end = 2**19
+    limit = max(0, (end - segment) * 8191 - max(0, offset - 1))
+    if stage == "shared":
+        return graphics <= room <= limit and graphics + attributes > room
+    return room <= limit and graphics > room
+
+
+def check_capacity_retry(cli, problems, hashes, initial, batch):
+    """The retry must be just the failed input, against the same still-occupied destination."""
+    retry = cli / "retry"
+    require(len(problems) == 1 and retry.is_dir() and not retry.is_symlink()
+            and all(p.is_file() and not p.is_symlink() for p in retry.iterdir())
+            and {p.name for p in retry.iterdir()} == {"summary.json", "command.log", "rc.json"},
+            "missing or mixed retry evidence")
+    stem, reason = next(iter(problems.items()))
+    name = stem + ".dwg"
+    rc = read(retry / "rc.json")
+    require_counts(rc, rc=1)
+    for record in (batch, rc):
+        require(record.get("review_only", False) is False and record.get("handover_ready", False) is False,
+                "review copy or handover claim")
+    seed = batch.get("seed_sha256")
+    require(isinstance(seed, str) and re.fullmatch("[0-9a-f]{64}", seed)
+            and rc.get("seed_sha256") == seed and rc.get("before") == initial,
+            "different seed or pre-retry outputs")
+    require(rc.get("cancelled", False) is False and rc["input"] == str(cli / "in" / name)
+            and rc["sha256"] == hashes[name] and rc["out"] == str(cli / "out"), "different retry")
+    report = read(retry / "summary.json")
+    require_counts(report, files_converted=0, files_failed=1, pid_files_written=0, pdf_files_plotted=0,
+                   strict_pairs_checked=0, plots_checked=0, total_items_written=0, total_relations_written=0)
+    require(report["errors"] == [f"{stem}: {reason}"] and report["checks_by_sheet"] == {stem: NOT_RUN}
+            and report["sheets"] == [] and report["files_sha256"] == {} and report["handover_ready"] is False
+            and report.get("cancelled", False) is False and report.get("review_only", False) is False,
+            "unexpected retry result")
+    # The CLI merges variants only from published sheets.
+    variants = report.get("variant_resolution")
+    require(isinstance(variants, dict) and variants.get("fallback_by_class") == {}, "bad retry variants")
+    require_counts(variants, exact_variant_id=0, symbol_path_match=0, structural_default=0,
+                   class_default_fallback=0, unmapped_class_variant=0)
+    check_log(retry, report, empty_retry=True)
+
+
+def audit_cli(cli, selected, hashes, capacity=None):
     """CLI continues after a per-sheet failure, so account for every input."""
     source = files(cli / "in", set(selected))
     require(source == {n: hashes[n] for n in selected}, "CLI input version changed")
-    require({p.name for p in cli.iterdir()} - {"out"} == {"in", "summary.json", "command.log", "rc.json"},
-            "unexpected CLI batch output")
+    expected = {"in", "summary.json", "command.log", "rc.json"}
+    if capacity:
+        expected.add("retry")
+    require({p.name for p in cli.iterdir()} - {"out"} == expected, "unexpected CLI batch output")
     report = read(cli / "summary.json")
     require(report.get("cancelled", False) is False and report.get("review_only", False) is False,
             "not a completed CLI run")
@@ -155,7 +233,8 @@ def audit_cli(cli, selected, hashes):
     problems = {}
     for message in errors:
         stem, sep, reason = message.partition(": ")
-        require(sep and MISSING.fullmatch(reason) and stem not in problems, "unclassified or repeated failure")
+        known = capacity_refusal(reason, capacity) if capacity else MISSING.fullmatch(reason)
+        require(sep and known and stem not in problems, "unclassified or repeated failure")
         problems[stem] = reason
     rc = read(cli / "rc.json")
     require(rc.get("cancelled", False) is False, "cancelled command")
@@ -163,6 +242,8 @@ def audit_cli(cli, selected, hashes):
     check_log(cli, report)
     stems = {Path(n).stem for n in selected}
     require(problems.keys() <= stems, "foreign failure")
+    if capacity:
+        check_capacity_retry(cli, problems, hashes, report["files_sha256"], rc)
     good = stems - problems.keys()
     checks = {s: NOT_RUN if s in problems else PASSED for s in stems}
     require(report["checks_by_sheet"] == checks, "incomplete CLI attempts")
@@ -240,13 +321,17 @@ def compare_files(desktop, cli, ui, done, written, control):
 
 def verify(manifest: Path, ledger: Path, recognized: Path, desktop: Path, cli: Path,
            fail_at: int | None = None, freeze: Path | None = None,
-           prepared: Path | None = None, commit: str | None = None) -> dict:
+           prepared: Path | None = None, commit: str | None = None,
+           capacity: str | None = None) -> dict:
     """Report scope and ordinal positions only. Do not expose filenames or failure text."""
     frozen = check_freeze(manifest, freeze, prepared, commit)
     counts, hashes = frozen_inputs(manifest, ledger, recognized)
     control = fail_at is not None
     names, selected, excluded = preflight(desktop, counts, hashes, recognized, control)
-    errors, sheets, written = audit_cli(cli, selected, hashes)
+    if capacity is not None:
+        require(capacity in CAPACITY_STAGES and type(fail_at) is int and 1 <= fail_at <= 3,
+                "capacity diagnostics require a failed three-sheet control")
+    errors, sheets, written = audit_cli(cli, selected, hashes, capacity)
     ui = read(desktop / "actual.json")
     require(ui["review_only"] is False and ui.get("cancelled", False) is False
             and ui.get("handover_ready", False) is False
@@ -298,7 +383,8 @@ def verify(manifest: Path, ledger: Path, recognized: Path, desktop: Path, cli: P
             cli_state = "failed" if stem in errors else "written"
             ui_state = "unattempted" if name in unattempted else cli_state
         rows.append(dict(position=i, desktop=ui_state, cli=cli_state))
-    return dict(scope="control" if control else "process", frozen_scope=frozen and not control,
+    details = {"capacity": capacity, "retry_unchanged_files": len(written)} if capacity else {}
+    return dict(**details, scope="control" if control else "process", frozen_scope=frozen and not control,
                 desktop_out_present=(desktop / "out").is_dir(), cli_out_present=(cli / "out").is_dir(),
                 selected=len(names), eligible=len(selected),
                 excluded=len(excluded), first_failure=first, unattempted=len(pending),
@@ -317,6 +403,8 @@ def main(argv=None):
     parser.add_argument("--freeze", type=Path)
     parser.add_argument("--prepared", type=Path)
     parser.add_argument("--commit")
+    parser.add_argument("--capacity", choices=CAPACITY_STAGES,
+                        help="only for failed #247 ordered controls with a matching single-sheet retry")
     args = parser.parse_args(argv)
     try:
         result = verify(**vars(args))

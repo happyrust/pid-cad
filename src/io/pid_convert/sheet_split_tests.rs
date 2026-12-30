@@ -32,6 +32,72 @@ fn frame(doc: &mut Document, x: f64, label: &str) {
         .unwrap();
     }
 }
+
+// The direct PID path must report multiple frames before it tries to read a seed.
+// An invalid in-memory seed makes the order observable without a real template.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn issue247_large_multiframe_precedes_seed_loading() {
+    use super::super::export::{convert_document_to_dual, ConvertOptions};
+
+    let opts = ConvertOptions {
+        seed_pid_bytes: Some(b"not a PID seed".to_vec()),
+        ..Default::default()
+    };
+    let refusal = |doc: &Document| {
+        convert_document_to_dual(doc, "DEMO", &opts).expect_err("invalid seed or frames")
+    };
+    let seed_error = refusal(&Document::new());
+    assert!(seed_error.starts_with("parse seed bytes:"), "{seed_error}");
+    let mut doc = Document::new();
+    for i in 0..61 {
+        let label = format!("DEMO-DWG-A-{i:03}-0");
+        frame(&mut doc, f64::from(i) * 700., &label);
+    }
+    let count = doc.model_space_entities().count();
+    for i in count..8192 {
+        let x = 10. + (i % 400) as f64;
+        let y = 50. + (i / 400) as f64;
+        line(&mut doc, (x, y), (x + 0.25, y + 0.25));
+    }
+    assert_eq!(doc.model_space_entities().count(), 8192);
+    assert_eq!(refusal(&doc), seed_error);
+    line(&mut doc, (30., 30.), (30.5, 30.5));
+    assert_eq!(doc.model_space_entities().count(), 8193);
+    let error = refusal(&doc);
+    assert!(error.contains("检测到 61 个图框"), "{error}");
+    assert!(error.contains("请先自动分幅"), "{error}");
+
+    // Removing the other frames must allow the same seed check, even above
+    // the entity-count threshold. Keep the original document intact.
+    let plan = analyze(&doc);
+    assert_eq!(plan.sheets.len(), 61);
+    let mut single = extract(&doc, &plan.sheets[0]).unwrap();
+    let count = single.model_space_entities().count();
+    for i in count..8193 {
+        let y = 100. + (i % 200) as f64;
+        line(&mut single, (40., y), (40.5, y + 0.5));
+    }
+    assert_eq!(single.model_space_entities().count(), 8193);
+    assert_eq!(refusal(&single), seed_error);
+    assert_eq!(doc.model_space_entities().count(), 8193);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn issue247_loose_budget_stops_before_reserved_tail() {
+    use super::super::loose::oid_room;
+
+    // Two named objects and the 64-slot reserve leave just one loose
+    // position at this watermark. The next segment cannot contribute.
+    for end in [8191, 16383, u32::MAX] {
+        assert_eq!(oid_room(end - 67, 2), 1);
+        assert_eq!(oid_room(end - 66, 2), 0);
+        assert_eq!(oid_room(end - 67, 3), 0);
+        assert_eq!(oid_room(end, 0), 0);
+    }
+}
+
 #[test]
 fn two_borders_and_unassigned_geometry() {
     let mut doc = Document::new();
