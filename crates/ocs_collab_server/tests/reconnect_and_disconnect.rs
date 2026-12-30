@@ -360,3 +360,103 @@ async fn reconnect_with_resume_transfers_claim_and_distinguishes_disconnected_vs
 
     server.abort();
 }
+
+// #273. Use the real WebSocket server with its own in-memory repository.
+async fn library_join(
+    addr: SocketAddr,
+    user: &str,
+    symbol: &str,
+    mode: &str,
+    resume: Option<String>,
+    writable: bool,
+) -> (RawWs, String) {
+    let mut msg = hello_msg(user, resume);
+    if let ClientMessage::Hello {
+        libraries,
+        mode: requested,
+        ..
+    } = &mut msg
+    {
+        *requested = mode.into();
+        *libraries = Some(ocs_collab::protocol::Libraries {
+            type_library: "types".into(),
+            symbol_library: symbol.into(),
+            tag_rules: "rules".into(),
+        });
+    }
+    let mut client = RawWs::connect(addr).await;
+    client.send(&msg).await;
+    let ServerMessage::Welcome { session_id, .. } = client.recv_msg().await else {
+        panic!("expected welcome for {user}");
+    };
+    client
+        .send(&ClientMessage::RequestWrite {
+            session_id: session_id.clone(),
+        })
+        .await;
+    let mut reason = None;
+    loop {
+        match client.recv_msg().await {
+            ServerMessage::ReadonlyDowngrade { reason: why, .. } => reason = Some(why),
+            ServerMessage::WriteStatus {
+                writable: allowed, ..
+            } => {
+                assert_eq!(allowed, writable, "{user} {symbol} {reason:?}");
+                break;
+            }
+            ServerMessage::PeerJoined(_) | ServerMessage::PeerLeft(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    if !writable && mode != "只读" {
+        let why = reason.expect("downgrade must explain why");
+        assert!(
+            why.contains("符号库") && !why.contains("类型库") && !why.contains("位号规则"),
+            "{why}"
+        );
+        if symbol == "unavailable" {
+            assert!(why.contains("不可用"), "{why}");
+        }
+        client
+            .send(&ClientMessage::Claim {
+                session_id: session_id.clone(),
+                tag: "V-273".into(),
+            })
+            .await;
+        assert!(
+            matches!(client.recv_msg().await, ServerMessage::Error { message, .. }
+            if message.contains("符号库"))
+        );
+    }
+    (client, session_id)
+}
+
+#[tokio::test]
+async fn issue_273_viewers_do_not_choose_the_editors_library() {
+    let (addr, _, server) = start_server(SessionConfig::default()).await;
+    let _viewer = library_join(addr, "viewer", "B", "只读", None, false).await;
+    let _first = library_join(addr, "a", "A", "协同编辑", None, true).await;
+    let _mixed = library_join(addr, "b", "B", "协同编辑", None, false).await;
+    let _matching = library_join(addr, "c", "A", "协同编辑", None, true).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue_273_unavailable_cannot_open_an_editing_session() {
+    let (addr, _, server) = start_server(SessionConfig::default()).await;
+    let _one = library_join(addr, "a", "unavailable", "协同编辑", None, false).await;
+    let _two = library_join(addr, "b", "unavailable", "协同编辑", None, false).await;
+    let _valid = library_join(addr, "c", "A", "协同编辑", None, true).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue_273_mixed_resume_keeps_the_original_editor() {
+    let (addr, state, server) = start_server(SessionConfig::default()).await;
+    let (_first, old) = library_join(addr, "a", "A", "协同编辑", None, true).await;
+    let _other = library_join(addr, "a", "B", "协同编辑", Some(old.clone()), false).await;
+    assert!(state.sessions.lock().await.get(&old).unwrap().is_active());
+    let _same = library_join(addr, "a", "A", "协同编辑", Some(old.clone()), true).await;
+    assert!(!state.sessions.lock().await.get(&old).unwrap().is_active());
+    server.abort();
+}

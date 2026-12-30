@@ -35,7 +35,11 @@ pub enum Action {
 }
 
 fn directory(app: &OpenCADStudio) -> Option<PathBuf> {
-    let tab = app.tabs.get(app.active_tab)?;
+    tab_directory(app, app.active_tab)
+}
+
+fn tab_directory(app: &OpenCADStudio, index: usize) -> Option<PathBuf> {
+    let tab = app.tabs.get(index)?;
     tab.current_path
         .as_deref()
         .and_then(Path::parent)
@@ -55,8 +59,18 @@ fn in_use(app: &OpenCADStudio, dir: &Path) -> bool {
 }
 
 fn sync(app: &mut OpenCADStudio) {
-    let revision = app
-        .pid_symbols
+    // The palette follows the front tab. A live link stays with its own drawing.
+    if app.collab.document.is_some_and(|id| {
+        !app.collab.server_url.is_empty() && app.tabs.get(app.active_tab).map(|t| t.id) != Some(id)
+    }) {
+        return;
+    }
+    let revision = loaded_revision(app);
+    publish(app, revision);
+}
+
+fn loaded_revision(app: &OpenCADStudio) -> Option<String> {
+    app.pid_symbols
         .catalogue()
         .map(|c| c.revision.clone())
         .or_else(|| {
@@ -64,7 +78,35 @@ fn sync(app: &mut OpenCADStudio) {
                 .unavailable
                 .as_ref()
                 .map(|_| "unavailable".into())
-        });
+        })
+}
+
+/// Recheck the bound drawing before answering the transport's hello question.
+/// Never reload the foreground palette on behalf of a background tab.
+pub(crate) fn check_session_library(app: &mut OpenCADStudio, index: usize) {
+    let dir = tab_directory(app, index);
+    let revision = if index == app.active_tab {
+        if dir
+            .as_deref()
+            .is_some_and(|d| engineering::verify(d, &app.pid_symbols).is_err())
+        {
+            Some("unavailable".into())
+        } else {
+            loaded_revision(app)
+        }
+    } else {
+        match dir.as_deref().map(engineering::resolve).transpose() {
+            Ok(Some(Some(lib))) => lib.catalogue().map(|c| c.revision.clone()),
+            Ok(_) => SymbolLibrary::load_from_env()
+                .catalogue()
+                .map(|c| c.revision.clone()),
+            Err(_) => Some("unavailable".into()),
+        }
+    };
+    publish(app, revision);
+}
+
+fn publish(app: &mut OpenCADStudio, revision: Option<String>) {
     if app.collab.symbol_revision != revision {
         app.collab.symbol_revision = revision;
         if !app.collab.server_url.is_empty() {

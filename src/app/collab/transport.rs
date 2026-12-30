@@ -1309,6 +1309,14 @@ fn run_session(
             });
             return Ok(Ended::Held);
         }
+        if link.config().symbol_revision != config.symbol_revision {
+            leave(&mut ws, link.leave_wait, || {
+                link.stop_requested() || sender.is_closed()
+            });
+            return Ok(Ended::Realign(
+                "项目符号库已变化，正在重新核对版本".to_owned(),
+            ));
+        }
         if let Some(target_claim) = link.take_realign() {
             *seen = target_claim.map(|c| Seen {
                 repo_id: c.repo_id,
@@ -3721,5 +3729,134 @@ mod tests {
         let again = hello_of(&heard, 2);
         assert_eq!(again["since"], 50, "{again}");
         assert_eq!(again["repo_id"], "r-9", "{again}");
+    }
+
+    #[test]
+    fn issue_273_reconnect_checks_the_bound_project_even_with_another_tab_in_front() {
+        use crate::app::pid_shell::assets_studio::project;
+        use crate::app::OpenCADStudio;
+        use crate::pid::engineering::{self, valve_tests::with_valve_project};
+        use std::fs;
+
+        let _guard = crate::headless_ui_lock();
+        with_valve_project(|a, first| {
+            with_valve_project(|same, second| {
+                assert_eq!(a.revision, same.revision);
+                let candidate = second.join("library.json");
+                let mut other: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&candidate).unwrap()).unwrap();
+                other["entries"][10]["title"] = "another revision".into();
+                fs::write(&candidate, other.to_string()).unwrap();
+                let pins = engineering::preview(second, &candidate, true).unwrap();
+                let b = engineering::install(second, &candidate, true, &pins).unwrap();
+                assert_eq!(a.standard, b.current_standard());
+                assert_ne!(a.revision, pins.1.revision);
+                let installed = first
+                    .join(".autopid-libraries")
+                    .join(format!("{}.json", a.revision));
+                let bytes = fs::read(&installed).unwrap();
+                let mut app = OpenCADStudio::new_for_test();
+                let bound = app.push_test_document();
+                let index = app.tabs.len() - 1;
+                app.tabs[index].current_path = Some(first.join("same.dwg"));
+                app.active_tab = index;
+                let document = &mut app.tabs[index].scene.document;
+                let handle = document
+                    .add_entity(document::EntityType::Insert(
+                        document::entities::Insert::new(
+                            "PID_SYM_equipment_vessel",
+                            document::types::Vector3::ZERO,
+                        ),
+                    ))
+                    .unwrap();
+                let old = crate::pid::PidAuthor {
+                    tag: "V-273".into(),
+                    type_code: "EQUIPMENT".into(),
+                    ..Default::default()
+                };
+                old.store(document, handle);
+                app.collab.document = Some(bound);
+                project::follow(&mut app, false);
+                assert_eq!(app.collab.symbol_revision.as_ref(), Some(&a.revision));
+                app.push_test_document();
+                app.active_tab = app.tabs.len() - 1;
+                app.tabs[app.active_tab].current_path = Some(second.join("same.dwg"));
+                let scenes = (0..4)
+                    .map(|i| Scene {
+                        frames: vec![serde_json::json!({
+                            "type":"welcome", "session_id":format!("s-{i}"),
+                            "base_revision":0, "peers":[], "claims":[]
+                        })
+                        .to_string()],
+                        then_drop: i != 3,
+                    })
+                    .collect();
+                let (url, heard, server) = scripted_server(scenes);
+                app.collab.server_url = url;
+                app.collab.user_id = "synthetic".into();
+                app.collab.drawing_id = "same".into();
+                let link = app.collab.attach_detached_link();
+                project::follow(&mut app, false);
+                assert_eq!(
+                    app.pid_symbols.catalogue().unwrap().revision,
+                    pins.1.revision
+                );
+                assert_eq!(link.config().symbol_revision.as_ref(), Some(&a.revision));
+                let (mut rx, worker) = start_client(&link);
+                for i in 0..4 {
+                    let (ask, _) = question(&mut rx);
+                    match i {
+                        1 => fs::remove_file(&installed).unwrap(),
+                        2 => fs::write(&installed, b"bad").unwrap(),
+                        3 => fs::write(&installed, &bytes).unwrap(),
+                        _ => {}
+                    }
+                    app.collab.apply(CollabEvent::TagsWanted { ask });
+                    app.answer_collab_tags();
+                    assert!(session_came_up(&mut rx));
+                    let libraries = hello_of(&heard, i)["libraries"].clone();
+                    let expected = if i == 1 || i == 2 {
+                        "unavailable"
+                    } else {
+                        a.revision.as_str()
+                    };
+                    assert_eq!(libraries["symbol_library"], expected);
+                    assert_eq!(
+                        libraries["type_library"],
+                        crate::pid::builtin_libraries().type_library
+                    );
+                    assert_eq!(
+                        libraries["tag_rules"],
+                        crate::pid::builtin_libraries().tag_rules
+                    );
+                }
+                drop(rx);
+                worker.join().unwrap();
+                server.join().unwrap();
+                let document = &app.tabs[index].scene.document;
+                assert_eq!(
+                    crate::pid::PidAuthor::load(document, handle).unwrap().tag,
+                    "V-273"
+                );
+                assert_eq!(
+                    engineering::resolve(first)
+                        .unwrap()
+                        .unwrap()
+                        .catalogue()
+                        .unwrap()
+                        .revision,
+                    a.revision
+                );
+                assert_eq!(
+                    engineering::resolve(second)
+                        .unwrap()
+                        .unwrap()
+                        .catalogue()
+                        .unwrap()
+                        .revision,
+                    pins.1.revision
+                );
+            });
+        });
     }
 }

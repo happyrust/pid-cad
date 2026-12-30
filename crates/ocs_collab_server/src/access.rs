@@ -116,10 +116,18 @@ pub async fn write_access(state: &AppState, session: &Session) -> Option<Denied>
     if !session.library_mismatch.is_empty() {
         return Some(Denied {
             level: DenialLevel::State,
-            reason: format!(
-                "内置库与这张图上已有的编辑会话不一致：{}",
-                session.library_mismatch.join("、")
-            ),
+            reason: if session
+                .libraries
+                .as_ref()
+                .is_some_and(|lib| lib.symbol_library == "unavailable")
+            {
+                "项目符号库不可用，请恢复锁定版本后重新加载并重连".to_owned()
+            } else {
+                format!(
+                    "与这张图上已有编辑会话的库版本不一致：{}",
+                    session.library_mismatch.join("、")
+                )
+            },
             holder: None,
             effective_node: None,
         });
