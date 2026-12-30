@@ -1205,7 +1205,15 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     ]
     .spacing(6)
     .align_y(alignment::Vertical::Center);
-    middle = middle.push(reference);
+    middle = middle.push(
+        row![
+            reference.width(Fill),
+            ctrl(theme, "定位原图", Message::Locate, false, None),
+        ]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center)
+        .wrap(),
+    );
     if st.reference_open {
         middle = middle
             .push(PosReport::owned(
@@ -1228,7 +1236,6 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                         false,
                         None
                     ),
-                    ctrl(theme, "定位原图", Message::Locate, false, None),
                     ctrl(theme, "−", Message::Zoom(0.8), false, None),
                     ctrl(theme, "＋", Message::Zoom(1.25), false, None)
                 ]
