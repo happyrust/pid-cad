@@ -205,6 +205,8 @@ pub enum CanvasOverlay {
 /// What the screen remembers between frames.
 #[derive(Debug)]
 pub struct State {
+    pub(super) wide: bool,
+    pub(super) wide_palette: bool,
     /// Whether the list of connector kinds is open under its tool.
     pub connector_menu: bool,
     /// Left 244px dock drawer state.
@@ -245,6 +247,28 @@ pub struct State {
 }
 
 impl State {
+    fn palette_open(&self) -> bool {
+        if self.wide {
+            self.wide_palette
+        } else {
+            !self.dock_collapsed
+        }
+    }
+
+    /// Shared by layout, pointer rebasing and overlays; retain the normal dock preference.
+    pub(super) fn insets(&self, height: f32) -> (f32, f32, f32) {
+        let left = if self.palette_open() {
+            PALETTE_WIDTH
+        } else {
+            PALETTE_COLLAPSED_WIDTH
+        };
+        if self.wide {
+            (left, 0., (height * 0.2).clamp(118., 168.))
+        } else {
+            (left, INSPECTOR_WIDTH, 0.)
+        }
+    }
+
     pub(in crate::app) fn has_draft(&self) -> bool {
         self.editing.is_some()
     }
@@ -267,6 +291,8 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            wide: false,
+            wide_palette: false,
             connector_menu: false,
             dock_collapsed: false,
             dock_tab: DockTab::Symbols,
@@ -390,7 +416,12 @@ pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessa
             Task::none()
         }
         Message::ToggleDock => {
-            app.pid_shell.editor.dock_collapsed = !app.pid_shell.editor.dock_collapsed;
+            let ed = &mut app.pid_shell.editor;
+            if ed.wide {
+                ed.wide_palette = !ed.wide_palette;
+            } else {
+                ed.dock_collapsed = !ed.dock_collapsed;
+            }
             if let Some((w, h)) = app.pid_shell.window() {
                 return app.update(AppMessage::WindowResized(w, h));
             }
@@ -1426,7 +1457,20 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
 
     // Keep document tabs scrollable independently of save, export and workspace controls.
-    let mut strip = row![].spacing(6).align_y(alignment::Vertical::Center);
+    let available = app.pid_shell.window().map_or(1600., |w| w.0)
+        - app.pid_shell.nav_width_for(PidScreen::Editor);
+    let compact = available < 1060.;
+    let mut strip = row![]
+        .spacing(if compact { 4 } else { 6 })
+        .align_y(alignment::Vertical::Center);
+    if !compact {
+        strip = strip.push(
+            text("P&ID 编辑器")
+                .size(16)
+                .font(ui(theme, font::Weight::Bold))
+                .color(ColorToken::TextPrimary.ui(theme)),
+        );
+    }
     if open_tabs_count > 0 || app.pid_shell.editor.edit_error.is_some() {
         strip = strip.push(
             scrollable(tabs)
@@ -1455,7 +1499,9 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                     .align_y(alignment::Vertical::Center),
                 )
                 .padding([3, 8])
-                .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)),
+                .style(move |_| {
+                    filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius)
+                }),
             )
             .padding(0)
             .style(bare)
@@ -1463,6 +1509,11 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         )
     };
 
+    strip = strip.push(super::view_switch::control(
+        app,
+        PidScreen::Editor,
+        available,
+    ));
     strip = strip.push(chip_btn(
         "new",
         "新建",
@@ -1475,7 +1526,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         include_bytes!("../../../assets/icons/ui/folder_open.svg"),
         AppMessage::OpenFile,
     ));
-    if open_tabs_count > 0 {
+    if open_tabs_count > 0 && !compact {
         strip = strip.push(
             text(format!("已打开 {open_tabs_count} 图"))
                 .size(10.5)
@@ -1483,7 +1534,7 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .color(ColorToken::TextMuted.ui(theme)),
         );
     }
-    if app.pid_shell.editor.dock_collapsed {
+    if !app.pid_shell.editor.palette_open() {
         strip = strip.push(
             button(
                 container(
@@ -1494,16 +1545,27 @@ fn top_strip(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             theme,
                             ColorToken::TextSecondary,
                         ),
-                        text("元件面板")
-                            .size(11)
-                            .font(ui(theme, font::Weight::Medium))
-                            .color(ColorToken::TextSecondary.ui(theme)),
+                        text(if app.pid_shell.editor.wide {
+                            "元件库"
+                        } else {
+                            "元件面板"
+                        })
+                        .size(11)
+                        .font(ui(theme, font::Weight::Medium))
+                        .color(ColorToken::TextSecondary.ui(theme)),
                     ]
                     .spacing(4)
                     .align_y(alignment::Vertical::Center),
                 )
                 .padding([3, 8])
-                .style(move |_| filled(theme, ColorToken::BgRaised, Some(ColorToken::Border), radius)),
+                .style(move |_| {
+                    filled(
+                        theme,
+                        ColorToken::BgRaised,
+                        Some(ColorToken::Border),
+                        radius,
+                    )
+                }),
             )
             .padding(0)
             .style(bare)
@@ -1811,7 +1873,11 @@ fn floating_toolbar<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
                         .font(ui(theme, font::Weight::Normal))
                         .color(conn_ink.color(theme)),
                     icon(
-                        include_bytes!("../../../assets/icons/ui/tri_up.svg"),
+                        if app.pid_shell.editor.wide {
+                            include_bytes!("../../../assets/icons/ui/tri_down.svg")
+                        } else {
+                            include_bytes!("../../../assets/icons/ui/tri_up.svg")
+                        },
                         8.0,
                         theme,
                         conn_ink,
@@ -1908,10 +1974,14 @@ fn floating_toolbar<'a>(app: &'a OpenCADStudio) -> Element<'a, AppMessage> {
                 sm_radius,
             )
         });
-        column![popover, capsule]
-            .spacing(6)
-            .align_x(alignment::Horizontal::Right)
-            .into()
+        (if app.pid_shell.editor.wide {
+            column![capsule, popover]
+        } else {
+            column![popover, capsule]
+        })
+        .spacing(6)
+        .align_x(alignment::Horizontal::Right)
+        .into()
     } else {
         capsule.into()
     }
@@ -1923,15 +1993,9 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
     let interactive = !app.dialog_is_up();
     let active_ov = app.pid_shell.editor.active_overlay;
 
-    let dock = if app.pid_shell.editor.dock_collapsed {
-        PALETTE_COLLAPSED_WIDTH
-    } else {
-        PALETTE_WIDTH
-    };
-    let width = app.pid_shell.window().map_or(1600., |w| w.0)
-        - app.pid_shell.nav_width_for(PidScreen::Editor)
-        - dock
-        - INSPECTOR_WIDTH;
+    let (window_width, window_height) = app.pid_shell.window().unwrap_or((1600., 1000.));
+    let (dock, inspector, _) = app.pid_shell.editor.insets(window_height);
+    let width = window_width - app.pid_shell.nav_width_for(PidScreen::Editor) - dock - inspector;
     let compact = width < 249.;
     let ov_pill = |ov: CanvasOverlay, label: &'static str, short: &'static str| {
         let active = active_ov == Some(ov);
@@ -2003,22 +2067,35 @@ pub(in crate::app) fn canvas_overlays<'a>(app: &'a OpenCADStudio) -> Vec<Element
     .padding([4, 8])
     .style(move |_| filled(theme, ColorToken::BgPanel, Some(ColorToken::Border), radius));
 
+    let wide = app.pid_shell.editor.wide;
     let top_right = container(opaque(overlay_strip))
         .width(Fill)
         .height(Fill)
         .padding(14)
         .align_x(alignment::Horizontal::Right)
-        .align_y(alignment::Vertical::Top);
+        .align_y(if wide && width < 950. {
+            alignment::Vertical::Bottom
+        } else {
+            alignment::Vertical::Top
+        });
 
-    let bottom_center = container(opaque(floating_toolbar(app)))
+    let tools = container(opaque(floating_toolbar(app)))
         .width(Fill)
         .height(Fill)
         .padding(14)
-        .align_x(alignment::Horizontal::Center)
-        .align_y(alignment::Vertical::Bottom);
+        .align_x(if wide {
+            alignment::Horizontal::Left
+        } else {
+            alignment::Horizontal::Center
+        })
+        .align_y(if wide {
+            alignment::Vertical::Top
+        } else {
+            alignment::Vertical::Bottom
+        });
 
     let mut out: Vec<Element<'a, AppMessage>> = drafting::overlay(app).into_iter().collect();
-    out.extend([top_right.into(), bottom_center.into()]);
+    out.extend([top_right.into(), tools.into()]);
     if app.pid_shell.editor.context_open {
         out.push(
             container(button(text("追踪工艺流路").size(12)).on_press(send(Message::TraceContext)))
@@ -2955,6 +3032,7 @@ fn field<'a>(
                 .map(|(_, _, text)| text.clone());
             let row_id = field.clone();
             let input = text_input("", &typed.unwrap_or(value))
+                .id(field_id(handle, &field))
                 .size(12)
                 .font(mono(theme, font::Weight::Normal))
                 .padding(0)
@@ -3137,12 +3215,29 @@ fn imported_label<'a>(theme: PidTheme, label: ImportedLabel) -> Element<'a, AppM
     .into()
 }
 
+fn field_id(handle: document::Handle, field: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("pid-editor:{}:{field}", handle.value()))
+}
+
+pub(super) fn draft_focus(app: &OpenCADStudio) -> Option<iced::widget::Id> {
+    let ed = &app.pid_shell.editor;
+    let (handle, field, _) = ed.editing.as_ref()?;
+    (ed.inspector_tab == InspectorTab::Properties && !ed.history_open && writable(app))
+        .then(|| field_id(*handle, field))
+}
+
 fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
+    let wide = app.pid_shell.editor.wide;
+    let width = if wide {
+        Fill
+    } else {
+        Length::Fixed(INSPECTOR_WIDTH)
+    };
     let theme = app.pid_shell.theme;
     let radius = NumberToken::RadiusSm.value(theme);
     if app.pid_shell.editor.history_open {
         return container(super::collab_ui::history_panel(app))
-            .width(INSPECTOR_WIDTH)
+            .width(width)
             .height(Fill)
             .style(move |_| panel(theme))
             .into();
@@ -3253,7 +3348,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             }
         }
         return container(column![tab_bar, scrollable(hist_col).height(Fill)].height(Fill))
-            .width(INSPECTOR_WIDTH)
+            .width(width)
             .height(Fill)
             .style(move |_| panel(theme))
             .into();
@@ -3370,7 +3465,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ));
             }
 
-            let mut fields = column![field(
+            let mut fields = vec![field(
                 app,
                 object.handle,
                 "位号".to_owned(),
@@ -3379,10 +3474,9 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 true,
                 row_editable,
                 super::collab_ui::field_writer_caption(app, &object.tag, "tag"),
-            )]
-            .spacing(14);
+            )];
             for (key, value) in &object.fields {
-                fields = fields.push(field(
+                fields.push(field(
                     app,
                     object.handle,
                     key.clone(),
@@ -3394,7 +3488,7 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 ));
             }
             if let Some((scale, rotation)) = object.placement {
-                fields = fields.push(
+                fields.push(
                     row![
                         field(
                             app,
@@ -3417,15 +3511,29 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                             None,
                         ),
                     ]
-                    .spacing(10),
+                    .spacing(10)
+                    .into(),
                 );
             }
 
-            let mut blocks = column![
-                container(head).width(Fill).padding(16),
-                hairline(theme),
-                container(fields).width(Fill).padding(16),
-            ];
+            let mut blocks = if wide {
+                let fields = row(fields.into_iter().map(|f| container(f).width(162).into()))
+                    .spacing(12)
+                    .wrap();
+                column![row![
+                    container(head).width(200).padding([10, 14]),
+                    container(fields).width(Fill).padding([10, 12]),
+                ]
+                .width(Fill)]
+            } else {
+                column![
+                    container(head).width(Fill).padding(16),
+                    hairline(theme),
+                    container(column(fields).spacing(14))
+                        .width(Fill)
+                        .padding(16),
+                ]
+            };
             if let Some(msg) = &app.pid_shell.editor.edit_error {
                 blocks = blocks.push(
                     container(
@@ -3534,25 +3642,26 @@ fn inspector(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 .width(Fill)
                 .padding(16),
             );
-            scrollable(blocks).height(Fill).into()
+            scrollable(blocks)
+                .id(super::view_switch::PROPERTIES)
+                .height(Fill)
+                .into()
         }
     };
-    let panel_body: Element<'_, AppMessage> = match super::collab_ui::inspector_collab_section(
-        app,
-        selected_tag.as_deref(),
-    ) {
-        Some(collab_section) => column![
-            container(body).width(Fill).height(Length::FillPortion(3)),
-            hairline(theme),
-            collab_section,
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into(),
-        None => body,
-    };
+    let panel_body: Element<'_, AppMessage> =
+        match super::collab_ui::inspector_collab_section(app, selected_tag.as_deref()) {
+            Some(collab_section) => column![
+                container(body).width(Fill).height(Length::FillPortion(3)),
+                hairline(theme),
+                collab_section,
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into(),
+            None => body,
+        };
     container(column![tab_bar, panel_body].height(Fill))
-        .width(INSPECTOR_WIDTH)
+        .width(width)
         .height(Fill)
         .style(move |_| panel(theme))
         .into()
@@ -3570,25 +3679,26 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
     center = center.push(drawing);
 
+    let ed = &app.pid_shell.editor;
+    let (left, _, bottom) = ed.insets(app.pid_shell.window().map_or(1000., |w| w.1));
     let mut body_row = row![];
-    if !app.pid_shell.editor.dock_collapsed {
+    if left > 0. {
         body_row = body_row.push(PosReport::owned(
             part("palette"),
             chrome::shielded(app, palette(app)),
         ));
     }
-    body_row = body_row
-        .push(center.width(Fill).height(Fill))
-        .push(PosReport::owned(
-            part("inspector"),
-            chrome::shielded(app, inspector(app)),
-        ));
-
-    column![
-        PosReport::owned(part("toolbar"), chrome::shielded(app, top_strip(app))),
-        body_row.width(Fill).height(Fill),
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into()
+    body_row = body_row.push(center.width(Fill).height(Fill));
+    let properties = PosReport::owned(part("inspector"), chrome::shielded(app, inspector(app)));
+    let top = PosReport::owned(part("toolbar"), chrome::shielded(app, top_strip(app)));
+    let body = if ed.wide {
+        column![
+            top,
+            body_row.width(Fill).height(Fill),
+            container(properties).height(bottom).width(Fill)
+        ]
+    } else {
+        column![top, body_row.push(properties).width(Fill).height(Fill)]
+    };
+    body.width(Fill).height(Fill).into()
 }

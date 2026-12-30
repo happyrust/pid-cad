@@ -59,6 +59,7 @@ pub mod symbols;
 pub mod tag_rules;
 pub mod typelib;
 pub mod validation;
+mod view_switch;
 pub mod workbench;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -354,36 +355,22 @@ impl PidShell {
         let nav_w = self.nav_width_for(screen);
         match screen {
             PidScreen::Editor => {
-                let left_w = if self.editor.dock_collapsed {
-                    editor::PALETTE_COLLAPSED_WIDTH
-                } else {
-                    editor::PALETTE_WIDTH
-                };
+                let (left, right, bottom) = self.editor.insets(window.1);
                 (
-                    (window.0 - nav_w - left_w - editor::INSPECTOR_WIDTH).max(1.0),
+                    (window.0 - nav_w - left - right).max(1.0),
                     (window.1
                         - chrome::TITLE_BAR_HEIGHT
                         - chrome::STATUS_BAR_HEIGHT
                         - editor::TOOLBAR_HEIGHT
-                        - editor::TABS_HEIGHT)
+                        - editor::TABS_HEIGHT
+                        - bottom)
                         .max(1.0),
                 )
             }
-            PidScreen::Review => {
-                let left_q = if self.review.queue_collapsed {
-                    review::QUEUE_COLLAPSED_WIDTH
-                } else {
-                    review::QUEUE_WIDTH
-                };
-                (
-                    (window.0 - nav_w - left_q - review::INSPECTOR_WIDTH).max(1.0),
-                    (window.1
-                        - chrome::TITLE_BAR_HEIGHT
-                        - chrome::STATUS_BAR_HEIGHT
-                        - review::TOOLBAR_HEIGHT)
-                        .max(1.0),
-                )
-            }
+            PidScreen::Review => self.review.canvas_size(
+                window.0 - nav_w,
+                window.1 - chrome::TITLE_BAR_HEIGHT - chrome::STATUS_BAR_HEIGHT,
+            ),
             PidScreen::SppidFiles
                 if self.sppid_files.mode == sppid_files::SppidMode::SingleOrPair =>
             {
@@ -424,6 +411,7 @@ pub enum Message {
     SwitchWorkspace(PidWorkspace),
     ToggleNavRail,
     ToggleTheme,
+    SetPageView(PidScreen, bool),
     AssetFrames(asset_frames::Message),
     AssetsStudio(assets_studio::Message),
     BatchConvert(batch_convert::Message),
@@ -477,6 +465,7 @@ pub(in crate::app) fn view(app: &OpenCADStudio) -> Option<Element<'_, AppMessage
                     | editor::Message::SymbolQueryChanged(_)
                     | editor::Message::SelectSymbolCategory(_)
             ) | Message::Mapping(_)
+                | Message::SetPageView(..)
                 | Message::Review(
                     review::Message::FieldInput { .. }
                         | review::Message::SelectQueueItem(_)
@@ -588,6 +577,7 @@ impl OpenCADStudio {
         if browser.mode == sppid_files::SppidMode::SingleOrPair {
             self.sync_sppid_drawing();
         }
+        review::sync_original(self);
     }
 
     pub(in crate::app) fn on_pid_shell(&mut self, message: Message) -> Task<AppMessage> {
@@ -647,6 +637,7 @@ impl OpenCADStudio {
                 };
                 self.on_pid_shell(Message::Show(target))
             }
+            Message::SetPageView(screen, second) => view_switch::change(self, screen, second),
             Message::ToggleNavRail => {
                 if let Some(screen) = self.pid_shell.current() {
                     let currently_rail = self.pid_shell.use_rail(screen);
@@ -669,6 +660,9 @@ impl OpenCADStudio {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.pid_shell.appearance.remember(next);
                 mapping::refresh_canvas_colours(self);
+                self.pid_shell
+                    .review
+                    .refresh_original_colour(canvas::colour(next));
                 Task::none()
             }
             Message::BatchConvert(m) => batch_convert::update(self, m),
@@ -736,6 +730,7 @@ impl OpenCADStudio {
         }
         if screen == PidScreen::Review {
             mapping::on_review(self);
+            review::sync_original(self);
         }
         if screen == PidScreen::Validation {
             validation::run_check_now(self);
@@ -788,6 +783,24 @@ impl OpenCADStudio {
                     "PIDSCREEN: 没有叫 \"{id}\" 的界面。可切换到：{showable}。"
                 )),
             },
+            (Some(id), Some(layout)) if words.next().is_none() => {
+                // A layout change belongs to the open page. Do not re-enter the page:
+                // doing so can reapply a batch review or retire pending drawing input.
+                let choice = match (id, layout) {
+                    ("editor", "standard") => Some((PidScreen::Editor, false)),
+                    ("editor", "wide") => Some((PidScreen::Editor, true)),
+                    ("review", "list") => Some((PidScreen::Review, false)),
+                    ("review", "compare") => Some((PidScreen::Review, true)),
+                    _ => None,
+                };
+                if let Some((screen, second)) = choice {
+                    if self.pid_shell.current() == Some(screen) {
+                        return Some(self.on_pid_shell(Message::SetPageView(screen, second)));
+                    }
+                }
+                self.command_line
+                    .push_error("PIDSCREEN: 只接受一个界面名，当前绘图或核对页可附加对应视图名。");
+            }
             (Some(_), Some(_)) => self
                 .command_line
                 .push_error("PIDSCREEN: 只接受一个界面名，例如 PIDSCREEN editor。"),
