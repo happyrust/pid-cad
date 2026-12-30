@@ -98,6 +98,36 @@ pub const COMMANDS: &[CommandEntry] = &[
         desc: "一键生成全套专业清册与数字化移交打包",
         shortcut: "",
     },
+    CommandEntry {
+        command: "PIDPARTREQUEST",
+        desc: "向工坊申请补库，使用已保存的缺件和同组实例",
+        shortcut: "",
+    },
+    CommandEntry {
+        command: "PIDPARTSTATUS",
+        desc: "查看补库申请进度与工坊反馈",
+        shortcut: "",
+    },
+    CommandEntry {
+        command: "PIDPARTDRAFT",
+        desc: "从补库申请打开工坊草稿",
+        shortcut: "",
+    },
+    CommandEntry {
+        command: "PIDPARTMARK",
+        desc: "选中或取消选中当前补绑实例",
+        shortcut: "",
+    },
+    CommandEntry {
+        command: "PIDPARTCLEAR",
+        desc: "清空补绑选择",
+        shortcut: "",
+    },
+    CommandEntry {
+        command: "PIDPARTPREVIEW",
+        desc: "预览获准补绑，未单选时使用当前应用范围",
+        shortcut: "",
+    },
 ];
 
 #[derive(Debug, Default)]
@@ -344,6 +374,23 @@ fn run_named_command(app: &mut OpenCADStudio, cmd: &str) -> Task<AppMessage> {
     } else if upper == "PIDCONVERT" {
         let _ = app.show_pid_screen(PidScreen::BatchConvert);
         return Task::none();
+    }
+    use super::mapping::{self, Message as Map};
+    let part = match upper.as_str() {
+        "PIDPARTREQUEST" => Some(Map::RequestPart),
+        "PIDPARTSTATUS" => Some(Map::PartStatus),
+        "PIDPARTDRAFT" => Some(Map::DraftPart),
+        "PIDPARTMARK" => Some(Map::MarkPart),
+        "PIDPARTCLEAR" => Some(Map::ClearParts),
+        "PIDPARTPREVIEW" => Some(Map::PreviewParts),
+        _ => None,
+    };
+    if let Some(action) = part {
+        if app.pid_shell.current() != Some(PidScreen::LegendMapping) {
+            app.show_pid_screen(PidScreen::LegendMapping);
+            return Task::none();
+        }
+        return mapping::update(app, action);
     }
     app.dispatch_command(cmd)
 }
