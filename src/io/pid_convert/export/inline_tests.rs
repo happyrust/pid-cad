@@ -212,3 +212,58 @@ fn nearby_note_is_inside_the_unframed_sheet_without_including_far_outliers() {
     let sheet = SourcePaper::of(&doc);
     assert!(sheet.rect.2 < 8000. && sheet.rect.3 < 9000.);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn paired_valve_round_trip_keeps_drawing_objects_and_pipe_ends() {
+    use crate::io::pid_convert::{
+        plan_or_apply_sheet_renumber, promote_sheet_to_author, save_author_document_to_dual,
+        sync_author_after_edit, sync_paired_canvas_tag_texts, RenumberOptions,
+    };
+    use crate::pid::PidAuthor;
+    let opts = ConvertOptions::default();
+    for flipped in [false, true] {
+        let (mut doc, _) = example(0., flipped, true);
+        let direct = convert_document_to_publish(&doc, "PAIR", &opts).unwrap();
+        promote_sheet_to_author(&mut doc, &opts).unwrap();
+        let owner = doc
+            .model_space_entities()
+            .map(|e| e.common().handle)
+            .find(|&h| PidAuthor::load(&doc, h).is_some_and(|a| a.tag == "BV1234567A"))
+            .unwrap();
+        let initial = save_author_document_to_dual(&doc, "PAIR", &opts).unwrap();
+        for (from, to) in [("BV1234567A", "BV1234567B"), ("BV1234567B", "BV1234567A")] {
+            let stats = plan_or_apply_sheet_renumber(
+                "PAIR",
+                &mut doc,
+                Some(&[owner]),
+                &RenumberOptions {
+                    from_pattern: from.into(),
+                    to_pattern: to.into(),
+                    dry_run: false,
+                    force: false,
+                },
+            );
+            assert_eq!(stats.items.len(), 1);
+            assert!(stats.conflicts.is_empty());
+            sync_paired_canvas_tag_texts(&mut doc);
+            sync_author_after_edit(&mut doc);
+            let saved = save_author_document_to_dual(&doc, "PAIR", &opts).unwrap();
+            assert_eq!(saved.report.doc_uid, initial.report.doc_uid);
+            assert_eq!(saved.report.doc_uid, direct.1.doc_uid);
+            assert_eq!(saved.report.piping_synthesis.piping_ports, 2);
+            assert_eq!(
+                saved.report.piping_synthesis.endpoint_connections,
+                direct.1.piping_synthesis.endpoint_connections
+            );
+            assert_eq!(saved.publish.meta_xml, initial.publish.meta_xml);
+            let data = String::from_utf8_lossy(&saved.publish.data_xml);
+            assert!(data.contains(to));
+            assert!(!data.contains(from));
+            assert_eq!(
+                data.replace(to, "BV1234567A"),
+                String::from_utf8_lossy(&initial.publish.data_xml)
+            );
+        }
+    }
+}

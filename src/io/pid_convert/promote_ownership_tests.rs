@@ -433,8 +433,69 @@ fn two_lines_cannot_claim_opposite_ports_of_an_ordinary_valve() {
     assert!(fit.run_tag.is_empty());
     assert!(fit.ports.values().all(Option::is_none));
     assert!(PidAuthor::load(&doc, valve).unwrap().owner.is_empty());
-    let dual = save_author_document_to_dual(&doc, "SPLIT", &ConvertOptions::default()).unwrap();
+    let opts = ConvertOptions::default();
+    let dual = save_author_document_to_dual(&doc, "SPLIT", &opts).unwrap();
     assert_eq!(dual.report.piping_synthesis.piping_ports, 0);
+    let mut edited = PidAuthor::load(&doc, valve).unwrap();
+    edited.tag = "BV9809599A".into();
+    edited.tag_source = "manual".into();
+    edited.store(&mut doc, valve);
+    assert_eq!(sync_paired_canvas_tag_texts(&mut doc).len(), 1);
+    sync_author_after_edit(&mut doc);
+    assert!(replay::replay(&doc, &opts, &BTreeMap::new()).is_none());
+    let renamed = save_author_document_to_dual(&doc, "SPLIT", &opts).unwrap();
+    assert_eq!(renamed.report.doc_uid, dual.report.doc_uid);
+    assert_eq!(renamed.report.piping_synthesis.piping_ports, 0);
+}
+
+#[test]
+fn retag_does_not_reconnect_a_different_valve_across_two_line_numbers() {
+    let opts = ConvertOptions::default();
+    for blocked_first in [false, true] {
+        let mut doc = Document::new();
+        super::tests::define_block(&mut doc, "BALL VALVE TYPE 2", 6., 4.);
+        let mut valves = Vec::new();
+        for (y, tag, blocked) in [
+            (20., "BV9809501A", blocked_first),
+            (100., "BV9809502A", !blocked_first),
+        ] {
+            let h = insert(&mut doc, "BALL VALVE TYPE 2", 100., y);
+            text(&mut doc, tag, 96., y + 6.);
+            stroke(&mut doc, 20., 97., y);
+            stroke(&mut doc, 103., 180., y);
+            text(&mut doc, LINE_B, 60., y + 3.);
+            text(
+                &mut doc,
+                if blocked { LINE_A } else { LINE_B },
+                120.,
+                y + 3.,
+            );
+            valves.push((h, tag));
+        }
+        promote_sheet_to_author(&mut doc, &opts).unwrap();
+        let graph = TopologyTable::load(&doc);
+        assert_eq!(graph.fittings.len(), 2);
+        let initial = save_author_document_to_dual(&doc, "MIX", &opts).unwrap();
+        assert_eq!(initial.report.piping_synthesis.piping_ports, 2);
+        for (h, old) in valves {
+            let mut copy = doc.clone();
+            let mut edited = PidAuthor::load(&copy, h).unwrap();
+            assert_eq!(edited.tag, old);
+            edited.tag = "BV9809599A".into();
+            edited.tag_source = "manual".into();
+            edited.store(&mut copy, h);
+            assert_eq!(sync_paired_canvas_tag_texts(&mut copy).len(), 1);
+            sync_author_after_edit(&mut copy);
+            assert!(replay::replay(&copy, &opts, &BTreeMap::new()).is_none());
+            let out = save_author_document_to_dual(&copy, "MIX", &opts).unwrap();
+            assert_eq!(out.report.piping_synthesis.piping_ports, 2);
+            assert_eq!(out.publish.meta_xml, initial.publish.meta_xml);
+            assert_eq!(
+                String::from_utf8_lossy(&out.publish.data_xml).replace("BV9809599A", old),
+                String::from_utf8_lossy(&initial.publish.data_xml)
+            );
+        }
+    }
 }
 
 #[test]
@@ -708,9 +769,8 @@ fn working_export_retains_source_duplicates_and_rejects_new_collisions() {
 fn working_copy_reopens_the_edited_text_and_preserves_the_graph() {
     let (original, _, _) = two_lines(false);
     let opts = ConvertOptions::default();
-    let before = super::super::export::convert_document_to_publish(&original, "WORK", &opts)
-        .unwrap()
-        .1;
+    let (source, before) =
+        super::super::export::convert_document_to_publish(&original, "WORK", &opts).unwrap();
     let copy =
         super::super::working::prepare(&original, &opts, "BV9809501A", "BV9809701A").unwrap();
     let current = copy.export(&copy.drawing, "WORK", &opts).unwrap();
@@ -721,6 +781,10 @@ fn working_copy_reopens_the_edited_text_and_preserves_the_graph() {
     assert_eq!(
         before.piping_synthesis.piping_connectors,
         current.report.piping_synthesis.piping_connectors
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&current.publish.data_xml).replace("BV9809701A", "BV9809501A"),
+        String::from_utf8_lossy(&source.data_xml)
     );
     let mut other = copy.drawing.clone();
     stroke(&mut other, 10., 12., 38.);

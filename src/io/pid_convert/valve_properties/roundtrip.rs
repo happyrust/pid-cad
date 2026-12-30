@@ -45,7 +45,11 @@ fn gate_profile_is_identical_for_direct_and_reopened_author_xml() {
         symbols: vec![sym],
         ..Default::default()
     };
-    let direct = convert_recognized(&doc, "TEST", &opts, Some(rec)).unwrap();
+    let input = crate::io::pid_convert::export::RecognizedInput {
+        sheet: rec,
+        retag: None,
+    };
+    let direct = convert_recognized(&doc, "TEST", &opts, Some(input)).unwrap();
     let mut author = PidAuthor::new("FITTING", tag);
     author.topology = crate::pid::topology::ROLE_FITTING.into();
     author.props = serde_json::json!({

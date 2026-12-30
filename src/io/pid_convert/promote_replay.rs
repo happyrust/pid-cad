@@ -1,14 +1,14 @@
 //! A label edit must not replace a source polyline with a new set of
 //! independent strokes. Use the original conversion only if every author
 //! record and the complete reciprocal graph still agree with a fresh promotion.
-use super::super::recognize::SheetRecognition;
+use super::super::export::RecognizedInput;
 use super::*;
 
 pub(super) fn replay(
     doc: &Document,
     opts: &ConvertOptions,
     reviewed: &BTreeMap<Handle, super::super::recognize::ConvertedSymbol>,
-) -> Option<(SheetRecognition, ConvertOptions)> {
+) -> Option<(RecognizedInput, ConvertOptions)> {
     if has_native_pid_semantics(doc)
         || crate::pid::graph_data::load(doc, "PID_E01_SHEET").is_some()
         || opts.external_props_path.is_some()
@@ -28,23 +28,42 @@ pub(super) fn replay(
     };
     let mut expected = authors(doc);
     let mut manual = expected.iter().filter(|(_, a)| a.tag_source == "manual");
-    let (&owner, edited) = manual.next()?;
-    if manual.next().is_some() || edited.tag_status != "ok" || edited.topology != ROLE_FITTING {
+    let selected = manual.next();
+    if manual.next().is_some() {
+        return None;
+    }
+    // An unchanged source and a reverted edit must follow the same route
+    // as the rename. Only consider a pipe drawing with a paired valve.
+    let eligible = |a: &PidAuthor| {
+        a.tag_status == "ok"
+            && a.topology == ROLE_FITTING
+            && super::super::valve_notes::parse(&a.tag).is_some_and(|v| v.token == a.tag)
+            && parse_props_map(&a.props)
+                .get("_tag_handles")
+                .and_then(|v| parse_handle(v.as_str()?))
+                .is_some()
+    };
+    let (&owner, edited) = selected.or_else(|| expected.iter().find(|(_, a)| eligible(a)))?;
+    if !eligible(edited) {
         return None;
     }
     let mut props = parse_props_map(&edited.props);
     let original = props.get("_source_tag")?.as_str()?.to_owned();
     let new = edited.tag.clone();
     let label = parse_handle(props.get("_tag_handles")?.as_str()?)?;
-    if original == new
-        || new.trim().is_empty()
-        || props.remove("_canvas_tag")?.as_str()? != new
-        || props.contains_key("_tag_sync_pending")
+    if props.contains_key("_tag_sync_pending")
         || props.contains_key("_legend_mapping")
         || expected.iter().any(|(&h, a)| {
             h != owner && a.type_code == edited.type_code && a.tag.eq_ignore_ascii_case(&new)
         })
     {
+        return None;
+    }
+    if edited.tag_source == "manual" {
+        if props.remove("_canvas_tag")?.as_str()? != new {
+            return None;
+        }
+    } else if edited.tag_source != "auto" || original != new {
         return None;
     }
     let old_valve = super::super::valve_notes::parse(&original)?;
@@ -64,7 +83,18 @@ pub(super) fn replay(
         );
     }
     let graph = TopologyTable::load(doc);
-    if graph.pipe_segments.is_empty()
+    // Replay replaces geometry for the entire sheet. A different fitting
+    // can have deliberately unbound ports, for example at two opposing
+    // line numbers. Keep the author graph in that case, whichever tag changed.
+    if !graph
+        .fittings
+        .iter()
+        .any(|f| f.handle == handle_text(owner))
+        || graph
+            .fittings
+            .iter()
+            .any(|f| f.ports.values().all(Option::is_none))
+        || graph.pipe_segments.is_empty()
         || graph.connectors.iter().any(|c| c.peer.is_some())
         || graph.pipe_lines.iter().any(|l| l.next_run_ordinal != 2)
     {
@@ -74,10 +104,12 @@ pub(super) fn replay(
     // ownership, formatting and stale-text checks apply in both directions.
     let mut clean = doc.clone();
     let mut prior = edited.clone();
-    prior.tag = original.clone();
-    prior.store(&mut clean, owner);
-    if sync_paired_canvas_tag_texts(&mut clean) != [label] {
-        return None;
+    if original != new {
+        prior.tag = original.clone();
+        prior.store(&mut clean, owner);
+        if sync_paired_canvas_tag_texts(&mut clean) != [label] {
+            return None;
+        }
     }
     prior.tag_source = "auto".into();
     prior.props = serde_json::Value::Object(props).to_string();
@@ -92,7 +124,7 @@ pub(super) fn replay(
             remove_author_record(&mut clean, h);
         }
     }
-    let mut rec = recognise_sppid_sheet(&clean, default_legend_class_map(), opts.thresholds);
+    let rec = recognise_sppid_sheet(&clean, default_legend_class_map(), opts.thresholds);
     let mut proof = clean.clone();
     promote_sheet_to_author(&mut proof, &opts).ok()?;
     let actual = authors(&proof);
@@ -104,18 +136,21 @@ pub(super) fn replay(
     {
         return None;
     }
-    let mut targets = rec.symbols.iter_mut().filter(|s| {
+    let mut targets = rec.symbols.iter().enumerate().filter(|(_, s)| {
         s.known
             && s.entity_handle == Some(owner.value())
             && s.tag.as_deref() == Some(original.as_str())
             && s.tag_handles == [label.value()]
     });
-    let hit = targets.next()?;
+    let (idx, hit) = targets.next()?;
     if targets.next().is_some() || hit.sppid_class != "PIDPipingComponent" {
         return None;
     }
-    hit.tag = Some(new);
-    Some((rec, opts))
+    let input = RecognizedInput {
+        sheet: rec,
+        retag: (original != new).then_some((idx, new)),
+    };
+    Some((input, opts))
 }
 
 /// Re-promoting a polyline removes and re-adds its line label, which changes

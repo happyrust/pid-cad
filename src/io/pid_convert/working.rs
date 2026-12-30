@@ -203,7 +203,7 @@ impl WorkingCopy {
         }
         let recognize =
             |doc| recognise_sppid_sheet(doc, default_legend_class_map(), opts.thresholds);
-        let mut rec = recognize(&self.original);
+        let rec = recognize(&self.original);
         let reopened = recognize(&check);
         let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) <= 1e-4;
         if rec.symbols.len() != reopened.symbols.len()
@@ -230,12 +230,12 @@ impl WorkingCopy {
         {
             return Err("重开后识别对象或管段发生变化。".into());
         }
-        let mut owners = rec.symbols.iter_mut().filter(|s| {
+        let mut owners = rec.symbols.iter().enumerate().filter(|(_, s)| {
             s.entity_handle == Some(self.owner.value())
                 && s.tag.as_deref() == Some(self.old.as_str())
                 && s.tag_handles == [self.label_handle.value()]
         });
-        let symbol = owners.next().ok_or("找不到初始识别对象。")?;
+        let (idx, symbol) = owners.next().ok_or("找不到初始识别对象。")?;
         if owners.next().is_some() {
             return Err("位号属于多个对象。".into());
         }
@@ -246,14 +246,17 @@ impl WorkingCopy {
             return Err("原位号未进入本次导出范围。".into());
         }
         super::valve_notes::check_rename(&self.old, &self.new)?;
-        symbol.tag = Some(self.new.clone());
+        let input = super::export::RecognizedInput {
+            sheet: rec,
+            retag: Some((idx, self.new.clone())),
+        };
         let mut drawable = self.original.clone();
         match drawable.get_entity_mut(self.label_handle) {
             Some(EntityType::Text(t)) => t.value = self.expected_text.clone(),
             Some(EntityType::MText(t)) => t.value = self.expected_text.clone(),
             _ => return Err("原文已失效。".into()),
         }
-        let mut out = super::export::convert_recognized(&drawable, name, opts, Some(rec))?;
+        let mut out = super::export::convert_recognized(&drawable, name, opts, Some(input))?;
         out.report.working_copy = Some(WorkingReview {
             old_tag: self.old.clone(),
             new_tag: self.new.clone(),

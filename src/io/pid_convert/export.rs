@@ -1117,15 +1117,36 @@ struct CoreConversionState {
     placed_runs: Vec<PlacedRunRef>,
 }
 
+/// A fresh recognition, with an optional verified single-label change.
+/// Keep the original tag for UID allocation and publish the current tag.
+pub(super) struct RecognizedInput {
+    pub sheet: SheetRecognition,
+    pub retag: Option<(usize, String)>,
+}
+
 fn build_core_conversion(
     doc: &Document,
     doc_name: &str,
     opts: &ConvertOptions,
     seed_reserved_oids: Option<(u32, &BTreeSet<u32>)>,
-    recognized: Option<SheetRecognition>,
+    recognized: Option<RecognizedInput>,
 ) -> Result<CoreConversionState, String> {
     let map = default_legend_class_map();
-    let mut rec = recognized.unwrap_or_else(|| recognise_sppid_sheet(doc, map, opts.thresholds));
+    let RecognizedInput { mut sheet, retag } = recognized.unwrap_or_else(|| RecognizedInput {
+        sheet: recognise_sppid_sheet(doc, map, opts.thresholds),
+        retag: None,
+    });
+    let original = if let Some((idx, tag)) = retag {
+        let prior = sheet
+            .symbols
+            .get_mut(idx)
+            .and_then(|s| s.tag.replace(tag))
+            .ok_or("改号对象缺少原始位号。")?;
+        Some((idx, prior))
+    } else {
+        None
+    };
+    let mut rec = sheet;
     let ordinary_symbols = rec.symbols.len();
     if let Some(tag) = opts.reviewed_new_receiver.as_deref() {
         if seed_reserved_oids.is_none()
@@ -1186,7 +1207,12 @@ fn build_core_conversion(
         let stable_key = format!(
             "sym:{}:{}:{idx}:{:.2},{:.2}",
             sym.sppid_class,
-            sym.tag.as_deref().unwrap_or(""),
+            original
+                .as_ref()
+                .filter(|(owner, _)| *owner == idx)
+                .map(|(_, tag)| tag.as_str())
+                .or(sym.tag.as_deref())
+                .unwrap_or(""),
             sym.at.0,
             sym.at.1
         );
@@ -1555,7 +1581,7 @@ fn publish_recognized(
     doc: &Document,
     doc_name: &str,
     opts: &ConvertOptions,
-    recognized: Option<SheetRecognition>,
+    recognized: Option<RecognizedInput>,
 ) -> Result<(ExportBundle, ConvertSheetReport), String> {
     let mut state = build_core_conversion(doc, doc_name, opts, None, recognized)?;
     let eff_map = resolve_effective_class_map(opts)?;
@@ -1747,7 +1773,7 @@ pub(super) fn convert_recognized(
     doc: &Document,
     doc_name: &str,
     opts: &ConvertOptions,
-    recognized: Option<SheetRecognition>,
+    recognized: Option<RecognizedInput>,
 ) -> Result<DualConvertBundle, String> {
     use crate::io::pid_write::{
         AddedAttributeSpec, AddedSymbolSpec, PidWriteIncrements, SeedOidPool,
