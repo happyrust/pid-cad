@@ -1055,13 +1055,10 @@ pub struct UserSettings {
     /// prompt has already been shown. Set once the user answers (either way),
     /// so we never nag again on subsequent launches.
     pub default_assoc_prompted: bool,
-    /// Offer to download missing `.shx` fonts from the community repository
-    /// when a drawing opens (see `crate::io::font_repo`).
+    /// Report missing SHX fonts without interrupting the open queue.
     #[serde(default = "default_check_missing_fonts")]
     pub check_missing_fonts: bool,
-    /// Custom font source base URL (empty = the OpenCADStudio community
-    /// repository). Each missing font is fetched as `{base}/{file_name}`,
-    /// so an intranet folder or a private GitHub raw folder both work.
+    /// Optional font server. Empty disables downloading.
     #[serde(default)]
     pub font_source_url: String,
     /// Drawing new tabs start from (QNEW template); empty = a blank drawing.

@@ -155,7 +155,7 @@ impl OpenCADStudio {
             Some(K::AttributeEditor) => crate::tr!("modal", "attribute-editor"),
             Some(K::SaveDialog) => crate::tr!("modal", "save-drawing-as"),
             Some(K::Recovery) => crate::tr!("modal", "recovery-report"),
-            Some(K::MissingFonts) => crate::t!("Missing fonts").into_owned(),
+            Some(K::MissingFonts) => "缺少字体".to_owned(),
             Some(K::RecoveryPrompt) => crate::tr!("modal", "recovery-prompt"),
             #[cfg(target_arch = "wasm32")]
             Some(K::AutosaveRestore) => crate::t!("Recover Drawing").into_owned(),
@@ -1776,6 +1776,7 @@ impl OpenCADStudio {
                         fonts,
                         font_source,
                         self.missing_fonts_downloading,
+                        self.read_only || self.script_running,
                         flow,
                     )
                 })

@@ -1,20 +1,9 @@
-// Community font repository — detect missing SHX fonts and fetch them from
-// the project's `fonts/` folder on GitHub.
-//
-// DWG files reference SHX fonts by bare name (`vnarial.shx`, `romans.shx`, …).
-// When the file doesn't resolve on disk the renderer substitutes an embedded
-// LFF stroke font, which mangles drawings authored with fonts it cannot stand
-// in for. This module detects those references and downloads the real files
-// from the community folder, where anyone can contribute (see
-// `fonts/README.md` in the repository root).
+// Local SHX resolution and optional, user-initiated downloads.
 
 use std::path::{Path, PathBuf};
 
 use document::Document;
 
-/// The community folder's GitHub contents API (lists name + download URL).
-#[cfg(not(target_arch = "wasm32"))]
-const REPO_API_URL: &str = "https://api.github.com/repos/HakanSeven12/OpenCADStudio/contents/fonts";
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -75,15 +64,9 @@ pub fn fonts_dir() -> Option<PathBuf> {
     None
 }
 
-/// Where missing fonts are fetched from. The community repository is the
-/// default; a custom source is any HTTP folder - a company file server, a
-/// private GitHub repo's raw folder - where each font lives as
-/// `{base}/{file_name}`.
+/// A server explicitly supplied by the user. No implicit public fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FontSource {
-    Community,
-    Custom(String),
-}
+pub struct FontSource(String);
 
 /// Stable key for comparing bare font names without path or case differences.
 pub fn font_key(name: &str) -> String {
@@ -95,20 +78,25 @@ pub fn font_key(name: &str) -> String {
 }
 
 impl FontSource {
-    /// Empty / whitespace input selects the community repository.
-    pub fn from_url(url: &str) -> Self {
-        match url.trim() {
-            "" => FontSource::Community,
-            trimmed => FontSource::Custom(trimmed.trim_end_matches('/').to_string()),
+    pub fn from_url(url: &str) -> Option<Self> {
+        let base = url.trim().trim_end_matches('/');
+        let server = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"))?;
+        let host = server.split('/').next()?;
+        if host.is_empty()
+            || host.contains('@')
+            || base.contains(['?', '#'])
+            || base.contains(char::is_whitespace)
+        {
+            return None;
         }
+        Some(Self(base.to_owned()))
     }
-}
 
-/// One file listed in the community folder.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RepoFont {
-    pub name: String,
-    pub download_url: String,
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Referenced-but-unresolvable `.shx` font files across the document's text
@@ -263,51 +251,18 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// List the community folder through the GitHub contents API.
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_repo_fonts() -> Result<Vec<RepoFont>, String> {
-    let agent = crate::network::agent(std::time::Duration::from_secs(15));
-    let mut response = agent
-        .get(REPO_API_URL)
-        .header(
-            "User-Agent",
-            concat!("OpenCADStudio/", env!("OCS_APP_VERSION")),
-        )
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Could not reach the font repository: {e}"))?;
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Could not read the font repository listing: {e}"))?;
-    parse_contents(&body)
+fn valid_shx_name(file: &str) -> bool {
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !stem.trim().is_empty()
+        && ext.eq_ignore_ascii_case("shx")
+        && !file.contains(['/', '\\', ':', '?', '*', '"', '<', '>', '|'])
+        && !file.contains(char::is_control)
 }
 
-/// Parse the GitHub contents-API response:
-/// `[{"name":"romans.shx","download_url":"https://…"}, …]`.
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_contents(body: &str) -> Result<Vec<RepoFont>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("Unexpected font listing: {e}"))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| "Unexpected font-repository response.".to_string())?;
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let name = item.get("name")?.as_str()?.to_string();
-            let url = item.get("download_url")?.as_str()?.to_string();
-            (!name.is_empty() && !url.is_empty()).then_some(RepoFont {
-                name,
-                download_url: url,
-            })
-        })
-        .collect())
-}
-
-/// Download every `missing` font that exists in the community folder into the
-/// local fonts directory. Returns the (requested, saved-path) pairs that were
-/// actually fetched; names absent from the repository are skipped.
+/// Fetch requested names from the configured server only.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download_fonts(
     missing: &[String],
@@ -316,39 +271,21 @@ pub fn download_fonts(
     if missing.is_empty() {
         return Ok(Vec::new());
     }
-    let repo = match source {
-        FontSource::Community => Some(fetch_repo_fonts()?),
-        FontSource::Custom(_) => None,
-    };
-    let dir = fonts_dir().ok_or_else(|| "Could not resolve the fonts folder.".to_string())?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let dir = fonts_dir().ok_or_else(|| "无法确定字体目录。".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建 {}。{e}", dir.display()))?;
     let mut downloaded = Vec::new();
     for want in missing {
         let file = want.rsplit(['/', '\\']).next().unwrap_or(want);
-        let url = match (source, repo.as_ref()) {
-            // Community: download URLs come from the listing, matched by name.
-            (FontSource::Community, Some(repo)) => {
-                let lower = file.to_ascii_lowercase();
-                repo.iter()
-                    .find(|f| f.name.to_ascii_lowercase() == lower)
-                    .map(|f| f.download_url.clone())
-            }
-            // Custom folder: the font is simply `{base}/{file_name}`; a miss
-            // (404) is skipped without failing the batch.
-            (FontSource::Custom(base), _) => Some(format!("{base}/{}", percent_encode_path(file))),
-            (FontSource::Community, None) => None,
-        };
-        let Some(url) = url else { continue };
+        if !valid_shx_name(file) {
+            continue;
+        }
+        let url = format!("{}/{}", source.as_str(), percent_encode_path(file));
         let agent = crate::network::agent(std::time::Duration::from_secs(30));
         let mut response = agent
             .get(&url)
-            .header(
-                "User-Agent",
-                concat!("OpenCADStudio/", env!("OCS_APP_VERSION")),
-            )
+            .header("User-Agent", concat!("AutoPID/", env!("OCS_APP_VERSION")))
             .call()
-            .map_err(|e| format!("Could not download {file}: {e}"))?;
+            .map_err(|e| format!("无法下载 {file}。{e}"))?;
         if response.status() != 200 {
             continue;
         }
@@ -357,16 +294,25 @@ pub fn download_fonts(
             .with_config()
             .limit(MAX_FONT_BYTES)
             .read_to_vec()
-            .map_err(|e| format!("Could not download {file}: {e}"))?;
+            .map_err(|e| format!("无法下载 {file}。{e}"))?;
         if bytes.is_empty() {
             continue;
         }
         let dest = dir.join(file);
-        std::fs::write(&dest, &bytes)
-            .map_err(|e| format!("Could not save {}: {e}", dest.display()))?;
+        use std::io::Write;
+        let mut output = match std::fs::File::create_new(&dest) {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("无法保存 {}。{e}", dest.display())),
+        };
+        if let Err(e) = output.write_all(&bytes) {
+            drop(output);
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("无法保存 {}。{e}", dest.display()));
+        }
+        forget_font_paths();
         downloaded.push((file.to_string(), dest));
     }
-    forget_font_paths();
     Ok(downloaded)
 }
 
@@ -403,38 +349,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_github_contents_listing() {
-        let body = r#"[
-            {"name":"romans.shx","path":"fonts/romans.shx",
-             "download_url":"https://raw.githubusercontent.com/x/y/main/fonts/romans.shx","type":"file"},
-            {"name":"subset","path":"fonts/subset","type":"dir"},
-            {"name":"no-url.shx","path":"fonts/no-url.shx","type":"file"}
-        ]"#;
-        let fonts = parse_contents(body).unwrap();
-        assert_eq!(fonts.len(), 1);
-        assert_eq!(fonts[0].name, "romans.shx");
-        assert!(fonts[0].download_url.ends_with("/fonts/romans.shx"));
-    }
-
-    #[test]
-    fn custom_source_urls_are_trimmed_and_encoded() {
-        assert_eq!(FontSource::from_url(""), FontSource::Community);
+    fn missing_fonts_require_an_explicit_server() {
+        for empty in [
+            "",
+            "   ",
+            "/",
+            "https://",
+            "https:///fonts",
+            "file:///fonts",
+        ] {
+            assert!(FontSource::from_url(empty).is_none());
+        }
         assert_eq!(
-            FontSource::from_url("  https://intra/fonts/  "),
-            FontSource::Custom("https://intra/fonts".into())
+            FontSource::from_url("  https://intra/fonts/  ")
+                .unwrap()
+                .as_str(),
+            "https://intra/fonts"
         );
         assert_eq!(percent_encode_path("vn 30f.shx"), "vn%2030f.shx");
+        assert!(valid_shx_name("gbcbig.SHX"));
+        assert!(!valid_shx_name("C:other.shx"));
+        assert!(!valid_shx_name("not-a-font.exe"));
     }
 
     #[test]
     fn font_keys_are_bare_trimmed_and_case_insensitive() {
         assert_eq!(font_key(r#" C:\Fonts\ROMANS.SHX "#), "romans.shx");
         assert_eq!(font_key("folder/simplex.shx"), "simplex.shx");
-    }
-
-    #[test]
-    fn rejects_a_non_listing_response() {
-        assert!(parse_contents("{\"message\":\"Not Found\"}").is_err());
     }
 
     #[test]

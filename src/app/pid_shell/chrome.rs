@@ -262,6 +262,15 @@ pub(crate) fn status_parts(app: &OpenCADStudio, screen: PidScreen) -> Vec<Status
     };
     #[cfg(not(target_arch = "wasm32"))]
     parts.extend(super::backup_export_ui::status_bar_parts(app, screen));
+    if matches!(screen, PidScreen::Editor | PidScreen::Review) {
+        let tab = &app.tabs[app.active_tab];
+        if !tab.is_start && !tab.missing_shx.is_empty() {
+            parts.push(StatusPart {
+                label: format!("缺少 {} 个字体 · 查看", tab.missing_shx.len()),
+                switch: Some(("fonts", AppMessage::ShowMissingFonts)),
+            });
+        }
+    }
     parts
 }
 

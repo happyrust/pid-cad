@@ -8280,15 +8280,19 @@ DEAD
     }
 
     #[test]
-    fn the_missing_fonts_prompt_survives_a_second_drawing_opened_after_it() {
-        // Several drawings dropped at once open one after another. Each one
-        // that lacks fonts asks for them, and the second one's prompt used to
-        // close the first's and then itself: the prompt is a tool of its
-        // drawing, and leaving that drawing closed every open tool of its
-        // kind, the fresh one included.
+    fn missing_fonts_warn_without_interrupting_queued_drawings() {
         use crate::app::Message;
         let mut app = OpenCADStudio::new_for_test();
-        let dir = std::env::temp_dir();
+        app.check_missing_fonts = true;
+        let dir = std::env::temp_dir().join(format!(
+            "autopid-shx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let (a, b) = (dir.join("ocs_mf_a.dwg"), dir.join("ocs_mf_b.dwg"));
         std::fs::write(&a, b"x").unwrap();
         std::fs::write(&b, b"x").unwrap();
@@ -8301,6 +8305,12 @@ DEAD
             let mut doc = document::CadDocument::default();
             let mut style = document::tables::TextStyle::new("GONE");
             style.font_file = "ocs_no_such_font.shx".into();
+            style.big_font_file = if path == a {
+                "autopid_missing_big.shx"
+            } else {
+                "autopid_other_big.shx"
+            }
+            .into();
             doc.text_styles.add(style).unwrap();
             doc.source_path = Some(path.to_string_lossy().into_owned());
             let doc: document::Document = doc.into();
@@ -8320,19 +8330,57 @@ DEAD
         assert_eq!(app.pending_opens.front(), Some(&b), "the second drop waits");
 
         let _ = finish(&mut app, &a);
-        assert!(prompt_open(&app), "the first drawing asks for its fonts");
+        assert!(!prompt_open(&app), "font lookup must not interrupt opening");
+        let history = app.command_line.history_plain_text();
+        assert!(history.contains("ocs_no_such_font.shx"));
+        assert!(history.contains("autopid_missing_big.shx"));
+        assert!(history.contains("替代字体"));
 
         // The queue hands the second drawing over once the first is in.
         let _ = app.update_root(Message::OpenExternal(b.clone()));
         let _ = finish(&mut app, &b);
-        assert!(
-            prompt_open(&app),
-            "the second drawing's prompt must still be up"
+        assert!(!prompt_open(&app));
+        assert!(!app.missing_fonts_downloading);
+        assert!(app.missing_fonts.is_none());
+        let history = app.command_line.history_plain_text();
+        assert!(history.contains("autopid_other_big.shx"));
+        assert!(history.contains("ocs_mf_a.dwg"));
+        assert!(history.contains("ocs_mf_b.dwg"));
+        let parts = crate::app::pid_shell::chrome::status_parts(
+            &app,
+            crate::app::pid_shell::PidScreen::Editor,
         );
-        assert!(app.missing_fonts.is_some());
-
+        assert!(parts
+            .iter()
+            .any(|part| matches!(&part.switch, Some(("fonts", Message::ShowMissingFonts)))));
+        let _ = app.update(Message::ShowMissingFonts);
+        let shown = app.missing_fonts.as_ref().unwrap();
+        assert!(shown.iter().any(|f| f == "autopid_other_big.shx"));
+        assert!(!shown.iter().any(|f| f == "autopid_missing_big.shx"));
+        app.font_source_input.clear();
+        let _ = app.update(Message::MissingFontsDownload);
+        assert!(!app.missing_fonts_downloading);
+        app.read_only = true;
+        app.font_source_input = "https://intra/fonts".into();
+        let _ = app.update(Message::MissingFontsDownload);
+        assert!(!app.missing_fonts_downloading);
+        let _ = app.update(Message::MissingFontsDismiss);
+        assert!(app.missing_fonts.is_none());
+        app.read_only = false;
+        app.script_running = true;
+        let _ = app.update(Message::ShowMissingFonts);
+        assert!(app.missing_fonts.is_none());
+        app.script_running = false;
+        let _ = app.update(Message::ShowMissingFonts);
+        let _ = app.update(Message::MissingFontsResult(Ok(vec![(
+            "ocs_no_such_font.shx".into(),
+            dir.join("ocs_no_such_font.shx"),
+        )])));
+        assert!(app.opening.is_none());
+        assert!(app.missing_fonts.is_none());
         let _ = std::fs::remove_file(&a);
         let _ = std::fs::remove_file(&b);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

@@ -3425,39 +3425,32 @@ impl OpenCADStudio {
         let recovery_report = recovery_report.filter(|_| {
             !self.script_running && !crate::app::control::controlled_open_pending(self)
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tab = &mut self.tabs[i];
+            tab.missing_shx = if self.check_missing_fonts || self.script_running {
+                crate::io::font_repo::missing_shx_fonts(&tab.scene.document)
+            } else {
+                Vec::new()
+            };
+            if !tab.missing_shx.is_empty() {
+                let name = tab
+                    .current_path
+                    .as_deref()
+                    .and_then(|path| path.file_name())
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                self.command_line.push_warning(&format!(
+                    "{name} 缺少字体 {}。当前使用替代字体，文字可能有偏差。请将授权字体放入图纸目录后重新打开。",
+                    tab.missing_shx.join("、")
+                ));
+            }
+        }
         let pending_open_task = if let Some(report) = recovery_report {
             self.recovery_report = Some(report);
             self.active_modal = Some(crate::app::ModalKind::Recovery);
             Task::none()
         } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                // A drawing referencing fonts this machine lacks offers to
-                // fetch them from the community repository before the user
-                // studies garbled substitute text (unless recovery already
-                // owns the modal slot).
-                let mut missing =
-                    crate::io::font_repo::missing_shx_fonts(&self.tabs[i].scene.document);
-                missing.retain(|name| {
-                    !self
-                        .suppressed_missing_fonts
-                        .contains(&crate::io::font_repo::font_key(name))
-                });
-                // Read-only/MCP evaluation sessions must remain non-blocking:
-                // report missing fonts through control state, but never offer
-                // a network/download mutation from a read-only launch.
-                // A running script reports them instead of stopping at a dialog.
-                if !missing.is_empty() && self.script_running {
-                    let list = format!("{}: {}", crate::t!("Missing fonts"), missing.join(", "));
-                    self.command_line.push_warning(&list);
-                } else if !missing.is_empty() && self.check_missing_fonts && !self.read_only {
-                    self.font_source_input = self.font_source_url.clone();
-                    self.missing_fonts = Some(missing);
-                    self.missing_fonts_path = self.tabs[i].current_path.clone();
-                    self.missing_fonts_downloading = false;
-                    self.active_modal = Some(crate::app::ModalKind::MissingFonts);
-                }
-            }
             self.drain_pending_open()
         };
         let sheet_set_task = self.sheet_set_after_open(i);

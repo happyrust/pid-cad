@@ -1,7 +1,4 @@
-// Missing-fonts prompt — shown after a drawing opens with `.shx` fonts this
-// machine doesn't have. Offers to fetch them from the community repository
-// (see `fonts/README.md` in the repo root) instead of rendering with a
-// mismatched substitute.
+// Opened explicitly from the current drawing’s status bar.
 
 use crate::app::Message;
 use crate::ui::style::form::dialog_button_styled_opt;
@@ -14,11 +11,12 @@ fn muted_style(theme: &Theme) -> text::Style {
     }
 }
 
-/// The prompt: the missing-font list, a download action, and a skip.
+/// Read-only sessions only show the list and local recovery instructions.
 pub fn view_window<'a>(
     fonts: &'a [String],
     font_source: &'a str,
     downloading: bool,
+    read_only: bool,
     sizing: crate::ui::modal::ModalSizing,
 ) -> Element<'a, Message> {
     let content_width = if matches!(sizing.width, Length::Fill) {
@@ -35,34 +33,56 @@ pub fn view_window<'a>(
         .iter()
         .map(|name| text(format!("  {name}")).size(12).into())
         .collect();
-    let download = dialog_button_styled_opt(
-        if downloading {
-            crate::t!("Downloading...")
-        } else {
-            crate::t!("Download available")
-        },
-        (!downloading).then_some(Message::MissingFontsDownload),
-        button::primary,
-    );
+    let can_download = !read_only
+        && !downloading
+        && crate::io::font_repo::FontSource::from_url(font_source).is_some();
     let actions = row![
         Space::new().width(content_width),
         dialog_button_styled_opt(
-            crate::t!("Skip"),
+            "关闭",
             (!downloading).then_some(Message::MissingFontsDismiss),
             button::secondary,
         ),
-        download,
     ]
     .spacing(8);
+    let actions = if read_only {
+        actions
+    } else {
+        actions.push(dialog_button_styled_opt(
+            if downloading {
+                "正在下载…"
+            } else {
+                "下载字体"
+            },
+            can_download.then_some(Message::MissingFontsDownload),
+            button::primary,
+        ))
+    };
 
+    let source_input: Element<'a, Message> = if read_only {
+        Space::new().into()
+    } else {
+        column![
+            text("可选字体服务器。仅在点击下载时连接，请使用可信地址。")
+                .size(10)
+                .style(muted_style),
+            text_input("https://server/fonts", font_source)
+                .on_input(Message::MissingFontsSourceChanged)
+                .size(11)
+                .padding([4, 8])
+                .width(content_width),
+        ]
+        .spacing(3)
+        .into()
+    };
     container(
         column![
-            text(crate::t!("Missing fonts")).size(20),
-            text(crate::t!(
-                "This drawing uses fonts that are not installed on this machine. OpenCADStudio can download any redistributable fonts that exist in the selected repository; unavailable fonts will keep using a substitute."
-            ))
-            .size(11)
-            .style(muted_style),
+            text("缺少字体").size(20),
+            text("AutoPID 正在使用替代字体，部分文字可能显示不准确。")
+                .size(12),
+            text("请将有权使用的 SHX 文件放到图纸所在目录或设置中的字体目录，保存修改后重新打开图纸。")
+                .size(11)
+                .style(muted_style),
             // The right padding keeps the names clear of the scrollbar, which
             // a list as wide as its longest name would otherwise draw over.
             container(
@@ -76,20 +96,7 @@ pub fn view_window<'a>(
                 .width(content_width)
                 .height(content_height)
                 .style(container::bordered_box),
-            column![
-                text(crate::t!("Font source — leave empty for the community repository, or point at any folder (e.g. your company's font server):"))
-                    .size(10)
-                    .style(muted_style),
-                text_input(
-                    crate::t!("https://server/fonts or a GitHub raw folder").as_ref(),
-                    font_source,
-                )
-                .on_input(Message::MissingFontsSourceChanged)
-                .size(11)
-                .padding([4, 8])
-                .width(content_width),
-            ]
-            .spacing(3),
+            source_input,
             actions,
         ]
         .spacing(10)

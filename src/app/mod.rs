@@ -2054,9 +2054,9 @@ pub(super) struct OpenCADStudio {
     point_size_relative: bool,
     /// Whether the default-association prompt has been answered.
     default_assoc_prompted: bool,
-    /// Offer to download missing `.shx` fonts on open (see `io::font_repo`).
+    /// Report missing SHX fonts on open (see `io::font_repo`).
     check_missing_fonts: bool,
-    /// Custom font source base URL; empty selects the community repository.
+    /// Custom font source base URL; empty disables fetching.
     font_source_url: String,
     /// Template a new drawing starts from (QNEW); empty = blank.
     qnew_template: String,
@@ -2434,18 +2434,11 @@ pub(super) struct OpenCADStudio {
     open_job_serial: u64,
     /// Last repair or failed-open report shown in the recovery modal.
     recovery_report: Option<crate::io::recovery::RecoveryReport>,
-    /// Missing SHX fonts of the last opened drawing, offered for download
-    /// from the community repository (see `crate::io::font_repo`).
+    /// Only populated while viewing the list on request.
     missing_fonts: Option<Vec<String>>,
-    /// Drawing that produced `missing_fonts`; the active tab may change while
-    /// a download is in flight.
-    missing_fonts_path: Option<PathBuf>,
     /// Prevent duplicate download tasks and keep modal contents visible while
     /// the background request is running.
     missing_fonts_downloading: bool,
-    /// Fonts skipped or unavailable during this process lifetime. Reopening a
-    /// drawing must not repeatedly nag for the same unresolved file.
-    suppressed_missing_fonts: rustc_hash::FxHashSet<String>,
     /// Drawings handed to us by other launches while `opening` was busy.
     /// `opening` is a single slot that a second `OpenPathPicked` would
     /// overwrite, and `on_file_opened` drops any result arriving once it is
@@ -6241,7 +6234,9 @@ pub enum Message {
     /// INSERTOBJ: the picture chosen in the Insert Object window.
     InsertObjectResult(Result<crate::io::ole_embed::EmbeddedImage, String>),
     // ── Missing fonts ─────────────────────────────────────────────────────
-    /// Download the offered missing fonts from the community repository.
+    /// Show font details for the active drawing on request.
+    ShowMissingFonts,
+    /// Download from an explicitly configured server.
     MissingFontsDownload,
     /// Edit the custom font source URL in the missing-fonts prompt.
     MissingFontsSourceChanged(String),
@@ -7061,9 +7056,7 @@ impl OpenCADStudio {
             open_job_serial: 0,
             recovery_report: None,
             missing_fonts: None,
-            missing_fonts_path: None,
             missing_fonts_downloading: false,
-            suppressed_missing_fonts: rustc_hash::FxHashSet::default(),
             pending_opens: std::collections::VecDeque::new(),
             startup_script: Vec::new(),
             script_queue: std::collections::VecDeque::new(),
