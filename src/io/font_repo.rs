@@ -228,6 +228,16 @@ pub fn font_file_path(name: &str, base: Option<&Path>) -> Option<String> {
     found
 }
 
+/// A reopen must see newly supplied SHX files immediately, even when a
+/// cached miss or a lower-priority folder hit has time left to live.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn forget_drawing_font_paths(base: Option<&Path>) {
+    font_paths()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, dir), _| dir.as_deref() != base);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn forget_font_paths() {
     #[cfg(test)]
