@@ -2,6 +2,9 @@
 //! 展示仓库真实 `SymbolLibrary`（`app.pid_symbols`）中的分类、矢量预览、端口数量与插入到画布入口。
 
 mod custom;
+mod revisions;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 use crate::app::pid_shell::appearance::InterfaceColor;
 use crate::pid::symbols::SymbolDefinition;
 pub(crate) mod project;
@@ -183,6 +186,9 @@ pub struct State {
     custom: custom::Library,
     custom_conflict: bool,
     edit_block: Option<String>,
+    base_revision: Option<u32>,
+    revisions: Box<revisions::Store>,
+    generation: u64,
     project: project::Project,
     pub query: String,
     pub selected_category: Option<String>,
@@ -204,6 +210,9 @@ impl Default for State {
             custom: Default::default(),
             custom_conflict: false,
             edit_block: None,
+            base_revision: None,
+            revisions: Default::default(),
+            generation: 0,
             project: project::Project::default(),
             query: String::new(),
             selected_category: None,
@@ -235,6 +244,15 @@ pub enum Message {
     ToggleDraftTwoPorts(bool),
     EditCustomSymbol(String),
     SaveCustomSymbol,
+    SaveRevision,
+    OpenRevision(String, u32),
+    DraftAction {
+        draft: u64,
+        tab: Option<u64>,
+        screen: Option<PidScreen>,
+        generation: u64,
+        action: Box<Message>,
+    },
 }
 
 fn send(msg: Message) -> AppMessage {
@@ -242,6 +260,7 @@ fn send(msg: Message) -> AppMessage {
 }
 
 pub(crate) fn open_new_symbol_editor(app: &mut OpenCADStudio, preset_name: Option<String>) {
+    app.pid_shell.assets_studio.close_editor();
     let fallback_category = {
         let cats = app.pid_symbols.categories();
         let current = app.pid_shell.assets_studio.draft_category.as_str();
@@ -268,8 +287,54 @@ pub(crate) fn open_new_symbol_editor(app: &mut OpenCADStudio, preset_name: Optio
     }
 }
 
-pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+impl State {
+    fn close_editor(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.base_revision = None;
+        self.editor_open = false;
+        self.edit_block = None;
+        self.editor_error = None;
+        self.draft_name.clear();
+        self.draft_category = "valve".into();
+        self.draft_preset = ShapePreset::default();
+        self.draft_two_ports = true;
+    }
+}
+
+pub(crate) fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
+    let message = match message {
+        Message::DraftAction {
+            draft,
+            tab,
+            screen,
+            generation,
+            action,
+        } => {
+            let st = &app.pid_shell.assets_studio;
+            if !st.editor_open
+                || st.generation != draft
+                || app.tabs.get(app.active_tab).map(|t| t.id) != tab
+                || app.pid_shell.current() != screen
+                || app.pid_shell.input_generation != generation
+            {
+                return Task::none();
+            }
+            *action
+        }
+        plain => plain,
+    };
     match message {
+        Message::DraftAction { .. } => Task::none(),
+        Message::SaveCustomSymbol
+        | Message::SaveRevision
+        | Message::DraftNameChanged(_)
+        | Message::DraftCategoryChanged(_)
+        | Message::DraftPresetChanged(_)
+        | Message::ToggleDraftTwoPorts(_)
+            if !app.pid_shell.assets_studio.editor_open =>
+        {
+            Task::none()
+        }
         Message::Library(action) => project::update(app, action),
         Message::QueryChanged(q) => {
             app.pid_shell.assets_studio.query = q;
@@ -284,6 +349,12 @@ pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
             Task::none()
         }
         Message::InsertIntoEditor(block) => {
+            if app.pid_symbols.symbol(&block).is_none() || !super::editor::writable(app) {
+                app.pid_shell.assets_studio.notice = Some(
+                    "只读状态、待审修订或未核参考件不能放置，请选择可用符号和可编辑图纸。".into(),
+                );
+                return Task::none();
+            }
             let _ = app.show_pid_screen(PidScreen::Editor);
             app.update(AppMessage::PidPalette(PidPaletteMsg::Insert(block)))
         }
@@ -296,8 +367,7 @@ pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
             Task::none()
         }
         Message::CloseEditor => {
-            app.pid_shell.assets_studio.editor_open = false;
-            app.pid_shell.assets_studio.editor_error = None;
+            app.pid_shell.assets_studio.close_editor();
             Task::none()
         }
         Message::DraftNameChanged(name) => {
@@ -318,18 +388,27 @@ pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
             Task::none()
         }
         Message::EditCustomSymbol(name) => {
+            revisions::open_editor(app, name, None);
+            Task::none()
+        }
+        Message::OpenRevision(name, number) => {
+            revisions::open_editor(app, name, Some(number));
+            Task::none()
+        }
+        Message::SaveRevision => {
+            let result = revisions::save(app);
             let st = &mut app.pid_shell.assets_studio;
-            if let Some(item) = st.custom.items.iter().find(|s| s.block() == name).cloned() {
-                st.edit_block = Some(name);
-                st.draft_name = item.label;
-                st.draft_category = item.category;
-                st.draft_two_ports = item.two_ports;
-                st.draft_preset = item.shape;
-                st.editor_open = true;
-                st.editor_error = None;
-                st.notice = None;
-            } else {
-                st.notice = Some("请选择自定义符号，标准库保持只读。".into());
+            match result {
+                Ok(number) => {
+                    st.selected_symbol = st.edit_block.take();
+                    st.selected_category = None;
+                    st.query.clear();
+                    st.close_editor();
+                    st.notice = Some(format!(
+                        "已另存修订 {number}，待审。原符号和图纸不变，修订不能放置或接管。"
+                    ));
+                }
+                Err(e) => st.editor_error = Some(e),
             }
             Task::none()
         }
@@ -338,15 +417,13 @@ pub fn update(app: &mut OpenCADStudio, message: Message) -> Task<AppMessage> {
             let st = &mut app.pid_shell.assets_studio;
             match result {
                 Ok(block) => {
-                    st.editor_open = false;
-                    st.editor_error = None;
                     st.selected_category = None;
                     st.selected_symbol = Some(block);
-                    st.edit_block = None;
                     st.notice = Some(format!(
                         "已保存并同步自定义符号「{}」，可直接插入画布或在左抽屉使用。",
                         st.draft_name.trim()
                     ));
+                    st.close_editor();
                 }
                 Err(e) => st.editor_error = Some(e),
             }
@@ -368,6 +445,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .is_some_and(|(width, _)| width < 1280.);
     let categories = app.pid_symbols.categories();
     let total_symbols: usize = categories.iter().map(|c| c.symbols.len()).sum();
+    let create_reason = custom::blocked(app);
 
     let header = container(
         row![
@@ -386,18 +464,26 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             ]
             .spacing(3),
             Space::new().width(Fill),
-            action_button(
+            super::style::pid_tooltip(
                 theme,
-                "新建自定义符号",
-                Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
-                ButtonTone::Secondary,
-                (app.pid_symbols.catalogue().is_none() && app.pid_symbols.unavailable.is_none())
-                    .then(|| send(Message::OpenNewSymbol)),
+                action_button(
+                    theme,
+                    "新建自定义符号",
+                    Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
+                    ButtonTone::Secondary,
+                    create_reason
+                        .is_none()
+                        .then(|| send(Message::OpenNewSymbol)),
+                ),
+                create_reason.unwrap_or("创建本机自定义符号"),
+                iced::widget::tooltip::Position::Bottom,
             ),
             action_button(
                 theme,
                 "返回编辑器",
-                Some(include_bytes!("../../../assets/icons/ui/arrow_long_right.svg")),
+                Some(include_bytes!(
+                    "../../../assets/icons/ui/arrow_long_right.svg"
+                )),
                 ButtonTone::Subtle,
                 Some(send(Message::GoToEditor)),
             ),
@@ -616,11 +702,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 surface_style(theme, ColorToken::BgRaised, Some(ColorToken::Border), 13.)
             }),
         );
-        let custom = st
-            .custom
-            .items
-            .iter()
-            .any(|item| item.block() == blk.as_str());
+        let custom = custom::source(app, blk).is_some();
         let mut actions = row![].spacing(8).align_y(alignment::Vertical::Center);
         if custom {
             actions = actions.push(action_button(
@@ -633,12 +715,22 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         }
         actions = actions.push(PosReport::owned(
             "PID_ASSETS:insert".into(),
-            action_button(
+            super::style::pid_tooltip(
                 theme,
-                "插入到画布",
-                Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
-                ButtonTone::Primary,
-                Some(send(Message::InsertIntoEditor(blk.clone()))),
+                action_button(
+                    theme,
+                    "插入到画布",
+                    Some(include_bytes!("../../../assets/icons/ui/plus.svg")),
+                    ButtonTone::Primary,
+                    super::editor::writable(app)
+                        .then(|| send(Message::InsertIntoEditor(blk.clone()))),
+                ),
+                if super::editor::writable(app) {
+                    "返回绘图编辑器放置选中的可用符号"
+                } else {
+                    "当前只读，请取得编辑权限后再放置符号"
+                },
+                iced::widget::tooltip::Position::Bottom,
             ),
         ));
         let identity = column![
@@ -743,7 +835,7 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         .padding(18)
         .style(move |_| card_style(theme, ColorToken::BgPanel, ColorToken::Border));
 
-        let detail_col = if let Some(ref msg) = st.notice {
+        let mut detail_col = if let Some(ref msg) = st.notice {
             column![
                 container(
                     text(msg)
@@ -774,6 +866,9 @@ pub(crate) fn view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         })
         .width(Fill);
 
+        if custom {
+            detail_col = detail_col.push(revisions::history(app, blk));
+        }
         scrollable(detail_col).width(Fill).height(Fill).into()
     } else {
         container(
@@ -808,6 +903,21 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     let radius = NumberToken::RadiusSm.value(theme);
     let st = &app.pid_shell.assets_studio;
     let categories = app.pid_symbols.categories();
+    let draft = st.generation;
+    let generation = app.pid_shell.input_generation;
+    let tab = app.tabs.get(app.active_tab).map(|t| t.id);
+    let screen = app.pid_shell.current();
+    let send = move |action| {
+        send(Message::DraftAction {
+            draft,
+            tab,
+            screen,
+            generation,
+            action: Box::new(action),
+        })
+    };
+    let reason = custom::blocked(app);
+    let revision_only = st.base_revision.is_some();
     let geom = st.draft_preset.static_geometry();
     let ports = st.draft_preset.ports(st.draft_two_ports);
     let ink = ColorToken::LineProcess.color(theme);
@@ -833,12 +943,31 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                 false,
             ),
             Space::new().width(Fill),
-            action_button(
+            super::style::pid_tooltip(
                 theme,
-                "保存并同步库",
-                Some(include_bytes!("../../../assets/icons/ui/save.svg")),
-                ButtonTone::Primary,
-                Some(send(Message::SaveCustomSymbol)),
+                action_button(
+                    theme,
+                    if revision_only {
+                        "另存修订"
+                    } else {
+                        "保存并同步库"
+                    },
+                    Some(include_bytes!("../../../assets/icons/ui/save.svg")),
+                    ButtonTone::Primary,
+                    reason.is_none().then(|| {
+                        send(if revision_only {
+                            Message::SaveRevision
+                        } else {
+                            Message::SaveCustomSymbol
+                        })
+                    }),
+                ),
+                reason.unwrap_or(if revision_only {
+                    "仅保存待审修订，不更新图纸或可用库"
+                } else {
+                    "同步本机符号，编辑已有符号时可能更新当前图纸中的引用"
+                }),
+                iced::widget::tooltip::Position::Bottom,
             ),
         ]
         .spacing(12)
@@ -967,12 +1096,14 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
                                     font::Weight::Normal
                                 },
                             ))
-                            .color(if active {
-                                ColorToken::Accent
-                            } else {
-                                ColorToken::TextPrimary
-                            }
-                            .color(theme)),
+                            .color(
+                                if active {
+                                    ColorToken::Accent
+                                } else {
+                                    ColorToken::TextPrimary
+                                }
+                                .color(theme)
+                            ),
                     ]
                     .spacing(10)
                     .align_y(alignment::Vertical::Center),
@@ -1004,17 +1135,24 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
     }
 
     let mut right_col = column![
-        text("符号名称（显示在元件抽屉）")
-            .size(12)
-            .font(ui_font(theme, font::Weight::Semibold))
-            .color(ColorToken::TextPrimary.ui(theme)),
+        text(if revision_only {
+            "待审修订名称"
+        } else {
+            "符号名称（显示在元件抽屉）"
+        })
+        .size(12)
+        .font(ui_font(theme, font::Weight::Semibold))
+        .color(ColorToken::TextPrimary.ui(theme)),
         text_input("例如：夹套球阀、高温截止阀…", &st.draft_name)
             .size(12.5)
             .font(ui_font(theme, font::Weight::Normal))
             .padding([8, 10])
             .style(move |g, s| input_style(theme, g, s))
-            .on_input(|v| send(Message::DraftNameChanged(v)))
-            .on_submit(send(Message::SaveCustomSymbol)),
+            .on_input(move |v| send(Message::DraftNameChanged(v)))
+            .on_submit_maybe(
+                (reason.is_none() && st.edit_block.is_none())
+                    .then(|| send(Message::SaveCustomSymbol))
+            ),
         text("所属分类")
             .size(12)
             .font(ui_font(theme, font::Weight::Semibold))
@@ -1032,11 +1170,41 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
             .size(14)
             .text_size(12)
             .font(ui_font(theme, font::Weight::Normal))
-            .on_toggle(|v| send(Message::ToggleDraftTwoPorts(v))),
+            .on_toggle(move |v| send(Message::ToggleDraftTwoPorts(v))),
     ]
     .spacing(10)
     .padding(16);
 
+    if st.edit_block.is_some() {
+        let note = match st.base_revision {
+            Some(n) => format!("修订 {n} · 待审。只能另存，不能放置或接管。"),
+            None => {
+                "同步库可能更新当前图纸中的引用。另存修订保留原件，待审期间不能放置或接管。".into()
+            }
+        };
+        right_col = right_col.push(
+            text(note)
+                .size(12)
+                .color(ColorToken::TextSecondary.ui(theme)),
+        );
+        if !revision_only {
+            right_col = right_col.push(super::style::pid_tooltip(
+                theme,
+                action_button(
+                    theme,
+                    "另存修订",
+                    None,
+                    ButtonTone::Secondary,
+                    reason.is_none().then(|| send(Message::SaveRevision)),
+                ),
+                reason.unwrap_or("保留原符号和图纸，保存一份待审修订"),
+                iced::widget::tooltip::Position::Top,
+            ));
+        }
+    }
+    if let Some(reason) = reason {
+        right_col = right_col.push(text(reason).size(12).color(ColorToken::Amber.ui(theme)));
+    }
     if let Some(ref err) = st.editor_error {
         right_col = right_col.push(
             container(
@@ -1060,12 +1228,9 @@ fn symbol_editor_view(app: &OpenCADStudio) -> Element<'_, AppMessage> {
         "PID_ASSETS:symbol_editor".to_owned(),
         column![
             top_bar,
-            row![
-                container(stage).width(Fill).height(Fill),
-                inspector,
-            ]
-            .width(Fill)
-            .height(Fill),
+            row![container(stage).width(Fill).height(Fill), inspector,]
+                .width(Fill)
+                .height(Fill),
         ]
         .width(Fill)
         .height(Fill),
