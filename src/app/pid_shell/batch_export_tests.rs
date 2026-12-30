@@ -2257,7 +2257,7 @@ fn issue_278_read_only_changed_source_history() {
     let mut sheets = BTreeSet::new();
     let mut paths = BTreeSet::new();
     let mut total = 0;
-    for pair in inputs.chunks_exact(2) {
+    for pair in inputs.as_chunks::<2>().0 {
         assert!(pair[0].sheet == pair[1].sheet && sheets.insert(&pair[0].sheet));
         assert!(pair[0].changes == pair[1].changes && !pair[0].changes.is_empty());
         total += pair[0].changes.len();
