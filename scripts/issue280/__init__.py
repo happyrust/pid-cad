@@ -1,0 +1,1 @@
+"""Offline inventory of explicitly supplied library manifests."""
