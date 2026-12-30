@@ -322,6 +322,23 @@ impl Request {
                 .is_ok()
             && delivery_class(&self.kind) == Some(s.class.as_str())
     }
+    pub(crate) fn check_sources(&self, rows: &[Source], book: &Book) -> Result<(), String> {
+        let conflicts = conflicts(rows);
+        let mut found = BTreeSet::new();
+        for s in rows {
+            let key = s.id();
+            if self.instances.contains_key(&key)
+                && (!found.insert(key) || !self.eligible(s, book, &conflicts))
+            {
+                return Err("申请来源或缺件记录已变化，请重新核对".into());
+            }
+        }
+        if found.len() != self.instances.len() {
+            return Err("申请来源不完整，请重新核对".into());
+        }
+        Ok(())
+    }
+
     fn binding(&self, id: &str, exception: bool) -> Result<Decision, String> {
         Ok(Decision {
             group: self.group.clone(),
@@ -372,8 +389,12 @@ impl Rebind {
         book.apply(&subset, &self.preview)
     }
 
+    pub(crate) fn decision(&self) -> &Decision {
+        self.preview.decision.as_deref().expect("binding")
+    }
+
     pub fn target(&self) -> &Target {
-        match &self.preview.decision.as_ref().expect("binding").choice {
+        match &self.decision().choice {
             Choice::Bound(t) => t,
             _ => unreachable!(),
         }
@@ -485,6 +506,12 @@ impl Workshop {
 
     pub fn requests(&self) -> &BTreeMap<String, Request> {
         &self.0
+    }
+
+    /// Hand off one request without copying unrelated drawings or reviews.
+    pub(crate) fn for_request(&self, id: &str) -> Result<Self, String> {
+        let request = self.0.get(id).ok_or("找不到缺件申请")?;
+        Ok(Self(BTreeMap::from([(id.to_owned(), request.clone())])))
     }
 
     pub fn request(

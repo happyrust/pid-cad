@@ -2952,3 +2952,6 @@ fn issue_278_history_incomplete_embedded_evidence_is_locatable_and_never_applied
         assert_eq!(original, fs::read(&path).unwrap());
     }
 }
+
+#[path = "batch_export_tests/workshop.rs"]
+mod workshop;

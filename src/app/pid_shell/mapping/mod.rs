@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod parts;
+use parts::{Change, Parts, Pending};
 mod view;
 pub(crate) use view::view;
 
@@ -36,6 +38,15 @@ pub enum Message {
     Preview,
     Ignore,
     Missing,
+    RequestPart,
+    DraftPart,
+    PartStatus,
+    MarkPart,
+    ClearParts,
+    PreviewParts,
+    /// From the trusted workshop integration only. Never deserialize a
+    /// mapping file or a palette parameter into a current approval.
+    WorkshopResult(Box<workshop::Workshop>),
     Restore,
     Cancel,
     Commit,
@@ -107,7 +118,8 @@ pub struct State {
     rows_view: bool,
     group_query: String,
     note: String,
-    pending: Option<(Stamp, Preview)>,
+    pending: Option<(Stamp, Box<Pending>)>,
+    parts: Parts,
     undo: Option<Undo>,
     versions: BTreeMap<PathBuf, String>,
     documents: BTreeMap<PathBuf, Arc<Document>>,
@@ -641,6 +653,7 @@ impl State {
     }
     pub(super) fn retire(&mut self) {
         self.pending = None;
+        self.invalidate_marked_parts();
     }
     fn writable(app: &OpenCADStudio) -> Result<(), String> {
         if app.read_only || app.collab.readonly {
@@ -696,7 +709,8 @@ impl State {
                 self.check(app, &s.path)?;
             }
         }
-        self.pending = Some((now, preview));
+        self.clear_part_selection();
+        self.pending = Some((now, Box::new(preview.into())));
         Ok(())
     }
     fn commit(&mut self, app: &mut OpenCADStudio) -> Result<(), String> {
@@ -707,7 +721,10 @@ impl State {
         }
         self.check_store()?;
         let mut next = self.book.clone();
-        next.apply(&self.rows, &p)?;
+        match &p.change {
+            Change::Mapping(preview) => next.apply(&self.rows, preview)?,
+            Change::Parts(plan) => self.apply_parts(app, plan, &mut next)?,
+        }
         let affected: BTreeSet<_> = p
             .affected
             .iter()
@@ -716,6 +733,7 @@ impl State {
         let staged = self.stage(app, &next, &affected, Replay::Apply)?;
         self.check_store()?;
         self.install(app, staged, affected, next);
+        self.clear_part_selection();
         for &i in &p.affected {
             self.store.data.drafts.remove(&draft_id(&self.rows[i]));
         }
@@ -725,7 +743,10 @@ impl State {
             p.protected
         );
         self.filter.clear();
-        if p.decision.is_none() || self.selected().is_some_and(Source::is_text) {
+        if p.decision.is_none()
+            || self.selected().is_some_and(Source::is_text)
+            || (matches!(p.change, Change::Parts(_)) && p.affected.contains(&self.pos))
+        {
             self.choose(self.pos, &app.pid_symbols);
         }
         Ok(())
@@ -802,6 +823,7 @@ impl State {
         }
         self.install(app, staged, paths, book);
         self.store = next;
+        self.parts = Parts::default();
         self.restore_error = None;
         if !save {
             self.undo = None;
@@ -1143,6 +1165,23 @@ fn check_library(app: &OpenCADStudio, path: &Path) -> Result<(), String> {
     crate::pid::engineering::verify(dir, &app.pid_symbols)
 }
 fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(), String> {
+    if matches!(
+        m,
+        Message::RequestPart
+            | Message::DraftPart
+            | Message::PartStatus
+            | Message::MarkPart
+            | Message::ClearParts
+            | Message::PreviewParts
+    ) {
+        state.pending = None;
+        if app.pid_shell.current() != Some(PidScreen::LegendMapping) {
+            return Err("请在图例映射页选择来源后再操作".into());
+        }
+    }
+    if matches!(m, Message::Refresh | Message::Undo) {
+        state.invalidate_marked_parts();
+    }
     if app.pid_shell.batch_convert.generation != state.generation {
         return Err("批次已变化，请重新进入图例映射".into());
     }
@@ -1166,6 +1205,16 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
     }
     let lib = &app.pid_symbols;
     match m {
+        Message::WorkshopResult(result) => state.receive_workshop(app, result)?,
+        Message::RequestPart => state.request_part(app)?,
+        Message::DraftPart => state.draft_part(app)?,
+        Message::PartStatus => state.part_status()?,
+        Message::MarkPart => state.mark_part(app)?,
+        Message::ClearParts => {
+            state.clear_marked_parts();
+            state.note = "已清空补绑选择。请逐项选择，或重新指定应用范围。".into();
+        }
+        Message::PreviewParts => state.preview_parts(app)?,
         Message::CompareRows(rows) => state.rows_view = rows,
         Message::ToggleReference => state.reference_open = !state.reference_open,
         Message::FindGroup(query) => state.group_query = query,
@@ -1228,6 +1277,7 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
             state.pending = None;
         }
         Message::Range(v) => {
+            state.clear_part_selection();
             state.scope = Some(v);
             state.pending = None;
         }
@@ -1369,6 +1419,7 @@ fn operate(app: &mut OpenCADStudio, state: &mut State, m: Message) -> Result<(),
         }
         Message::Reload => {
             state.pending = None;
+            state.parts = Parts::default();
             let next = Store::open(state.store.path.clone())?;
             state.switch_book(app, next, false)?;
             state.choose(state.pos, &app.pid_symbols);
@@ -1422,6 +1473,13 @@ pub(crate) fn update(app: &mut OpenCADStudio, m: Message) -> Task<AppMessage> {
             state.note.clear();
         }
         if let Err(msg) = operate(app, &mut state, m) {
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|(_, p)| matches!(p.change, Change::Parts(_)))
+            {
+                state.pending = None;
+            }
             state.note = msg
         }
         app.pid_shell.mapping = state;
