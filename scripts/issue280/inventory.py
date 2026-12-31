@@ -374,11 +374,9 @@ def version_changes(old_groups, new_groups, old, new):
     }
 
 
-def run(libraries: Path, output: Path, scope: Path | None = None, catalog: Path | None = None,
-        *, previous: Path | None = None, previous_scope: Path | None = None):
-    output = local_path(output, output=True)
-    files = (libraries, scope, catalog, previous, previous_scope)
-    require(all(file is None or file.absolute() != output for file in files), "output equals input")
+def build_report(libraries: Path, scope: Path | None = None, catalog: Path | None = None,
+                 *, previous: Path | None = None, previous_scope: Path | None = None):
+    """Compute the report without creating or replacing an evidence file."""
     require(previous is not None or previous_scope is None, "missing earlier manifest")
     inputs = {}
     report, groups, binding = load_snapshot(libraries, scope, inputs)
@@ -409,6 +407,15 @@ def run(libraries: Path, output: Path, scope: Path | None = None, catalog: Path 
         "same_revision_drift": changes and changes["same_revision_drift"],
     }
     report["pending"] = [k for k, failed in checks.items() if failed]
+    return report
+
+
+def run(libraries: Path, output: Path, scope: Path | None = None, catalog: Path | None = None,
+        *, previous: Path | None = None, previous_scope: Path | None = None):
+    output = local_path(output, output=True)
+    files = (libraries, scope, catalog, previous, previous_scope)
+    require(all(file is None or file.absolute() != output for file in files), "output equals input")
+    report = build_report(libraries, scope, catalog, previous=previous, previous_scope=previous_scope)
     payload = serialized(report)
     with output.open("xb") as stream:
         stream.write(payload)
