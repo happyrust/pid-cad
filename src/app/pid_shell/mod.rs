@@ -308,6 +308,8 @@ pub struct PidShell {
 
 impl PidShell {
     fn retire_drawing_input(&mut self) {
+        // The next draw registers the font action only if the new tab or page shows it.
+        crate::ui::wrap_bar::forget_bounds("PID_CHROME:status:fonts");
         self.input_generation = self.input_generation.wrapping_add(1);
         self.editor.drop_drawing_draft();
         self.review.drop_drawing_draft();

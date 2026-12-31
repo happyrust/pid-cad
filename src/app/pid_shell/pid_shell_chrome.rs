@@ -85,9 +85,14 @@ fn headless() -> iced::Renderer {
 /// Draw the window once; where every reporting widget is, in window
 /// coordinates.
 fn drawn(app: &OpenCADStudio, window: Size) -> BTreeMap<String, Rectangle> {
+    crate::ui::wrap_bar::forget_bounds("");
+    draw_preserving_bounds(app, window);
+    crate::ui::wrap_bar::recorded_bounds().into_iter().collect()
+}
+
+fn draw_preserving_bounds(app: &OpenCADStudio, window: Size) {
     use iced_test::core::{mouse, renderer};
     use iced_test::runtime::user_interface::{Cache, UserInterface};
-    crate::ui::wrap_bar::forget_bounds("");
     let mut renderer = headless();
     let mut ui = UserInterface::build(root(app, window), window, Cache::default(), &mut renderer);
     ui.draw(
@@ -98,7 +103,82 @@ fn drawn(app: &OpenCADStudio, window: Size) -> BTreeMap<String, Rectangle> {
         },
         mouse::Cursor::Unavailable,
     );
-    crate::ui::wrap_bar::recorded_bounds().into_iter().collect()
+}
+
+/// Query the live bounds map across redraws. Clearing all positions between
+/// frames would hide a button that survived the tab switch.
+#[test]
+fn missing_fonts_status_bounds_follow_the_visible_drawing_and_page() {
+    let _one = crate::headless_ui_lock();
+    const ID: &str = "PID_CHROME:status:fonts";
+
+    fn query(app: &mut OpenCADStudio, id: &str) -> Option<Value> {
+        let (response, _) = app.control_request(serde_json::json!({
+            "protocol": 1, "op": "ui_bounds", "prefix": id
+        }));
+        assert_eq!(response["ok"], true, "{response}");
+        response["widgets"]
+            .as_array()
+            .expect("ui_bounds widget list")
+            .iter()
+            .find(|widget| widget["id"] == id)
+            .map(|widget| widget["bounds"].clone())
+    }
+
+    for read_only in [false, true] {
+        let mut app = shell();
+        app.read_only = read_only;
+        let missing = app.active_tab;
+        app.tabs[missing].missing_shx = vec!["missing.shx".into()];
+        let _ = app.update(AppMessage::TabNew);
+        let complete = app.active_tab;
+        assert_ne!(complete, missing);
+        assert!(app.tabs[complete].missing_shx.is_empty());
+        let _ = app.update(AppMessage::TabSwitch(missing));
+        let _ = drawn(&app, WINDOW);
+        let first = query(&mut app, ID).expect("missing font action");
+        assert!(first[2].as_f64().unwrap() > 0.0);
+        assert!(query(&mut app, "PID_CHROME:status:ortho").is_some());
+
+        let _ = app.update(AppMessage::TabSwitch(complete));
+        assert_eq!(app.active_tab, complete);
+        assert_eq!(query(&mut app, ID), None, "before the next frame");
+        assert!(query(&mut app, "PID_CHROME:status:ortho").is_some());
+        for _ in 0..3 {
+            draw_preserving_bounds(&app, WINDOW);
+            crate::ui::wrap_bar::end_frame();
+        }
+        assert_eq!(
+            query(&mut app, ID),
+            None,
+            "complete tab, read_only={read_only}"
+        );
+        assert!(query(&mut app, "PID_CHROME:status:ortho").is_some());
+
+        let _ = app.update(AppMessage::TabSwitch(missing));
+        assert_eq!(app.active_tab, missing);
+        let narrow = Size::new(1180.0, WINDOW.height);
+        let _ = app.update(AppMessage::WindowResized(narrow.width, narrow.height));
+        draw_preserving_bounds(&app, narrow);
+        let restored = query(&mut app, ID).expect("restored action");
+        assert_ne!(
+            first[0], restored[0],
+            "position must come from the new layout"
+        );
+
+        let _ = app.update(AppMessage::WindowResized(WINDOW.width, WINDOW.height));
+        assert!(app.show_pid_screen(PidScreen::Review));
+        assert_eq!(query(&mut app, ID), None, "discard the editor position");
+        draw_preserving_bounds(&app, WINDOW);
+        assert!(query(&mut app, ID).is_some());
+        assert!(app.show_pid_screen(PidScreen::Properties));
+        assert_eq!(query(&mut app, ID), None, "before drawing properties");
+        draw_preserving_bounds(&app, WINDOW);
+        assert_eq!(query(&mut app, ID), None, "left the drawing page");
+        assert!(app.show_pid_screen(PidScreen::Editor));
+        draw_preserving_bounds(&app, WINDOW);
+        assert!(query(&mut app, ID).is_some());
+    }
 }
 
 /// Whether the text `label` is in the window.
