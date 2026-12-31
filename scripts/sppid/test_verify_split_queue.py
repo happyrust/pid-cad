@@ -539,7 +539,7 @@ class SplitQueueTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             queue.verify(**args)
 
-    def test_frozen_pair_link(self):
+    def frozen_queue(self, eligible_count=3, failures=()):
         """Synthetic masters and pair hashes only. Never open the locations listed by the freeze."""
         import hashlib
 
@@ -547,14 +547,16 @@ class SplitQueueTest(unittest.TestCase):
             return hashlib.sha256(s.encode()).hexdigest()
 
         commit = "7" * 40
-        eligible = [f"tech{i:02}" for i in range(59)]
-        blocked = [f"hold{i:02}" for i in range(32)]
-        args = make_case(self.root, (), eligible=eligible, blocked=blocked)
+        eligible = [f"tech{i:02}" for i in range(eligible_count)]
+        blocked = [f"hold{i:02}" for i in range(91 - eligible_count)]
+        args = make_case(self.root, failures, eligible=eligible, blocked=blocked)
         manifest, ledger = args["manifest"], args["ledger"]
         plan = read(manifest)
         frames = plan["sources"][0]["sheets"]
         for i in range(4):
             frames.append(dict(stem=f"legend{i}", included=False, sheet=dict(kind="legend")))
+        for j, frame in enumerate(frames):
+            frame["sheet"].update(bounds=[2*j, 0, 2*j+1, 1], frame_handles=[j+1])
         evidence = {}
         sources = []
         for i in range(4):
@@ -562,8 +564,9 @@ class SplitQueueTest(unittest.TestCase):
             master.write_bytes(master.name.encode())
             evidence[f"master{i}"] = ["not-opened", digest(master)]
             sources.append(dict(source=str(master), source_sha256=digest(master),
+                                outside=[], unlocated=[], paper_space=[], external_blocks=[],
                                 sheets=frames[i * 24:(i + 1) * 24]))
-        save(manifest, dict(sources=sources))
+        save(manifest, dict(version=1, warnings=0, excluded=5, sources=sources))
         pins = read(ledger)["inputs"]
         pins["manifest"] = digest(manifest)
         change(ledger, inputs=pins)
@@ -576,10 +579,21 @@ class SplitQueueTest(unittest.TestCase):
             if frame["sheet"]["kind"] != "legend":
                 evidence[f"sheet/F01-S{i+1:03}.dwg"] = ["not-opened", frame["sha256"]]
                 evidence[f"sheet/F01-S{i+1:03}.dxf"] = ["not-opened", frame["dxf_sha256"]]
-        save(prepared, dict(sources=sources))
+        save(prepared, dict(version=1, warnings=0, excluded=0, sources=sources))
         save(freeze, dict(tip=commit, files=evidence, counts={"process": 91}))
         args.update(freeze=freeze, prepared=prepared, commit=commit)
-        result = queue.verify(**args)
+        return args
+
+    @staticmethod
+    def pins(args):
+        # In production the custodians pin each input before the queue is audited.
+        return {key + "_sha256": digest(args[key]) for key in ("freeze", "prepared", "ledger")}
+
+    def test_frozen_pair_link(self):
+        args = self.frozen_queue(59)
+        prepared = args["prepared"]
+        sources = read(prepared)["sources"]
+        result = queue.verify(**args, **self.pins(args))
         self.assertTrue(result["frozen_scope"])
         self.assertEqual((result["cli_files"], result["desktop_files"]), (295, 295))
         self.assertEqual(result["cli_bindings"], result["desktop_bindings"])
@@ -592,7 +606,7 @@ class SplitQueueTest(unittest.TestCase):
             with self.subTest(case=kind):
                 copy = json.loads(json.dumps(sources))
                 if kind == "master":
-                    copy[0]["source_sha256"] = sha("other")
+                    copy[0]["source_sha256"] = "6" * 64
                 elif kind == "wrong_pair":
                     s = copy[0]["sheets"]
                     s[0]["dxf_sha256"], s[1]["dxf_sha256"] = s[1]["dxf_sha256"], s[0]["dxf_sha256"]
@@ -606,9 +620,217 @@ class SplitQueueTest(unittest.TestCase):
                     copy[3]["sheets"][-5]["sha256"] = copy[0]["sheets"][0]["sha256"]
                 else:
                     copy[0]["sheets"][0]["included"] = 1
-                save(prepared, dict(sources=copy))
+                change(prepared, sources=copy)
                 with self.assertRaises(ValueError):
                     queue.verify(**args)
+
+    def test_legacy_diagnostic_and_required_scope(self):
+        args = self.frozen_queue()
+        self.assertFalse(queue.verify(**args)["frozen_scope"])
+        pins = self.pins(args)
+        result = queue.verify(**args, **pins, require_frozen_scope=True)
+        self.assertTrue(result["complete"] and result["frozen_scope"])
+        self.assertFalse(result["handover_ready"])
+        for missing in (*pins, "freeze", "prepared", "commit", "all", "control"):
+            with self.subTest(missing=missing):
+                case = dict(args, **pins)
+                if missing == "all":
+                    case = dict(args, require_frozen_scope=True)
+                elif missing == "control":
+                    case.update(fail_at=0, require_frozen_scope=True)
+                else:
+                    case.pop(missing)
+                with self.assertRaises(ValueError):
+                    queue.verify(**case)
+
+    def test_frozen_inputs_cannot_change_together(self):
+        args = self.frozen_queue()
+        pins = self.pins(args)
+        before = {k: args[k].read_bytes() for k in ("manifest", "ledger", "prepared", "freeze")}
+        for kind in ("bounds", "frame_handles", "parent", "missing", "alias", "ledger"):
+            with self.subTest(kind=kind):
+                for key, raw in before.items():
+                    args[key].write_bytes(raw)
+                if kind == "alias":
+                    frozen = read(args["freeze"])
+                    rows = frozen["files"]
+                    for ext in ("dwg", "dxf"):
+                        a, b = "sheet/F01-S001." + ext, "sheet/F01-S002." + ext
+                        rows[a], rows[b] = rows[b], rows[a]
+                    save(args["freeze"], frozen)
+                elif kind == "ledger":
+                    ledger = read(args["ledger"])
+                    ledger["groups"][0]["tag"] = "another-tag"
+                    save(args["ledger"], ledger)
+                else:
+                    for key in ("manifest", "prepared"):
+                        plan = read(args[key])
+                        left, right = [src["sheets"] for src in plan["sources"][:2]]
+                        if kind == "missing":
+                            left.pop(0)
+                        elif kind == "parent":
+                            # Preserve the global queue order and every pair of file digests.
+                            right.insert(0, left.pop())
+                        else:
+                            left[0]["sheet"][kind][0] = 300 if kind == "frame_handles" else -1
+                        save(args[key], plan)
+                    change(args["ledger"], inputs=dict(manifest=digest(args["manifest"]),
+                                                       recognized=digest(args["recognized"])))
+                with self.assertRaises(ValueError):
+                    queue.verify(**args, **pins)
+                if kind in ("parent", "bounds", "frame_handles"):
+                    # Even a newly issued #257 report cannot supersede the old full preparation.
+                    with self.assertRaises(ValueError):
+                        queue.verify(**args, **dict(pins, ledger_sha256=digest(args["ledger"])))
+
+    def test_frozen_structure_and_master_observations(self):
+        args = self.frozen_queue()
+        manifest, prepared = args["manifest"], args["prepared"]
+        original = read(prepared)
+        original["sources"].reverse()
+        save(prepared, original)
+        # Master order is immaterial before intake. The process queue order is not.
+        self.assertTrue(queue.verify(**args, **self.pins(args))["frozen_scope"])
+        before = {k: args[k].read_bytes() for k in ("manifest", "ledger", "prepared")}
+        for field, value in (("bounds", [False, 0, 1, 1]), ("bounds", [0, 0, 0, 1]),
+                             ("bounds", None), ("bounds", [0, 0, float("inf"), 1]),
+                             ("frame_handles", []), ("frame_handles", [True]),
+                             ("frame_handles", [1, 1]), ("frame_handles", [2]),
+                             ("external_blocks", ["foreign"]), ("paper_space", [["other", 1]]),
+                             ("outside", [1]), ("unlocated", [5]), ("excluded", 0),
+                             ("version", True), ("warnings", 1)):
+            with self.subTest(field=field, value=value):
+                for key, raw in before.items():
+                    args[key].write_bytes(raw)
+                plan = read(manifest)
+                source = plan["sources"][0]
+                if field in ("bounds", "frame_handles"):
+                    for path, index in ((manifest, 0), (prepared, -1)):
+                        data = read(path)
+                        data["sources"][index]["sheets"][0]["sheet"][field] = value
+                        save(path, data)
+                else:
+                    (source if field in source else plan)[field] = value
+                    save(manifest, plan)
+                change(args["ledger"], inputs=dict(manifest=digest(manifest),
+                                                   recognized=digest(args["recognized"])))
+                with self.assertRaises(ValueError):
+                    queue.verify(**args, **self.pins(args))
+
+    def test_input_dir_and_optional_recognition_identity(self):
+        args = make_case(self.root)
+        capture = args["desktop"] / "recognized.json"
+        hashes = read(args["ledger"])["hashes"]
+        for version in ("correct", "wrong", "missing", "partial", "extra"):
+            with self.subTest(version=version):
+                rows = read(args["recognized"])
+                for row in rows:
+                    row["source"] = hashes[row["name"]]
+                if version in ("wrong", "missing"):
+                    rows[-1]["source"] = hashes[rows[0]["name"]] if version == "wrong" else None
+                if version == "partial":
+                    rows[-1].pop("source")
+                if version == "extra":
+                    (self.root / "drawings" / "orphan.dwg").write_bytes(b"unlisted")
+                save(args["recognized"], rows)
+                save(capture, rows)
+                change(args["ledger"], inputs=dict(manifest=digest(args["manifest"]),
+                                                   recognized=digest(args["recognized"])))
+                if version == "correct":
+                    self.assertEqual(queue.verify(**args)["first_failure"], 2)
+                else:
+                    with self.assertRaises(ValueError):
+                        queue.verify(**args)
+
+    def test_joint_omission_with_consistent_ledger_and_files(self):
+        args = self.frozen_queue()
+        pins = self.pins(args)
+        # Omit a blocked input from every queue record. Published files and eligible count agree.
+        name = "hold00.dwg"
+        for key in ("manifest", "prepared"):
+            plan = read(args[key])
+            dropped = plan["sources"][0]["sheets"].pop(0)
+            self.assertEqual(dropped["stem"] + ".dwg", name)
+            save(args[key], plan)
+        frozen = read(args["freeze"])
+        for ext in ("dwg", "dxf"):
+            del frozen["files"]["sheet/F01-S001." + ext]
+        save(args["freeze"], frozen)
+        rows = read(args["recognized"])[1:]
+        save(args["recognized"], rows)
+        ui = args["desktop"]
+        save(ui / "recognized.json", rows)
+        excluded = read(ui / "exclusions.json")[1:]
+        save(ui / "exclusions.json", excluded)
+        change(ui / "actual.json", selected=len(rows), excluded=excluded,
+               notes=["已排除 " + e for e in excluded])
+        report = read(args["ledger"])
+        groups = [{"name": n, "sha256": sha,
+                   "groups": [{k: g[k] for k in ("class", "tag", "hits")}
+                              for g in report["groups"] if g["sheet"] == n]}
+                  for n, sha in report["hashes"].items() if n != name]
+        smaller = evaluate(groups)
+        smaller["inputs"] = dict(manifest=digest(args["manifest"]), recognized=digest(args["recognized"]))
+        save(args["ledger"], smaller)
+        local = {k: v for k, v in args.items() if k not in ("freeze", "prepared", "commit")}
+        with self.assertRaises(ValueError):
+            queue.verify(**local)  # the omitted file is still present
+        (self.root / "drawings" / name).unlink()
+        result = queue.verify(**local)
+        self.assertTrue(result["complete"])
+        self.assertEqual((result["selected"], result["eligible"], result["frozen_scope"]), (90, 3, False))
+        for case in (local, args, dict(args, **pins), dict(args, **self.pins(args))):
+            with self.assertRaises(ValueError):
+                queue.verify(**case, require_frozen_scope=True)
+
+    def test_strict_cli_keeps_consistent_partial_failure_separate(self):
+        args = self.frozen_queue(failures=("tech00", "tech02"))
+        argv = ["--require-frozen-scope"]
+        for key, value in {**args, **self.pins(args)}.items():
+            if value is not None:
+                argv.extend(["--" + key.replace("_", "-"), str(value)])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(queue.main(argv), 1)
+        result = json.loads(output.getvalue())
+        self.assertTrue(result["frozen_scope"])
+        self.assertFalse(result["complete"] or result["handover_ready"])
+        self.assertEqual((result["desktop_failed"], result["unattempted"], result["cli_failed"]), (1, 2, 2))
+        self.assertEqual(result["rows"][-1]["desktop"], "unattempted")
+        self.assertEqual(result["rows"][-1]["cli"], "failed")
+        self.assertNotIn("tech00", output.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(queue.main(argv[:-2]), 2)
+
+    def test_first_error_never_publishes_a_failed_or_pending_sheet(self):
+        args = make_case(self.root, control=1)
+        path = args["desktop"] / "actual.json"
+        receipt = read(path)
+        for old in (None, [str(self.root / "earlier.dwg")]):
+            change(path, history=old)
+            self.assertEqual(queue.verify(**args)["unattempted"], 2)
+        alias = str(self.root / "other" / ".." / "drawings" / "a.dwg")
+        for name in [*receipt["queue"], alias]:
+            with self.subTest(name=Path(name).name):
+                change(path, history=[name])
+                with self.assertRaises(ValueError):
+                    queue.verify(**args)
+        receipt.pop("history")
+        save(path, receipt)
+        with self.assertRaises((ValueError, KeyError)):
+            queue.verify(**args)
+
+    def test_later_cli_failure_is_not_a_desktop_attempt(self):
+        case = make_case(self.root, ("a", "c"))
+        result = queue.verify(**case)
+        self.assertEqual((result["desktop_failed"], result["unattempted"], result["cli_failed"]), (1, 2, 2))
+        self.assertEqual(result["rows"][-1], dict(position=4, desktop="unattempted", cli="failed"))
+        rc = case["cli"] / "rc.json"
+        for key in ("review_only", "handover_ready"):
+            with self.subTest(key=key):
+                save(rc, {"rc": 1, key: True})
+                with self.assertRaises(ValueError):
+                    queue.verify(**case)
 
     def test_inventory_and_whole_batch_interoperability(self):
         """Use the existing #257 report producer and unmodified all-success checker."""

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -22,7 +23,36 @@ NOT_RUN = {"strict_vendor": "not_run", "plot": "not_run"}
 MISSING = re.compile(r"符号图元 [1-9][0-9]* 缺少阀门位号。")
 
 
-def check_freeze(manifest, freeze, prepared, commit):
+def check_pins(records, required):
+    """The pre-run #249 and #257 handoffs must be independent of the receipts under review."""
+    if not required and all(pin is None for _, pin in records):
+        return False
+    for path, pin in records:
+        require(path and isinstance(pin, str) and re.fullmatch("[0-9a-fA-F]{64}", pin)
+                and not path.is_symlink() and path.is_file() and digest(path) == pin.lower(),
+                "missing or changed intake record")
+    return True
+
+
+def same_record(a, b):
+    # Python otherwise treats false and 0, or true and 1, as equal in nested containers.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
+
+
+def check_frame(sheet, outlines):
+    bounds = sheet.get("bounds")
+    require(isinstance(bounds, list) and len(bounds) == 4
+            and all(type(x) in (int, float) and math.isfinite(x) for x in bounds)
+            and bounds[0] < bounds[2] and bounds[1] < bounds[3], "invalid frame bounds")
+    handles = sheet.get("frame_handles")
+    require(isinstance(handles, list) and handles
+            and all(type(h) is int and h > 0 for h in handles), "invalid frame outline")
+    outline = frozenset(handles)
+    require(len(handles) == len(outline) and outline not in outlines, "repeated frame outline")
+    outlines.add(outline)
+
+
+def check_freeze(manifest, freeze, prepared, commit, *, pinned=False):
     """Join a previously verified #249 freeze to this #257 selection by bytes, not file order."""
     if freeze is None and prepared is None and commit is None:
         return False
@@ -40,17 +70,27 @@ def check_freeze(manifest, freeze, prepared, commit):
 
     def by_master(plan):
         sources = plan["sources"]
-        index = {s["source_sha256"]: s["sheets"] for s in sources}
+        index = {s["source_sha256"]: s for s in sources}
         require(len(sources) == 4 and index.keys() == masters, "wrong masters")
         return index
 
-    process = by_master(read(manifest))
-    full = by_master(read(prepared))
+    selection, preparation = read(manifest), read(prepared)
+    process = by_master(selection)
+    full = by_master(preparation)
     for key in sorted(masters):
-        require(len(full[key]) == len(process[key]) > 0, "missing frame")
-        for frame, selected in zip(full[key], process[key]):
+        for field in ("outside", "unlocated", "external_blocks", "paper_space"):
+            if pinned or field in full[key] or field in process[key]:
+                require(isinstance(full[key].get(field), list)
+                        and same_record(full[key][field], process[key].get(field)),
+                        "different master observations")
+        frames, choices = full[key]["sheets"], process[key]["sheets"]
+        require(len(frames) == len(choices) > 0, "missing frame")
+        outlines = set()
+        for frame, selected in zip(frames, choices):
             kind = frame["sheet"]["kind"]
-            require(frame["included"] is True and frame["sheet"] == selected["sheet"]
+            if pinned:
+                check_frame(frame["sheet"], outlines)
+            require(frame["included"] is True and same_record(frame["sheet"], selected["sheet"])
                     and frame["stem"] == selected["stem"]
                     and selected["included"] is (kind == "process"), "frame identity changed")
             kinds[kind] += 1
@@ -60,7 +100,13 @@ def check_freeze(manifest, freeze, prepared, commit):
                 observed[frame["sha256"], frame["dxf_sha256"]] += 1
     require(kinds == {"process": 91, "flow": 1, "legend": 4} and observed == expected,
             "different scope or changed drawing pair")
-    return True
+    if pinned:
+        require_counts(preparation, version=1, excluded=0)
+        require(type(preparation.get("warnings")) is int and preparation["warnings"] >= 0,
+                "missing preparation warnings")
+        require_counts(selection, version=1, excluded=sum(kinds.values()) - kinds["process"],
+                       warnings=preparation["warnings"])
+    return pinned
 
 
 def output_files(folder, expected):
@@ -83,10 +129,21 @@ def frozen_inputs(manifest, ledger, recognized):
     require(names and len(set(n.casefold() for n in names)) == len(names)
             and all(not re.search(r'[:/\\\x00-\x1f]', n) and Path(n).name == n for n in names),
             "unsafe or repeated name")
+    drawings = manifest.parent / "drawings"
+    require(drawings.is_dir() and not drawings.is_symlink(), "missing or linked drawings")
+    entries = list(drawings.iterdir())
+    require({p.name for p in entries} == set(names)
+            and all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in entries),
+            "unlisted or missing split input")
     checked_groups(report)
     counts = inventory(manifest, ledger, recognized)
     require(len(set(report["hashes"].values())) == len(names), "repeated split drawing bytes")
-    require([r["name"] for r in read(recognized)] == names, "changed recognition order")
+    rows = read(recognized)
+    require([r["name"] for r in rows] == names, "changed recognition order")
+    # S01 omits source. If supplied, the version must match even for excluded and pending inputs.
+    if any("source" in r for r in rows):
+        require(all(r.get("source") == report["hashes"][r["name"]] for r in rows),
+                "incomplete or different recognition inputs")
     return counts, report["hashes"]
 
 
@@ -237,7 +294,8 @@ def audit_cli(cli, selected, hashes, capacity=None):
         require(sep and known and stem not in problems, "unclassified or repeated failure")
         problems[stem] = reason
     rc = read(cli / "rc.json")
-    require(rc.get("cancelled", False) is False, "cancelled command")
+    require(rc.get("cancelled", False) is False and rc.get("review_only", False) is False
+            and rc.get("handover_ready", False) is False, "cancelled or nontechnical command")
     require_counts(rc, rc=int(bool(errors)))
     check_log(cli, report)
     stems = {Path(n).stem for n in selected}
@@ -322,9 +380,14 @@ def compare_files(desktop, cli, ui, done, written, control):
 def verify(manifest: Path, ledger: Path, recognized: Path, desktop: Path, cli: Path,
            fail_at: int | None = None, freeze: Path | None = None,
            prepared: Path | None = None, commit: str | None = None,
-           capacity: str | None = None) -> dict:
+           capacity: str | None = None, *, freeze_sha256: str | None = None,
+           prepared_sha256: str | None = None, ledger_sha256: str | None = None,
+           require_frozen_scope: bool = False) -> dict:
     """Report scope and ordinal positions only. Do not expose filenames or failure text."""
-    frozen = check_freeze(manifest, freeze, prepared, commit)
+    require(not require_frozen_scope or fail_at is None, "control cannot prove full scope")
+    pinned = check_pins(((freeze, freeze_sha256), (prepared, prepared_sha256),
+                         (ledger, ledger_sha256)), require_frozen_scope)
+    frozen = check_freeze(manifest, freeze, prepared, commit, pinned=pinned)
     counts, hashes = frozen_inputs(manifest, ledger, recognized)
     control = fail_at is not None
     names, selected, excluded = preflight(desktop, counts, hashes, recognized, control)
@@ -367,10 +430,19 @@ def verify(manifest: Path, ledger: Path, recognized: Path, desktop: Path, cli: P
                    items=sum(sheets[p.stem]["total_items_written"] for p in done),
                    relations=sum(sheets[p.stem]["total_relations_written"] for p in done),
                    skipped=sum(len(sheets[p.stem]["skipped_items"]) for p in done))
+    if control or "history" in ui:
+        history = ui["history"]
+        if done:
+            require(history == [str(p) for p in done], "wrong published history")
+        else:
+            # #283 snapshots the most recent batch, which may predate a first-item refusal.
+            # Overlap is ambiguous without an independent before-state.
+            require(history is None or (isinstance(history, list) and all(
+                isinstance(raw, str) and Path(raw).is_absolute() and ".." not in Path(raw).parts
+                and Path(raw) not in paths for raw in history)), "ambiguous history after first refusal")
     if control:
         require(type(fail_at) is int and fail_at == first and len(errors) <= 1, "wrong control case")
-        require(ui["error"] == failure and (not done or ui["history"] == [str(p) for p in done]),
-                "control history mismatch")
+        require(ui["error"] == failure, "control error mismatch")
         check_occupied(desktop, paths, ui)
     matched = compare_files(desktop, cli, ui, done, written, control)
     unattempted = {p.name for p in pending}
@@ -396,13 +468,17 @@ def verify(manifest: Path, ledger: Path, recognized: Path, desktop: Path, cli: P
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("manifest", "ledger", "recognized", "desktop", "cli"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--fail-at", type=int, help="ordered three-sheet control only, 0 for success")
     parser.add_argument("--freeze", type=Path)
     parser.add_argument("--prepared", type=Path)
     parser.add_argument("--commit")
+    for name in ("freeze", "prepared", "ledger"):
+        parser.add_argument("--" + name + "-sha256", help="digest from the independent intake")
+    parser.add_argument("--require-frozen-scope", action="store_true",
+                        help="require the pinned complete process queue, not an ordered control")
     parser.add_argument("--capacity", choices=CAPACITY_STAGES,
                         help="only for failed #247 ordered controls with a matching single-sheet retry")
     args = parser.parse_args(argv)
@@ -411,6 +487,8 @@ def main(argv=None):
     except (ValueError, KeyError, TypeError, OSError, AttributeError, IndexError, OverflowError, RecursionError):
         print("Missing, inconsistent or unsupported queue evidence.", file=sys.stderr)
         return 2
+    if not result["frozen_scope"] and result["scope"] == "process":
+        print("Diagnostic only. Complete input scope not verified.", file=sys.stderr)
     print(json.dumps(result, sort_keys=True))
     return int(not result["complete"])
 
