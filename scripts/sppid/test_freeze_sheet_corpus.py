@@ -1,5 +1,8 @@
 import io
+import json
 import zipfile
+
+import pytest
 
 import freeze_sheet_corpus as freeze
 
@@ -42,3 +45,36 @@ def test_separation_and_template_exclusion(tmp_path):
     (tmp_path / "refs" / "manual.pid").write_bytes(b"seed")
     info = freeze.inventory(*(tmp_path / n for n in ("orig", "refs", "backups")))
     assert not info["reference_status"][0]["in_backup"]
+
+
+@pytest.mark.parametrize("field", ["schema", "size"])
+def test_last_correct_value_cannot_hide_duplicate_key(tmp_path, field):
+    args = fixture(tmp_path)
+    path = tmp_path / "snapshot.json"
+    assert freeze.main([*args, "--out", str(path)]) == 0
+    raw = path.read_text(encoding="utf-8")
+    key = f'"{field}":'
+    changed = raw.replace(key, f'{key} -1, {key}', 1)
+    assert raw != changed and json.loads(raw) == json.loads(changed)
+    path.write_text(changed, encoding="utf-8")
+    assert freeze.main([*args, "--verify", str(path)]) == 2
+
+
+@pytest.mark.parametrize("field,wrong", [("schema", True), ("schema", 1.0), ("size", 3.0)])
+def test_frozen_counts_compare_json_types(tmp_path, field, wrong):
+    args = fixture(tmp_path)
+    path = tmp_path / "snapshot.json"
+    assert freeze.main([*args, "--out", str(path)]) == 0
+    data = json.loads(path.read_text(encoding="utf-8"))
+    (data if field == "schema" else data["originals"][0])[field] = wrong
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert freeze.main([*args, "--verify", str(path)]) != 0
+
+
+def test_reordered_json_object_and_utf8_bom_are_compatible(tmp_path):
+    args = fixture(tmp_path)
+    path = tmp_path / "snapshot.json"
+    assert freeze.main([*args, "--out", str(path)]) == 0
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(dict(reversed(doc.items()))), encoding="utf-8-sig")
+    assert freeze.main([*args, "--verify", str(path)]) == 0

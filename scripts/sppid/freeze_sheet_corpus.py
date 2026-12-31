@@ -110,6 +110,19 @@ def inventory(originals, references, backups):
             "backups": archives, "reference_status": paired}
 
 
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def matches_snapshot(current, path):
+    saved = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    # Object order is immaterial. Python equality alone would equate true, 1 and 1.0.
+    return json.dumps(current, sort_keys=True) == json.dumps(saved, sort_keys=True, allow_nan=False)
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("originals", "references", "backups"):
@@ -131,7 +144,7 @@ def main(argv):
                 raise ValueError("output on system drive")
             with out.open("x", encoding="utf-8") as stream:
                 json.dump(current, stream, ensure_ascii=False, indent=2)
-        elif current != json.loads(out.read_text(encoding="utf-8")):
+        elif not matches_snapshot(current, out):
             print("corpus changed", file=sys.stderr)
             return 1
         refs = current["reference_status"]

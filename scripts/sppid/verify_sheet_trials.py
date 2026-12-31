@@ -1,14 +1,18 @@
 """Recheck two DWG and two derived DXF trials per sheet in an offline evidence folder.
 
-Run from any directory with python verify_sheet_trials.py <root>. Only the
-sheet tokens and counts are printed. A match is a file-level result, never an
-engineering judgement. Exit 1 denotes a recorded failure, skip or difference.
+ROOT alone is a diagnostic. For scope verification supply --require-baseline,
+--baseline, --baseline-sha256 and --originals from an independent intake.
+A match is a file-level result, never an engineering judgement.
+Exit 1 denotes a recorded failure, skip or difference.
 Exit 2 denotes missing, corrupt or inconsistent evidence.
 """
 
+import argparse
 import hashlib
 import json
+import math
 import re
+import stat
 import sys
 from collections import Counter
 from pathlib import Path
@@ -46,8 +50,18 @@ def digest(path):
     return h.hexdigest()
 
 
+def reject_link(path):
+    require(not path.is_symlink() and not (
+        path.exists() and getattr(path.lstat(), "st_file_attributes", 0)
+        & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ), "linked evidence path")
+
+
 def safe(root, *parts):
-    path = root.joinpath(*parts)
+    path = root
+    for part in parts:
+        path = path / part
+        reject_link(path)
     require(path.resolve().is_relative_to(root), "path outside evidence directory")
     return path
 
@@ -158,35 +172,176 @@ def verify_sheet(root, row):
     }
 
 
-def verify(root):
-    root = Path(root).resolve(strict=True)
+def checked_path(path):
+    """Reject links before following any paths from a supplied inventory."""
+    path = Path(path).absolute()
+    for part in (*reversed(path.parents), path):
+        reject_link(part)
+    return path.resolve(strict=True)
+
+
+def independent_scope(root, baseline, baseline_sha256, originals):
+    """Read a previously pinned source-side register, never derive it from the run."""
+    require(baseline and originals and isinstance(baseline_sha256, str)
+            and re.fullmatch("[0-9a-fA-F]{64}", baseline_sha256), "incomplete source freeze")
+    path, masters = checked_path(baseline), checked_path(originals)
+    require(path.is_file() and path.stat().st_nlink == 1 and masters.is_dir()
+            and not path.is_relative_to(root) and not path.is_relative_to(masters)
+            and not root.is_relative_to(masters) and not masters.is_relative_to(root),
+            "expected separate source, register and trial locations")
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == baseline_sha256.lower(), "source register changed")
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    require(type(data["schema"]) is int and data["schema"] == 1
+            and isinstance(data["sources"], list) and data["sources"], "invalid source register")
+
+    expected = {}
+    files = set()
+    hashes = set()
+    for source in data["sources"]:
+        token = source["source"]
+        require(re.fullmatch("F[0-9]{2}", token) and token not in expected, "duplicate or invalid source")
+        name = source["file"]
+        require(isinstance(name, str) and name.casefold().endswith(".dwg")
+                and not re.search(r'[:/\\\x00-\x1f]', name) and name.casefold() not in files,
+                "invalid or repeated original filename")
+        files.add(name.casefold())
+        original = checked_path(masters / name)
+        require(original.parent == masters and original.is_file() and original.stat().st_size > 0
+                and original.stat().st_nlink == 1, "invalid original")
+        sha = source["source_sha256"]
+        require(digest(original) == sha and sha not in hashes, "changed or repeated original")
+        hashes.add(sha)
+        frames = index_frames(source)
+        expected[token] = (sha, frames)
+    # This input directory contains only the registered, flat master DWG set.
+    actual = list(masters.iterdir())
+    require(len(actual) == len(files) and {p.name.casefold() for p in actual} == files,
+            "different original set")
+    return expected
+
+
+def index_frames(manifest):
+    source = manifest["source"]
+    rows = manifest["frames"]
+    require(isinstance(rows, list) and rows, "empty frame register")
+    by_key = {}
+    for row in rows:
+        key = row["key"]
+        require(re.fullmatch(r"F[0-9]{2}-S[0-9]{3}[A-Z]?", key) and key.startswith(source + "-")
+                and key not in by_key, "duplicate or misplaced frame")
+        bounds = row["bounds"]
+        require(isinstance(bounds, list) and len(bounds) == 4
+                and all(type(x) in (float, int) and math.isfinite(x) for x in bounds)
+                and bounds[0] < bounds[2] and bounds[1] < bounds[3], "invalid frame bounds")
+        require(isinstance(row["kind"], str) and row["kind"].strip(), "missing frame class")
+        dwg, dxf = row["dwg_sha256"], row["derived_sha256"]
+        require(all(re.fullmatch("[0-9a-f]{64}", h) for h in (dwg, dxf)), "invalid split digest")
+        by_key[key] = (bounds, row["kind"], dwg, dxf)
+    return by_key
+
+
+def exact_entries(folder, names, directories=False):
+    require(folder.is_dir(), "missing evidence directory")
+    entries = list(folder.iterdir())
+    require({p.name for p in entries} == names, "missing or additional evidence")
+    for item in entries:
+        reject_link(item)
+        if directories:
+            require(item.is_dir(), "unexpected evidence type")
+        else:
+            require(item.is_file() and item.stat().st_nlink == 1 and item.stat().st_size > 0,
+                    "empty, linked or invalid evidence file")
+
+
+def check_scope(root, scope, inventory):
+    """Check both directions, including files orphaned by a jointly shortened receipt."""
+    approved = safe(root, "approved")
+    exact_entries(approved, {name + ".json" for name in scope})
+    keys = set()
     rows = []
-    seen = set()
+    for token, (sha, frames) in scope.items():
+        observed = load(approved / (token + ".json"))
+        require(observed["source"] == token and observed["source_sha256"] == sha,
+                "wrong source version")
+        require(index_frames(observed) == frames, "changed frame, classification or split input")
+        rows.extend(observed["frames"])
+        keys.update(frames)
+    require(isinstance(inventory, dict) and set(inventory) == keys, "unexpected trial inventory")
+    for folder, ext in (("direct", ".dwg"), ("sheets", ".dxf")):
+        exact_entries(safe(root, folder), {key + ext for key in keys})
+    for row in rows:
+        require(digest(safe(root, "direct", row["key"] + ".dwg")) == row["dwg_sha256"],
+                "split DWG changed")
+    outputs = safe(root, "outputs")
+    phases = set(TRIALS) | {phase + "_retry" for phase in TRIALS}
+    require({p.name for p in outputs.iterdir()} <= phases, "unknown trial directory")
+    for phase in TRIALS:
+        attempted = set()
+        for name in (phase, phase + "_retry"):
+            folder = safe(outputs, name)
+            if not folder.exists():
+                continue
+            found = {p.name for p in folder.iterdir()}
+            require(found <= keys, "unexpected trial")
+            exact_entries(folder, found, directories=True)
+            for key in found:
+                # A retry may supersede an empty attempt, never a partial publication.
+                if name == phase and not any((folder / key).iterdir()):
+                    continue
+                require(key not in attempted, "ambiguous trial")
+                attempted.add(key)
+        require(attempted == keys, "missing trial")
+    return rows
+
+
+def verify(root, *, baseline=None, baseline_sha256=None, originals=None, require_baseline=False):
+    strict = require_baseline or any(v is not None for v in (baseline, baseline_sha256, originals))
+    root = checked_path(root) if strict else Path(root).resolve(strict=True)
+    scope = independent_scope(root, baseline, baseline_sha256, originals) if strict else None
     inventory = load(safe(root, "four-audit.json"))
-    for path in sorted(safe(root, "approved").glob("F*.json")):
-        manifest = load(safe(root, "approved", path.name))
-        require(manifest["source"] == path.stem, "wrong source identity")
-        require(manifest["frames"], "empty source manifest")
-        for row in manifest["frames"]:
-            key = row["key"]
-            require(key.startswith(path.stem + "-") and key not in seen, "duplicate or misplaced sheet")
-            seen.add(key)
-            rows.append(verify_sheet(root, row))
-    require(isinstance(inventory, dict) and seen and seen == set(inventory),
-            "sheet list differs from run inventory")
-    return {"counts": dict(Counter(r["status"] for r in rows)), "sheets": rows}
+    if strict:
+        rows = check_scope(root, scope, inventory)
+    else:
+        rows = []
+        seen = set()
+        for path in sorted(safe(root, "approved").glob("F*.json")):
+            manifest = load(safe(root, "approved", path.name))
+            require(manifest["source"] == path.stem, "wrong source identity")
+            require(manifest["frames"], "empty source manifest")
+            for row in manifest["frames"]:
+                key = row["key"]
+                require(key.startswith(path.stem + "-") and key not in seen,
+                        "duplicate or misplaced sheet")
+                seen.add(key)
+                rows.append(row)
+        require(isinstance(inventory, dict) and seen and seen == set(inventory),
+                "sheet list differs from run inventory")
+    results = [verify_sheet(root, row) for row in rows]
+    return {"scope_verified": strict, "counts": dict(Counter(r["status"] for r in results)),
+            "sheets": results}
 
 
 def main(args):
-    if len(args) != 1:
-        print("Usage: verify_sheet_trials.py ROOT", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--baseline", type=Path, help="independent source-side frame register")
+    parser.add_argument("--baseline-sha256", help="prior digest supplied by the register custodian")
+    parser.add_argument("--originals", type=Path, help="dedicated original DWG directory")
+    parser.add_argument("--require-baseline", action="store_true", help="fail if any input is missing")
     try:
-        result = verify(args[0])
-    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+        options = parser.parse_args([str(arg) for arg in args])
+    except SystemExit as exc:
+        return exc.code
+    try:
+        result = verify(**vars(options))
+    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError,
+            OverflowError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
         print("Invalid evidence - " + reason, file=sys.stderr)
         return 2
+    if not result["scope_verified"]:
+        print("Diagnostic only: independent source scope not verified. Cannot accept.", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=True, indent=2))
     return int(any(s["status"] != "matched" for s in result["sheets"]))
 

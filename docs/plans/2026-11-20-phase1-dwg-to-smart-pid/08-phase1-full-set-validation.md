@@ -68,6 +68,49 @@ python -B scripts/sppid/verify_sheet_trials.py "$env:PID_QA_ROOT"
 
 返回 0 表示文件检查全部相符，1 表示实测存在失败、跳过或差异，2 表示证据无效或缺失。本次真实证据返回 1。脚本的 20 个合成测试及 scripts/sppid 全套 222 个测试通过，前者已包含在后者中。架构报告列出 33 对、183 个文件，pid 模块未分层。未重新构建 Rust 候选或重跑 Rust 门禁。
 
+### #249 独立核对原始资料范围
+
+单独传入 ROOT 仍可诊断已有回执。输出中的 `scope_verified=false` 表示没有核准覆盖范围。诊断退出 0 不能证明图集无遗漏。正式复核加 `--require-baseline`，并从独立交接中取得以下三项。
+
+- `--originals` 指向专用平层原图目录，只放已登记的原始 DWG。手绘对照、参考图和派生文件另存。
+- `--baseline` 指向原图侧事先冻结的范围清单，放在原图目录和四轮证据目录之外。保管人从对应版本原图核定全部图框、分类和来源，独立登记分幅文件摘要。不得从待验的 approved、four-audit.json、输出目录或其副本反推应有集合。保留未转化、非工艺和待裁决图幅。
+- `--baseline-sha256` 是独立交接时已登记的清单原始字节摘要。复核方先按签发记录确认来源、版本、覆盖范围和摘要。禁止现算待验文件摘要再把它作为信任依据。程序只检查已交接的内容与摘要是否相符，不能代替来源审核或从 CAD 重新判读几何。
+
+~~~powershell
+Get-PSDrive -Name D,E
+python -B scripts/sppid/verify_sheet_trials.py "$env:PID_QA_ROOT" --require-baseline --baseline "$env:PID_QA_BASELINE" --baseline-sha256 "$env:PID_QA_BASELINE_SHA256" --originals "$env:PID_QA_ORIGINALS"
+~~~
+
+清单格式示例如下。占位摘要应换成独立登记的完整 SHA-256。实际输入代号、路径和摘要仅留本机。
+
+~~~json
+{
+  "schema": 1,
+  "sources": [
+    {
+      "source": "F01",
+      "file": "example.dwg",
+      "source_sha256": "<master>",
+      "frames": [
+        {
+          "key": "F01-S001",
+          "bounds": [0, 0, 80, 40],
+          "kind": "process",
+          "dwg_sha256": "<split DWG>",
+          "derived_sha256": "<derived DXF>"
+        }
+      ]
+    }
+  ]
+}
+~~~
+
+ROOT 内 `approved/F01.json` 按原登记保留同一来源的 `source`、`source_sha256` 与 `frames`。边界依次为最小 X、最小 Y、最大 X、最大 Y。每幅绑定来源、唯一键、边界、类别及两份分幅文件摘要。来源和图幅按键比对，清单顺序可变。`direct`、`sheets` 和每轮明细须与预期集合双向相符。允许唯一重试替代未留文件的原尝试，不能覆盖已有回执或残件。缺依据或旧格式缺字段时保留原件，仅作诊断，待保管人补齐可追溯资料。不得从新版重排或补签旧版。
+
+必须同时查看退出码和 `scope_verified`。范围与四轮内容均相符时返回 0，范围相符但实测失败、跳过或存在差异时返回 1，缺证或不一致返回 2。严格检查不能降级到单目录诊断。`freeze_sheet_corpus.py --verify` 另核来源存档，拒绝嵌套或顶层重复键并保留类型差异。该存档不含逐幅边界，不能代替上述独立登记。
+
+轻量复验使用 `python -B -m pytest -p no:cacheprovider -q scripts/sppid/test_verify_sheet_trials.py scripts/sppid/test_freeze_sheet_corpus.py`。缺原始冻结入口时只记合成回归与可回读部分，另列未验范围。
+
 ## 2026-12-18 首次按项扩测
 
 **3 份文件级检查通过且双轮一致，1 份因单图对象编号耗尽失败。** 依据 [#193 首图结项记录](https://github.com/happyrust/pid-cad/issues/193#issuecomment-7837924894)、[#213 产物核验](https://github.com/happyrust/pid-cad/issues/213#issuecomment-7837915629) 和 [#215 分项结论](https://github.com/happyrust/pid-cad/issues/215#issuecomment-7837921503) 接续。基准结项后仍有管嘴、阀端、管段缺陷和信号待核，工程交付暂缓。
