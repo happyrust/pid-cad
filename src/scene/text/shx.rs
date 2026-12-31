@@ -109,15 +109,33 @@ fn load_file(path: &str) -> Option<Arc<ShxFile>> {
             return hit.clone();
         }
     }
-    let parsed = parse_file(path).map(Arc::new);
+    let parsed = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| parse_file(&bytes))
+        .map(Arc::new);
     if let Ok(mut c) = file_cache().lock() {
         c.insert(path.to_string(), parsed.clone());
     }
     parsed
 }
 
-fn parse_file(path: &str) -> Option<ShxFile> {
+/// The atlas retains the face name and resolves it again for PDF export.
+/// Give each revision an immutable name, preserving the basename for code
+/// page detection. Hash and parse the same read, including on equal-size,
+/// equal-timestamp replacements. Never write the internal key to the style.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn font_revision(path: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
     let bytes = std::fs::read(path).ok()?;
+    let key = format!("\u{3}{:x}/{path}", Sha256::digest(&bytes));
+    if !file_cache().lock().ok()?.contains_key(&key) {
+        let parsed = parse_file(&bytes).map(Arc::new);
+        file_cache().lock().ok()?.insert(key.clone(), parsed);
+    }
+    Some(key)
+}
+
+fn parse_file(bytes: &[u8]) -> Option<ShxFile> {
     // Header line: `AutoCAD-86 <kind> 1.x` + CR LF SUB.
     let head_end = bytes.iter().position(|&b| b == 0x1A)?;
     let header = String::from_utf8_lossy(&bytes[..head_end]);

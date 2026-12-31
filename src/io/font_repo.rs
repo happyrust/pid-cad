@@ -228,6 +228,42 @@ pub fn font_file_path(name: &str, base: Option<&Path>) -> Option<String> {
     found
 }
 
+/// Inventory and transmission keep real paths. Only text faces need a
+/// revision shared by layout, the atlas and PDF export.
+pub(crate) fn drawing_shx(name: &str, doc: &Document) -> Option<String> {
+    let path = font_file_path(name, super::drawing_dir(doc))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(source) = doc.source_path.as_deref() {
+        use std::collections::HashMap;
+        use std::hash::BuildHasher;
+        use std::num::NonZeroUsize;
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        // Document is an external value type with no reader ID. Its object
+        // table has a fresh RandomState on read, copied with snapshots and
+        // unaffected by edits to entities. Use it to hash the drawing path
+        // for this process only. No handles, addresses or saved data change.
+        let reader = doc.objects.hasher().hash_one(source);
+        type Faces = HashMap<String, Arc<OnceLock<Option<String>>>>;
+        static READERS: OnceLock<Mutex<lru::LruCache<u64, Faces>>> = OnceLock::new();
+        let slot = {
+            // Bound the per-open lookups during batch jobs. Existing atlas
+            // tiles and PDF pages retain their own immutable face names.
+            let readers = READERS
+                .get_or_init(|| Mutex::new(lru::LruCache::new(NonZeroUsize::new(1024).unwrap())));
+            let mut readers = readers.lock().unwrap_or_else(|e| e.into_inner());
+            let faces = readers.get_or_insert_mut(reader, Faces::new);
+            faces.entry(path.clone()).or_default().clone()
+        };
+        // Only the first lookup reads the file. Do not hold the shared lock
+        // during I/O, hashing or parsing.
+        return slot
+            .get_or_init(|| crate::scene::text::shx::font_revision(&path))
+            .clone();
+    }
+    Some(path)
+}
+
 /// A reopen must see newly supplied SHX files immediately, even when a
 /// cached miss or a lower-priority folder hit has time left to live.
 #[cfg(not(target_arch = "wasm32"))]

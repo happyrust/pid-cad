@@ -91,13 +91,9 @@ fn resolve_style(
             style.font_file.trim()
         };
         if !file.is_empty() {
-            // A .shx font that resolves on disk (as stored, or next to the
-            // drawing) renders its REAL stroke glyphs — pass the absolute
-            // path through so `Face::resolve` picks the SHX face. Fonts fetched
-            // from the community repository live in the per-user fonts folder,
-            // so that is searched last, after the drawing folder. A bare name
-            // (`txt`) is looked up as its .shx file first, before any
-            // installed face (measured: `Txt` draws txt.shx, `swiss` swiss.ttf).
+            // Keep the resolved SHX revision in the face key. A bare file
+            // name first tries the corresponding .shx, before any installed
+            // face (measured: Txt draws txt.shx, swiss draws swiss.ttf).
             let explicit_shx = lff::is_shx_name(file);
             let shx_file = if explicit_shx {
                 Some(file.to_string())
@@ -109,14 +105,8 @@ fn resolve_style(
             } else {
                 None
             };
-            let shx_path = shx_file.and_then(|shx_file| {
-                let base = document
-                    .source_path
-                    .as_deref()
-                    .map(std::path::Path::new)
-                    .and_then(|p| p.parent());
-                crate::io::font_repo::font_file_path(&shx_file, base)
-            });
+            let shx_path =
+                shx_file.and_then(|name| crate::io::font_repo::drawing_shx(&name, document));
             let basename = file.rsplit(['/', '\\']).next().unwrap_or(file);
             // A TrueType style named by its font file -- what AutoCAD writes,
             // and what a `.pid` import writes so its faces survive a save --
@@ -205,12 +195,7 @@ fn resolve_style(
         .map(|s| s.big_font_file.trim())
         .filter(|big| !big.is_empty() && big.to_ascii_lowercase().ends_with(".shx"))
     {
-        let base = document
-            .source_path
-            .as_deref()
-            .map(std::path::Path::new)
-            .and_then(|p| p.parent());
-        let resolve_big = |name: &str| crate::io::font_repo::font_file_path(name, base);
+        let resolve_big = |name: &str| crate::io::font_repo::drawing_shx(name, document);
         let mut big_path = resolve_big(big);
         // If the referenced big font is not a valid big font (e.g. legacy Chinese
         // shape-only container `chinese.shx`), try the standard Big5 big font
