@@ -3,8 +3,9 @@ import argparse
 from pathlib import Path
 import sys
 
-from audit_reopen_ports import load, network, pair, require, unique
-from reopen_stage_capture import CASES, FORMATS, different, digest, pin, saved_graphs, tool_sources
+from audit_reopen_ports import load, network, only, pair, require, unique
+from reopen_stage_build import BASE, build_options, digest, pin
+from reopen_stage_capture import CASES, FORMATS, different, saved_graphs, tool_sources
 from reopen_stages import compare
 
 
@@ -49,6 +50,9 @@ def check_inputs(folder, kind, reverse, spec, probe):
         require(lines[h] == ([b, a] if reverse else [a, b]), "incorrect CAD direction")
     if kind in ("short", "normal"):
         inserts = list(space.query("INSERT"))
+        labels = unique((int(e.dxf.handle, 16), e.dxf.text) for e in space.query("TEXT"))
+        require(labels == unique((only(s["tag_handles"]), s["tag"]) for s in probe["symbols"]),
+                "source label does not match its recognized valve")
         length = 1.5 if kind == "short" else 4
         _, a, b = spec["spans"][0]
         require(a == [103, 100] and b == [103 + length, 100]
@@ -68,7 +72,7 @@ def check_inputs(folder, kind, reverse, spec, probe):
                 and all(h in lines for h in spec["members"]), "wrong loose body")
 
 
-def review_case(folder, kind, reverse):
+def review_case(folder, kind, reverse, head=BASE):
     spec = read(folder / "spec.json")
     probe = process(folder, "capture")
     check_inputs(folder, kind, reverse, spec, probe)
@@ -81,7 +85,7 @@ def review_case(folder, kind, reverse):
     seals = {fmt: digest(p) for fmt, p in paths.items()}
     require(read(folder / "written.json") == dict(graphs=graphs, chunks=chunks, seals=seals),
             "saved evidence mismatch")
-    result = compare(folder, spec, probe, graphs, cold, replay=True)
+    result = compare(folder, spec, probe, graphs, cold, replay=True, head=head)
     require(pair.compact(result) == pair.compact(read(folder / "result.json")), "false case summary")
     return result
 
@@ -89,7 +93,8 @@ def review_case(folder, kind, reverse):
 def direction_check(forward, reverse):
     """The source orientation changes End1/End2, never the physical port number."""
     require(forward["kind"] == reverse["kind"] and forward["reverse"] is False
-            and reverse["reverse"] is True and forward["rows"], "wrong direction control")
+            and reverse["reverse"] is True and forward["rows"]
+            and forward.get("writer") == reverse.get("writer"), "wrong direction control")
     for a, b in zip(forward["rows"], reverse["rows"], strict=True):
         keys = ("owner", "number", "point", "segment", "promoted", "repeated", "presave")
         require(all(a[key] == b[key] for key in keys), "different physical side")
@@ -130,11 +135,13 @@ def check_layout(folder):
 def review(folder, seal, build):
     check_layout(folder)
     network.verify(folder, seal)
-    require(read(folder / "build.json") == build and read(folder / "tools.json") == tool_sources(),
+    require(pair.compact(read(folder / "build.json")) == pair.compact(build)
+            and read(folder / "tools.json") == tool_sources(),
             "different capture version")
     results = []
     for kind in CASES:
-        both = [review_case(folder / f"{kind}-{int(rev)}", kind, rev) for rev in (False, True)]
+        both = [review_case(folder / f"{kind}-{int(rev)}", kind, rev, build["head"])
+                for rev in (False, True)]
         direction_check(*both)
         results.extend(both)
     require(pair.compact(results) == pair.compact(read(folder / "summary.json")),
@@ -144,7 +151,7 @@ def review(folder, seal, build):
     return results
 
 
-def verify(first, second, stamps, exe, receipt):
+def verify(first, second, stamps, exe, receipt, proof=None):
     require(len(stamps) == 2 and stamps[0] != stamps[1], "same round")
     for folder in (first, second):
         require(folder.is_absolute() and ".." not in folder.parts
@@ -152,9 +159,10 @@ def verify(first, second, stamps, exe, receipt):
         network.checked(folder)
     require(not first.is_relative_to(second) and not second.is_relative_to(first),
             "overlapping rounds")
-    build = pin(exe, receipt)
+    build = pin(exe, receipt, proof)
     a, b = (review(path, stamp, build) for path, stamp in zip((first, second), stamps))
-    require(a == b and build == pin(exe, receipt), "two rounds differ")
+    require(pair.compact(a) == pair.compact(b) and build == pin(exe, receipt, proof),
+            "two rounds differ")
     for kind in CASES:
         for rev in (0, 1):
             name = f"{kind}-{rev}"
@@ -166,14 +174,14 @@ def verify(first, second, stamps, exe, receipt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", type=Path, required=True)
-    parser.add_argument("--receipt-sha256", required=True)
+    build_options(parser)
     parser.add_argument("--first", type=Path, required=True)
     parser.add_argument("--second", type=Path, required=True)
     parser.add_argument("--seals", nargs=2, required=True)
     args = parser.parse_args()
     try:
-        results = verify(args.first, args.second, args.seals, args.probe, args.receipt_sha256)
+        results = verify(args.first, args.second, args.seals, args.probe,
+                         args.receipt_sha256, args.joint_evidence)
         print("verified two synthetic rounds, cases per round", len(results),
               "different cases", sum(map(different, results)))
         return int(any(map(different, results)))

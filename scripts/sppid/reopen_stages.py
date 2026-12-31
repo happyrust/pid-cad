@@ -2,7 +2,8 @@
 from collections import Counter
 import math
 
-from audit_reopen_ports import network, only, require, unique
+from audit_reopen_ports import COMPONENT, load, network, only, pair, require, unique
+from reopen_stage_build import BASE, JOINT
 from first_sheet_stages import admission, author_ports, member_handles
 
 
@@ -183,8 +184,7 @@ def connector_sources(model, probe, coverage):
 
 def xml_ports(path, output, probe, author, *, replay=False):
     """Check XML identities against the source anchors before comparing logical ports."""
-    from audit_reopen_ports import (COMPONENT, INLINE, PIPE, PORT, pair, port_graph,
-                                    primary, raw_model)
+    from audit_reopen_ports import INLINE, PIPE, PORT, port_graph, primary, raw_model
 
     raw = output["xml"].encode("utf-8")
     network.checked(path)
@@ -233,7 +233,39 @@ def by_side(rows, spec):
             for key in keys]
 
 
-def compare(folder, spec, probe, graphs, opens, *, replay=False):
+def check_valve_replay(spec, probe):
+    """Replay uses drawing UIDs, so verify the paired authors independently of the XML."""
+    from first_sheet_pair import TAGS
+
+    require(spec["cls"] == COMPONENT and spec["tags"] == list(TAGS)
+            and len(set(spec["owners"])) == 2, "wrong valve pair")
+    labels = set()
+    for h, tag in zip(spec["owners"], TAGS, strict=True):
+        symbol = only(s for s in probe["symbols"] if s["entity_handle"] == int(h, 16))
+        label = only(symbol["tag_handles"])
+        a = only(a for a in probe["after"]["authors"] if a["handle"] == h)
+        props = load(a["props"])
+        require(type(label) is int and label > 0 and label not in labels
+                and a["type"] == "VALVE" and a["role"] == "fitting" and a["source"] == "auto"
+                and a["ports"] == "连接点1,连接点2" and props["_tag_handles"] == format(label, "X")
+                and a["tag"] == symbol["tag"] == props["_source_tag"] == tag
+                and props["_sppid_class"] == symbol["sppid_class"] == COMPONENT
+                and not {"_canvas_tag", "_legend_mapping", "_tag_sync_pending"}.intersection(props),
+                "unverified or edited valve author")
+        labels.add(label)
+
+
+def publication_writer(head, kind, direct, outputs):
+    """Freeze the expected export path before examining any observed UID."""
+    require(head in (BASE, JOINT) and len(outputs) == 3, "invalid publication evidence")
+    if head == JOINT and kind in ("short", "normal"):
+        require(all(pair.compact(output) == pair.compact(direct) for output in outputs),
+                "inexact replay of unedited valves")
+        return "replay"
+    return "author"
+
+
+def compare(folder, spec, probe, graphs, opens, *, replay=False, head=BASE):
     """Keep each route independent. A published relation can mask an empty stored slot."""
     from reopen_stage_capture import fields, FORMATS
 
@@ -244,13 +276,19 @@ def compare(folder, spec, probe, graphs, opens, *, replay=False):
     counts = check_source(probe, spec)
     direct = by_side(xml_ports(folder / "direct.xml", probe["direct"], probe, False, replay=replay), spec)
     require(all(direct), "incomplete direct reference")
-    for obj in [probe["direct"], probe["published"], *(v["output"] for v in opens.values())]:
+    outputs = [probe["published"], *(opens[fmt]["output"] for fmt in FORMATS)]
+    for obj in [probe["direct"], *outputs]:
         require(obj["counts"]["piping_connectors"] == len(spec["spans"]),
                 "missing or extra XML segment")
     promoted = graph_states(probe["after"]["table"], spec)
     repeat = graph_states(probe["repeat"]["table"], spec)
     presave = graph_states(probe["presave"]["table"], spec)
-    published = by_side(xml_ports(folder / "promoted.xml", probe["published"], probe, True, replay=replay), spec)
+    writer = publication_writer(head, spec["kind"], probe["direct"], outputs)
+    author = writer == "author"
+    if not author:
+        check_valve_replay(spec, probe)
+    published = by_side(xml_ports(folder / "promoted.xml", probe["published"], probe,
+                                  author, replay=replay), spec)
     require(probe["after"] == probe["presave"] and probe["added_on_repeat"] == 0,
             "promotion had unexpected side effects")
 
@@ -280,7 +318,8 @@ def compare(folder, spec, probe, graphs, opens, *, replay=False):
         table = graphs[fmt]
         written = graph_states(table, spec)
         read = graph_states(opened["table"], spec)
-        exported = by_side(xml_ports(folder / (fmt + ".xml"), cold["output"], probe, True, replay=replay), spec)
+        exported = by_side(xml_ports(folder / (fmt + ".xml"), cold["output"], probe,
+                                     author, replay=replay), spec)
         details[fmt] = dict(write_equal=probe["presave"]["table"] == table,
                             read_equal=table == opened["table"],
                             authors_equal=fields(probe["presave"]["authors"]) == fields(opened["authors"]),
@@ -292,6 +331,9 @@ def compare(folder, spec, probe, graphs, opens, *, replay=False):
             row["formats"][fmt] = dict(written=written[i], opened=read[i], exported=exported[i],
                                       delta=delta, first=first,
                                       masked=read[i] != "bound" and not delta)
-    return dict(kind=spec["kind"], reverse=spec["reverse"], inventory=counts, rows=rows,
-                repeat_equal=probe["after"] == probe["repeat"], checks=details,
-                engineering_approved=False, release=False)
+    result = dict(kind=spec["kind"], reverse=spec["reverse"], inventory=counts, rows=rows,
+                  repeat_equal=probe["after"] == probe["repeat"], checks=details,
+                  engineering_approved=False, release=False)
+    if head == JOINT:
+        result["writer"] = writer
+    return result

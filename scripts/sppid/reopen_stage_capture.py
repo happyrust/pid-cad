@@ -1,6 +1,5 @@
 """#264 F2 synthetic capture. No input CAD, templates, projects or external resources."""
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -10,31 +9,11 @@ import time
 import audit_reopen_ports as audit
 import reopen_port_payload as payload
 from audit_reopen_ports import load, network, pair, require, unique
+from reopen_stage_build import BASE, ROOT, build_options, digest, pin
 from reopen_stage_controls import make
 
-BASE = "075d2f77181a685d80a967e5969c9843daff4ca9"
-ROOT = Path(__file__).resolve().parents[2]
 CASES = ("short", "normal", "root", "tee", "poly")
 FORMATS = ("dxf", "dwg")
-
-
-def digest(path):
-    path = network.checked(path)
-    require(path.is_file() and path.stat().st_nlink == 1, "untrusted or shared file")
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def pin(exe, expected):
-    """Require the externally pinned build receipt and the source of the tested example."""
-    require(exe.is_absolute() and ".." not in exe.parts and not exe.drive.startswith("\\\\")
-            and exe.name in ("pid264_stages", "pid264_stages.exe"), "unknown probe")
-    receipt = audit.sealed_json(network.checked(exe).with_name("program.json"), expected)
-    require(receipt["head"] == BASE and receipt["fresh"] is False and receipt["engineering_approved"] is False
-            and receipt["release"] is False and receipt["tool"] == digest(exe)
-            and receipt["source"] == digest(ROOT / "examples/pid264_stages.rs")
-            and receipt["cargo"] == digest(ROOT / "Cargo.lock"), "different build")
-    return receipt
 
 
 def execute(folder, exe, label, *args):
@@ -138,19 +117,19 @@ def collect(folder, exe, kind, reverse):
 def tool_sources():
     files = ["reopen_stage_capture", "reopen_stage_controls", "reopen_stages", "audit_reopen_ports",
              "reopen_port_payload", "first_sheet_pair", "first_sheet_stages", "phase1_network_audit",
-             "reopen_stage_verify"]
+             "reopen_stage_verify", "reopen_stage_build", "first_sheet_source", "audit_network_sources"]
     result = {name: digest(Path(__file__).with_name(name + ".py")) for name in files}
     result["pair193"] = digest(network.SOURCE)
     return result
 
 
-def run(exe, seal, out):
+def run(exe, seal, out, proof=None):
     from reopen_stages import compare
-    from reopen_stage_verify import direction_check
+    from reopen_stage_verify import check_inputs, direction_check
 
     require(out.is_absolute() and ".." not in out.parts and not out.drive.startswith("\\\\"),
             "invalid destination")
-    receipt = pin(exe, seal)
+    receipt = pin(exe, seal, proof)
     require(not out.is_relative_to(exe.parent) and not out.is_relative_to(ROOT),
             "keep evidence separate from tools and sources")
     folder = network.fresh(out)
@@ -162,11 +141,12 @@ def run(exe, seal, out):
         for reverse in (False, True):
             path = folder / f"{kind}-{int(reverse)}"
             data = collect(path, exe, kind, reverse)
-            result = compare(path, *data)
+            check_inputs(path, kind, reverse, data[0], data[1])
+            result = compare(path, *data, head=receipt["head"])
             pair.dump(path / "result.json", result)
             results.append(result)
         direction_check(*results[-2:])
-    require(receipt == pin(exe, seal) and sources == tool_sources(), "tool changed during run")
+    require(receipt == pin(exe, seal, proof) and sources == tool_sources(), "tool changed during run")
     pair.dump(folder / "summary.json", results)
     stamp = network.seal(folder)
     network.verify(folder, stamp)
@@ -182,12 +162,11 @@ def different(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", type=Path, required=True)
-    parser.add_argument("--receipt-sha256", required=True)
+    build_options(parser)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        results, stamp = run(args.probe, args.receipt_sha256, args.out)
+        results, stamp = run(args.probe, args.receipt_sha256, args.out, args.joint_evidence)
         print("synthetic cases", len(results), "different", sum(map(different, results)))
         print("local manifest", stamp)
         return int(any(map(different, results)))
