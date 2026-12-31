@@ -52,7 +52,13 @@ def load(text):
     def invalid(_):
         raise ValueError("non-finite number")
 
-    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):
+            invalid(value)
+        return number
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid, parse_float=finite)
 
 
 def checked_bytes(path, expected):
@@ -69,6 +75,14 @@ def sealed_json(path, expected):
 
 def parse_parts(values):
     require(values[:2] == ["kind=graph_data", "key=PID_AUTHOR_TOPOLOGY"], "wrong graph")
+    require(len(values) > 2 and all(isinstance(t, str) for t in values), "empty graph")
+    # graph_data.rs writes a compact graph as one unnumbered UTF-8 JSON value.
+    if len(values) == 3 and not values[2].startswith("part="):
+        require(len(values[2].encode("utf-8")) <= 2000, "oversize compact graph")
+        graph = load(values[2])
+        require(isinstance(graph, dict) and isinstance(graph.get("pipe_segments"), list),
+                "invalid compact topology")
+        return graph
     pieces = []
     for i, value in enumerate(values[2:]):
         prefix, sep, chunk = value.partition(":")
