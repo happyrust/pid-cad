@@ -216,11 +216,20 @@ def audit_records(streams, props, display):
 
 def inspect_symbol(sample, sha256, reader):
     """Read the same verified bytes in both readers. Never load executable data from the symbol."""
+    return inspect_bytes(read_sample(sample, sha256), reader)
+
+
+def read_sample(sample, sha256):
     require(sample.is_file() and sample.suffix.lower() == ".sym", "invalid input")
     with sample.open("rb") as stream:
         data = stream.read(MAX_MEMBER + 1)
     require(0 < len(data) <= MAX_MEMBER, "invalid input size")
     require(digest(data) == sha256.lower(), "source identity mismatch")
+    return data
+
+
+def inspect_bytes(data, reader, observe_filters=None):
+    """Read pinned bytes once per decoder, including optional private filter evidence."""
     props = source_properties(data)
     view = decode_view(reader, data)
     require(view["complete"], "incomplete Rust read")
@@ -231,8 +240,10 @@ def inspect_symbol(sample, sha256, reader):
         names = [n for (n, *tail) in doc.listdir() if not tail and (
             re.fullmatch(r"(Sheet|PSMcluster)\d+", n)
             or n in ("SymbolInformationCluster", "Unclustered Dynamic Attributes"))]
-        streams = [(n, active(doc.openstream(n).read())) for n in names]
+        streams = [(n, list(active(doc.openstream(n).read()))) for n in names]
         report = audit_records(streams, props, pages)
+        if observe_filters is not None:
+            report["filter_records"] = observe_filters(streams)
     report.update(item_type=props["_Item Type"], rust=view, source_sha256=digest(data))
     return report
 
