@@ -504,3 +504,74 @@ def test_reuse_publication(tmp_path, extension):
                 save(app, path)
                 assert app.records()[handle] == row
                 check_construction(path, tag, name, phase)
+
+
+def check_nozzle(root, phase, pump_tag):
+    data = json.loads((root / f"check-{phase}.json").read_bytes())
+    issue, = [r for r in data["results"] if r["rule_id"] == "DR-008"]
+    assert issue["object"]["owner"] == pump_tag
+    assert issue["object"]["port"] == "out1"
+
+
+@pytest.mark.parametrize("extension", ["dwg", "dxf"])
+@pytest.mark.parametrize("start", [(200, 0), (100, 0), (200, 10)],
+                         ids=["shared-end", "midpoint", "gap"])
+def test_branch_and_nozzle_boundary(tmp_path, extension, start):
+    """Synthetic pipe geometry cannot establish a project branch decision."""
+    path = tmp_path / ("branch." + extension)
+    with session(tmp_path) as app:
+        app.call("new")
+        # Separate the parent line from its runs. Overlap masks endpoint evidence.
+        app.draw("PIDPIPE", [(0, -80), (200, -80)])
+        line, = app.records()
+        app.put(line, {SIZE: "DN50", GRADE: "A"})
+        app.draw("PIDPIPE run", [(0, 0), (200, 0)])
+        initial = app.records()
+        main, = [h for h, r in initial.items() if r["type"] == "PIPE_RUN"]
+        first, = [h for h, r in initial.items() if r["type"] == "PIPE_SEGMENT"]
+        app.draw("PIDPIPE run", [start, (start[0], 100)])
+        added = app.records()
+        branch, = [h for h, r in added.items() if r["type"] == "PIPE_RUN" and h != main]
+        second, = [h for h, r in added.items() if r["type"] == "PIPE_SEGMENT" and h != first]
+        assert added[second]["owner"] == branch
+        assert added[branch]["owner"] == line
+        app.draw("PIDINSERT pump", [(start[0] + 14, 100)])
+        pump, = set(app.records()) - set(added)
+        before = app.records()
+        assert before[pump]["ports"] == "in1,out1"
+        equal = connected_reports(app, tmp_path, "same")
+        assert not any(code == "DR-105" for code, _ in equal["rules"])
+        app.edit(branch, "DN25")
+        edited = app.records()
+        assert edited[pump] == before[pump]
+        assert edited[main] == before[main] and edited[first] == before[first]
+        assert edited[branch]["props"]["__overrides"] == [SIZE]
+        assert edited[second]["props"][SIZE] == "DN25"
+        app.put(line, {SIZE: "DN150", GRADE: "B"})
+        changed = app.records()
+        assert changed[pump] == before[pump]
+        assert all(changed[h]["props"][SIZE] == "DN150" for h in (line, main, first))
+        assert all(changed[h]["props"][SIZE] == "DN25" for h in (branch, second))
+        assert all(changed[h]["props"][GRADE] == "B" for h in (main, branch, first, second))
+        mismatch = connected_reports(app, tmp_path, "different")
+        assert mismatch["sizes"] == ["DN150", "DN25"]
+        check_nozzle(tmp_path, "different", before[pump]["tag"])
+        reducer_tags = [tag for code, tag in mismatch["rules"] if code == "DR-105"]
+        expected_tags = sorted([before[main]["tag"], before[branch]["tag"]])
+        assert reducer_tags == (expected_tags if start == (200, 0) else [])
+        for action, expected in [("undo", edited), ("undo", before),
+                                 ("redo", edited), ("redo", changed)]:
+            app.call(action)
+            assert app.records() == expected
+        save(app, path)
+    with session(tmp_path) as app:
+        app.call("open", path=str(path))
+        assert app.records() == changed
+        assert connected_reports(app, tmp_path, "cold") == mismatch
+        check_nozzle(tmp_path, "cold", before[pump]["tag"])
+        app.edit(branch, "")
+        cleared = app.records()
+        assert all(cleared[h]["props"][SIZE] == "" for h in (branch, second))
+        assert cleared[main] == changed[main] and cleared[pump] == before[pump]
+        app.call("undo")
+        assert app.records() == changed
