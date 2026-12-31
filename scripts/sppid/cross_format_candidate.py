@@ -22,6 +22,12 @@ inputs is their frozen list {alias.ext: sha256}. frames maps each alias to
 predecessors is a path/sha256 reference to the independently sealed split
 (sources[].source_sha256, sheets[].stem and .sheet). Use explicit aliases
 for prior sheets too. Identity is checked by full frame, never by number alone.
+Both records must include bounds, nonempty entity and outline handle lists,
+number, title, revision (nullable) and kind. Optional split observations
+(layout, sharing, crossings, suspect text and flags) must agree when present.
+The report lists frame vs export title differences separately for review.
+Rejected sheets retain only the two check outcomes. A change in those
+outcomes between rounds is distinct from a change in output bytes.
 
 Each trial root contains driver.json (cmd, extra, rc, log,
 round, format, candidate, mode, freeze_sha256 and program_sha256), driver.log,
@@ -133,6 +139,49 @@ def _symbols(ref, lock):
     return root
 
 
+def _check_handles(handles, *, required=False):
+    need(
+        isinstance(handles, list)
+        and (not required or handles)
+        and all(type(h) is int and 0 < h < 2**64 for h in handles)
+        and len(set(handles)) == len(handles),
+        "invalid frame handles",
+    )
+
+
+def _check_frame(sheet):
+    """Validate each side before relying on Python's numeric equality."""
+    bounds = sheet["bounds"]
+    need(
+        isinstance(bounds, list)
+        and len(bounds) == 4
+        and all(type(v) in (int, float) and math.isfinite(v) for v in bounds)
+        and bounds[0] < bounds[2]
+        and bounds[1] < bounds[3],
+        "invalid frame bounds",
+    )
+    for key in ("handles", "frame_handles"):
+        _check_handles(sheet[key], required=True)
+    need(set(sheet["frame_handles"]) <= set(sheet["handles"]), "unowned frame outline")
+    need(
+        isinstance(sheet.get("number"), str)
+        and sheet["number"].strip()
+        and isinstance(sheet.get("title"), str)
+        and "revision" in sheet
+        and (sheet["revision"] is None or isinstance(sheet["revision"], str))
+        and sheet.get("kind") in ("process", "legend", "balance", "principle", "flow", "unknown"),
+        "incomplete source frame",
+    )
+    for key in ("shared", "crossing", "suspect_text"):
+        if key in sheet:
+            _check_handles(sheet[key])
+    for key in ("duplicate", "overlapping"):
+        if key in sheet:
+            need(type(sheet[key]) is bool, "invalid frame flag")
+    if "layout" in sheet:
+        need(isinstance(sheet["layout"], str), "invalid frame layout")
+
+
 def _frame_index(freeze, stems):
     previous = read(_reference(freeze["predecessors"]))["sources"]
     old = {}
@@ -144,7 +193,7 @@ def _frame_index(freeze, stems):
         need(len(old[digest]) == len(rows), "duplicate prior frame")
     frames = freeze["frames"]
     need(set(frames) == set(stems), "frame list differs from inputs")
-    result, seen = {}, set()
+    result, seen, outlines = {}, set(), set()
     parents, aliases = {}, {}
     for stem in stems:
         current = frames[stem]
@@ -157,7 +206,14 @@ def _frame_index(freeze, stems):
             "parent alias drift",
         )
         sheet = current["sheet"]
+        _check_frame(sheet)
         prior = match_frame(sheet, old[parent])
+        other = old[parent][prior]
+        _check_frame(other)
+        # Older seals contain only the seven identity fields. If either
+        # split recorded additional observations, both must attest to them.
+        for field in ("layout", "shared", "crossing", "suspect_text", "duplicate", "overlapping"):
+            need(sheet.get(field) == other.get(field), "split observation changed")
         need(
             prior == current["previous"]
             and LABEL.fullmatch(prior)
@@ -165,22 +221,9 @@ def _frame_index(freeze, stems):
             and (parent, prior) not in seen,
             "invalid predecessor",
         )
-        bounds = sheet["bounds"]
-        need(
-            isinstance(bounds, list)
-            and len(bounds) == 4
-            and all(type(v) in (int, float) and math.isfinite(v) for v in bounds)
-            and bounds[0] < bounds[2]
-            and bounds[1] < bounds[3]
-            and all(
-                isinstance(sheet[k], list) and len(set(sheet[k])) == len(sheet[k])
-                for k in ("handles", "frame_handles")
-            )
-            and "revision" in sheet
-            and "kind" in sheet
-            and "title" in sheet,
-            "incomplete source frame",
-        )
+        outline = (parent, frozenset(sheet["frame_handles"]))
+        need(outline not in outlines, "repeated frame outline")
+        outlines.add(outline)
         result[stem] = prior, sheet
         seen.add((parent, prior))
     return result
@@ -199,7 +242,11 @@ def _summary(summary, stems, plant, frames, out, rc):
     sheets = {row["drawing_name"]: row for row in rows}
     need(len(rows) == len(sheets) and set(sheets) <= set(stems), "unexpected sheet")
     checks = summary["checks_by_sheet"]
-    need(set(checks) == set(stems), "missing status")
+    need(isinstance(checks, dict) and set(checks) == set(stems), "missing status")
+    need(
+        all(isinstance(v, dict) and set(v) == {"strict_vendor", "plot"} for v in checks.values()),
+        "invalid check fields",
+    )
     failed = set(stems) - set(sheets)
     need(type(rc) is int and rc == int(bool(failed)), "inconsistent process status")
     errors = summary["errors"]
@@ -218,6 +265,12 @@ def _summary(summary, stems, plant, frames, out, rc):
             all(v[field] in ("passed", "failed", "not_run") for v in checks.values()), "bad status"
         )
         _count(summary, key, sum(v[field] != "not_run" for v in checks.values()))
+    # delivery.rs runs the plot check only after the XML pair passed.
+    # A later write can still fail after both checks passed.
+    need(
+        all(v["plot"] == "not_run" or v["strict_vendor"] == "passed" for v in checks.values()),
+        "plot checked before strict verification",
+    )
     for key in ("total_items_written", "total_relations_written"):
         need(all(type(s[key]) is int and s[key] >= 0 for s in rows), "invalid totals")
         _count(summary, key, sum(s[key] for s in rows))
@@ -340,11 +393,14 @@ class Candidate:
             need("symbols" not in freeze and "lock" not in freeze, "unexpected library")
         entries = v["trials"]
         need(set(entries) == {f"{n}-{f}" for n in ROUNDS for f in FORMATS}, "incomplete matrix")
-        self.trials, self.failed = {}, {}
+        self.trials, self.failed, self.rejection_checks = {}, {}, {}
         for n in ROUNDS:
             for f in FORMATS:
                 entry = entries[f"{n}-{f}"]
-                self.trials[n, f], self.failed[n, f] = self._trial(entry, n, f)
+                trial, failed, checks = self._trial(entry, n, f)
+                self.trials[n, f] = trial
+                self.failed[n, f] = failed
+                self.rejection_checks[n, f] = checks
         roots = {t.root.resolve() for t in self.trials.values()}
         need(len(roots) == len(self.trials), "reused round directory")
         for stem in self.stems:
@@ -408,4 +464,5 @@ class Candidate:
         sheets, bindings, failed = _summary(
             summary, self.stems, self.plant, self.frames, root / "out", driver["rc"]
         )
-        return Trial(root, summary["files_sha256"], bindings, sheets, self.probe), failed
+        rejected = {stem: summary["checks_by_sheet"][stem] for stem in failed}
+        return Trial(root, summary["files_sha256"], bindings, sheets, self.probe), failed, rejected

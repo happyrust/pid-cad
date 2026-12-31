@@ -807,6 +807,12 @@ def compare_candidate(evidence):
             "complete": len(trial.sheets),
             "bindings": sum(trial.bindings.values()),
             "rejected": evidence.failed[n, fmt],
+            "rejection_checks": evidence.rejection_checks[n, fmt],
+            "frame_title_differences": sorted(
+                stem
+                for stem, sheet in trial.sheets.items()
+                if sheet["title_block"].get("drawing_title") != evidence.frames[stem][1]["title"]
+            ),
         }
     for fmt in FORMATS:
         first, second = (evidence.trials[n, fmt] for n in ROUNDS)
@@ -822,7 +828,13 @@ def compare_candidate(evidence):
                 )
                 if entry["first"] is not None:
                     offsets[name] = entry["first"]
+        checks_a, checks_b = (evidence.rejection_checks[n, fmt] for n in ROUNDS)
         result["repeat"][fmt] = {
+            "rejection_checks_changed": sorted(
+                stem
+                for stem in checks_a.keys() & checks_b.keys()
+                if checks_a[stem] != checks_b[stem]
+            ),
             "compared": len(common),
             "first": offsets,
             "changed": sorted(offsets),
@@ -924,7 +936,8 @@ def audit_candidate(inventory, digest, candidate):
     need(
         evidence.trials == again.trials
         and evidence.frames == again.frames
-        and evidence.failed == again.failed,
+        and evidence.failed == again.failed
+        and evidence.rejection_checks == again.rejection_checks,
         "evidence changed during audit",
     )
     return report, detail

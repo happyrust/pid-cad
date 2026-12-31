@@ -798,3 +798,261 @@ def test_repeated_source_under_two_formats_fails_even_with_resealed_driver(
     monkeypatch.setattr(audit, "read_back", lambda *args: pytest.fail("wrong input reached probe"))
     assert run_profile(tmp_path, inv) == 2
     assert not capsys.readouterr().out
+
+
+def reseal_frames(inv, transform):
+    """Change the two frame records and update all synthetic references together."""
+
+    def edit(freeze):
+        ref = freeze["predecessors"]
+        path = Path(ref["path"])
+        previous = json.loads(path.read_bytes())
+        rows = previous["sources"][0]["sheets"]
+        for row in rows:
+            transform(freeze["frames"][row["stem"]]["sheet"], row["sheet"])
+        ref["sha256"] = write(path, previous)
+
+    change_freeze(inv, edit)
+    for entry in inv["trials"].values():
+        change_record(entry, "driver", lambda d: d.update(freeze_sha256=inv["freeze"]["sha256"]))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "prior_boolean_bound",
+        "prior_float_handle",
+        "prior_boolean_handle",
+        "missing_prior_revision",
+        "missing_prior_title",
+        "missing_current_revision",
+        "boolean_kind",
+        "empty_number",
+        "negative_handle",
+        "oversized_handle",
+        "zero_outline",
+        "repeated_outline",
+    ],
+)
+def test_resealed_frame_identity_fails_before_any_trial(tmp_path, monkeypatch, fault):
+    inv = fixture(tmp_path, sheets=("F03-S004", "F03-S009"))
+
+    def mutate(current, prior):
+        if fault == "prior_boolean_bound":
+            prior["bounds"][0] = False
+        elif fault == "prior_float_handle":
+            prior["frame_handles"][0] = float(prior["frame_handles"][0])
+        elif fault == "prior_boolean_handle":
+            current["handles"][1] = 1
+            prior["handles"][1] = True
+        elif fault == "missing_prior_revision":
+            current["revision"] = None
+            prior.pop("revision")
+        elif fault == "missing_prior_title":
+            current["title"] = None
+            prior.pop("title")
+        elif fault == "missing_current_revision":
+            current.pop("revision")
+            prior["revision"] = None
+        else:
+            for sheet in (current, prior):
+                if fault == "boolean_kind":
+                    sheet["kind"] = False
+                elif fault == "empty_number":
+                    sheet["number"] = "  "
+                elif fault == "negative_handle":
+                    sheet["handles"][1] = -1
+                elif fault == "oversized_handle":
+                    sheet["handles"][1] = 2**64
+                elif fault == "zero_outline":
+                    sheet["frame_handles"] = [0]
+                elif fault == "repeated_outline":
+                    sheet["frame_handles"] = [10, 11] if sheet["handles"][0] == 10 else [11, 10]
+                    sheet["handles"] = [10, 11, sheet["handles"][1]]
+                else:
+                    pytest.fail("unknown frame control")
+
+    reseal_frames(inv, mutate)
+    monkeypatch.setattr(
+        candidate.Candidate, "_trial", lambda *args: pytest.fail("invalid frame reached trials")
+    )
+    path = tmp_path / "inventory.json"
+    with pytest.raises(ValueError):
+        candidate.Candidate(path, write(path, inv), inv["candidate"])
+
+
+def test_nullable_frame_revision_and_numeric_bounds(tmp_path):
+    inv = fixture(tmp_path)
+
+    def mutate(current, prior):
+        current["revision"] = prior["revision"] = None
+        prior["bounds"][0] = 0.0
+
+    reseal_frames(inv, mutate)
+    freeze = json.loads(Path(inv["freeze"]["path"]).read_bytes())
+    assert candidate._frame_index(freeze, ["F03-S004"])["F03-S004"][0] == "F03-S004"
+
+
+@pytest.mark.parametrize("strict", ["not_run", "failed", "passed"])
+@pytest.mark.parametrize("plot", ["not_run", "failed", "passed"])
+def test_rejected_trial_preserves_possible_check_order(tmp_path, capsys, strict, plot):
+    stem = "F03-S004"
+    inv = fixture(tmp_path, profile="unconfigured")
+
+    def change(summary):
+        summary["checks_by_sheet"][stem].update(strict_vendor=strict, plot=plot)
+        summary["strict_pairs_checked"] = int(strict != "not_run")
+        summary["plots_checked"] = int(plot != "not_run")
+
+    change_record(inv["trials"]["2-dxf"], "summary", change)
+    rc = run_profile(tmp_path, inv)
+    if strict != "passed" and plot != "not_run":
+        assert rc == 2
+        msg = capsys.readouterr()
+        assert not msg.out and "PRIVATE" not in msg.err
+    else:
+        assert rc == 1
+        report = output(capsys)
+        assert report["verdict"] == "INCOMPLETE" and report["approved"] is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "orphan",
+        "layout",
+        "shared",
+        "crossing",
+        "suspect_text",
+        "duplicate",
+        "overlapping",
+        "missing_observation",
+    ],
+)
+def test_resealed_ownership_cannot_disagree(tmp_path, fault):
+    inv = fixture(tmp_path)
+
+    def mutate(current, prior):
+        if fault == "orphan":
+            for sheet in (current, prior):
+                sheet["frame_handles"] = [77]
+        elif fault == "missing_observation":
+            current["crossing"] = []
+        elif fault == "layout":
+            current["layout"], prior["layout"] = "one", "two"
+        elif fault in ("duplicate", "overlapping"):
+            current[fault], prior[fault] = False, 0
+        else:
+            current[fault], prior[fault] = [20], [10]
+
+    reseal_frames(inv, mutate)
+    freeze = json.loads(Path(inv["freeze"]["path"]).read_bytes())
+    with pytest.raises(ValueError):
+        candidate._frame_index(freeze, [*freeze["frames"]])
+
+
+def test_same_outline_in_distinct_parents_is_valid(tmp_path):
+    inv = fixture(tmp_path, sheets=("F03-S004", "F04-S009"))
+
+    def mutate(freeze):
+        ref = freeze["predecessors"]
+        old = json.loads(Path(ref["path"]).read_bytes())
+        source = old["sources"][0]
+        second = source["sheets"].pop()
+        alias = second["stem"]
+        fr = freeze["frames"][alias]
+        fr["parent"] = digest(b"second")
+        for sheet in (fr["sheet"], second["sheet"]):
+            sheet.update(frame_handles=[10], handles=[10, 20])
+        old["sources"].append({"source_sha256": fr["parent"], "sheets": [second]})
+        ref["sha256"] = write(Path(ref["path"]), old)
+
+    change_freeze(inv, mutate)
+    freeze = json.loads(Path(inv["freeze"]["path"]).read_bytes())
+    assert len(candidate._frame_index(freeze, [*freeze["frames"]])) == 2
+
+
+def test_title_review_is_separate_from_raw_identity(tmp_path, capsys, fake_decoders):
+    inv = fixture(tmp_path)
+
+    def mutate(current, prior):
+        current["title"] = prior["title"] = "PRIVATE-SPLIT-TITLE"
+
+    reseal_frames(inv, mutate)
+    assert run_profile(tmp_path, inv) == 0
+    report = output(capsys)
+    assert report["verdict"] == "IDENTICAL" and not report["approved"]
+    assert all(t["frame_title_differences"] == ["F03-S004"] for t in report["trials"].values())
+    assert report["affected"] == []
+
+
+def test_repeated_rejection_with_different_checks_is_visible(tmp_path, capsys):
+    inv = fixture(tmp_path, profile="unconfigured")
+
+    def update(summary):
+        summary["checks_by_sheet"]["F03-S004"]["strict_vendor"] = "failed"
+        summary["strict_pairs_checked"] = 1
+
+    change_record(inv["trials"]["2-dwg"], "summary", update)
+    assert run_profile(tmp_path, inv) == 1
+    report = output(capsys)
+    assert report["verdict"] == "INCOMPLETE"
+    assert report["repeat"]["dwg"]["changed"] == []
+    assert report["repeat"]["dwg"]["rejection_checks_changed"] == ["F03-S004"]
+    assert report["repeat"]["dxf"]["rejection_checks_changed"] == []
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("crossing", [True]),
+        ("shared", [0]),
+        ("suspect_text", [11, 11]),
+        ("layout", None),
+        ("duplicate", 0),
+        ("overlapping", "false"),
+    ],
+)
+def test_matching_malformed_observations_are_not_evidence(tmp_path, key, value):
+    inv = fixture(tmp_path)
+
+    def mutate(current, prior):
+        current[key] = prior[key] = value
+
+    reseal_frames(inv, mutate)
+    freeze = json.loads(Path(inv["freeze"]["path"]).read_bytes())
+    with pytest.raises(ValueError):
+        candidate._frame_index(freeze, [*freeze["frames"]])
+
+
+def test_matching_full_observations_are_preserved(tmp_path, capsys, fake_decoders):
+    inv = fixture(tmp_path)
+
+    def mutate(current, prior):
+        for sheet in (current, prior):
+            sheet.update(
+                layout="Model",
+                crossing=[20],
+                shared=[],
+                suspect_text=[20],
+                duplicate=False,
+                overlapping=False,
+            )
+
+    reseal_frames(inv, mutate)
+    assert run_profile(tmp_path, inv) == 0
+    report = output(capsys)
+    assert all(t["frame_title_differences"] == [] for t in report["trials"].values())
+    assert report["approved"] is False
+
+
+def test_unexpected_private_rejection_data_never_reaches_output(tmp_path, capsys):
+    inv = fixture(tmp_path, profile="unconfigured")
+    change_record(
+        inv["trials"]["1-dxf"],
+        "summary",
+        lambda v: v["checks_by_sheet"]["F03-S004"].update(reason="PRIVATE-REASON"),
+    )
+    assert run_profile(tmp_path, inv) == 2
+    msg = capsys.readouterr()
+    assert not msg.out and "PRIVATE" not in msg.err
