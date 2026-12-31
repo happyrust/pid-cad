@@ -1,6 +1,6 @@
 # #285 阀门映射与位号归属
 
-**当前版本**　[R8 交叉阀体复核、裁决清单与复跑](r8.md) · [逐幅差异](r8.csv) · [第二批基准](batch-b.md)。以下为首批历史记录。
+**当前版本**　[R8 交叉阀体复核、裁决清单与复跑](r8.md) · [逐幅验收与未验项](r8-acceptance.csv) · [画法分组](r8-styles.csv) · [逐幅差异](r8.csv) · [第二批基准](batch-b.md)。以下为首批历史记录。
 
 2026-12-25 · 绘画 · 离线候选 M285-15（本机 wM）。[领取](https://github.com/happyrust/pid-cad/issues/285#issuecomment-8023362289) · [原图封存](https://github.com/happyrust/pid-cad/issues/285#issuecomment-8023984683) · [同位反例](https://github.com/happyrust/pid-cad/issues/285#issuecomment-8033123662) · [阶段账本](../../plans/2026-11-20-phase1-dwg-to-smart-pid/readings.md)。
 
